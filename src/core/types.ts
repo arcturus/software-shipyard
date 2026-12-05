@@ -32,6 +32,20 @@ export function isLoosening(from: Tier, to: Tier): boolean {
 
 // --------------------------------------------------------------- projects
 
+/** A place work or problems come from. For `github`, `ref` is `owner/repo`. */
+export interface Signal {
+  kind: "jira" | "sentry" | "github" | "other";
+  ref: string;
+  note?: string;
+  /**
+   * github only: open issues carrying any of these labels are left for people and
+   * never become work items. Default when absent: ["human-needed"].
+   */
+  excludeLabels?: string[];
+}
+
+export const DEFAULT_EXCLUDE_LABELS = ["human-needed"];
+
 export interface Project {
   /** Slug: lowercase letters, digits and dashes. Also the folder name in the yard. */
   id: string;
@@ -48,7 +62,7 @@ export interface Project {
     defaultBranch?: string;
   };
   /** Where bugs, incidents and errors come from. May be empty. */
-  signals: { kind: "jira" | "sentry" | "github" | "other"; ref: string; note?: string }[];
+  signals: Signal[];
   mode: {
     /** overlay: shipyard files live only in the yard. in-repo: also in the project's repo. */
     storage: "overlay" | "in-repo";
@@ -74,6 +88,17 @@ export interface CreateProjectInput {
   entry: Project["entry"];
 }
 
+/** What the owner may change after creation. The id never changes. */
+export interface UpdateProjectInput {
+  name?: string;
+  description?: string;
+  owner?: Project["owner"];
+  people?: Project["people"];
+  repo?: Project["repo"];
+  signals?: Signal[];
+  mode?: Partial<Project["mode"]>;
+}
+
 // ----------------------------------------------------------------- policy
 
 export const MEMORY_KINDS = ["system-map", "decision", "incident", "hotspot", "open-question"] as const;
@@ -86,12 +111,16 @@ export type MemoryKind = (typeof MEMORY_KINDS)[number];
  * - tier: a proposed tier change for a code or knowledge area.
  * - drift: a place where documents and code disagree.
  * - budget: a job reached its cap; continue or not.
+ * - spec: a drafted spec for a work item. Accepting it authorises the work.
  */
-export const REVIEW_KINDS = [...MEMORY_KINDS, "area", "tier", "drift", "budget"] as const;
+export const REVIEW_KINDS = [...MEMORY_KINDS, "area", "tier", "drift", "budget", "spec"] as const;
 export type ReviewKind = (typeof REVIEW_KINDS)[number];
 
 /** Review kinds that change the policy. Always tier 3; cannot be earned. */
 export const POLICY_KINDS: readonly ReviewKind[] = ["area", "tier"];
+
+/** Review kinds fixed at tier 3: policy changes, and specs, because a spec authorises work. */
+export const OWNER_ONLY_KINDS: readonly ReviewKind[] = ["area", "tier", "spec"];
 
 export type KnowledgeKind = MemoryKind | "drift";
 export type KnowledgeTier = 1 | 2 | 3;
@@ -160,6 +189,20 @@ export interface BudgetPayload {
   budgetUsd: number;
 }
 
+/** Payload of a `spec` item. The item's body is the spec itself, in markdown. */
+export interface SpecPayload {
+  workItemId: string;
+  acceptanceCriteria: string[];
+  /** Code areas the work is expected to touch. */
+  areaIds: string[];
+  /** The most restrictive tier in effect among those areas; null if none is known. */
+  tier: Tier | null;
+  openQuestions: string[];
+  outOfScope: string[];
+  /** Memory entries the spec relied on, and why each matters. */
+  memoryRefs: { kind: MemoryKind; id: string; why: string }[];
+}
+
 /** Payload of a `tier` item. */
 export interface TierPayload {
   target: { type: "code"; areaId: string } | { type: "knowledge"; kind: KnowledgeKind };
@@ -180,7 +223,7 @@ export interface QueueItem {
   /** Why the proposer believes this: file paths, observations. */
   evidence: string[];
   /** Structured content for `area` and `tier` items. */
-  payload?: AreaPayload | TierPayload | BudgetPayload | Record<string, unknown>;
+  payload?: AreaPayload | TierPayload | BudgetPayload | SpecPayload | Record<string, unknown>;
   status: QueueStatus;
   /** The tier that governed this item when it was proposed. */
   tier: Tier;
@@ -244,7 +287,13 @@ export interface MemoryEntry {
 
 // -------------------------------------------------------------------- jobs
 
-export const JOB_TYPES = ["relearn-map"] as const;
+/**
+ * relearn-map: propose code areas and a system map (worker, needs a checkout).
+ * relearn-policy: propose a tier for each confirmed code area (worker, needs a checkout).
+ * intake: turn open issues from the project's github signals into work items (no worker, no cost).
+ * shape: draft a spec for one work item; params: { workItemId } (worker, needs a checkout).
+ */
+export const JOB_TYPES = ["relearn-map", "relearn-policy", "intake", "shape"] as const;
 export type JobType = (typeof JOB_TYPES)[number];
 
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "stopped-budget" | "cancelled";
@@ -254,9 +303,11 @@ export interface Job {
   projectId: string;
   type: JobType;
   status: JobStatus;
-  /** Spending cap in US dollars. The job stops when it is reached. */
+  /** Spending cap in US dollars. The job stops when it is reached. 0 for jobs that use no worker. */
   budgetUsd: number;
   spentUsd: number;
+  /** Job-specific input, e.g. { workItemId } for shape. */
+  params?: Record<string, unknown>;
   worker: string;
   startedBy: Actor;
   createdAt: string;
@@ -272,7 +323,64 @@ export interface Job {
 export interface StartJobInput {
   projectId: string;
   type: JobType;
-  budgetUsd: number;
+  /** Must be > 0 for jobs that use a worker. Ignored (0) for the rest. */
+  budgetUsd?: number;
+  params?: Record<string, unknown>;
+}
+
+// -------------------------------------------------------------- work items
+
+/**
+ * A piece of work on a project, from intent to merged change.
+ * new -> shaping -> spec-review -> ready -> building -> change-review -> done; or dropped.
+ * Only the states up to `ready` are used so far.
+ */
+export const WORK_STATUSES = [
+  "new",
+  "shaping",
+  "spec-review",
+  "ready",
+  "building",
+  "change-review",
+  "done",
+  "dropped",
+] as const;
+export type WorkStatus = (typeof WORK_STATUSES)[number];
+
+export type WorkSource =
+  | { type: "manual" }
+  | { type: "github-issue"; repo: string; number: number; url: string; labels: string[]; author?: string };
+
+export interface WorkItem {
+  id: string;
+  projectId: string;
+  title: string;
+  /** Markdown: what is wanted, in the requester's words. For an issue, its body. */
+  intent: string;
+  source: WorkSource;
+  status: WorkStatus;
+  /** The review item holding the latest drafted spec, if any. */
+  specItemId?: string;
+  dropReason?: string;
+  createdAt: string;
+  createdBy: Actor;
+  updatedAt: string;
+}
+
+/** The accepted spec of a work item. */
+export interface WorkSpec extends SpecPayload {
+  /** Markdown. */
+  body: string;
+  anchor: Anchor;
+  acceptance: { by: Actor; at: string; edited: boolean };
+  source: { itemId: string; jobId?: string };
+}
+
+export interface CreateWorkItemInput {
+  title: string;
+  intent: string;
+  /** Defaults to manual. */
+  source?: WorkSource;
 }
 
 // ---------------------------------------------------------------- activity
@@ -285,7 +393,7 @@ export interface Activity {
   action: string;
   subject?: string;
   /** What the action was about, so interfaces can link to it. */
-  ref?: { type: "project" | "item" | "job" | "memory"; id: string; kind?: MemoryKind };
+  ref?: { type: "project" | "item" | "job" | "memory" | "work"; id: string; kind?: MemoryKind };
   detail?: string;
 }
 
@@ -360,11 +468,23 @@ export interface JobContext {
   listMemory(filter?: { kind?: MemoryKind; areaId?: string }): Promise<MemoryEntry[]>;
   /** This project's review items, so a job can avoid proposing something twice. */
   listQueue(filter?: { status?: QueueStatus; kind?: ReviewKind }): Promise<QueueItem[]>;
+  listWorkItems(filter?: { status?: WorkStatus }): Promise<WorkItem[]>;
+  getWorkItem(workItemId: string): Promise<{ item: WorkItem; spec?: WorkSpec }>;
+  /** Creates a work item as this job's actor. */
+  createWorkItem(input: CreateWorkItemInput): Promise<WorkItem>;
+  /** For the shape job: new -> shaping, and shaping -> new on failure. Other moves belong to the core. */
+  setWorkStatus(workItemId: string, status: "new" | "shaping"): Promise<WorkItem>;
+  /** Records what the system suggests for a code area. It has no effect on the tier in effect. */
+  setProposedTier(areaId: string, tier: Tier, evidence: string[]): Promise<void>;
   signal: AbortSignal;
 }
 
 export interface JobHandler {
   type: JobType;
+  /** Default true. When false the job needs no budget and costs nothing. */
+  usesWorker?: boolean;
+  /** Default true. When true the project must have a checkout at `repo.path`. */
+  needsCheckout?: boolean;
   /** Returns a one-paragraph summary. Throw `BudgetStop` to end as stopped-budget. */
   run(ctx: JobContext): Promise<{ summary: string }>;
 }
@@ -386,6 +506,8 @@ export interface ShipyardCore {
   listProjects(): Promise<Project[]>;
   getProject(projectId: string): Promise<Project>;
   createProject(input: CreateProjectInput, actor: Actor): Promise<Project>;
+  /** Owner in the web app only. */
+  updateProject(projectId: string, input: UpdateProjectInput, actor: Actor): Promise<Project>;
 
   getPolicy(projectId: string): Promise<Policy>;
 
@@ -420,8 +542,16 @@ export interface ShipyardCore {
     input: { reason: string },
     actor: Actor,
   ): Promise<void>;
-  /** Pending review items and memory entries per project id. */
-  countsByProject(): Promise<Record<string, { pending: number; memory: number }>>;
+  /** Per project id: pending review items, memory entries, and work items that are not done or dropped. */
+  countsByProject(): Promise<Record<string, { pending: number; memory: number; work: number }>>;
+
+  /** Newest first. */
+  listWorkItems(projectId: string, filter?: { status?: WorkStatus }): Promise<WorkItem[]>;
+  getWorkItem(projectId: string, workItemId: string): Promise<{ item: WorkItem; spec?: WorkSpec }>;
+  /** A human in the web app or an agent through MCP. */
+  createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem>;
+  /** Owner in the web app only. Not allowed once the item is done. */
+  dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem>;
 
   startJob(input: StartJobInput, actor: Actor): Promise<Job>;
   getJob(jobId: string): Promise<Job>;

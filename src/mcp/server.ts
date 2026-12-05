@@ -7,11 +7,13 @@ import {
   MEMORY_KINDS,
   REVIEW_KINDS,
   ShipyardError,
+  WORK_STATUSES,
   type Actor,
   type CodeArea,
   type QueueItem,
   type ShipyardCore,
 } from "../core/types.js";
+import { jobParamsSchema, modeSchema, ownerSchema, personSchema, repoSchema, signalSchema } from "../server/schemas.js";
 import type { AgentToken } from "../server/tokens.js";
 
 /**
@@ -130,13 +132,15 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
   };
 
   const projectView = async (projectId: string) => {
-    const [project, policy, pending, memory] = await Promise.all([
+    const [project, policy, pending, memory, work] = await Promise.all([
       core.getProject(projectId),
       core.getPolicy(projectId),
       core.listQueue({ projectId, status: "pending" }),
       core.listMemory(projectId),
+      core.listWorkItems(projectId),
     ]);
-    return { project, policy, counts: { pending: pending.length, memory: memory.length } };
+    const openWork = work.filter((item) => item.status !== "done" && item.status !== "dropped").length;
+    return { project, policy, counts: { pending: pending.length, memory: memory.length, work: openWork } };
   };
 
   const withPermission = async (item: QueueItem) => {
@@ -179,33 +183,16 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
           id: z.string().min(1).describe("Slug: lowercase letters, digits and dashes."),
           name: z.string().min(1),
           description: z.string().optional(),
-          owner: z
-            .object({ name: z.string().min(1), contact: z.string().optional() })
-            .describe("The one accountable human."),
-          people: z.array(z.object({ name: z.string().min(1), role: z.string().optional() })).optional(),
-          repo: z
-            .object({
-              path: z
-                .string()
-                .refine((value) => nodePath.isAbsolute(value), "must be an absolute path")
-                .optional()
-                .describe("Absolute path of a local checkout."),
-              remote: z.string().optional(),
-              defaultBranch: z.string().optional(),
-            })
-            .optional(),
+          owner: ownerSchema.describe("The one accountable human."),
+          people: z.array(personSchema).optional(),
+          repo: repoSchema.optional().describe("path: absolute path of a local checkout."),
           signals: z
-            .array(
-              z.object({
-                kind: z.enum(["jira", "sentry", "github", "other"]),
-                ref: z.string().min(1),
-                note: z.string().optional(),
-              }),
-            )
-            .optional(),
-          mode: z
-            .object({ storage: z.enum(["overlay", "in-repo"]).optional(), access: z.enum(["observe", "act"]).optional() })
-            .optional(),
+            .array(signalSchema)
+            .optional()
+            .describe(
+              'Where work and problems come from. For kind "github", ref is "owner/repo" and excludeLabels lists labels whose issues are left for people (default: human-needed).',
+            ),
+          mode: modeSchema.optional(),
           entry: z.enum(["shape", "relearn"]),
         },
       },
@@ -222,17 +209,115 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
       "start_job",
       {
         description:
-          "Start a job on a project. It runs in the background; follow it with get_job. Its results arrive as review items in the queue. budgetUsd is a spending cap: the job stops when it is reached.",
+          "Start a job on a project. It runs in the background; follow it with get_job. Its results arrive as review items in the queue. Types: relearn-map (propose code areas and a system map), relearn-policy (propose a tier for each confirmed area), intake (turn open GitHub issues into work items; free, no budget), shape (draft a spec for one work item; params: { workItemId }). budgetUsd is a spending cap, required for every type except intake: the job stops when it is reached.",
         inputSchema: {
           projectId: projectIdField,
           type: z.enum(JOB_TYPES),
+          budgetUsd: z.number().nonnegative().optional().describe("Spending cap in US dollars."),
+          params: jobParamsSchema.optional().describe("Job-specific input, e.g. { workItemId } for shape."),
+        },
+      },
+      ({ projectId, type, budgetUsd, params }) =>
+        run(async () => {
+          assertVisible(projectId);
+          return {
+            job: await core.startJob(
+              {
+                projectId,
+                type,
+                ...(budgetUsd !== undefined ? { budgetUsd } : {}),
+                ...(params !== undefined ? { params } : {}),
+              },
+              actor,
+            ),
+          };
+        }),
+    );
+
+    server.registerTool(
+      "list_work_items",
+      {
+        description:
+          "List a project's work items (pieces of work from intent to merged change), newest first. Statuses: new, shaping, spec-review, ready, building, change-review, done, dropped.",
+        inputSchema: { projectId: projectIdField, status: z.enum(WORK_STATUSES).optional() },
+      },
+      ({ projectId, status }) =>
+        run(async () => {
+          assertVisible(projectId);
+          return { items: await core.listWorkItems(projectId, status !== undefined ? { status } : undefined) };
+        }),
+    );
+
+    server.registerTool(
+      "get_work_item",
+      {
+        description:
+          "Get one work item: its intent and source, its accepted spec if it has one, and the review item holding its latest drafted spec.",
+        inputSchema: { projectId: projectIdField, workItemId: z.string().min(1) },
+      },
+      ({ projectId, workItemId }) =>
+        run(async () => {
+          assertVisible(projectId);
+          const { item, spec } = await core.getWorkItem(projectId, workItemId);
+          let specItem: QueueItem | undefined;
+          if (item.specItemId !== undefined) {
+            try {
+              specItem = await core.getQueueItem(projectId, item.specItemId);
+            } catch (error) {
+              if (!(error instanceof ShipyardError && error.code === "not_found")) throw error;
+            }
+          }
+          return { item, ...(spec !== undefined ? { spec } : {}), ...(specItem !== undefined ? { specItem } : {}) };
+        }),
+    );
+
+    server.registerTool(
+      "create_work_item",
+      {
+        description:
+          "Add a piece of work to a project by hand: a title and the intent (what is wanted and why, in markdown). It starts as new; nothing is built until its spec has been drafted and the owner has accepted it in the web app.",
+        inputSchema: {
+          projectId: projectIdField,
+          title: z.string().trim().min(1),
+          intent: z.string().trim().min(1).describe("Markdown: what is wanted, in the requester's words."),
+        },
+      },
+      ({ projectId, title, intent }) =>
+        run(async () => {
+          assertVisible(projectId);
+          return { item: await core.createWorkItem(projectId, { title, intent }, actor) };
+        }),
+    );
+
+    server.registerTool(
+      "check_issues",
+      {
+        description:
+          "Check the project's GitHub signals for new open issues and turn each into a work item (an intake job; free). Issues carrying an excluded label, such as human-needed, are left for people. The shipyard only reads GitHub. Returns the job; follow it with get_job, then list_work_items.",
+        inputSchema: { projectId: projectIdField },
+      },
+      ({ projectId }) =>
+        run(async () => {
+          assertVisible(projectId);
+          return { job: await core.startJob({ projectId, type: "intake" }, actor) };
+        }),
+    );
+
+    server.registerTool(
+      "shape_work_item",
+      {
+        description:
+          "Draft a spec for a new work item (a shape job): an agent reads the project's memory and code and proposes a short spec with acceptance criteria, the areas it touches and open questions. The draft goes to the review queue; only the owner can accept it, in the web app, because accepting authorises the work. budgetUsd is a spending cap.",
+        inputSchema: {
+          projectId: projectIdField,
+          workItemId: z.string().min(1),
           budgetUsd: z.number().positive().describe("Spending cap in US dollars."),
         },
       },
-      ({ projectId, type, budgetUsd }) =>
+      ({ projectId, workItemId, budgetUsd }) =>
         run(async () => {
           assertVisible(projectId);
-          return { job: await core.startJob({ projectId, type, budgetUsd }, actor) };
+          return { job: await core.startJob({ projectId, type: "shape", budgetUsd, params: { workItemId } }, actor) };
         }),
     );
 
@@ -303,7 +388,7 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
       "decide_queue_item",
       {
         description:
-          "Accept or reject a review item. Only call this when the owner has told you to decide this specific item; never decide on your own judgement. The decision is recorded as made by this agent on the owner's instruction. Policy items (areas, tier changes) can only be decided by the owner in the web app, and the shipyard will refuse them here.",
+          "Accept or reject a review item. Only call this when the owner has told you to decide this specific item; never decide on your own judgement. The decision is recorded as made by this agent on the owner's instruction. Policy items (areas, tier changes) and specs can only be decided by the owner in the web app, and the shipyard will refuse them here.",
         inputSchema: {
           projectId: projectIdField,
           itemId: z.string().min(1),

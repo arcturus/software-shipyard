@@ -14,6 +14,10 @@ import type {
   QueueItem,
   QueueStatus,
   ReviewKind,
+  UpdateProjectInput,
+  WorkItem,
+  WorkSpec,
+  WorkStatus,
 } from "../../src/core/types";
 
 const TOKEN_KEY = "shipyard.ownerToken";
@@ -112,10 +116,17 @@ const enc = encodeURIComponent;
 export interface ProjectDetail {
   project: Project;
   policy: Policy;
-  counts: { pending: number; memory: number };
+  counts: ProjectCounts;
 }
 
-export type ProjectCounts = { pending: number; memory: number };
+/** `work` is absent on a server that does not know work items yet. */
+export type ProjectCounts = { pending: number; memory: number; work?: number };
+export interface WorkDetail {
+  item: WorkItem;
+  spec?: WorkSpec;
+  /** The review item holding the latest drafted spec, if it exists. */
+  specItem?: QueueItem;
+}
 export type JobItemSummary = Pick<QueueItem, "id" | "title" | "kind" | "status">;
 
 export const api = {
@@ -130,6 +141,23 @@ export const api = {
   createProject: (input: CreateProjectInput) =>
     request<{ project: Project }>("POST", "/api/projects", input).then((r) => r.project),
   getProject: (id: string) => request<ProjectDetail>("GET", `/api/projects/${enc(id)}`),
+  updateProject: (id: string, input: UpdateProjectInput) =>
+    request<{ project: Project }>("PATCH", `/api/projects/${enc(id)}`, input).then((r) => r.project),
+
+  listWork: (projectId: string, filter: { status?: WorkStatus } = {}) =>
+    request<{ items: WorkItem[] }>("GET", `/api/projects/${enc(projectId)}/work${query(filter)}`).then(
+      (r) => r.items,
+    ),
+  createWorkItem: (projectId: string, input: { title: string; intent: string }) =>
+    request<{ item: WorkItem }>("POST", `/api/projects/${enc(projectId)}/work`, input).then((r) => r.item),
+  getWorkItem: (projectId: string, workItemId: string) =>
+    request<WorkDetail>("GET", `/api/projects/${enc(projectId)}/work/${enc(workItemId)}`),
+  dropWorkItem: (projectId: string, workItemId: string, input: { reason: string }) =>
+    request<{ item: WorkItem }>(
+      "POST",
+      `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/drop`,
+      input,
+    ).then((r) => r.item),
 
   listQueue: (filter: { status?: QueueStatus; projectId?: string; kind?: ReviewKind } = {}) =>
     request<{ items: QueueItem[] }>("GET", `/api/queue${query(filter)}`).then((r) => r.items),
@@ -165,7 +193,7 @@ export const api = {
 
   listJobs: (projectId?: string) =>
     request<{ jobs: Job[] }>("GET", `/api/jobs${query({ projectId })}`).then((r) => r.jobs),
-  startJob: (projectId: string, input: { type: JobType; budgetUsd: number }) =>
+  startJob: (projectId: string, input: { type: JobType; budgetUsd?: number; params?: Record<string, unknown> }) =>
     request<{ job: Job }>("POST", `/api/projects/${enc(projectId)}/jobs`, input).then((r) => r.job),
   /** The job with a summary of each item it proposed, in the order it proposed them. */
   getJob: (jobId: string) =>

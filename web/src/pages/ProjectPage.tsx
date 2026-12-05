@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import type { MemoryKind, Policy, Project } from "../../../src/core/types";
+import type { Job, JobType, MemoryKind, Policy, Project } from "../../../src/core/types";
+import { PENDING_CHANGED_EVENT } from "../App";
 import { api } from "../api";
 import {
   Empty,
@@ -11,8 +12,12 @@ import {
   TierBadge,
   TierLegend,
 } from "../components/ui";
+import { WorkTable } from "../components/work";
 import {
+  DEFAULT_EXCLUDE_LABELS,
+  FREE_JOB_TYPES,
   JOB_TYPE_LABEL,
+  isWorkOpen,
   KIND_HELP,
   KIND_LABEL,
   KIND_PLURAL,
@@ -32,6 +37,7 @@ export function ProjectPage() {
     shouldPoll: (list) => list.some((j) => isJobActive(j.status)),
   });
   const memory = useAsync(() => api.listMemory(projectId), [projectId]);
+  const work = useAsync(() => api.listWork(projectId), [projectId]);
 
   // While a job runs it adds review items, and it may change the policy and memory.
   // Reload them as its proposals arrive and once more when it finishes.
@@ -39,6 +45,7 @@ export function ProjectPage() {
   const seenSignature = useRef<{ projectId: string; signature: string } | undefined>(undefined);
   const reloadDetail = detail.reload;
   const reloadMemory = memory.reload;
+  const reloadWork = work.reload;
   useEffect(() => {
     if (jobs.data === undefined) return;
     const seen = seenSignature.current;
@@ -47,7 +54,10 @@ export function ProjectPage() {
     if (!seen || seen.projectId !== projectId || seen.signature === jobSignature) return;
     void reloadDetail();
     void reloadMemory();
-  }, [projectId, jobSignature, jobs.data, reloadDetail, reloadMemory]);
+    void reloadWork();
+    // The sidebar's pending and open-work counts may have changed too.
+    window.dispatchEvent(new Event(PENDING_CHANGED_EVENT));
+  }, [projectId, jobSignature, jobs.data, reloadDetail, reloadMemory, reloadWork]);
 
   if (detail.error) {
     return (
@@ -69,6 +79,10 @@ export function ProjectPage() {
   const byKind = new Map<MemoryKind, number>();
   for (const entry of memory.data ?? []) byKind.set(entry.kind, (byKind.get(entry.kind) ?? 0) + 1);
   const activeJob = (jobs.data ?? []).find((j) => isJobActive(j.status));
+  const openWork = (work.data ?? []).filter((w) => isWorkOpen(w.status));
+  const closedWork = (work.data ?? []).length - openWork.length;
+  const githubSignals = project.signals.filter((sig) => sig.kind === "github");
+  const pendingTierAreas = policy.codeAreas.length;
 
   return (
     <div className="page">
@@ -78,6 +92,9 @@ export function ProjectPage() {
         lead={project.description}
         actions={
           <>
+            <Link className="button" to={`/projects/${project.id}/edit`}>
+              Edit project
+            </Link>
             <Link className="button" to={`/projects/${project.id}/memory`}>
               Collective memory
             </Link>
@@ -97,6 +114,10 @@ export function ProjectPage() {
           <span className="stat-value">{counts.memory}</span>
           <span className="stat-label">memory {counts.memory === 1 ? "entry" : "entries"}</span>
         </Link>
+        <Link className="stat" to={`/work?project=${project.id}`}>
+          <span className="stat-value">{counts.work ?? openWork.length}</span>
+          <span className="stat-label">open work {(counts.work ?? openWork.length) === 1 ? "item" : "items"}</span>
+        </Link>
         <div className="stat">
           <span className="stat-value">{policy.codeAreas.length}</span>
           <span className="stat-label">code {policy.codeAreas.length === 1 ? "area" : "areas"}</span>
@@ -109,12 +130,83 @@ export function ProjectPage() {
       </section>
 
       <section className="section">
+        <div className="section-head">
+          <h2>Work</h2>
+          <Link to={`/projects/${project.id}/work/new`}>Add a work item</Link>
+        </div>
+        <p className="section-lead">
+          Each work item is one piece of work, from intent to merged change. Shape drafts a spec for it, and
+          nothing is built until you accept that spec.
+        </p>
+        <Intake
+          project={project}
+          githubRepos={githubSignals.map((sig) => sig.ref)}
+          jobs={jobs.data ?? []}
+          activeJob={activeJob}
+          onStarted={() => void jobs.reload()}
+        />
+        {work.error ? <ErrorNote error={work.error} onRetry={() => void work.reload()} /> : null}
+        {work.data && openWork.length === 0 ? (
+          <p className="muted">
+            No open work items.{" "}
+            {githubSignals.length > 0
+              ? "Check for new issues, or add one by hand."
+              : "Add one by hand, or add a GitHub signal to pick up issues."}
+          </p>
+        ) : null}
+        {openWork.length > 0 ? <WorkTable items={openWork} /> : null}
+        {closedWork > 0 ? (
+          <p>
+            <Link to={`/work?project=${project.id}&show=all`}>
+              Show {closedWork} done or dropped {closedWork === 1 ? "item" : "items"}
+            </Link>
+          </p>
+        ) : null}
+      </section>
+
+      <section className="section">
         <h2>Relearn</h2>
         <p className="section-lead">
           Relearn reads the project in passes and proposes what it finds. Each pass ends in a review small enough
-          to read properly. The map pass proposes the code areas and one system map entry per area.
+          to read properly.
         </p>
-        <StartJob project={project} activeJobId={activeJob?.id} onStarted={() => void jobs.reload()} />
+        {!project.repo.path ? (
+          <p className="note note-info">
+            A Relearn pass needs a local checkout to read, and this project has no checkout path set.{" "}
+            <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to add one.
+          </p>
+        ) : activeJob ? (
+          <p className="note note-info">
+            A job is running for this project. <Link to={`/jobs/${activeJob.id}`}>Follow it</Link>. Only one job
+            runs per project at a time.
+          </p>
+        ) : (
+          <div className="pass-list">
+            <StartJob
+              project={project}
+              type="relearn-map"
+              title="Map pass"
+              help="Proposes the code areas and one system map entry per area."
+              button="Start the map pass"
+              defaultBudget="3"
+              onStarted={() => void jobs.reload()}
+            />
+            <StartJob
+              project={project}
+              type="relearn-policy"
+              title="Policy pass"
+              help="Proposes a tier for each confirmed code area, with its evidence. Each proposal waits for you; none changes the tier in effect."
+              button="Run policy pass"
+              defaultBudget="2"
+              disabledReason={
+                pendingTierAreas === 0
+                  ? "There are no confirmed code areas yet. Run the map pass and accept the areas it proposes first."
+                  : undefined
+              }
+              onStarted={() => void jobs.reload()}
+            />
+          </div>
+        )}
         <h3>Jobs</h3>
         {jobs.error ? <ErrorNote error={jobs.error} onRetry={() => void jobs.reload()} /> : null}
         {jobs.data && jobs.data.length === 0 ? <p className="muted">No jobs have run for this project.</p> : null}
@@ -140,7 +232,13 @@ export function ProjectPage() {
                       <JobStatusBadge status={job.status} />
                     </td>
                     <td>
-                      {formatUsd(job.spentUsd)} of {formatUsd(job.budgetUsd)}
+                      {FREE_JOB_TYPES.includes(job.type) ? (
+                        <span className="muted">No cost</span>
+                      ) : (
+                        <>
+                          {formatUsd(job.spentUsd)} of {formatUsd(job.budgetUsd)}
+                        </>
+                      )}
                     </td>
                     <td>
                       {job.itemIds.length} {job.itemIds.length === 1 ? "item" : "items"}
@@ -278,6 +376,13 @@ function Definition({ project }: { project: Project }) {
                 <li key={i}>
                   {s.kind}: <code>{s.ref}</code>
                   {s.note ? <span className="muted"> · {s.note}</span> : null}
+                  {s.kind === "github" ? (
+                    <div className="muted">
+                      {(s.excludeLabels ?? DEFAULT_EXCLUDE_LABELS).length === 0
+                        ? "Every open issue becomes a work item."
+                        : `Open issues become work items unless labelled ${(s.excludeLabels ?? DEFAULT_EXCLUDE_LABELS).join(", ")}.`}
+                    </div>
+                  ) : null}
                 </li>
               ))}
             </ul>
@@ -294,44 +399,39 @@ function Definition({ project }: { project: Project }) {
 
 function StartJob({
   project,
-  activeJobId,
+  type,
+  title,
+  help,
+  button,
+  defaultBudget,
+  disabledReason,
   onStarted,
 }: {
   project: Project;
-  activeJobId: string | undefined;
+  type: JobType;
+  title: string;
+  help: string;
+  button: string;
+  defaultBudget: string;
+  /** When set, the pass can't run yet and this explains why. */
+  disabledReason?: string;
   onStarted: () => void;
 }) {
   const navigate = useNavigate();
-  const [budget, setBudget] = useState("3");
+  const [budget, setBudget] = useState(defaultBudget);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
-
-  if (!project.repo.path) {
-    return (
-      <p className="note note-info">
-        A Relearn pass needs a local checkout to read, and this project has no checkout path set.
-      </p>
-    );
-  }
-  if (activeJobId) {
-    return (
-      <p className="note note-info">
-        A job is running for this project. <Link to={`/jobs/${activeJobId}`}>Follow it</Link>. Only one job runs
-        per project at a time.
-      </p>
-    );
-  }
 
   const amount = Number(budget);
   const valid = budget.trim() !== "" && Number.isFinite(amount) && amount > 0;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!valid) return;
+    if (!valid || disabledReason) return;
     setBusy(true);
     setError(undefined);
     try {
-      const job = await api.startJob(project.id, { type: "relearn-map", budgetUsd: amount });
+      const job = await api.startJob(project.id, { type, budgetUsd: amount });
       onStarted();
       navigate(`/jobs/${job.id}`);
     } catch (e) {
@@ -342,6 +442,11 @@ function StartJob({
 
   return (
     <form className="start-job" onSubmit={submit}>
+      <div className="start-job-text">
+        <strong>{title}</strong>
+        <span className="field-hint">{help}</span>
+        {disabledReason ? <span className="start-job-blocked">{disabledReason}</span> : null}
+      </div>
       <label className="field">
         <span className="field-label">Budget (US dollars)</span>
         <input
@@ -351,15 +456,99 @@ function StartJob({
           inputMode="decimal"
           value={budget}
           onChange={(e) => setBudget(e.target.value)}
+          disabled={!!disabledReason}
+          title="The job stops when it reaches this amount and asks you whether to continue."
         />
-        <span className="field-hint">The job stops when it reaches this amount and asks you whether to continue.</span>
       </label>
-      <button type="submit" className="button primary" disabled={busy || !valid}>
-        {busy ? "Starting…" : "Start the map pass"}
+      <button type="submit" className="button primary" disabled={busy || !valid || !!disabledReason}>
+        {busy ? "Starting…" : button}
       </button>
       {!valid ? <span className="field-error">Enter an amount above zero.</span> : null}
       {error ? <ErrorNote error={error} /> : null}
     </form>
+  );
+}
+
+/** "Check for new issues": runs the intake job, which reads GitHub and costs nothing. */
+function Intake({
+  project,
+  githubRepos,
+  jobs,
+  activeJob,
+  onStarted,
+}: {
+  project: Project;
+  githubRepos: string[];
+  jobs: Job[];
+  activeJob: Job | undefined;
+  onStarted: () => void;
+}) {
+  const [startedId, setStartedId] = useState<string | undefined>(undefined);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+
+  if (githubRepos.length === 0) {
+    return (
+      <p className="note note-info">
+        This project has no GitHub signal, so work items are only added by hand.{" "}
+        <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to pick up open issues from a repository.
+      </p>
+    );
+  }
+
+  const mine = startedId ? jobs.find((j) => j.id === startedId) : undefined;
+  const running = busy || (mine !== undefined && isJobActive(mine.status));
+
+  async function check() {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const job = await api.startJob(project.id, { type: "intake" });
+      setStartedId(job.id);
+      onStarted();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="intake">
+      <div className="intake-row">
+        <button
+          type="button"
+          className="button primary"
+          onClick={() => void check()}
+          disabled={running || (activeJob !== undefined && activeJob.id !== startedId)}
+        >
+          {running ? "Checking…" : "Check for new issues"}
+        </button>
+        <span className="field-hint">
+          Reads open issues in {githubRepos.map((r, i) => (
+            <span key={r}>
+              {i > 0 ? ", " : ""}
+              <code>{r}</code>
+            </span>
+          ))}{" "}
+          and adds a work item for each new one. It costs nothing and never writes to GitHub.
+        </span>
+      </div>
+      {activeJob && activeJob.id !== startedId ? (
+        <p className="muted">
+          Another job is running for this project. <Link to={`/jobs/${activeJob.id}`}>Follow it</Link>.
+        </p>
+      ) : null}
+      {error ? <ErrorNote error={error} /> : null}
+      {mine && !isJobActive(mine.status) ? (
+        <p className={mine.status === "succeeded" ? "note note-ok" : "note note-error"} role="status">
+          {mine.status === "succeeded"
+            ? (mine.summary ?? "Checked for new issues.")
+            : `The check did not finish: ${mine.error ?? mine.status}.`}{" "}
+          <Link to={`/jobs/${mine.id}`}>Details</Link>
+        </p>
+      ) : null}
+    </div>
   );
 }
 

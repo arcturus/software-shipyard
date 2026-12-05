@@ -8,7 +8,11 @@ import { MemoryPage } from "./pages/MemoryPage";
 import { ProjectNewPage } from "./pages/ProjectNewPage";
 import { ProjectPage } from "./pages/ProjectPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
+import { ProjectEditPage } from "./pages/ProjectEditPage";
 import { QueuePage } from "./pages/QueuePage";
+import { WorkItemPage } from "./pages/WorkItemPage";
+import { WorkNewPage } from "./pages/WorkNewPage";
+import { WorkPage } from "./pages/WorkPage";
 
 export const PENDING_CHANGED_EVENT = "shipyard:pending-changed";
 
@@ -39,6 +43,10 @@ export function App() {
           <Route path="/projects" element={<ProjectsPage />} />
           <Route path="/projects/new" element={<ProjectNewPage />} />
           <Route path="/projects/:projectId" element={<ProjectPage />} />
+          <Route path="/projects/:projectId/edit" element={<ProjectEditPage />} />
+          <Route path="/work" element={<WorkPage />} />
+          <Route path="/projects/:projectId/work/new" element={<WorkNewPage />} />
+          <Route path="/projects/:projectId/work/:workItemId" element={<WorkItemPage />} />
           <Route path="/projects/:projectId/memory" element={<MemoryPage />} />
           <Route path="/projects/:projectId/memory/:kind/:entryId" element={<MemoryEntryPage />} />
           <Route path="/jobs/:jobId" element={<JobPage />} />
@@ -62,12 +70,21 @@ export function App() {
 
 function Sidebar({ onSignOut }: { onSignOut: () => void }) {
   const [pending, setPending] = useState<number | undefined>(undefined);
+  const [work, setWork] = useState<number | undefined>(undefined);
   const location = useLocation();
 
   const refresh = useCallback(() => {
     api
       .listQueue({ status: "pending" })
       .then((items) => setPending(items.length))
+      .catch(() => undefined);
+    // Open work items across projects, from the counts the project list carries.
+    api
+      .listProjectsWithCounts()
+      .then((list) => {
+        const known = list.filter((p) => p.counts?.work !== undefined);
+        setWork(known.length > 0 ? known.reduce((sum, p) => sum + (p.counts?.work ?? 0), 0) : undefined);
+      })
       .catch(() => undefined);
   }, []);
 
@@ -94,6 +111,16 @@ function Sidebar({ onSignOut }: { onSignOut: () => void }) {
             {pending !== undefined && pending > 0 ? (
               <span className="count" aria-label={`${pending} pending`}>
                 {pending}
+              </span>
+            ) : null}
+          </NavLink>
+        </li>
+        <li>
+          <NavLink to="/work">
+            Work
+            {work !== undefined && work > 0 ? (
+              <span className="count quiet" aria-label={`${work} open`}>
+                {work}
               </span>
             ) : null}
           </NavLink>

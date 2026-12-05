@@ -9,6 +9,7 @@ import type {
   QueueItem,
   QueueStatus,
   ReviewKind,
+  SpecPayload,
   TierPayload,
 } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
@@ -25,11 +26,13 @@ import {
   StatusBadge,
   TierBadge,
 } from "../components/ui";
+import { SpecDetails, WorkSourceText, WorkStatusBadge, isSpecPayload } from "../components/work";
 import {
   ACCEPTANCE_LABEL,
   JOB_TYPE_LABEL,
   KIND_LABEL,
   REVIEW_KINDS,
+  TIER_CODE_HELP,
   TIER_NAME,
   TIER_REVIEW_HELP,
   acceptEffect,
@@ -317,6 +320,25 @@ function ItemReviewLoaded({
   const area = item.kind === "area" && isAreaPayload(item.payload) ? item.payload : undefined;
   const tierChange = item.kind === "tier" && isTierPayload(item.payload) ? item.payload : undefined;
   const budget = item.kind === "budget" && isBudgetPayload(item.payload) ? item.payload : undefined;
+  const spec = item.kind === "spec" && isSpecPayload(item.payload) ? item.payload : undefined;
+
+  // A spec and a code tier change are read against the project's policy: area names, paths, tiers.
+  const needsPolicy = !!spec || (!!tierChange && tierChange.target.type === "code");
+  const projectDetail = useAsync(
+    async () => (needsPolicy ? await api.getProject(item.projectId) : undefined),
+    [item.projectId, needsPolicy],
+  );
+  const codeAreas = projectDetail.data?.policy.codeAreas;
+  const observeOnly = projectDetail.data?.project.mode.access === "observe";
+  const tierArea =
+    tierChange && tierChange.target.type === "code"
+      ? codeAreas?.find((a) => tierChange.target.type === "code" && a.id === tierChange.target.areaId)
+      : undefined;
+  const specWorkId = spec?.workItemId;
+  const workItem = useAsync(
+    async () => (specWorkId ? (await api.getWorkItem(item.projectId, specWorkId)).item : undefined),
+    [item.projectId, specWorkId],
+  );
 
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(item.title);
@@ -324,6 +346,7 @@ function ItemReviewLoaded({
   const [areaName, setAreaName] = useState(area?.name ?? "");
   const [areaPaths, setAreaPaths] = useState((area?.paths ?? []).join("\n"));
   const [areaDescription, setAreaDescription] = useState(area?.description ?? "");
+  const [criteria, setCriteria] = useState<string[]>(spec?.acceptanceCriteria ?? []);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState<"accept" | "reject" | undefined>(undefined);
   const [error, setError] = useState<Error | undefined>(undefined);
@@ -337,11 +360,14 @@ function ItemReviewLoaded({
     .filter(Boolean);
   const titleChanged = title.trim() !== item.title;
   const bodyChanged = body !== item.body;
+  const editedCriteria = criteria.map((c) => c.trim()).filter(Boolean);
+  const criteriaChanged = !!spec && editedCriteria.join("\n") !== spec.acceptanceCriteria.join("\n");
   const payloadChanged =
-    !!area &&
-    (areaName.trim() !== area.name ||
-      areaDescription.trim() !== area.description ||
-      editedPaths.join("\n") !== area.paths.join("\n"));
+    (!!area &&
+      (areaName.trim() !== area.name ||
+        areaDescription.trim() !== area.description ||
+        editedPaths.join("\n") !== area.paths.join("\n"))) ||
+    criteriaChanged;
   const changed = editing && (titleChanged || bodyChanged || payloadChanged);
   const invalid = editing && (!title.trim() || (!!area && (!areaName.trim() || editedPaths.length === 0)));
 
@@ -351,6 +377,7 @@ function ItemReviewLoaded({
     setAreaName(area?.name ?? "");
     setAreaPaths((area?.paths ?? []).join("\n"));
     setAreaDescription(area?.description ?? "");
+    setCriteria(spec?.acceptanceCriteria ?? []);
     setEditing(false);
   }
 
@@ -369,6 +396,9 @@ function ItemReviewLoaded({
           paths: editedPaths,
           description: areaDescription.trim(),
         } satisfies AreaPayload;
+      }
+      if (criteriaChanged && spec) {
+        input.editedPayload = { ...spec, acceptanceCriteria: editedCriteria } satisfies SpecPayload;
       }
     }
     try {
@@ -441,6 +471,41 @@ function ItemReviewLoaded({
         ) : null}
       </dl>
 
+      {item.kind === "spec" ? (
+        <section className="panel">
+          <h3>Work item this spec is for</h3>
+          {spec ? (
+            <>
+              <p>
+                <Link to={`/projects/${item.projectId}/work/${spec.workItemId}`}>
+                  <strong>{workItem.data?.title ?? spec.workItemId}</strong>
+                </Link>{" "}
+                {workItem.data ? <WorkStatusBadge status={workItem.data.status} /> : null}
+              </p>
+              {workItem.data ? (
+                <>
+                  <p className="muted">
+                    Source: <WorkSourceText source={workItem.data.source} />
+                  </p>
+                  <details className="intent-details">
+                    <summary>What was asked for</summary>
+                    <div className="body-box">
+                      <Markdown text={workItem.data.intent} />
+                    </div>
+                  </details>
+                </>
+              ) : workItem.error ? (
+                <p className="note note-warn">The work item could not be loaded: {workItem.error.message}</p>
+              ) : null}
+            </>
+          ) : (
+            <p className="note note-warn">
+              This item does not say which work item it is for, so accepting it cannot mark anything ready.
+            </p>
+          )}
+        </section>
+      ) : null}
+
       {area ? (
         <section className="panel">
           <h3>Proposed code area</h3>
@@ -507,6 +572,41 @@ function ItemReviewLoaded({
             : from <TierBadge tier={tierChange.from} context={tierChange.target.type === "code" ? "code" : "review"} />{" "}
             to <TierBadge tier={tierChange.to} context={tierChange.target.type === "code" ? "code" : "review"} />
           </p>
+          {tierArea ? (
+            <dl className="meta meta-stacked">
+              <div>
+                <dt>Area</dt>
+                <dd>
+                  <strong>{tierArea.name}</strong>
+                  <div className="muted">{tierArea.description}</div>
+                </dd>
+              </div>
+              <div>
+                <dt>Paths</dt>
+                <dd>
+                  <ul className="plain-list mono">
+                    {tierArea.paths.map((p) => (
+                      <li key={p}>{p}</li>
+                    ))}
+                  </ul>
+                </dd>
+              </div>
+              <div>
+                <dt>Tier in effect now</dt>
+                <dd>
+                  <TierBadge tier={tierArea.tierInEffect} context="code" />
+                </dd>
+              </div>
+            </dl>
+          ) : null}
+          {tierChange.target.type === "code" ? (
+            <p className="muted">
+              After the change: {TIER_CODE_HELP[tierChange.to]}
+              {observeOnly
+                ? " This project is observe-only, so agents still write nothing until you switch it to acting."
+                : ""}
+            </p>
+          ) : null}
         </section>
       ) : null}
 
@@ -547,7 +647,13 @@ function ItemReviewLoaded({
 
       <section>
         <div className="section-head">
-          <h3>{item.kind === "area" || item.kind === "tier" || item.kind === "budget" ? "Reasoning" : "Content"}</h3>
+          <h3>
+            {item.kind === "spec"
+              ? "Spec"
+              : item.kind === "area" || item.kind === "tier" || item.kind === "budget"
+                ? "Reasoning"
+                : "Content"}
+          </h3>
           {canDecide ? (
             editing ? (
               <button type="button" className="link-button" onClick={discardEdits}>
@@ -585,6 +691,40 @@ function ItemReviewLoaded({
         )}
       </section>
 
+      {spec ? (
+        <section>
+          {editing ? (
+            <div className="criteria-editor">
+              <h4>Acceptance criteria</h4>
+              <p className="field-hint">Each one should be something a person or a test can check. Empty lines are dropped.</p>
+              <ol className="criteria">
+                {criteria.map((c, i) => (
+                  <li key={i}>
+                    <textarea
+                      rows={2}
+                      aria-label={`Acceptance criterion ${i + 1}`}
+                      value={c}
+                      onChange={(e) => setCriteria(criteria.map((x, j) => (j === i ? e.target.value : x)))}
+                    />
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => setCriteria(criteria.filter((_, j) => j !== i))}
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ol>
+              <button type="button" className="button" onClick={() => setCriteria([...criteria, ""])}>
+                Add a criterion
+              </button>
+            </div>
+          ) : null}
+          <SpecDetails projectId={item.projectId} spec={spec} areas={codeAreas} hideCriteria={editing} />
+        </section>
+      ) : null}
+
       <section>
         <h3>Evidence</h3>
         {item.evidence.length > 0 ? (
@@ -606,11 +746,26 @@ function ItemReviewLoaded({
           </p>
           {canDecide ? (
             <>
-              <p>
-                {item.kind === "budget" && !budget
-                  ? "Accepting records your decision. Nothing else changes."
-                  : acceptEffect(item.kind)}
-              </p>
+              {item.kind === "spec" && spec ? (
+                <div className="note note-warn authorise">
+                  <p>
+                    <strong>Accepting this spec authorises the work.</strong>
+                  </p>
+                  <p>
+                    The spec is recorded as accepted by you and the work item becomes ready to build. Rejecting it
+                    sends the work item back to new, and your note is given to the next draft.
+                  </p>
+                  {editing && editedCriteria.length === 0 ? (
+                    <p>There are no acceptance criteria left, so there would be nothing to check the work against.</p>
+                  ) : null}
+                </div>
+              ) : (
+                <p>
+                  {(item.kind === "budget" && !budget) || (item.kind === "spec" && !spec)
+                    ? "Accepting records your decision. Nothing else changes."
+                    : acceptEffect(item.kind)}
+                </p>
+              )}
               {changed ? <p className="note note-info">You have edited this item. It will be recorded as edited by you.</p> : null}
               <label className="field">
                 <span className="field-label">Note (optional)</span>
@@ -629,7 +784,15 @@ function ItemReviewLoaded({
                   disabled={busy !== undefined || invalid}
                   onClick={() => void decide("accept")}
                 >
-                  {busy === "accept" ? "Accepting…" : changed ? "Accept with edits" : "Accept"}
+                  {busy === "accept"
+                    ? "Accepting…"
+                    : item.kind === "spec" && spec
+                      ? changed
+                        ? "Accept with edits and authorise the work"
+                        : "Accept and authorise the work"
+                      : changed
+                        ? "Accept with edits"
+                        : "Accept"}
                 </button>
                 <button
                   type="button"

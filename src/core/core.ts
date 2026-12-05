@@ -10,6 +10,8 @@ import {
   DEFAULT_KNOWLEDGE_AREAS,
   JOB_TYPES,
   MEMORY_KINDS,
+  WORK_STATUSES,
+  OWNER_ONLY_KINDS,
   POLICY_KINDS,
   RESTRICTIVENESS,
   REVIEW_KINDS,
@@ -21,6 +23,7 @@ import {
   type BudgetPayload,
   type CodeArea,
   type CreateProjectInput,
+  type CreateWorkItemInput,
   type DecideInput,
   type Job,
   type JobContext,
@@ -40,9 +43,16 @@ import {
   type QueueStatus,
   type ReviewKind,
   type ShipyardCore,
+  type Signal,
+  type SpecPayload,
   type StartJobInput,
   type Tier,
   type TierPayload,
+  type UpdateProjectInput,
+  type WorkItem,
+  type WorkSource,
+  type WorkSpec,
+  type WorkStatus,
   type Worker,
 } from "./types.js";
 
@@ -63,6 +73,16 @@ const DEFAULT_ACTIVITY_LIMIT = 200;
 
 type QueueMeta = Omit<QueueItem, "body">;
 type MemoryMeta = Omit<MemoryEntry, "body">;
+type WorkMeta = Omit<WorkItem, "intent">;
+type SpecMeta = Omit<WorkSpec, "body">;
+/** A budget item also remembers the stopped job's params, so accepting it restarts the same work. */
+type StoredBudgetPayload = BudgetPayload & { params?: Record<string, unknown> };
+/** A job request after validation: the budget is always a number. */
+type CheckedJobInput = { projectId: string; type: JobType; budgetUsd: number; params?: Record<string, unknown> };
+
+/** Work item states in which the work is authorised or further along; no new spec may be proposed. */
+const SPEC_CLOSED: readonly WorkStatus[] = ["ready", "building", "change-review", "done"];
+const SIGNAL_KINDS: readonly string[] = ["jira", "sentry", "github", "other"];
 
 export class Core implements ShipyardCore {
   private readonly yard: Yard;
@@ -137,21 +157,10 @@ export class Core implements ShipyardCore {
     if (input.entry !== "shape" && input.entry !== "relearn") {
       throw new ShipyardError("invalid", 'The entry must be "shape" or "relearn".');
     }
-    const repoPath = input.repo?.path;
-    if (repoPath !== undefined && repoPath !== null && typeof repoPath !== "string") {
-      throw new ShipyardError("invalid", "repo.path must be a string.");
-    }
-    if (isText(repoPath) && !path.isAbsolute(repoPath.trim())) {
-      throw new ShipyardError("invalid", "repo.path must be an absolute path to a local checkout.");
-    }
-    const storage = input.mode?.storage ?? "overlay";
-    const access = input.mode?.access ?? "observe";
-    if (storage !== "overlay" && storage !== "in-repo") {
-      throw new ShipyardError("invalid", 'The storage mode must be "overlay" or "in-repo".');
-    }
-    if (access !== "observe" && access !== "act") {
-      throw new ShipyardError("invalid", 'The access mode must be "observe" or "act".');
-    }
+    const repo = checkRepo(input.repo);
+    const signals = checkSignals(input.signals ?? []);
+    const people = checkPeople(input.people ?? []);
+    const mode = checkMode({ storage: input.mode?.storage ?? "overlay", access: input.mode?.access ?? "observe" });
 
     return this.yard.exclusive(async () => {
       if (this.yard.exists("projects", input.id)) {
@@ -163,16 +172,10 @@ export class Core implements ShipyardCore {
         name: input.name.trim(),
         ...(isText(input.description) ? { description: input.description.trim() } : {}),
         owner: clean({ name: input.owner.name.trim(), contact: input.owner.contact }),
-        people: (input.people ?? []).map((person) => clean({ name: person.name, role: person.role })),
-        repo: clean({
-          path: isText(repoPath) ? path.normalize(repoPath.trim()) : undefined,
-          remote: input.repo?.remote,
-          defaultBranch: input.repo?.defaultBranch,
-        }),
-        signals: (input.signals ?? []).map((signal) =>
-          clean({ kind: signal.kind, ref: signal.ref, note: signal.note }),
-        ),
-        mode: { storage, access },
+        people,
+        repo,
+        signals,
+        mode,
         entry: input.entry,
         createdAt: at,
         createdBy: actor,
@@ -194,6 +197,64 @@ export class Core implements ShipyardCore {
         detail: project.name,
       });
       await this.yard.commit(`project.created ${project.id} by ${describe(actor)}`);
+      return project;
+    });
+  }
+
+  async updateProject(projectId: string, input: UpdateProjectInput, actor: Actor): Promise<Project> {
+    ownerOnly(actor, "change a project");
+    this.loadProject(projectId);
+    if (!input || typeof input !== "object") throw new ShipyardError("invalid", "Say what to change.");
+
+    // Validate everything before touching the file.
+    const next: Partial<Project> = {};
+    if (input.name !== undefined) {
+      if (!isText(input.name)) throw new ShipyardError("invalid", "The project needs a name.");
+      next.name = input.name.trim();
+    }
+    if (input.description !== undefined && typeof input.description !== "string") {
+      throw new ShipyardError("invalid", "The description must be text.");
+    }
+    if (input.owner !== undefined) {
+      if (!input.owner || !isText(input.owner.name)) throw new ShipyardError("invalid", "The project needs a named owner.");
+      next.owner = clean({ name: input.owner.name.trim(), contact: input.owner.contact });
+    }
+    if (input.people !== undefined) next.people = checkPeople(input.people);
+    if (input.repo !== undefined) next.repo = checkRepo(input.repo);
+    if (input.signals !== undefined) next.signals = checkSignals(input.signals);
+
+    return this.yard.exclusive(async () => {
+      const project = this.loadProject(projectId);
+      const before = JSON.stringify(project);
+      const changed: string[] = [];
+      const set = <K extends keyof Project>(key: K, value: Project[K] | undefined): void => {
+        if (JSON.stringify(project[key] ?? null) === JSON.stringify(value ?? null)) return;
+        if (value === undefined) delete project[key];
+        else project[key] = value;
+        changed.push(key);
+      };
+      if (next.name !== undefined) set("name", next.name);
+      if (input.description !== undefined) set("description", isText(input.description) ? input.description.trim() : undefined);
+      if (next.owner !== undefined) set("owner", next.owner);
+      if (next.people !== undefined) set("people", next.people);
+      if (next.repo !== undefined) set("repo", next.repo);
+      if (next.signals !== undefined) set("signals", next.signals);
+      if (input.mode !== undefined) {
+        if (!input.mode || typeof input.mode !== "object") throw new ShipyardError("invalid", "The mode must be an object.");
+        set("mode", checkMode({ ...project.mode, ...clean({ storage: input.mode.storage, access: input.mode.access }) }));
+      }
+      if (changed.length === 0 || JSON.stringify(project) === before) return project;
+
+      this.yard.writeYaml(project, "projects", projectId, "project.yaml");
+      this.record({
+        actor,
+        projectId,
+        action: "project.updated",
+        subject: projectId,
+        ref: { type: "project", id: projectId },
+        detail: changed.join(", "),
+      });
+      await this.yard.commit(`project.updated ${projectId} by ${describe(actor)}`);
       return project;
     });
   }
@@ -266,6 +327,19 @@ export class Core implements ShipyardCore {
       if (input.kind === "area") payload = checkAreaPayload(payload);
       if (input.kind === "tier") payload = this.checkTierPayload(policy, payload);
       if (input.kind === "budget" && payload !== undefined) payload = checkBudgetPayload(payload);
+      let work: WorkItem | undefined;
+      if (input.kind === "spec") {
+        const spec = checkSpecPayload(payload);
+        payload = spec;
+        if (!this.workExists(projectId, spec.workItemId)) {
+          throw new ShipyardError("invalid", `The spec names a work item that does not exist: "${spec.workItemId}".`);
+        }
+        work = this.readWork(projectId, spec.workItemId);
+        this.assertSpecOpen(work);
+        if (work.status === "spec-review") {
+          throw new ShipyardError("conflict", `Work item ${work.id} already has a spec waiting for review (${work.specItemId ?? "unknown"}).`);
+        }
+      }
 
       const at = this.iso();
       const item: QueueItem = {
@@ -299,6 +373,10 @@ export class Core implements ShipyardCore {
       }
 
       this.saveItem(item);
+      if (work) {
+        work.specItemId = item.id;
+        this.moveWork(work, "spec-review", actor);
+      }
       await this.yard.commit(`item.proposed ${projectId}/${item.id} by ${describe(actor)}`);
       return item;
     });
@@ -360,6 +438,7 @@ export class Core implements ShipyardCore {
         item.decision = clean({ by: actor, at, note, edited: false, mode });
         this.saveItem(item);
         this.record({ actor, projectId, action: "item.rejected", subject: item.id, ref, detail: item.title });
+        if (item.kind === "spec") this.reopenWorkAfterRejectedSpec(item, actor);
         await this.yard.commit(`item.rejected ${projectId}/${item.id} by ${describe(actor)}`);
         return item;
       }
@@ -379,13 +458,22 @@ export class Core implements ShipyardCore {
         decision: clean({ by: actor, at, note, edited, mode }),
       };
       // Accepting a budget item starts the job again. Check that it can start before accepting anything.
-      let restart: { project: Project; handler: JobHandler; input: StartJobInput } | undefined;
+      let restart: { project: Project; handler: JobHandler; input: CheckedJobInput } | undefined;
       if (accepted.kind === "budget") {
         const budget = checkBudgetPayload(accepted.payload);
         accepted.payload = budget;
-        const jobInput: StartJobInput = { projectId, type: budget.type, budgetUsd: budget.budgetUsd };
-        restart = { ...this.checkJobInput(jobInput), input: jobInput };
+        restart = this.checkJobInput(
+          clean({ projectId, type: budget.type, budgetUsd: budget.budgetUsd, params: budget.params }),
+        );
         this.assertProjectFree(projectId);
+      }
+      if (accepted.kind === "spec") {
+        const spec = checkSpecPayload(accepted.payload);
+        const original = (item.payload as Partial<SpecPayload> | undefined)?.workItemId;
+        if (spec.workItemId !== original) {
+          throw new ShipyardError("invalid", "A spec cannot be moved to a different work item.");
+        }
+        accepted.payload = spec;
       }
       // Side effects first: if the policy refuses (for example a tier past its cap) the item stays pending.
       const policyChange = this.applyAccepted(policy, accepted);
@@ -511,8 +599,8 @@ export class Core implements ShipyardCore {
     });
   }
 
-  async countsByProject(): Promise<Record<string, { pending: number; memory: number }>> {
-    const counts: Record<string, { pending: number; memory: number }> = {};
+  async countsByProject(): Promise<Record<string, { pending: number; memory: number; work: number }>> {
+    const counts: Record<string, { pending: number; memory: number; work: number }> = {};
     for (const project of await this.listProjects()) {
       let pending = 0;
       for (const file of this.yard.list("projects", project.id, "queue")) {
@@ -522,37 +610,206 @@ export class Core implements ShipyardCore {
       for (const kind of MEMORY_KINDS) {
         memory += this.yard.list("projects", project.id, "memory", kind).filter((file) => file.endsWith(".md")).length;
       }
-      counts[project.id] = { pending, memory };
+      const work = this.allWork(project.id).filter((item) => item.status !== "done" && item.status !== "dropped").length;
+      counts[project.id] = { pending, memory, work };
     }
     return counts;
+  }
+
+  // ------------------------------------------------------------- work items
+
+  async listWorkItems(projectId: string, filter: { status?: WorkStatus } = {}): Promise<WorkItem[]> {
+    this.loadProject(projectId);
+    if (filter.status !== undefined && !(WORK_STATUSES as readonly string[]).includes(filter.status)) {
+      throw new ShipyardError("invalid", `Unknown work status "${String(filter.status)}".`);
+    }
+    return this.allWork(projectId)
+      .filter((item) => !filter.status || item.status === filter.status)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+  }
+
+  async getWorkItem(projectId: string, workItemId: string): Promise<{ item: WorkItem; spec?: WorkSpec }> {
+    this.loadProject(projectId);
+    const item = this.loadWork(projectId, workItemId);
+    if (!this.yard.exists("projects", projectId, "work", workItemId, "spec.md")) return { item };
+    const { meta, body } = this.yard.readDoc<SpecMeta>("projects", projectId, "work", workItemId, "spec.md");
+    return { item, spec: { ...meta, body } };
+  }
+
+  async createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem> {
+    this.loadProject(projectId);
+    const isOwnerOnWeb = actor.kind === "human" && actor.via === "web";
+    const isAgent = actor.kind === "agent" && actor.via === "mcp";
+    if (!isOwnerOnWeb && !isAgent && actor.kind !== "system") {
+      throw new ShipyardError("forbidden", "A work item is created by the owner in the web app, an agent through MCP, or a job.");
+    }
+    if (!input || typeof input !== "object") throw new ShipyardError("invalid", "A work item definition is required.");
+    if (!isText(input.title)) throw new ShipyardError("invalid", "A work item needs a title.");
+    if (input.intent !== undefined && input.intent !== null && typeof input.intent !== "string") {
+      throw new ShipyardError("invalid", "The intent must be text.");
+    }
+    const source = checkWorkSource(input.source);
+
+    return this.yard.exclusive(async () => {
+      if (source.type === "github-issue") {
+        const repo = source.repo.toLowerCase();
+        const existing = this.allWork(projectId).find(
+          (item) => item.source.type === "github-issue" && item.source.repo.toLowerCase() === repo && item.source.number === source.number,
+        );
+        if (existing) {
+          throw new ShipyardError("conflict", `Issue ${source.repo}#${source.number} is already work item ${existing.id}.`);
+        }
+      }
+      const at = this.iso();
+      const item: WorkItem = {
+        id: this.newId("w", (id) => this.yard.exists("projects", projectId, "work", id)),
+        projectId,
+        title: input.title.trim(),
+        intent: trimEnd(input.intent ?? ""),
+        source,
+        status: "new",
+        createdAt: at,
+        createdBy: actor,
+        updatedAt: at,
+      };
+      this.saveWork(item);
+      this.record({
+        actor,
+        projectId,
+        action: "work.created",
+        subject: item.id,
+        ref: { type: "work", id: item.id },
+        detail: source.type === "github-issue" ? `${item.title} (${source.repo}#${source.number})` : item.title,
+      });
+      await this.yard.commit(`work.created ${projectId}/${item.id} by ${describe(actor)}`);
+      return item;
+    });
+  }
+
+  async dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem> {
+    ownerOnly(actor, "drop a work item");
+    this.loadProject(projectId);
+    if (!input || !isText(input.reason)) throw new ShipyardError("invalid", "Say why the work item is being dropped.");
+    const reason = input.reason.trim();
+    return this.yard.exclusive(async () => {
+      const item = this.loadWork(projectId, workItemId);
+      if (item.status === "done") throw new ShipyardError("conflict", `Work item ${workItemId} is done and cannot be dropped.`);
+      if (item.status === "dropped") throw new ShipyardError("conflict", `Work item ${workItemId} was already dropped.`);
+
+      // A spec still waiting for review has nothing left to authorise.
+      if (item.specItemId && this.yard.exists("projects", projectId, "queue", `${item.specItemId}.md`)) {
+        const spec = this.readItem(projectId, item.specItemId);
+        if (spec.status === "pending") {
+          const at = this.iso();
+          spec.status = "rejected";
+          spec.decision = { by: actor, at, note: "work item dropped", edited: false, mode: "human-web" };
+          this.saveItem(spec);
+          this.record({ actor, projectId, action: "item.rejected", subject: spec.id, ref: { type: "item", id: spec.id }, detail: `${spec.title}: work item dropped` });
+        }
+      }
+      const from = item.status;
+      item.status = "dropped";
+      item.dropReason = reason;
+      item.updatedAt = this.iso();
+      this.saveWork(item);
+      this.record({
+        actor,
+        projectId,
+        action: "work.dropped",
+        subject: item.id,
+        ref: { type: "work", id: item.id },
+        detail: `${from} -> dropped: ${reason}`,
+      });
+      await this.yard.commit(`work.dropped ${projectId}/${item.id} by ${describe(actor)}`);
+      return item;
+    });
+  }
+
+  /** For the shape job only: new -> shaping, and shaping -> new. */
+  private async setWorkStatus(projectId: string, workItemId: string, status: "new" | "shaping", actor: Actor): Promise<WorkItem> {
+    if (status !== "new" && status !== "shaping") {
+      throw new ShipyardError("invalid", 'A job can only move a work item between "new" and "shaping".');
+    }
+    return this.yard.exclusive(async () => {
+      const item = this.loadWork(projectId, workItemId);
+      const allowed = (item.status === "new" && status === "shaping") || (item.status === "shaping" && status === "new");
+      if (!allowed) {
+        throw new ShipyardError("conflict", `Work item ${workItemId} is ${item.status}; a job cannot move it to ${status}.`);
+      }
+      this.moveWork(item, status, actor);
+      await this.yard.commit(`work.status ${projectId}/${item.id} ${status} by ${describe(actor)}`);
+      return item;
+    });
+  }
+
+  /** Records what the system suggests for a code area. Never changes the tier in effect. */
+  private async setProposedTier(projectId: string, areaId: string, tier: Tier, evidence: string[], actor: Actor): Promise<void> {
+    if (tier !== 0 && tier !== 1 && tier !== 2 && tier !== 3) throw new ShipyardError("invalid", "A tier must be 0, 1, 2 or 3.");
+    if (!Array.isArray(evidence) || !evidence.every((entry) => typeof entry === "string")) {
+      throw new ShipyardError("invalid", "The evidence must be a list of text.");
+    }
+    await this.yard.exclusive(async () => {
+      const policy = this.loadPolicy(projectId);
+      const area = policy.codeAreas.find((candidate) => candidate.id === areaId);
+      if (!area) throw new ShipyardError("invalid", `No code area "${String(areaId)}" in the policy.`);
+      area.proposedTier = tier;
+      area.proposedEvidence = evidence.map((entry) => entry.trim()).filter(Boolean);
+      this.savePolicy(policy, this.iso());
+      this.record({
+        actor,
+        projectId,
+        action: "policy.tier-proposed",
+        subject: `code:${areaId}`,
+        ref: { type: "project", id: projectId },
+        detail: `tier ${tier} proposed; tier ${area.tierInEffect} stays in effect`,
+      });
+      await this.yard.commit(`policy.tier-proposed ${projectId}/code:${areaId} by ${describe(actor)}`);
+    });
   }
 
   // ------------------------------------------------------------------- jobs
 
   async startJob(input: StartJobInput, actor: Actor): Promise<Job> {
-    const { project, handler } = this.checkJobInput(input);
-    const job = await this.yard.exclusive(() => this.createJob(project, input, actor));
+    const { project, handler, input: checked } = this.checkJobInput(input);
+    const job = await this.yard.exclusive(() => this.createJob(project, checked, actor));
     const snapshot = structuredClone(job);
     this.schedule(job, project, handler);
     return snapshot;
   }
 
-  /** Validates a job request without starting anything. */
-  private checkJobInput(input: StartJobInput): { project: Project; handler: JobHandler } {
+  /** Validates a job request without starting anything, and settles its budget. */
+  private checkJobInput(input: StartJobInput): { project: Project; handler: JobHandler; input: CheckedJobInput } {
     if (!input || typeof input !== "object") throw new ShipyardError("invalid", "A job definition is required.");
     const project = this.loadProject(input.projectId);
     const handler = this.handlers.get(input.type);
     if (!handler) throw new ShipyardError("invalid", `No handler for job type "${String(input.type)}".`);
-    if (typeof input.budgetUsd !== "number" || !Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0) {
-      throw new ShipyardError("invalid", "The budget must be a number of US dollars greater than 0.");
+    if (input.params !== undefined && (input.params === null || typeof input.params !== "object" || Array.isArray(input.params))) {
+      throw new ShipyardError("invalid", "The job's params must be an object.");
     }
-    if (input.type === "relearn-map") {
+    let budgetUsd = 0; // a job that uses no worker costs nothing
+    if (handler.usesWorker !== false) {
+      if (typeof input.budgetUsd !== "number" || !Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0) {
+        throw new ShipyardError("invalid", "The budget must be a number of US dollars greater than 0.");
+      }
+      budgetUsd = input.budgetUsd;
+    }
+    if (handler.needsCheckout !== false) {
       const repoPath = project.repo.path;
       if (!repoPath || !path.isAbsolute(repoPath) || !fs.existsSync(repoPath)) {
         throw new ShipyardError("invalid", "This job needs the project's repo.path to be an existing local checkout.");
       }
     }
-    return { project, handler };
+    if (input.type === "shape") {
+      const workItemId = input.params?.workItemId;
+      if (typeof workItemId !== "string" || !this.workExists(project.id, workItemId)) {
+        throw new ShipyardError("invalid", "A shape job needs params.workItemId naming a work item of this project.");
+      }
+      const work = this.readWork(project.id, workItemId);
+      if (work.status !== "new") {
+        throw new ShipyardError("conflict", `Work item ${workItemId} is ${work.status}; only a new work item can be shaped.`);
+      }
+    }
+    return { project, handler, input: clean({ projectId: project.id, type: input.type, budgetUsd, params: input.params }) };
   }
 
   /** One job per project. A cancelled job keeps the slot until its handler has actually returned. */
@@ -565,7 +822,7 @@ export class Core implements ShipyardCore {
   }
 
   /** Stores a queued job and takes the project's slot. Call only while holding the yard's lock. */
-  private async createJob(project: Project, input: StartJobInput, actor: Actor): Promise<Job> {
+  private async createJob(project: Project, input: CheckedJobInput, actor: Actor): Promise<Job> {
     this.assertProjectFree(project.id);
     const created: Job = {
       id: this.newId("job", (id) => this.yard.exists(".state", "jobs", `${id}.json`)),
@@ -574,6 +831,7 @@ export class Core implements ShipyardCore {
       status: "queued",
       budgetUsd: input.budgetUsd,
       spentUsd: 0,
+      ...(input.params ? { params: structuredClone(input.params) } : {}),
       worker: this.worker.name,
       startedBy: actor,
       createdAt: this.iso(),
@@ -589,7 +847,7 @@ export class Core implements ShipyardCore {
         action: "job.started",
         subject: created.id,
         ref: { type: "job", id: created.id },
-        detail: `${created.type}, budget $${created.budgetUsd}`,
+        detail: created.budgetUsd > 0 ? `${created.type}, budget $${created.budgetUsd}` : `${created.type}, no cost`,
       });
       await this.yard.commit(`job.started ${project.id}/${created.id} by ${describe(actor)}`);
     } catch (error) {
@@ -721,6 +979,11 @@ export class Core implements ShipyardCore {
         },
         listMemory: (filter) => this.listMemory(project.id, filter),
         listQueue: (filter) => this.listQueue({ ...filter, projectId: project.id }),
+        listWorkItems: (filter) => this.listWorkItems(project.id, filter),
+        getWorkItem: (workItemId) => this.getWorkItem(project.id, workItemId),
+        createWorkItem: (input) => this.createWorkItem(project.id, input, actor),
+        setWorkStatus: (workItemId, status) => this.setWorkStatus(project.id, workItemId, status, actor),
+        setProposedTier: (areaId, tier, evidence) => this.setProposedTier(project.id, areaId, tier, evidence, actor),
         signal: controller.signal,
       };
 
@@ -734,7 +997,7 @@ export class Core implements ShipyardCore {
 
       if (outcome.status === "stopped-budget" && job.status === "running") {
         try {
-          const payload: BudgetPayload = { jobId: job.id, type: job.type, budgetUsd: job.budgetUsd };
+          const payload: StoredBudgetPayload = clean({ jobId: job.id, type: job.type, budgetUsd: job.budgetUsd, params: job.params });
           const item = await this.propose(
             project.id,
             {
@@ -891,6 +1154,77 @@ export class Core implements ShipyardCore {
     this.yard.writeDoc(meta, entry.body, "projects", entry.projectId, "memory", entry.kind, `${entry.id}.md`);
   }
 
+  private workExists(projectId: string, workItemId: string): boolean {
+    return typeof workItemId === "string" && SAFE_ID.test(workItemId) && this.yard.exists("projects", projectId, "work", workItemId, "item.md");
+  }
+
+  private loadWork(projectId: string, workItemId: string): WorkItem {
+    if (!this.workExists(projectId, workItemId)) {
+      throw new ShipyardError("not_found", `No work item "${String(workItemId)}" in project ${projectId}.`);
+    }
+    return this.readWork(projectId, workItemId);
+  }
+
+  private readWork(projectId: string, workItemId: string): WorkItem {
+    const { meta, body } = this.yard.readDoc<WorkMeta>("projects", projectId, "work", workItemId, "item.md");
+    return { ...meta, intent: body };
+  }
+
+  /** Every work item of a project. A yard from before work items existed simply has none. */
+  private allWork(projectId: string): WorkItem[] {
+    return this.yard
+      .list("projects", projectId, "work")
+      .filter((id) => this.yard.exists("projects", projectId, "work", id, "item.md"))
+      .map((id) => this.readWork(projectId, id));
+  }
+
+  private saveWork(item: WorkItem): void {
+    const meta = clean({
+      title: item.title,
+      status: item.status,
+      id: item.id,
+      projectId: item.projectId,
+      source: item.source,
+      specItemId: item.specItemId,
+      dropReason: item.dropReason,
+      createdAt: item.createdAt,
+      createdBy: item.createdBy,
+      updatedAt: item.updatedAt,
+    });
+    this.yard.writeDoc(meta, item.intent, "projects", item.projectId, "work", item.id, "item.md");
+  }
+
+  /** Changes a work item's status, saves it and logs `work.status`. Call only while holding the yard's lock. */
+  private moveWork(item: WorkItem, status: WorkStatus, actor: Actor): void {
+    const from = item.status;
+    item.status = status;
+    item.updatedAt = this.iso();
+    this.saveWork(item);
+    this.record({
+      actor,
+      projectId: item.projectId,
+      action: "work.status",
+      subject: item.id,
+      ref: { type: "work", id: item.id },
+      detail: `${from} -> ${status}`,
+    });
+  }
+
+  private assertSpecOpen(work: WorkItem): void {
+    if (work.status === "dropped") throw new ShipyardError("conflict", `Work item ${work.id} was dropped.`);
+    if (SPEC_CLOSED.includes(work.status)) {
+      throw new ShipyardError("conflict", `Work item ${work.id} is already ${work.status}; its spec was accepted.`);
+    }
+  }
+
+  /** A rejected spec sends its work item back to `new`, so it can be shaped again. */
+  private reopenWorkAfterRejectedSpec(item: QueueItem, actor: Actor): void {
+    const workItemId = (item.payload as Partial<SpecPayload> | undefined)?.workItemId;
+    if (typeof workItemId !== "string" || !this.workExists(item.projectId, workItemId)) return;
+    const work = this.readWork(item.projectId, workItemId);
+    if (work.status === "spec-review" && work.specItemId === item.id) this.moveWork(work, "new", actor);
+  }
+
   /** The tier that governs a decision now: the stricter of the item's tier and the policy's current one. */
   private governingTier(policy: Policy, item: QueueItem): Tier {
     const current = tierFor(policy, item.kind);
@@ -913,7 +1247,11 @@ export class Core implements ShipyardCore {
       }
       return { allowed: false, reason: `Tier ${tier}: only the owner in the web app or an agent through MCP can decide this.` };
     }
-    const why = POLICY_KINDS.includes(item.kind) ? "it changes the policy" : `${item.kind} items are at tier ${tier}`;
+    const why = POLICY_KINDS.includes(item.kind)
+      ? "it changes the policy"
+      : item.kind === "spec"
+        ? "accepting a spec authorises the work"
+        : `${item.kind} items are at tier ${tier}`;
     return { allowed: false, reason: `Only the owner can decide this, in the web app: ${why}.` };
   }
 
@@ -986,6 +1324,29 @@ export class Core implements ShipyardCore {
       };
     }
 
+    if (item.kind === "spec") {
+      const payload = checkSpecPayload(item.payload);
+      if (!this.workExists(item.projectId, payload.workItemId)) {
+        throw new ShipyardError("invalid", `The spec names a work item that does not exist: "${payload.workItemId}".`);
+      }
+      const work = this.readWork(item.projectId, payload.workItemId);
+      this.assertSpecOpen(work);
+      if (work.status !== "spec-review" || work.specItemId !== item.id) {
+        throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; this spec is no longer the one under review.`);
+      }
+      const spec: WorkSpec = {
+        ...payload,
+        body: item.body,
+        anchor: item.anchor,
+        acceptance: { by: decision.by, at: decision.at, edited: decision.edited },
+        source: clean({ itemId: item.id, jobId: item.jobId }),
+      };
+      const { body, ...meta } = spec;
+      this.yard.writeDoc({ title: item.title, ...meta }, body, "projects", item.projectId, "work", work.id, "spec.md");
+      this.moveWork(work, "ready", decision.by);
+      return undefined;
+    }
+
     return undefined; // drift: nothing beyond the status yet. budget: decideQueueItem starts the new job.
   }
 
@@ -1034,7 +1395,7 @@ export class Core implements ShipyardCore {
 // ------------------------------------------------------------ free helpers
 
 function tierFor(policy: Policy, kind: ReviewKind): Tier {
-  if (POLICY_KINDS.includes(kind)) return 3;
+  if (OWNER_ONLY_KINDS.includes(kind)) return 3;
   if (kind === "budget") return 2;
   const area =
     policy.knowledgeAreas.find((candidate) => candidate.kind === kind) ??
@@ -1062,8 +1423,8 @@ function checkAreaPayload(payload: unknown): AreaPayload {
   };
 }
 
-function checkBudgetPayload(payload: unknown): BudgetPayload {
-  const candidate = payload as Partial<BudgetPayload> | undefined;
+function checkBudgetPayload(payload: unknown): StoredBudgetPayload {
+  const candidate = payload as Partial<StoredBudgetPayload> | undefined;
   if (!candidate || typeof candidate !== "object") {
     throw new ShipyardError("invalid", "A budget item needs a payload with jobId, type and budgetUsd.");
   }
@@ -1076,7 +1437,132 @@ function checkBudgetPayload(payload: unknown): BudgetPayload {
   if (typeof candidate.budgetUsd !== "number" || !Number.isFinite(candidate.budgetUsd) || candidate.budgetUsd <= 0) {
     throw new ShipyardError("invalid", "The budget must be a number of US dollars greater than 0.");
   }
-  return { jobId: candidate.jobId, type: candidate.type as JobType, budgetUsd: candidate.budgetUsd };
+  const params = candidate.params;
+  if (params !== undefined && (params === null || typeof params !== "object" || Array.isArray(params))) {
+    throw new ShipyardError("invalid", "A budget item's params must be an object.");
+  }
+  return clean({ jobId: candidate.jobId, type: candidate.type as JobType, budgetUsd: candidate.budgetUsd, params });
+}
+
+function checkSpecPayload(payload: unknown): SpecPayload {
+  const candidate = payload as Partial<SpecPayload> | undefined;
+  if (!candidate || typeof candidate !== "object") {
+    throw new ShipyardError("invalid", "A spec item needs a payload naming its work item.");
+  }
+  if (typeof candidate.workItemId !== "string" || !SAFE_ID.test(candidate.workItemId)) {
+    throw new ShipyardError("invalid", "A spec item needs the id of its work item.");
+  }
+  const texts = (value: unknown, name: string): string[] => {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) {
+      throw new ShipyardError("invalid", `${name} must be a list of text.`);
+    }
+    return value.map((entry: string) => entry.trim()).filter(Boolean);
+  };
+  const tier = candidate.tier ?? null;
+  if (tier !== null && tier !== 0 && tier !== 1 && tier !== 2 && tier !== 3) {
+    throw new ShipyardError("invalid", "The spec's tier must be 0, 1, 2, 3 or null.");
+  }
+  const refs = candidate.memoryRefs ?? [];
+  if (!Array.isArray(refs)) throw new ShipyardError("invalid", "memoryRefs must be a list.");
+  const memoryRefs = refs.map((ref) => {
+    if (!ref || typeof ref !== "object" || !(MEMORY_KINDS as readonly string[]).includes(ref.kind) || !isText(ref.id)) {
+      throw new ShipyardError("invalid", "Each memory reference needs a memory kind and an entry id.");
+    }
+    return { kind: ref.kind, id: ref.id.trim(), why: typeof ref.why === "string" ? ref.why.trim() : "" };
+  });
+  return {
+    workItemId: candidate.workItemId,
+    acceptanceCriteria: texts(candidate.acceptanceCriteria, "acceptanceCriteria"),
+    areaIds: texts(candidate.areaIds, "areaIds"),
+    tier,
+    openQuestions: texts(candidate.openQuestions, "openQuestions"),
+    outOfScope: texts(candidate.outOfScope, "outOfScope"),
+    memoryRefs,
+  };
+}
+
+function checkWorkSource(source: unknown): WorkSource {
+  if (source === undefined || source === null) return { type: "manual" };
+  const candidate = source as { type?: unknown; repo?: unknown; number?: unknown; url?: unknown; labels?: unknown; author?: unknown };
+  if (typeof candidate !== "object") throw new ShipyardError("invalid", "The source must be an object.");
+  if (candidate.type === "manual") return { type: "manual" };
+  if (candidate.type !== "github-issue") throw new ShipyardError("invalid", `Unknown work source "${String(candidate.type)}".`);
+  if (!isText(candidate.repo)) throw new ShipyardError("invalid", "An issue source needs its repository.");
+  if (typeof candidate.number !== "number" || !Number.isInteger(candidate.number) || candidate.number <= 0) {
+    throw new ShipyardError("invalid", "An issue source needs its issue number.");
+  }
+  if (!isText(candidate.url)) throw new ShipyardError("invalid", "An issue source needs its address.");
+  const labels = candidate.labels ?? [];
+  if (!Array.isArray(labels) || !labels.every((label) => typeof label === "string")) {
+    throw new ShipyardError("invalid", "An issue source's labels must be a list of text.");
+  }
+  return clean({
+    type: "github-issue" as const,
+    repo: candidate.repo.trim(),
+    number: candidate.number,
+    url: candidate.url.trim(),
+    labels: [...(labels as string[])],
+    author: isText(candidate.author) ? candidate.author.trim() : undefined,
+  });
+}
+
+function checkRepo(repo: unknown): Project["repo"] {
+  if (repo === undefined || repo === null) return {};
+  if (typeof repo !== "object") throw new ShipyardError("invalid", "repo must be an object.");
+  const candidate = repo as { path?: unknown; remote?: unknown; defaultBranch?: unknown };
+  const repoPath = candidate.path;
+  if (repoPath !== undefined && repoPath !== null && typeof repoPath !== "string") {
+    throw new ShipyardError("invalid", "repo.path must be a string.");
+  }
+  if (isText(repoPath) && !path.isAbsolute(repoPath.trim())) {
+    throw new ShipyardError("invalid", "repo.path must be an absolute path to a local checkout.");
+  }
+  return clean({
+    path: isText(repoPath) ? path.normalize(repoPath.trim()) : undefined,
+    remote: isText(candidate.remote) ? candidate.remote.trim() : undefined,
+    defaultBranch: isText(candidate.defaultBranch) ? candidate.defaultBranch.trim() : undefined,
+  });
+}
+
+function checkPeople(people: unknown): Project["people"] {
+  if (!Array.isArray(people)) throw new ShipyardError("invalid", "people must be a list.");
+  return people.map((person: { name?: unknown; role?: unknown }) => {
+    if (!person || typeof person !== "object" || !isText(person.name)) {
+      throw new ShipyardError("invalid", "Each person needs a name.");
+    }
+    return clean({ name: person.name.trim(), role: isText(person.role) ? person.role.trim() : undefined });
+  });
+}
+
+function checkSignals(signals: unknown): Signal[] {
+  if (!Array.isArray(signals)) throw new ShipyardError("invalid", "signals must be a list.");
+  return signals.map((signal: Partial<Signal>) => {
+    if (!signal || typeof signal !== "object" || !SIGNAL_KINDS.includes(signal.kind as string)) {
+      throw new ShipyardError("invalid", `A signal's kind must be one of: ${SIGNAL_KINDS.join(", ")}.`);
+    }
+    if (!isText(signal.ref)) throw new ShipyardError("invalid", "A signal needs a ref.");
+    const labels = signal.excludeLabels;
+    if (labels !== undefined && (!Array.isArray(labels) || !labels.every((label) => typeof label === "string"))) {
+      throw new ShipyardError("invalid", "A signal's excludeLabels must be a list of text.");
+    }
+    return clean({
+      kind: signal.kind as Signal["kind"],
+      ref: signal.ref.trim(),
+      note: isText(signal.note) ? signal.note.trim() : undefined,
+      excludeLabels: labels?.map((label) => label.trim()).filter(Boolean),
+    });
+  });
+}
+
+function checkMode(mode: { storage?: unknown; access?: unknown }): Project["mode"] {
+  if (mode.storage !== "overlay" && mode.storage !== "in-repo") {
+    throw new ShipyardError("invalid", 'The storage mode must be "overlay" or "in-repo".');
+  }
+  if (mode.access !== "observe" && mode.access !== "act") {
+    throw new ShipyardError("invalid", 'The access mode must be "observe" or "act".');
+  }
+  return { storage: mode.storage, access: mode.access };
 }
 
 function ownerOnly(actor: Actor, what: string): void {

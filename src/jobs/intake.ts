@@ -1,0 +1,105 @@
+import { DEFAULT_EXCLUDE_LABELS, ShipyardError, type JobContext, type JobHandler } from "../core/types.js";
+import { plural } from "./common.js";
+import { ISSUE_LIMIT, isRepoName, type IssueSource } from "./github.js";
+
+function issueKey(repo: string, number: number): string {
+  return `${repo.toLowerCase()}#${number}`;
+}
+
+/**
+ * Turns open issues from the project's GitHub signals into work items.
+ * It uses no worker and costs nothing, and it never writes to GitHub.
+ */
+export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
+  return {
+    type: "intake",
+    usesWorker: false,
+    needsCheckout: false,
+
+    async run(ctx: JobContext): Promise<{ summary: string }> {
+      const signals = ctx.project.signals.filter((signal) => signal.kind === "github");
+      if (signals.length === 0) {
+        const summary = `"${ctx.project.name}" has no GitHub signal, so there were no issues to check. Add one by editing the project.`;
+        ctx.log(summary);
+        return { summary };
+      }
+
+      // Every work item that came from an issue, whatever its status: a dropped issue does not come back.
+      const known = new Set<string>();
+      for (const item of await ctx.listWorkItems()) {
+        if (item.source.type === "github-issue") known.add(issueKey(item.source.repo, item.source.number));
+      }
+
+      let created = 0;
+      let skippedForLabel = 0;
+      let alreadyKnown = 0;
+      const notes: string[] = [];
+
+      for (const signal of signals) {
+        if (ctx.signal.aborted) throw new Error("The job was cancelled.");
+        const repo = signal.ref.trim();
+        if (!isRepoName(repo)) {
+          throw new ShipyardError("invalid", `The GitHub signal "${signal.ref}" is not a repository name. Expected owner/repo.`);
+        }
+        const exclude = new Set((signal.excludeLabels ?? DEFAULT_EXCLUDE_LABELS).map((label) => label.trim().toLowerCase()));
+
+        ctx.log(`Reading the open issues of ${repo}`);
+        const issues = await deps.issues.listOpenIssues(repo);
+        ctx.log(`${repo} has ${plural(issues.length, "open issue")}`);
+        if (issues.length >= ISSUE_LIMIT) {
+          notes.push(`${repo} has ${ISSUE_LIMIT} or more open issues; only the first ${ISSUE_LIMIT} were read.`);
+        }
+
+        // Oldest first, so work items are created in the order the issues were opened.
+        for (const issue of [...issues].sort((a, b) => a.number - b.number)) {
+          const key = issueKey(repo, issue.number);
+          if (known.has(key)) {
+            alreadyKnown++;
+            continue;
+          }
+          const blocking = issue.labels.find((label) => exclude.has(label.trim().toLowerCase()));
+          if (blocking) {
+            ctx.log(`Left #${issue.number} for people: it is labelled "${blocking}".`);
+            skippedForLabel++;
+            continue;
+          }
+          try {
+            await ctx.createWorkItem({
+              title: issue.title.trim() || `Issue #${issue.number}`,
+              intent: issue.body.trim() || "(The issue has no description.)",
+              source: {
+                type: "github-issue",
+                repo,
+                number: issue.number,
+                url: issue.url,
+                labels: issue.labels,
+                ...(issue.author ? { author: issue.author } : {}),
+              },
+            });
+            known.add(key);
+            created++;
+            ctx.log(`Created a work item for #${issue.number}: ${issue.title}`);
+          } catch (error) {
+            // Someone else created it between the listing and now.
+            if (error instanceof ShipyardError && error.code === "conflict") {
+              known.add(key);
+              alreadyKnown++;
+              continue;
+            }
+            throw error;
+          }
+        }
+      }
+
+      const summary = [
+        `Checked ${signals.map((signal) => signal.ref.trim()).join(", ")}:`,
+        `${plural(created, "work item")} created,`,
+        `${plural(skippedForLabel, "issue")} left for people because of a label,`,
+        `${alreadyKnown} already known.`,
+        ...notes,
+      ].join(" ");
+      ctx.log(summary);
+      return { summary };
+    },
+  };
+}

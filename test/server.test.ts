@@ -100,7 +100,7 @@ describe("projects", () => {
     const body = await (await call("GET", "/api/projects/mike")).json();
     expect(body.project.id).toBe("mike");
     expect(body.policy.codeAreas).toHaveLength(3);
-    expect(body.counts).toEqual({ pending: 2, memory: 2 });
+    expect(body.counts).toEqual({ pending: 3, memory: 2, work: 2 });
   });
 
   it("returns 404 for an unknown project", async () => {
@@ -113,7 +113,7 @@ describe("projects", () => {
 describe("queue", () => {
   it("lists across projects and passes filters to the core", async () => {
     const all = await (await call("GET", "/api/queue")).json();
-    expect(all.items).toHaveLength(3);
+    expect(all.items).toHaveLength(4);
     const filtered = await (await call("GET", "/api/queue?status=pending&projectId=mike&kind=area")).json();
     expect(filtered.items.map((i: { id: string }) => i.id)).toEqual(["q-area"]);
     expect(lastCall("listQueue")!.args[0]).toEqual({ status: "pending", projectId: "mike", kind: "area" });
@@ -317,7 +317,10 @@ describe("web app and tokens on disk", () => {
 describe("changes after the first run", () => {
   it("returns pending and memory counts with the project list", async () => {
     const body = await (await call("GET", "/api/projects")).json();
-    expect(body.counts).toEqual({ mike: { pending: 2, memory: 2 }, shipyard: { pending: 1, memory: 1 } });
+    expect(body.counts).toEqual({
+      mike: { pending: 3, memory: 2, work: 2 },
+      shipyard: { pending: 1, memory: 1, work: 1 },
+    });
   });
 
   it("rejects a repo path that is not absolute, without calling the core", async () => {
@@ -379,6 +382,169 @@ describe("changes after the first run", () => {
     const url = "/api/projects/mike/memory/decision/why-stripe";
     expect((await call("PATCH", url, { body: "x" }, MANAGER_TOKEN)).status).toBe(401);
     expect((await call("DELETE", url, { reason: "r" }, MANAGER_TOKEN)).status).toBe(401);
+    expect(core.calls).toHaveLength(0);
+  });
+});
+
+describe("policy pass, work items and Shape", () => {
+  it("updates a project as the owner, passing only the fields given", async () => {
+    const res = await call("PATCH", "/api/projects/shipyard", {
+      description: "The shipyard itself.",
+      signals: [{ kind: "github", ref: "arcturus/software-shipyard", excludeLabels: ["human-needed", "wontfix"] }],
+      mode: { access: "act" },
+    });
+    expect(res.status).toBe(200);
+    const { project } = await res.json();
+    expect(project.mode).toEqual({ storage: "overlay", access: "act" });
+    expect(project.signals[0].excludeLabels).toEqual(["human-needed", "wontfix"]);
+    expect(lastCall("updateProject")!.args).toEqual([
+      "shipyard",
+      {
+        description: "The shipyard itself.",
+        signals: [{ kind: "github", ref: "arcturus/software-shipyard", excludeLabels: ["human-needed", "wontfix"] }],
+        mode: { access: "act" },
+      },
+      OWNER,
+    ]);
+  });
+
+  it("checks the shape of a project update before calling the core", async () => {
+    const bad: unknown[] = [
+      {},
+      { id: "renamed" },
+      { entry: "shape" },
+      { name: "  " },
+      { repo: { path: "relative/path" } },
+      { signals: [{ kind: "github", ref: "not-a-repo" }] },
+      { signals: [{ kind: "github", ref: "owner/repo/extra" }] },
+      { signals: [{ kind: "jira", ref: "MIKE", excludeLabels: ["x"] }] },
+      { signals: [{ kind: "github", ref: "a/b", excludeLabels: [""] }] },
+      { mode: { access: "everything" } },
+    ];
+    for (const body of bad) {
+      const res = await call("PATCH", "/api/projects/mike", body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+    }
+    expect(lastCall("updateProject")).toBeUndefined();
+    expect((await call("PATCH", "/api/projects/nope", { name: "X" })).status).toBe(404);
+  });
+
+  it("applies the same signal checks when creating a project", async () => {
+    const base = { id: "fresh", name: "Fresh", owner: { name: "O" }, entry: "relearn" };
+    const res = await call("POST", "/api/projects", { ...base, signals: [{ kind: "github", ref: "nope" }] });
+    expect(res.status).toBe(400);
+    expect(lastCall("createProject")).toBeUndefined();
+    const ok = await call("POST", "/api/projects", { ...base, signals: [{ kind: "github", ref: "acme/fresh" }] });
+    expect(ok.status).toBe(201);
+  });
+
+  it("lists work items, with an optional status", async () => {
+    const all = await (await call("GET", "/api/projects/mike/work")).json();
+    expect(all.items.map((w: { id: string }) => w.id)).toEqual(["w-issue", "w-review", "w-done"]);
+    expect(lastCall("listWorkItems")!.args).toEqual(["mike", {}]);
+    const fresh = await (await call("GET", "/api/projects/mike/work?status=new")).json();
+    expect(fresh.items.map((w: { id: string }) => w.id)).toEqual(["w-issue"]);
+    expect(lastCall("listWorkItems")!.args).toEqual(["mike", { status: "new" }]);
+    expect((await call("GET", "/api/projects/mike/work?status=")).status).toBe(200);
+    expect((await call("GET", "/api/projects/mike/work?status=sleeping")).status).toBe(400);
+    expect((await call("GET", "/api/projects/nope/work")).status).toBe(404);
+  });
+
+  it("creates a work item by hand as the owner, always with a manual source", async () => {
+    const res = await call("POST", "/api/projects/mike/work", { title: " Export to CSV ", intent: "People ask for it." });
+    expect(res.status).toBe(201);
+    const { item } = await res.json();
+    expect(item.status).toBe("new");
+    expect(item.source).toEqual({ type: "manual" });
+    expect(lastCall("createWorkItem")!.args).toEqual([
+      "mike",
+      { title: "Export to CSV", intent: "People ask for it." },
+      OWNER,
+    ]);
+
+    expect((await call("POST", "/api/projects/mike/work", { title: "No intent" })).status).toBe(400);
+    expect((await call("POST", "/api/projects/mike/work", { title: " ", intent: "x" })).status).toBe(400);
+    const forged = await call("POST", "/api/projects/mike/work", {
+      title: "T",
+      intent: "I",
+      source: { type: "github-issue", repo: "a/b", number: 1, url: "u", labels: [] },
+    });
+    expect(forged.status).toBe(400);
+  });
+
+  it("returns a work item with its accepted spec or its spec under review", async () => {
+    const plain = await (await call("GET", "/api/projects/mike/work/w-issue")).json();
+    expect(plain.item.source.number).toBe(12);
+    expect(plain.spec).toBeUndefined();
+    expect(plain.specItem).toBeUndefined();
+
+    const reviewing = await (await call("GET", "/api/projects/mike/work/w-review")).json();
+    expect(reviewing.specItem.id).toBe("q-spec");
+    expect(reviewing.specItem.payload.workItemId).toBe("w-review");
+
+    const ready = await (await call("GET", "/api/projects/shipyard/work/w-ship")).json();
+    expect(ready.spec.acceptanceCriteria).toEqual(["It works."]);
+
+    expect((await call("GET", "/api/projects/mike/work/w-nope")).status).toBe(404);
+  });
+
+  it("still returns a work item whose spec review item has gone", async () => {
+    core.work.find((w) => w.id === "w-review")!.specItemId = "q-missing";
+    const res = await call("GET", "/api/projects/mike/work/w-review");
+    expect(res.status).toBe(200);
+    expect((await res.json()).specItem).toBeUndefined();
+  });
+
+  it("drops a work item with a reason, as the owner", async () => {
+    const url = "/api/projects/mike/work/w-issue/drop";
+    expect((await call("POST", url)).status).toBe(400);
+    expect((await call("POST", url, { reason: "  " })).status).toBe(400);
+    expect(lastCall("dropWorkItem")).toBeUndefined();
+
+    const res = await call("POST", url, { reason: "Duplicate of #9." });
+    expect(res.status).toBe(200);
+    expect((await res.json()).item.status).toBe("dropped");
+    expect(lastCall("dropWorkItem")!.args).toEqual(["mike", "w-issue", { reason: "Duplicate of #9." }, OWNER]);
+    expect((await call("POST", "/api/projects/mike/work/w-done/drop", { reason: "r" })).status).toBe(409);
+  });
+
+  it("starts an intake job with no budget", async () => {
+    const res = await call("POST", "/api/projects/mike/jobs", { type: "intake" });
+    expect(res.status).toBe(202);
+    expect((await res.json()).job).toMatchObject({ type: "intake", budgetUsd: 0 });
+    expect(lastCall("startJob")!.args).toEqual([{ projectId: "mike", type: "intake" }, OWNER]);
+  });
+
+  it("passes params through when starting a shape job, and leaves the rules to the core", async () => {
+    const res = await call("POST", "/api/projects/mike/jobs", {
+      type: "shape",
+      budgetUsd: 2,
+      params: { workItemId: "w-issue" },
+    });
+    expect(res.status).toBe(202);
+    expect((await res.json()).job.params).toEqual({ workItemId: "w-issue" });
+    expect(lastCall("startJob")!.args[0]).toEqual({
+      projectId: "mike",
+      type: "shape",
+      budgetUsd: 2,
+      params: { workItemId: "w-issue" },
+    });
+
+    core.jobs.length = 0;
+    expect((await call("POST", "/api/projects/mike/jobs", { type: "shape", budgetUsd: 2 })).status).toBe(400);
+    expect((await call("POST", "/api/projects/mike/jobs", { type: "shape", params: { workItemId: "w-issue" } })).status).toBe(400);
+    expect(
+      (await call("POST", "/api/projects/mike/jobs", { type: "shape", budgetUsd: 2, params: { workItemId: "w-done" } })).status,
+    ).toBe(409);
+    expect((await call("POST", "/api/projects/mike/jobs", { type: "relearn-policy", budgetUsd: 1 })).status).toBe(202);
+    expect((await call("POST", "/api/projects/shipyard/jobs", { type: "relearn-policy", budgetUsd: -1 })).status).toBe(400);
+    expect((await call("POST", "/api/projects/shipyard/jobs", { type: "intake", params: "nope" })).status).toBe(400);
+  });
+
+  it("never lets an agent token update a project or touch work items", async () => {
+    expect((await call("PATCH", "/api/projects/mike", { name: "X" }, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("POST", "/api/projects/mike/work", { title: "T", intent: "I" }, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("POST", "/api/projects/mike/work/w-issue/drop", { reason: "r" }, MANAGER_TOKEN)).status).toBe(401);
     expect(core.calls).toHaveLength(0);
   });
 });

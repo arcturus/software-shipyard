@@ -95,6 +95,18 @@ function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memo
       ((overrides.queue ?? []) as QueueItem[]).filter(
         (item) => (!filter?.status || item.status === filter.status) && (!filter?.kind || item.kind === filter.kind),
       ),
+    // The map pass does not use work items or proposed tiers.
+    listWorkItems: async () => [],
+    getWorkItem: async () => {
+      throw new Error("not used by the map pass");
+    },
+    createWorkItem: async () => {
+      throw new Error("not used by the map pass");
+    },
+    setWorkStatus: async () => {
+      throw new Error("not used by the map pass");
+    },
+    setProposedTier: async () => {},
     signal: new AbortController().signal,
   };
   return { ctx, proposed, logs, job };

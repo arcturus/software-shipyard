@@ -33,13 +33,16 @@ On start it prints:
 
 ## What works today
 
-- Registering a project, from the web app or from an agent through MCP.
-- The map pass of Relearn: a read-only agent explores a checkout and proposes code areas and a system map entry for each.
-- The review queue: accept, edit or reject each proposal. Accepted items become memory files or policy changes in the yard, one git commit per action.
+- Registering a project, from the web app or from an agent through MCP, and editing it afterwards (owner only).
+- Relearn, map pass: a read-only agent explores a checkout and proposes code areas and a system map entry for each.
+- Relearn, policy pass: proposes a tier for each confirmed area, with evidence from the code and the git history.
+- Intake: open issues from a project's GitHub signals become work items, unless they carry an excluded label (`human-needed` by default). The shipyard never writes to GitHub. It needs the `gh` CLI, logged in.
+- Shape: an agent drafts a spec for a work item, with acceptance criteria, the areas it touches and their tiers, open questions and the memory it relied on. Only the owner can accept a spec.
+- The review queue: accept, edit or reject each proposal. Accepted items become memory files, policy changes or specs in the yard, one git commit per action.
 - The autonomy rules for knowledge: tier 3 items can only be decided in the web app, tier 2 items also by an agent on instruction, tightening is automatic and loosening needs the owner.
-- A spending cap on every job.
+- A spending cap on every job that uses an agent.
 
-Not built yet: the policy pass, depth passes, the drift report, ticket briefings, agents acting on a project, and live signals.
+Not built yet: agents building a work item under the tiers, learning after a merge, depth passes, the drift report, and live signals.
 
 ## Develop
 

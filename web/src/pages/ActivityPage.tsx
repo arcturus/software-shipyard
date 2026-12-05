@@ -7,6 +7,11 @@ import { useAsync } from "../lib/useAsync";
 
 const ACTION_LABEL: Record<string, string> = {
   "project.created": "Created the project",
+  "project.updated": "Changed the project's definition",
+  "work.created": "Added a work item",
+  "work.status": "Work item moved",
+  "work.dropped": "Dropped a work item",
+  "policy.tier-proposed": "Proposed a tier for a code area",
   "item.proposed": "Proposed an item",
   "item.accepted": "Accepted an item",
   "item.rejected": "Rejected an item",
@@ -38,6 +43,8 @@ function refLink(a: Activity): string | undefined {
       return `/jobs/${ref.id}`;
     case "item":
       return a.projectId ? `/queue/${a.projectId}/${ref.id}?status=all` : undefined;
+    case "work":
+      return a.projectId ? `/projects/${a.projectId}/work/${ref.id}` : undefined;
     case "memory":
       // A retired entry no longer exists, so there is nothing to open.
       return a.projectId && ref.kind && a.action !== "memory.retired"

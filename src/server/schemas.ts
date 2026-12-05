@@ -1,0 +1,87 @@
+import path from "node:path";
+import { z } from "zod";
+import { JOB_TYPES, WORK_STATUSES } from "../core/types.js";
+
+/**
+ * Input shapes shared by the web API and the MCP layer. They check form only
+ * (types, required fields, an `owner/repo` reference); the rules live in the core.
+ */
+
+export const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+export const personSchema = z.object({ name: z.string().min(1), role: z.string().optional() });
+
+export const ownerSchema = z.object({ name: z.string().min(1), contact: z.string().optional() });
+
+export const repoSchema = z.object({
+  path: z
+    .string()
+    .refine((value) => path.isAbsolute(value), "must be an absolute path")
+    .optional(),
+  remote: z.string().optional(),
+  defaultBranch: z.string().optional(),
+});
+
+export const signalSchema = z
+  .object({
+    kind: z.enum(["jira", "sentry", "github", "other"]),
+    ref: z.string().trim().min(1),
+    note: z.string().optional(),
+    excludeLabels: z.array(z.string().trim().min(1)).optional(),
+  })
+  .superRefine((signal, ctx) => {
+    if (signal.kind === "github" && !GITHUB_REPO_PATTERN.test(signal.ref)) {
+      ctx.addIssue({ code: "custom", path: ["ref"], message: 'a github signal must be "owner/repo"' });
+    }
+    if (signal.kind !== "github" && signal.excludeLabels !== undefined) {
+      ctx.addIssue({ code: "custom", path: ["excludeLabels"], message: "only a github signal has excluded labels" });
+    }
+  });
+
+export const modeSchema = z.object({
+  storage: z.enum(["overlay", "in-repo"]).optional(),
+  access: z.enum(["observe", "act"]).optional(),
+});
+
+export const createProjectSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().optional(),
+  owner: ownerSchema,
+  people: z.array(personSchema).optional(),
+  repo: repoSchema.optional(),
+  signals: z.array(signalSchema).optional(),
+  mode: modeSchema.optional(),
+  entry: z.enum(["shape", "relearn"]),
+});
+
+/** Unknown keys (such as `id` or `entry`) are refused: they cannot be changed. */
+export const updateProjectSchema = z
+  .strictObject({
+    name: z.string().trim().min(1).optional(),
+    description: z.string().optional(),
+    owner: ownerSchema.optional(),
+    people: z.array(personSchema).optional(),
+    repo: repoSchema.optional(),
+    signals: z.array(signalSchema).optional(),
+    mode: modeSchema.optional(),
+  })
+  .refine((value) => Object.values(value).some((v) => v !== undefined), "give at least one field to change");
+
+export const jobParamsSchema = z.record(z.string(), z.unknown());
+
+/** Whether a budget is needed depends on the job type; the core decides. */
+export const startJobSchema = z.object({
+  type: z.enum(JOB_TYPES),
+  budgetUsd: z.number().nonnegative().optional(),
+  params: jobParamsSchema.optional(),
+});
+
+export const createWorkItemSchema = z.strictObject({
+  title: z.string().trim().min(1),
+  intent: z.string().trim().min(1),
+});
+
+export const dropWorkItemSchema = z.object({ reason: z.string().trim().min(1) });
+
+export const workQuerySchema = z.object({ status: z.enum(WORK_STATUSES).optional() });

@@ -14,6 +14,7 @@ import {
   type JobContext,
   type JobHandler,
   type ShipyardCore,
+  type WorkSource,
   type Worker,
 } from "../src/core/index.js";
 
@@ -34,9 +35,25 @@ let run: (ctx: JobContext) => Promise<{ summary: string }>;
 let core: ShipyardCore;
 
 const handler: JobHandler = { type: "relearn-map", run: (ctx) => run(ctx) };
+const shapeHandler: JobHandler = { type: "shape", run: (ctx) => run(ctx) };
+const policyHandler: JobHandler = { type: "relearn-policy", run: (ctx) => run(ctx) };
+const intakeHandler: JobHandler = { type: "intake", usesWorker: false, needsCheckout: false, run: (ctx) => run(ctx) };
 
 function open(): Promise<ShipyardCore> {
-  return createCore({ yardPath, worker: fakeWorker, handlers: [handler] });
+  return createCore({ yardPath, worker: fakeWorker, handlers: [handler, shapeHandler, policyHandler, intakeHandler] });
+}
+
+function specPayload(workItemId: string, extra: Record<string, unknown> = {}) {
+  return {
+    workItemId,
+    acceptanceCriteria: ["It works"],
+    areaIds: ["billing"],
+    tier: 3,
+    openQuestions: ["Who pays?"],
+    outOfScope: [],
+    memoryRefs: [{ kind: "decision", id: "some-decision", why: "It sets the rule" }],
+    ...extra,
+  };
 }
 
 function commitCount(): number {
@@ -685,7 +702,7 @@ describe("after the first run", () => {
     const c = await core.propose("mike", { kind: "hotspot", title: "C", body: "b" }, system);
     await core.decideQueueItem("mike", a.id, { decision: "accept" }, owner);
     await core.decideQueueItem("mike", c.id, { decision: "reject" }, owner);
-    expect(await core.countsByProject()).toEqual({ mike: { pending: 1, memory: 1 }, empty: { pending: 0, memory: 0 } });
+    expect(await core.countsByProject()).toEqual({ mike: { pending: 1, memory: 1, work: 0 }, empty: { pending: 0, memory: 0, work: 0 } });
   });
 
   it("activity lines link to what they are about", async () => {
@@ -700,5 +717,294 @@ describe("after the first run", () => {
     expect(byAction.get("policy.area-added")).toEqual({ type: "item", id: item.id });
     expect(byAction.get("job.started")).toEqual({ type: "job", id: job.id });
     expect(byAction.get("job.succeeded")).toEqual({ type: "job", id: job.id });
+  });
+});
+
+describe("updating a project", () => {
+  beforeEach(() => makeProject());
+
+  it("only the owner in the web app can change a project", async () => {
+    await expectCode(core.updateProject("mike", { name: "X" }, agent), "forbidden");
+    await expectCode(core.updateProject("mike", { name: "X" }, system), "forbidden");
+    await expectCode(core.updateProject("nope", { name: "X" }, owner), "not_found");
+  });
+
+  it("changes the given fields, logs their names and commits", async () => {
+    const commits = commitCount();
+    const project = await core.updateProject(
+      "mike",
+      {
+        name: "Mike 2",
+        description: "A product",
+        signals: [{ kind: "github", ref: "acme/mike", excludeLabels: ["human-needed", " later "] }],
+        mode: { access: "act" },
+      },
+      owner,
+    );
+    expect(project).toMatchObject({ id: "mike", name: "Mike 2", description: "A product", mode: { storage: "overlay", access: "act" } });
+    expect(project.signals).toEqual([{ kind: "github", ref: "acme/mike", excludeLabels: ["human-needed", "later"] }]);
+    expect(project.repo.path).toBe(repoPath);
+    expect((await core.getProject("mike")).name).toBe("Mike 2");
+    expect(commitCount()).toBe(commits + 1);
+    const [latest] = await core.listActivity({ projectId: "mike", limit: 1 });
+    expect(latest).toMatchObject({ action: "project.updated", detail: "name, description, signals, mode", ref: { type: "project", id: "mike" } });
+
+    // Nothing actually different: no commit, no activity.
+    await core.updateProject("mike", { name: "Mike 2" }, owner);
+    expect(commitCount()).toBe(commits + 1);
+  });
+
+  it("validates like creation", async () => {
+    await expectCode(core.updateProject("mike", { repo: { path: "relative/path" } }, owner), "invalid");
+    await expectCode(core.updateProject("mike", { name: "  " }, owner), "invalid");
+    await expectCode(core.updateProject("mike", { owner: { name: "" } }, owner), "invalid");
+    await expectCode(core.updateProject("mike", { mode: { access: "write" as never } }, owner), "invalid");
+    await expectCode(core.updateProject("mike", { signals: [{ kind: "rss" as never, ref: "x" }] }, owner), "invalid");
+    expect((await core.getProject("mike")).name).toBe("Mike");
+  });
+
+  it("tier changes are not blocked in observe mode", async () => {
+    const area = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
+    await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner);
+    expect((await core.getProject("mike")).mode.access).toBe("observe");
+    const tier = await core.propose("mike", { kind: "tier", title: "Billing to 3", body: "b", payload: { target: { type: "code", areaId: "billing" }, from: 0, to: 3 } }, system);
+    await core.decideQueueItem("mike", tier.id, { decision: "accept" }, owner);
+    expect((await core.getPolicy("mike")).codeAreas[0]?.tierInEffect).toBe(3);
+  });
+});
+
+describe("work items", () => {
+  beforeEach(() => makeProject());
+
+  const issue = (number: number, repo = "acme/mike"): WorkSource => ({
+    type: "github-issue",
+    repo,
+    number,
+    url: `https://github.com/${repo}/issues/${number}`,
+    labels: ["bug"],
+    author: "ana",
+  });
+
+  it("a yard from before work items has none", async () => {
+    expect(await core.listWorkItems("mike")).toEqual([]);
+    expect((await core.countsByProject()).mike?.work).toBe(0);
+    await expectCode(core.getWorkItem("mike", "w-20260101-aaaaaa"), "not_found");
+  });
+
+  it("the owner and agents create work items, stored as a readable file", async () => {
+    const commits = commitCount();
+    const manual = await core.createWorkItem("mike", { title: " Add export ", intent: "Let people export.\n" }, owner);
+    expect(manual).toMatchObject({ title: "Add export", intent: "Let people export.", status: "new", source: { type: "manual" }, createdBy: owner });
+    expect(manual.id).toMatch(/^w-\d{8}-[a-z0-9]{6}$/);
+    const fromIssue = await core.createWorkItem("mike", { title: "Crash", intent: "", source: issue(7) }, agent);
+    expect(fromIssue.source).toEqual(issue(7));
+    expect(commitCount()).toBe(commits + 2);
+
+    const file = fs.readFileSync(path.join(yardPath, "projects/mike/work", manual.id, "item.md"), "utf8");
+    expect(file).toContain("title: Add export");
+    expect(file).toContain("status: new");
+    expect(file.trimEnd().endsWith("Let people export.")).toBe(true);
+
+    expect((await core.listWorkItems("mike")).map((item) => item.id).sort()).toEqual([manual.id, fromIssue.id].sort());
+    expect(await core.listWorkItems("mike", { status: "ready" })).toEqual([]);
+    expect((await core.getWorkItem("mike", manual.id)).spec).toBeUndefined();
+    expect((await core.countsByProject()).mike?.work).toBe(2);
+    const created = (await core.listActivity()).find((entry) => entry.action === "work.created" && entry.subject === manual.id);
+    expect(created?.ref).toEqual({ type: "work", id: manual.id });
+  });
+
+  it("refuses bad input and a second work item for the same issue", async () => {
+    await expectCode(core.createWorkItem("mike", { title: "", intent: "x" }, owner), "invalid");
+    await expectCode(core.createWorkItem("mike", { title: "T", intent: "x", source: { type: "github-issue", repo: "a/b", number: 0, url: "u", labels: [] } }, owner), "invalid");
+    await expectCode(core.createWorkItem("mike", { title: "T", intent: "x", source: { type: "rss" } as never }, owner), "invalid");
+    await core.createWorkItem("mike", { title: "Crash", intent: "x", source: issue(7) }, owner);
+    await expectCode(core.createWorkItem("mike", { title: "Crash again", intent: "x", source: issue(7, "Acme/Mike") }, agent), "conflict");
+    await core.createWorkItem("mike", { title: "Other", intent: "x", source: issue(8) }, owner);
+    await core.createWorkItem("mike", { title: "Other repo", intent: "x", source: issue(7, "acme/other") }, owner);
+    expect(await core.listWorkItems("mike")).toHaveLength(3);
+  });
+
+  it("a spec item is tier 3, moves the work item to spec-review, and only the owner can decide it", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const item = await core.propose("mike", { kind: "spec", title: "Spec: Add export", body: "Do this.", payload: specPayload(work.id) }, system);
+    expect(item.tier).toBe(3);
+    expect(item.status).toBe("pending");
+    expect(await core.getWorkItem("mike", work.id)).toMatchObject({ item: { status: "spec-review", specItemId: item.id } });
+    expect((await core.canDecide("mike", item.id, agent)).allowed).toBe(false);
+    await expectCode(core.decideQueueItem("mike", item.id, { decision: "accept" }, agent), "forbidden");
+    expect((await core.canDecide("mike", item.id, owner)).allowed).toBe(true);
+    // A second spec while one is waiting is refused.
+    await expectCode(core.propose("mike", { kind: "spec", title: "Again", body: "b", payload: specPayload(work.id) }, system), "conflict");
+  });
+
+  it("validates the spec payload", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    await expectCode(core.propose("mike", { kind: "spec", title: "S", body: "b" }, system), "invalid");
+    await expectCode(core.propose("mike", { kind: "spec", title: "S", body: "b", payload: specPayload("w-20260101-zzzzzz") }, system), "invalid");
+    await expectCode(core.propose("mike", { kind: "spec", title: "S", body: "b", payload: specPayload(work.id, { acceptanceCriteria: "one" }) }, system), "invalid");
+    await expectCode(core.propose("mike", { kind: "spec", title: "S", body: "b", payload: specPayload(work.id, { tier: 7 }) }, system), "invalid");
+    await expectCode(core.propose("mike", { kind: "spec", title: "S", body: "b", payload: specPayload(work.id, { memoryRefs: [{ kind: "nope", id: "x" }] }) }, system), "invalid");
+    expect((await core.getWorkItem("mike", work.id)).item.status).toBe("new");
+    expect(await core.listQueue({ projectId: "mike" })).toHaveLength(0);
+  });
+
+  it("accepting a spec writes spec.md, using the owner's edits, and makes the work ready", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const item = await core.propose("mike", { kind: "spec", title: "Spec: Add export", body: "Do this.", payload: specPayload(work.id), anchor: { commit: "abc" } }, system);
+    await expectCode(
+      core.decideQueueItem("mike", item.id, { decision: "accept", editedPayload: specPayload("w-20260101-other1") }, owner),
+      "invalid",
+    );
+    await core.decideQueueItem(
+      "mike",
+      item.id,
+      { decision: "accept", editedBody: "Do that.", editedPayload: specPayload(work.id, { acceptanceCriteria: ["It exports", "It is fast"] }) },
+      owner,
+    );
+    const { item: ready, spec } = await core.getWorkItem("mike", work.id);
+    expect(ready.status).toBe("ready");
+    expect(spec).toMatchObject({
+      workItemId: work.id,
+      body: "Do that.",
+      acceptanceCriteria: ["It exports", "It is fast"],
+      areaIds: ["billing"],
+      tier: 3,
+      anchor: { commit: "abc" },
+      acceptance: { by: owner, edited: true },
+      source: { itemId: item.id },
+    });
+    const file = fs.readFileSync(path.join(yardPath, "projects/mike/work", work.id, "spec.md"), "utf8");
+    expect(file).toContain("acceptanceCriteria:");
+    expect(file.trimEnd().endsWith("Do that.")).toBe(true);
+    // Authorised work takes no further spec.
+    await expectCode(core.propose("mike", { kind: "spec", title: "Again", body: "b", payload: specPayload(work.id) }, system), "conflict");
+    const statuses = (await core.listActivity()).filter((entry) => entry.action === "work.status").map((entry) => entry.detail);
+    expect(statuses).toEqual(["spec-review -> ready", "new -> spec-review"]);
+  });
+
+  it("rejecting a spec sends the work item back to new, so it can be shaped again", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const item = await core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system);
+    await core.decideQueueItem("mike", item.id, { decision: "reject", note: "Too broad" }, owner);
+    const { item: back, spec } = await core.getWorkItem("mike", work.id);
+    expect(back.status).toBe("new");
+    expect(spec).toBeUndefined();
+    const second = await core.propose("mike", { kind: "spec", title: "Spec 2", body: "b", payload: specPayload(work.id) }, system);
+    expect((await core.getWorkItem("mike", work.id)).item.specItemId).toBe(second.id);
+  });
+
+  it("only the owner drops a work item, with a reason; a waiting spec is rejected with it", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const item = await core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system);
+    await expectCode(core.dropWorkItem("mike", work.id, { reason: "no" }, agent), "forbidden");
+    await expectCode(core.dropWorkItem("mike", work.id, { reason: " " }, owner), "invalid");
+    await expectCode(core.dropWorkItem("mike", "w-20260101-zzzzzz", { reason: "no" }, owner), "not_found");
+
+    const dropped = await core.dropWorkItem("mike", work.id, { reason: "Not needed" }, owner);
+    expect(dropped).toMatchObject({ status: "dropped", dropReason: "Not needed" });
+    expect(await core.getQueueItem("mike", item.id)).toMatchObject({ status: "rejected", decision: { note: "work item dropped", by: owner } });
+    expect((await core.countsByProject()).mike?.work).toBe(0);
+    await expectCode(core.dropWorkItem("mike", work.id, { reason: "again" }, owner), "conflict");
+    await expectCode(core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system), "conflict");
+    const [latest] = await core.listActivity({ projectId: "mike", limit: 1 });
+    expect(latest).toMatchObject({ action: "work.dropped", ref: { type: "work", id: work.id } });
+  });
+
+  it("a ready work item can still be dropped", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const item = await core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system);
+    await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
+    expect((await core.dropWorkItem("mike", work.id, { reason: "Changed our mind" }, owner)).status).toBe("dropped");
+  });
+});
+
+describe("jobs with work items", () => {
+  beforeEach(() => makeProject());
+
+  it("a job that uses no worker needs no budget and no checkout", async () => {
+    await core.createProject({ id: "bare", name: "Bare", owner: { name: "F" }, entry: "shape" }, owner);
+    run = async (ctx) => {
+      expect(ctx.remainingBudgetUsd()).toBe(0);
+      const made = await ctx.createWorkItem({
+        title: "Crash",
+        intent: "It crashes",
+        source: { type: "github-issue", repo: "acme/bare", number: 3, url: "https://github.com/acme/bare/issues/3", labels: [] },
+      });
+      expect(made.createdBy).toMatchObject({ kind: "system", id: "intake", jobId: ctx.job.id });
+      expect(await ctx.listWorkItems({ status: "new" })).toHaveLength(1);
+      expect((await ctx.getWorkItem(made.id)).item.title).toBe("Crash");
+      return { summary: "1 created" };
+    };
+    const job = await waitForJob((await core.startJob({ projectId: "bare", type: "intake", budgetUsd: 9 }, agent)).id);
+    expect(job).toMatchObject({ status: "succeeded", budgetUsd: 0, summary: "1 created" });
+    expect(await core.listWorkItems("bare")).toHaveLength(1);
+    // A worker job on the same project still needs its checkout and a budget.
+    await expectCode(core.startJob({ projectId: "bare", type: "relearn-policy", budgetUsd: 1 }, owner), "invalid");
+    await expectCode(core.startJob({ projectId: "mike", type: "relearn-policy" }, owner), "invalid");
+  });
+
+  it("shape needs a new work item named in its params, and carries the params on the job", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    await expectCode(core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1 }, owner), "invalid");
+    await expectCode(core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: "w-20260101-zzzzzz" } }, owner), "invalid");
+    await expectCode(core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: [] as never }, owner), "invalid");
+
+    run = async (ctx) => {
+      const id = ctx.job.params?.workItemId as string;
+      expect((await ctx.setWorkStatus(id, "shaping")).status).toBe("shaping");
+      await ctx.propose({ kind: "spec", title: "Spec", body: "b", payload: specPayload(id) });
+      return { summary: "shaped" };
+    };
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+    expect(job).toMatchObject({ status: "succeeded", params: { workItemId: work.id } });
+    expect((await core.getWorkItem("mike", work.id)).item.status).toBe("spec-review");
+    // No longer new: it cannot be shaped again until the spec is rejected.
+    await expectCode(core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner), "conflict");
+  });
+
+  it("a job may only move a work item between new and shaping", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const seen: string[] = [];
+    run = async (ctx) => {
+      await ctx.setWorkStatus(work.id, "shaping");
+      await ctx.setWorkStatus(work.id, "shaping").catch((error: ShipyardError) => seen.push(error.code));
+      await ctx.setWorkStatus(work.id, "ready" as never).catch((error: ShipyardError) => seen.push(error.code));
+      await ctx.setWorkStatus(work.id, "new");
+      await ctx.setWorkStatus(work.id, "new").catch((error: ShipyardError) => seen.push(error.code));
+      return { summary: "ok" };
+    };
+    await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+    expect(seen).toEqual(["conflict", "invalid", "conflict"]);
+    expect((await core.getWorkItem("mike", work.id)).item.status).toBe("new");
+  });
+
+  it("a stopped shape job restarts with the same params when its budget item is accepted", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    run = async () => {
+      throw new BudgetStop();
+    };
+    const stopped = await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+    const [item] = await core.listQueue({ projectId: "mike", kind: "budget" });
+    expect(item?.payload).toEqual({ jobId: stopped.id, type: "shape", budgetUsd: 1, params: { workItemId: work.id } });
+    run = async () => ({ summary: "continued" });
+    await core.decideQueueItem("mike", item!.id, { decision: "accept" }, owner);
+    const [latest] = await core.listJobs({ projectId: "mike" });
+    expect(await waitForJob(latest!.id)).toMatchObject({ status: "succeeded", type: "shape", params: { workItemId: work.id } });
+  });
+
+  it("setProposedTier records a suggestion without changing the tier in effect", async () => {
+    const area = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
+    await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner);
+    const seen: string[] = [];
+    run = async (ctx) => {
+      await ctx.setProposedTier("billing", 3, ["touches money", " "]);
+      await ctx.setProposedTier("nope", 3, []).catch((error: ShipyardError) => seen.push(error.code));
+      await ctx.setProposedTier("billing", 9 as never, []).catch((error: ShipyardError) => seen.push(error.code));
+      return { summary: "ok" };
+    };
+    await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-policy", budgetUsd: 1 }, owner)).id);
+    expect(seen).toEqual(["invalid", "invalid"]);
+    expect((await core.getPolicy("mike")).codeAreas[0]).toMatchObject({ tierInEffect: 0, proposedTier: 3, proposedEvidence: ["touches money"] });
+    expect((await core.listActivity()).some((entry) => entry.action === "policy.tier-proposed" && entry.subject === "code:billing")).toBe(true);
   });
 });

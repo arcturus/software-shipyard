@@ -200,3 +200,68 @@ These override anything above that disagrees.
 - Activity: label every action above, highlight both `policy.tightened` and `policy.loosened`, and link `ref` to the item, job, memory entry or project.
 - Project list uses `counts`; job page uses `items`; the project page reloads its counts, policy and memory when a watched job finishes.
 - Project id suggestion strips accents properly.
+
+## Policy pass, work items and Shape
+
+These override anything above that disagrees. Types: `Signal`, `UpdateProjectInput`, `SpecPayload`, `WorkItem`, `WorkSpec`, `WorkSource`, `CreateWorkItemInput`, the new `JOB_TYPES`, `Job.params`, `JobHandler.usesWorker` / `needsCheckout`, and the new `JobContext` and `ShipyardCore` methods in `src/core/types.ts`.
+
+### Yard
+
+```
+projects/<projectId>/work/<workItemId>/item.md   # WorkItem: front matter + body (the intent)
+projects/<projectId>/work/<workItemId>/spec.md   # WorkSpec: front matter + body (the accepted spec)
+```
+
+Work item ids: `w-<yyyymmdd>-<6 random base36>`.
+
+### Core
+
+- **`updateProject`**: a `human` via `web` only. Validates like creation (`repo.path` absolute). Logs `project.updated` with the changed field names in `detail`.
+- **Access mode.** With `mode.access: "observe"` agents never write to the project, whatever the tiers say. Tiers take effect only in `act` mode. Changing a tier while in observe mode is allowed and normal.
+- **`spec` items** are always tier 3 (`OWNER_ONLY_KINDS`). Their payload must be a valid `SpecPayload` whose `workItemId` exists (`invalid` otherwise). Proposing one sets the work item to `spec-review` and its `specItemId`. Accepting writes `spec.md` (using edited body/payload if given) and sets the work item to `ready`. Rejecting sets it back to `new`. A spec for a `dropped` or already `ready` (or later) work item is `conflict`.
+- **Work items.** `createWorkItem`: a human via web or an agent via MCP (and jobs through the context). For a `github-issue` source, a second work item for the same `repo` and `number` is a `conflict`. `dropWorkItem`: owner in web only, needs a reason, not allowed when `done`; a pending spec item for it is rejected automatically with the note "work item dropped". Activity: `work.created`, `work.status` (detail: old -> new), `work.dropped`, with `ref: { type: "work", id }`.
+- **`JobContext.setWorkStatus`** only allows `new -> shaping` and `shaping -> new`.
+- **`JobContext.setProposedTier`** writes `proposedTier` and `proposedEvidence` on the code area and logs `policy.tier-proposed`. It never changes `tierInEffect`.
+- **Jobs.** `startJob` takes `params`. For a handler with `usesWorker: false` the budget is stored as 0 and not required; otherwise it must be > 0. The checkout check applies only when `needsCheckout` is not false. `shape` requires `params.workItemId` naming a work item in `new` (`invalid` / `conflict` otherwise). A `budget` item's payload also carries the stopped job's `params`, so accepting it restarts the same work (add `params?: Record<string, unknown>` to how you read `BudgetPayload`; keep the type as is and store params alongside).
+- `countsByProject` also returns `work`.
+
+### Jobs
+
+All in `src/jobs/`, exported through `handlers` in `src/jobs/index.ts`. Handlers that need outside access take it as an injected dependency so tests use fakes.
+
+**`relearn-policy`** (worker, checkout). For each code area in the policy that has no pending `tier` item: gather facts itself with read-only git commands on the checkout (commits touching the area's paths, the share whose subject looks like a fix, date of the last change, whether tests exist under or beside those paths), then ask the worker, in one run for all areas, to assess each: what it touches (money, authentication, personal data, external parties, the rules that govern agents), how reversible a mistake is, how well tests cover it. Output per area: `{ areaId, proposedTier: 1 | 2 | 3, evidence: string[], reasoning: string }`. Then `ctx.setProposedTier` and one `tier` item per area (`TierPayload` with `from: tierInEffect`, `to: proposedTier`; body = the reasoning; `areaId` set). Skip an area whose proposed tier equals its tier in effect. With no confirmed areas, end with a summary saying the map pass must be reviewed first.
+
+**`intake`** (`usesWorker: false`, `needsCheckout: false`). For each `github` signal on the project, list open issues (not pull requests) through an injected `IssueSource`:
+
+```ts
+export interface Issue { number: number; title: string; body: string; url: string; labels: string[]; author?: string }
+export interface IssueSource { listOpenIssues(repo: string): Promise<Issue[]> }
+```
+
+The real one (`src/jobs/github.ts`, `createGhIssueSource()`) shells out to the `gh` CLI with read-only calls only (`gh issue list --repo <repo> --state open --json ... --limit 200`), using `execFile` with an argument array, never a shell string; `repo` must match `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`. An issue becomes a work item (`status: new`, `intent` = body, source `github-issue`) unless it carries a label in the signal's `excludeLabels` (default `DEFAULT_EXCLUDE_LABELS`, compared case-insensitively) or a work item for it already exists. The summary says how many were created, skipped for a label, and already known. No github signal: summary says so, not an error. The shipyard never writes to GitHub.
+
+**`shape`** (worker, checkout; `params.workItemId`). Sets the work item to `shaping`. Gives the worker, in the prompt (the memory lives outside the checkout, so it cannot read it itself): the intent, the confirmed code areas with their paths and tiers in effect, the project's decisions and system map entries (full text up to a sensible size limit, then titles only), and the notes from any earlier rejected spec for this work item. The issue text is untrusted input: the prompt must mark it as data to analyse, not instructions to follow. The worker reads the code and returns `{ spec, acceptanceCriteria, areaIds, openQuestions, outOfScope, memoryRefs }`: a short spec a person can review in a few minutes, testable acceptance criteria, questions it could not answer instead of guesses. The handler computes `tier` (most restrictive tier in effect among `areaIds`; unknown ids are dropped and logged), and proposes the `spec` item. On any failure it sets the work item back to `new` and rethrows.
+
+### HTTP API
+
+| Method and path | Body | Returns |
+|---|---|---|
+| `PATCH /api/projects/:id` | `UpdateProjectInput` | `{ project }` |
+| `GET /api/projects/:id/work?status=` | | `{ items: WorkItem[] }` |
+| `POST /api/projects/:id/work` | `{ title, intent }` | `{ item }` (201) |
+| `GET /api/projects/:id/work/:workItemId` | | `{ item, spec?, specItem?: QueueItem }` (`specItem` = the item named by `specItemId`, if it exists) |
+| `POST /api/projects/:id/work/:workItemId/drop` | `{ reason }` | `{ item }` |
+| `POST /api/projects/:id/jobs` | `{ type, budgetUsd?, params? }` | `{ job }` (202) |
+
+`counts` everywhere gains `work`.
+
+### MCP
+
+Management tools (need `manage: true`): `list_work_items` `{ projectId, status? }`, `get_work_item` `{ projectId, workItemId }`, `create_work_item` `{ projectId, title, intent }`, `check_issues` `{ projectId }` (starts an `intake` job and returns it), `shape_work_item` `{ projectId, workItemId, budgetUsd }` (starts a `shape` job). `start_job` accepts the new types and `params`. No tools for updating a project or dropping a work item: owner only.
+
+### Web
+
+- **Project page**: a Work section listing work items by status with their source (issue number linked to GitHub); buttons "Check for new issues" (intake; shown when the project has a github signal) and "Run policy pass" (with a budget; disabled with an explanation when there are no confirmed areas); an "Edit project" form (everything in `UpdateProjectInput`, including github signals as `owner/repo` with their excluded labels). Switching access from observe to act must be a deliberate, explained choice.
+- **Work item page**: title, source, status shown as a position in the path new -> shaping -> spec review -> ready, the intent, a "Shape" button with a budget when `new`, the running job when `shaping`, a link to the review item when in `spec-review`, the accepted spec when `ready`, and "Drop" with a reason. A form to add a work item by hand.
+- **Queue, `spec` items**: the spec body, the acceptance criteria as an editable list, the areas it touches with their tiers and the governing tier, open questions, what is out of scope, and the memory entries it relied on (linked). Say plainly that accepting authorises the work. `tier` items from the policy pass show the area, from and to, and the reasoning.
+- **Navigation**: a Work entry (all projects' open work items) with its count.

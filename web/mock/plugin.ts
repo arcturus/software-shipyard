@@ -21,13 +21,17 @@ import type {
   DecideInput,
   ErrorCode,
   Job,
+  JobType,
   MemoryEntry,
   MemoryKind,
   Permission,
   Policy,
   Project,
   QueueItem,
+  SpecPayload,
   TierPayload,
+  UpdateProjectInput,
+  WorkItem,
 } from "../../src/core/types";
 import { seed, type MockState } from "./fixtures.ts";
 
@@ -85,35 +89,199 @@ function createApi(state: MockState) {
     if (!j) throw notFound(`Job “${id}”`);
     return j;
   };
+  const workItem = (projectId: string, id: string): WorkItem => {
+    project(projectId);
+    const w = state.work.find((x) => x.projectId === projectId && x.id === id);
+    if (!w) throw notFound(`Work item “${id}”`);
+    return w;
+  };
+  const setWorkStatus = (w: WorkItem, status: WorkItem["status"], actor: Actor) => {
+    const from = w.status;
+    w.status = status;
+    w.updatedAt = now();
+    log({ actor, projectId: w.projectId, action: "work.status", subject: w.id, detail: `${from} -> ${status}`, ref: { type: "work", id: w.id } });
+  };
+  const counts = (projectId: string) => ({
+    pending: state.queue.filter((i) => i.projectId === projectId && i.status === "pending").length,
+    memory: (state.memory[projectId] ?? []).length,
+    work: state.work.filter((w) => w.projectId === projectId && w.status !== "done" && w.status !== "dropped").length,
+  });
   const permission = (i: QueueItem): Permission =>
     i.status !== "pending"
       ? { allowed: false, reason: `this item is already ${i.status}.` }
       : { allowed: true, reason: i.tier === 3 ? "Tier 3: the owner decides in the web app." : "Tier 2: the owner may decide." };
 
-  function startJob(projectId: string, budgetUsd: number): Job {
+  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape"];
+
+  function startJob(projectId: string, type: JobType, budgetUsd: number | undefined, params?: Record<string, unknown>): Job {
     const p = project(projectId);
-    if (!(typeof budgetUsd === "number" && budgetUsd > 0)) throw new HttpError(400, "invalid", "The budget must be above zero.");
-    if (!p.repo.path) throw new HttpError(400, "invalid", "This project has no local checkout path.");
+    if (!JOB_TYPES.includes(type)) throw new HttpError(400, "invalid", "Unknown job type.");
+    const free = type === "intake";
+    if (!free && !(typeof budgetUsd === "number" && budgetUsd > 0)) throw new HttpError(400, "invalid", "The budget must be above zero.");
+    if (!free && !p.repo.path) throw new HttpError(400, "invalid", "This project has no local checkout path.");
     if (state.jobs.some((j) => j.projectId === projectId && (j.status === "queued" || j.status === "running"))) {
       throw new HttpError(409, "conflict", "A job is already running for this project.");
+    }
+    if (type === "shape") {
+      const id = params?.workItemId;
+      if (typeof id !== "string") throw new HttpError(400, "invalid", "shape needs params.workItemId.");
+      if (workItem(projectId, id).status !== "new") throw new HttpError(409, "conflict", "Only a new work item can be shaped.");
     }
     const created: Job = {
       id: `job-mock-${rand()}`,
       projectId,
-      type: "relearn-map",
+      type,
       status: "queued",
-      budgetUsd,
+      budgetUsd: free ? 0 : (budgetUsd as number),
       spentUsd: 0,
-      worker: "fake",
+      worker: free ? "none" : "fake",
       startedBy: OWNER,
       createdAt: now(),
       itemIds: [],
       log: [{ at: now(), message: "Job queued." }],
     };
+    if (params) created.params = params;
     state.jobs.unshift(created);
     log({ actor: OWNER, projectId, action: "job.started", subject: created.id, ref: { type: "job", id: created.id } });
-    simulateJob(created);
+    if (type === "intake") simulateIntake(created);
+    else if (type === "shape") simulateShape(created);
+    else if (type === "relearn-policy") simulatePolicy(created);
+    else simulateJob(created);
     return created;
+  }
+
+  function finish(j: Job, summary: string) {
+    j.status = "succeeded";
+    j.finishedAt = now();
+    j.summary = summary;
+    j.log.push({ at: now(), message: "Done." });
+    log({ actor: { kind: "system", id: j.type, via: "job", jobId: j.id }, projectId: j.projectId, action: "job.succeeded", subject: j.id, ref: { type: "job", id: j.id } });
+  }
+
+  function later(j: Job, delay: number, step: () => void) {
+    setTimeout(() => {
+      if (j.status === "queued" || j.status === "running") step();
+    }, delay);
+  }
+
+  function simulateIntake(j: Job) {
+    const actor: Actor = { kind: "system", id: "intake", via: "job", jobId: j.id };
+    later(j, 300, () => ((j.status = "running"), (j.startedAt = now())));
+    later(j, 900, () => {
+      const p = project(j.projectId);
+      let created = 0;
+      let skipped = 0;
+      let known = 0;
+      for (const signal of p.signals.filter((x) => x.kind === "github")) {
+        const exclude = (signal.excludeLabels ?? ["human-needed"]).map((l) => l.toLowerCase());
+        for (const issue of state.issues.filter((i) => i.repo === signal.ref)) {
+          if (issue.labels.some((l) => exclude.includes(l.toLowerCase()))) {
+            skipped++;
+            continue;
+          }
+          if (state.work.some((w) => w.source.type === "github-issue" && w.source.repo === issue.repo && w.source.number === issue.number)) {
+            known++;
+            continue;
+          }
+          const w: WorkItem = {
+            id: `w-mock-${rand()}`,
+            projectId: j.projectId,
+            title: issue.title,
+            intent: issue.body,
+            source: { type: "github-issue", repo: issue.repo, number: issue.number, url: `https://github.com/${issue.repo}/issues/${issue.number}`, labels: issue.labels, author: issue.author },
+            status: "new",
+            createdAt: now(),
+            createdBy: actor,
+            updatedAt: now(),
+          };
+          state.work.unshift(w);
+          created++;
+          j.log.push({ at: now(), message: `New work item from #${issue.number}: ${issue.title}` });
+          log({ actor, projectId: j.projectId, action: "work.created", subject: w.id, detail: w.title, ref: { type: "work", id: w.id } });
+        }
+      }
+      finish(j, `Created ${created} work ${created === 1 ? "item" : "items"}. Skipped ${skipped} for a label. ${known} already known.`);
+    });
+  }
+
+  function simulateShape(j: Job) {
+    const actor: Actor = { kind: "system", id: "shape", via: "job", jobId: j.id };
+    const w = workItem(j.projectId, j.params!.workItemId as string);
+    setWorkStatus(w, "shaping", actor);
+    later(j, 500, () => ((j.status = "running"), (j.startedAt = now()), j.log.push({ at: now(), message: "Worker started (mock)." })));
+    later(j, 1500, () => ((j.spentUsd = 0.3), j.log.push({ at: now(), message: "Reading the memory and the code." })));
+    later(j, 3000, () => {
+      const pol = state.policies[j.projectId]!;
+      const areaIds = pol.codeAreas.slice(0, 1).map((a) => a.id);
+      const payload: SpecPayload = {
+        workItemId: w.id,
+        acceptanceCriteria: [`The change described in “${w.title}” is visible to a customer.`, "Existing behaviour is unchanged when the new option is not used."],
+        areaIds,
+        tier: areaIds.length > 0 ? pol.codeAreas[0]!.tierInEffect : null,
+        openQuestions: ["Is there a fixed price for this, or does it vary?"],
+        outOfScope: ["Changes to the warehouse system"],
+        memoryRefs: [{ kind: "system-map", id: "storefront-overview", why: "The change starts in the storefront app." }],
+      };
+      const spec: QueueItem = {
+        id: `q-mock-${rand()}`,
+        projectId: j.projectId,
+        kind: "spec",
+        title: `Spec: ${w.title}`,
+        body: `## What changes\n\n${w.title}.\n\n## How\n\nA small change in the storefront, behind the existing checkout flow.`,
+        anchor: { commit: "9f3c2ab71d0e4c55a1b2c3d4e5f60718293a4b5c", date: now() },
+        evidence: ["web/storefront/src/checkout/Checkout.tsx"],
+        payload,
+        status: "pending",
+        tier: 3,
+        proposedBy: actor,
+        jobId: j.id,
+        createdAt: now(),
+      };
+      state.queue.unshift(spec);
+      j.itemIds.push(spec.id);
+      j.spentUsd = 0.71;
+      w.specItemId = spec.id;
+      setWorkStatus(w, "spec-review", actor);
+      finish(j, "Drafted a spec with 2 acceptance criteria touching 1 area.");
+    });
+  }
+
+  function simulatePolicy(j: Job) {
+    const actor: Actor = { kind: "system", id: "relearn-policy", via: "job", jobId: j.id };
+    later(j, 500, () => ((j.status = "running"), (j.startedAt = now()), j.log.push({ at: now(), message: "Gathering change history for each area." })));
+    later(j, 2200, () => {
+      const pol = state.policies[j.projectId]!;
+      let proposed = 0;
+      for (const area of pol.codeAreas) {
+        const hasPending = state.queue.some(
+          (i) => i.projectId === j.projectId && i.kind === "tier" && i.status === "pending" && (i.payload as TierPayload).target.type === "code" && i.areaId === area.id,
+        );
+        if (hasPending || area.tierInEffect === 2) continue;
+        area.proposedTier = 2;
+        area.proposedEvidence = ["Tests exist beside these paths", "A mistake here is easy to undo"];
+        const tierItem: QueueItem = {
+          id: `q-mock-${rand()}`,
+          projectId: j.projectId,
+          kind: "tier",
+          title: `Tier for ${area.name}`,
+          body: `${area.name} has tests and a mistake is easy to undo, so the policy pass suggests tier 2: an agent proposes and a person approves.`,
+          anchor: { commit: "9f3c2ab71d0e4c55a1b2c3d4e5f60718293a4b5c", date: now() },
+          evidence: area.proposedEvidence,
+          payload: { target: { type: "code", areaId: area.id }, from: area.tierInEffect, to: 2 },
+          status: "pending",
+          tier: 3,
+          areaId: area.id,
+          proposedBy: actor,
+          jobId: j.id,
+          createdAt: now(),
+        };
+        state.queue.unshift(tierItem);
+        j.itemIds.push(tierItem.id);
+        proposed++;
+      }
+      j.spentUsd = 0.44;
+      finish(j, proposed === 0 ? "Every confirmed area already has a tier proposal waiting." : `Proposed a tier for ${proposed} ${proposed === 1 ? "area" : "areas"}.`);
+    });
   }
 
   function simulateJob(j: Job) {
@@ -235,8 +403,23 @@ function createApi(state: MockState) {
       } else if (i.kind === "budget") {
         const p = i.payload as BudgetPayload | undefined;
         // Checked before the status changes, so a refused start leaves the item pending.
-        if (p && typeof p.budgetUsd === "number") startJob(i.projectId, p.budgetUsd);
+        if (p && typeof p.budgetUsd === "number") startJob(i.projectId, p.type, p.budgetUsd);
+      } else if (i.kind === "spec") {
+        const p = i.payload as SpecPayload;
+        const w = workItem(i.projectId, p.workItemId);
+        if (w.status !== "spec-review") throw new HttpError(409, "conflict", "This work item is not waiting for a spec review.");
+        state.specs[w.id] = {
+          ...p,
+          body: i.body,
+          anchor: i.anchor,
+          acceptance: { by: OWNER, at: now(), edited },
+          source: i.jobId ? { itemId: i.id, jobId: i.jobId } : { itemId: i.id },
+        };
+        setWorkStatus(w, "ready", OWNER);
       }
+    } else if (i.kind === "spec") {
+      const w = state.work.find((x) => x.projectId === i.projectId && x.id === (i.payload as SpecPayload).workItemId);
+      if (w && w.status === "spec-review") setWorkStatus(w, "new", OWNER);
     }
     i.status = input.decision === "accept" ? "accepted" : "rejected";
     i.decision = { by: OWNER, at: now(), edited, mode: "human-web" };
@@ -255,14 +438,9 @@ function createApi(state: MockState) {
 
     if (a === "projects" && !b) {
       if (method === "GET") {
-        const counts: Record<string, { pending: number; memory: number }> = {};
-        for (const p of state.projects) {
-          counts[p.id] = {
-            pending: state.queue.filter((i) => i.projectId === p.id && i.status === "pending").length,
-            memory: (state.memory[p.id] ?? []).length,
-          };
-        }
-        return [200, { projects: state.projects, counts }];
+        const all: Record<string, ReturnType<typeof counts>> = {};
+        for (const p of state.projects) all[p.id] = counts(p.id);
+        return [200, { projects: state.projects, counts: all }];
       }
       if (method === "POST") {
         const input = body as CreateProjectInput;
@@ -303,17 +481,80 @@ function createApi(state: MockState) {
     }
 
     if (a === "projects" && b && !c && method === "GET") {
-      return [
-        200,
-        {
-          project: project(b),
-          policy: policy(b),
-          counts: {
-            pending: state.queue.filter((i) => i.projectId === b && i.status === "pending").length,
-            memory: (state.memory[b] ?? []).length,
-          },
-        },
-      ];
+      return [200, { project: project(b), policy: policy(b), counts: counts(b) }];
+    }
+
+    if (a === "projects" && b && !c && method === "PATCH") {
+      const p = project(b);
+      const input = (body ?? {}) as UpdateProjectInput;
+      if (input.name !== undefined && !input.name.trim()) throw new HttpError(400, "invalid", "A name is needed.");
+      if (input.owner !== undefined && !input.owner.name?.trim()) throw new HttpError(400, "invalid", "Every project needs an owner.");
+      if (input.repo?.path && !input.repo.path.startsWith("/")) throw new HttpError(400, "invalid", "The checkout path must be absolute.");
+      const changed: string[] = [];
+      for (const key of ["name", "description", "owner", "people", "repo", "signals"] as const) {
+        if (input[key] !== undefined && JSON.stringify(input[key]) !== JSON.stringify(p[key] ?? "")) {
+          (p as unknown as Record<string, unknown>)[key] = input[key];
+          changed.push(key);
+        }
+      }
+      if (p.description === "") delete p.description;
+      if (input.mode && (input.mode.access ?? p.mode.access) !== p.mode.access) changed.push("mode.access");
+      if (input.mode && (input.mode.storage ?? p.mode.storage) !== p.mode.storage) changed.push("mode.storage");
+      if (input.mode) p.mode = { ...p.mode, ...input.mode };
+      log({ actor: OWNER, projectId: b, action: "project.updated", subject: b, detail: changed.join(", ") || "no changes", ref: { type: "project", id: b } });
+      return [200, { project: p }];
+    }
+
+    if (a === "projects" && b && c === "work") {
+      project(b);
+      if (!d && method === "GET") {
+        const status = q.get("status");
+        const items = state.work
+          .filter((w) => w.projectId === b && (!status || w.status === status))
+          .sort((x, y) => y.createdAt.localeCompare(x.createdAt));
+        return [200, { items }];
+      }
+      if (!d && method === "POST") {
+        const input = (body ?? {}) as { title?: string; intent?: string };
+        if (!input.title?.trim() || !input.intent?.trim()) throw new HttpError(400, "invalid", "A title and an intent are needed.");
+        const w: WorkItem = {
+          id: `w-mock-${rand()}`,
+          projectId: b,
+          title: input.title.trim(),
+          intent: input.intent.trim(),
+          source: { type: "manual" },
+          status: "new",
+          createdAt: now(),
+          createdBy: OWNER,
+          updatedAt: now(),
+        };
+        state.work.unshift(w);
+        log({ actor: OWNER, projectId: b, action: "work.created", subject: w.id, detail: w.title, ref: { type: "work", id: w.id } });
+        return [201, { item: w }];
+      }
+      if (d) {
+        const w = workItem(b, d);
+        if (!e && method === "GET") {
+          const specItem = w.specItemId ? state.queue.find((i) => i.projectId === b && i.id === w.specItemId) : undefined;
+          return [200, { item: w, spec: state.specs[w.id], specItem }];
+        }
+        if (e === "drop" && method === "POST") {
+          const reason = ((body ?? {}) as { reason?: string }).reason?.trim();
+          if (!reason) throw new HttpError(400, "invalid", "A reason is needed to drop a work item.");
+          if (w.status === "done") throw new HttpError(409, "conflict", "A finished work item can't be dropped.");
+          if (w.status === "dropped") throw new HttpError(409, "conflict", "This work item is already dropped.");
+          const pendingSpec = state.queue.find((i) => i.projectId === b && i.id === w.specItemId && i.status === "pending");
+          if (pendingSpec) {
+            pendingSpec.status = "rejected";
+            pendingSpec.decision = { by: OWNER, at: now(), edited: false, mode: "human-web", note: "work item dropped" };
+          }
+          w.status = "dropped";
+          w.dropReason = reason;
+          w.updatedAt = now();
+          log({ actor: OWNER, projectId: b, action: "work.dropped", subject: w.id, detail: reason, ref: { type: "work", id: w.id } });
+          return [200, { item: w }];
+        }
+      }
     }
 
     if (a === "queue" && !b && method === "GET") {
@@ -387,9 +628,8 @@ function createApi(state: MockState) {
     }
 
     if (a === "projects" && b && c === "jobs" && !d && method === "POST") {
-      const input = body as { type?: string; budgetUsd?: number };
-      if (input?.type !== "relearn-map") throw new HttpError(400, "invalid", "Unknown job type.");
-      return [202, { job: startJob(b, input.budgetUsd as number) }];
+      const input = (body ?? {}) as { type?: JobType; budgetUsd?: number; params?: Record<string, unknown> };
+      return [202, { job: startJob(b, input.type as JobType, input.budgetUsd, input.params) }];
     }
 
     if (a === "jobs" && b) {

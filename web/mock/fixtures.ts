@@ -1,4 +1,25 @@
-import type { Activity, Actor, Job, MemoryEntry, Policy, Project, QueueItem } from "../../src/core/types";
+import type {
+  Activity,
+  Actor,
+  Job,
+  MemoryEntry,
+  Policy,
+  Project,
+  QueueItem,
+  SpecPayload,
+  WorkItem,
+  WorkSpec,
+} from "../../src/core/types";
+
+/** An open issue as the mock's pretend GitHub would list it. */
+export interface MockIssue {
+  repo: string;
+  number: number;
+  title: string;
+  body: string;
+  labels: string[];
+  author: string;
+}
 
 export interface MockState {
   projects: Project[];
@@ -7,11 +28,19 @@ export interface MockState {
   memory: Record<string, MemoryEntry[]>;
   jobs: Job[];
   activity: Activity[];
+  work: WorkItem[];
+  /** Accepted specs, keyed by work item id. */
+  specs: Record<string, WorkSpec>;
+  issues: MockIssue[];
 }
 
 const OWNER: Actor = { kind: "human", id: "owner", via: "web" };
 const JOB_ID = "job-20261201-a1b2c3";
 const STOPPED_JOB_ID = "job-20261203-d4e5f6";
+const POLICY_JOB_ID = "job-20261202-b7c8d9";
+const SHAPE_JOB_ID = "job-20261204-e1f2a3";
+const REPO = "sample/paperboat";
+const issueUrl = (n: number) => `https://github.com/${REPO}/issues/${n}`;
 const JOB_ACTOR: Actor = { kind: "system", id: "relearn-map", via: "job", jobId: JOB_ID };
 const AGENT: Actor = { kind: "agent", id: "local-agent", via: "mcp" };
 const COMMIT = "4be7a90c1f2d3e4a5b6c7d8e9f00112233445566";
@@ -19,7 +48,9 @@ const anchor = { commit: COMMIT, date: "2026-12-01T09:10:00.000Z" };
 
 /** A made-up product, "Paperboat" (an online bookshop), used only by the mock. */
 export function seed(empty: boolean): MockState {
-  if (empty) return { projects: [], policies: {}, queue: [], memory: {}, jobs: [], activity: [] };
+  if (empty) {
+    return { projects: [], policies: {}, queue: [], memory: {}, jobs: [], activity: [], work: [], specs: {}, issues: [] };
+  }
 
   const projects: Project[] = [
     {
@@ -33,6 +64,7 @@ export function seed(empty: boolean): MockState {
       ],
       repo: { path: "/srv/checkouts/paperboat", remote: "git@example.com:sample/paperboat.git", defaultBranch: "main" },
       signals: [
+        { kind: "github", ref: REPO, note: "Issues become work items", excludeLabels: ["human-needed"] },
         { kind: "jira", ref: "PB", note: "Bugs and feature tickets" },
         { kind: "sentry", ref: "paperboat-backend" },
       ],
@@ -165,8 +197,73 @@ export function seed(empty: boolean): MockState {
       payload: { target: { type: "code", areaId: "storefront" }, from: 0, to: 2 },
       status: "pending",
       tier: 3,
-      proposedBy: { kind: "system", id: "policy-pass", via: "job" },
+      areaId: "storefront",
+      proposedBy: { kind: "system", id: "relearn-policy", via: "job", jobId: POLICY_JOB_ID },
+      jobId: POLICY_JOB_ID,
       createdAt: "2026-12-02T08:00:00.000Z",
+    },
+    {
+      id: "q-20261202-tier02",
+      projectId: "paperboat",
+      kind: "tier",
+      title: "Let agents change the back office alone",
+      body: "The back office is used only by staff, a mistake is quickly seen and easily undone, and it handles no money. The policy pass suggests tier 1: an agent acts and you are told afterwards.\n\nOne caution: it has few tests, so a regression would be found by staff, not by a test.",
+      anchor: { commit: COMMIT, date: "2026-12-02T08:00:00.000Z" },
+      evidence: ["web/admin: 4 test files for 61 source files", "38 commits in the last 90 days, 9 of them fixes", "No payment or personal data code under web/admin"],
+      payload: { target: { type: "code", areaId: "back-office" }, from: 0, to: 1 },
+      status: "pending",
+      tier: 3,
+      areaId: "back-office",
+      proposedBy: { kind: "system", id: "relearn-policy", via: "job", jobId: POLICY_JOB_ID },
+      jobId: POLICY_JOB_ID,
+      createdAt: "2026-12-02T08:00:30.000Z",
+    },
+    {
+      id: "q-20261204-spec01",
+      projectId: "paperboat",
+      kind: "spec",
+      title: "Spec: Export orders as CSV from the back office",
+      body: [
+        "## What changes",
+        "",
+        "Staff can download the orders they are looking at as a CSV file from the back office order list.",
+        "",
+        "## How",
+        "",
+        "- Add an **Export CSV** button to the order list in `web/admin/src/orders/OrderList.tsx`.",
+        "- The export uses the filters already applied to the list (date range, status).",
+        "- The file is built in the browser from the rows the list endpoint already returns; no new endpoint.",
+        "",
+        "## Why this shape",
+        "",
+        "Building the file in the browser keeps the change inside the back office area and away from the orders service.",
+      ].join("\n"),
+      anchor: { commit: COMMIT, date: "2026-12-04T10:20:00.000Z" },
+      evidence: ["web/admin/src/orders/OrderList.tsx", "services/orders/src/api.ts"],
+      payload: {
+        workItemId: "w-20261204-csv001",
+        acceptanceCriteria: [
+          "The order list has an Export CSV button that downloads a file named orders-<date>.csv.",
+          "The file contains exactly the orders matching the filters currently applied.",
+          "Each row has the order id, date, customer name, total and status.",
+        ],
+        areaIds: ["back-office"],
+        tier: 0,
+        openQuestions: ["Should the export include orders beyond the current page of results?"],
+        outOfScope: ["Scheduled or emailed exports", "Exporting customer addresses"],
+        memoryRefs: [
+          {
+            kind: "hotspot",
+            id: "back-office-uses-the-old-table-component",
+            why: "The order list uses the old table component, so the button should not depend on its layout.",
+          },
+        ],
+      } satisfies SpecPayload,
+      status: "pending",
+      tier: 3,
+      proposedBy: { kind: "system", id: "shape", via: "job", jobId: SHAPE_JOB_ID },
+      jobId: SHAPE_JOB_ID,
+      createdAt: "2026-12-04T10:20:00.000Z",
     },
     {
       id: "q-20261202-dec001",
@@ -277,7 +374,137 @@ export function seed(empty: boolean): MockState {
     tidepool: [],
   };
 
+  const work: WorkItem[] = [
+    {
+      id: "w-20261204-csv001",
+      projectId: "paperboat",
+      title: "Export orders as CSV from the back office",
+      intent: "Staff keep copying orders into a spreadsheet by hand at month end. Let them download the order list as a CSV file.",
+      source: { type: "manual" },
+      status: "spec-review",
+      specItemId: "q-20261204-spec01",
+      createdAt: "2026-12-04T10:00:00.000Z",
+      createdBy: OWNER,
+      updatedAt: "2026-12-04T10:20:00.000Z",
+    },
+    {
+      id: "w-20261203-gift01",
+      projectId: "paperboat",
+      title: "Gift wrapping option at checkout",
+      intent: "Customers ask for gift wrapping around the holidays.\n\nAdd a checkbox at checkout that adds a fixed fee and tells the warehouse to wrap the order.",
+      source: { type: "github-issue", repo: REPO, number: 41, url: issueUrl(41), labels: ["enhancement"], author: "teammate-one" },
+      status: "new",
+      createdAt: "2026-12-03T15:00:00.000Z",
+      createdBy: { kind: "system", id: "intake", via: "job" },
+      updatedAt: "2026-12-03T15:00:00.000Z",
+    },
+    {
+      id: "w-20261202-isbn01",
+      projectId: "paperboat",
+      title: "Search by ISBN",
+      intent: "Booksellers search by ISBN far more often than by title. The storefront search should find a book by its ISBN, with or without dashes.",
+      source: { type: "github-issue", repo: REPO, number: 37, url: issueUrl(37), labels: ["enhancement", "search"], author: "teammate-two" },
+      status: "ready",
+      specItemId: "q-20261202-spec00",
+      createdAt: "2026-12-02T09:00:00.000Z",
+      createdBy: { kind: "system", id: "intake", via: "job" },
+      updatedAt: "2026-12-02T14:00:00.000Z",
+    },
+    {
+      id: "w-20261201-drop01",
+      projectId: "paperboat",
+      title: "Rewrite the storefront in a new framework",
+      intent: "The storefront feels dated. Rewrite it.",
+      source: { type: "github-issue", repo: REPO, number: 30, url: issueUrl(30), labels: [], author: "teammate-two" },
+      status: "dropped",
+      dropReason: "Too large and not tied to a customer problem. Raise specific issues instead.",
+      createdAt: "2026-12-01T12:00:00.000Z",
+      createdBy: { kind: "system", id: "intake", via: "job" },
+      updatedAt: "2026-12-01T13:00:00.000Z",
+    },
+  ];
+
+  const specs: Record<string, WorkSpec> = {
+    "w-20261202-isbn01": {
+      workItemId: "w-20261202-isbn01",
+      body: "## What changes\n\nThe storefront search box finds a book when the query is an ISBN-10 or ISBN-13, with or without dashes.\n\n## How\n\nNormalise the query in `web/storefront/src/search/query.ts` and match it against the existing `isbn` field.",
+      acceptanceCriteria: [
+        "Searching for a valid ISBN-13 returns that book as the first result.",
+        "Dashes and spaces in the query are ignored.",
+        "A query that is not an ISBN behaves exactly as before.",
+      ],
+      areaIds: ["storefront"],
+      tier: 0,
+      openQuestions: [],
+      outOfScope: ["Barcode scanning"],
+      memoryRefs: [{ kind: "system-map", id: "storefront-overview", why: "Search lives in the storefront app and calls no other service." }],
+      anchor: { commit: COMMIT, date: "2026-12-02T13:00:00.000Z" },
+      acceptance: { by: OWNER, at: "2026-12-02T14:00:00.000Z", edited: true },
+      source: { itemId: "q-20261202-spec00" },
+    },
+  };
+
+  const issues: MockIssue[] = [
+    { repo: REPO, number: 37, title: "Search by ISBN", body: "Booksellers search by ISBN.", labels: ["enhancement", "search"], author: "teammate-two" },
+    { repo: REPO, number: 41, title: "Gift wrapping option at checkout", body: "Customers ask for gift wrapping.", labels: ["enhancement"], author: "teammate-one" },
+    {
+      repo: REPO,
+      number: 44,
+      title: "Show an estimated delivery date on the order page",
+      body: "Customers email to ask when their order will arrive.\n\nShow an estimated delivery date on the order confirmation and order status pages.",
+      labels: ["enhancement"],
+      author: "teammate-one",
+    },
+    {
+      repo: REPO,
+      number: 45,
+      title: "Decide the refund policy for damaged books",
+      body: "We need a decision from the shop owner before anything is built.",
+      labels: ["human-needed"],
+      author: "teammate-two",
+    },
+  ];
+
   const jobs: Job[] = [
+    {
+      id: SHAPE_JOB_ID,
+      projectId: "paperboat",
+      type: "shape",
+      status: "succeeded",
+      budgetUsd: 2,
+      spentUsd: 0.62,
+      params: { workItemId: "w-20261204-csv001" },
+      worker: "claude",
+      startedBy: OWNER,
+      createdAt: "2026-12-04T10:05:00.000Z",
+      startedAt: "2026-12-04T10:05:01.000Z",
+      finishedAt: "2026-12-04T10:20:00.000Z",
+      summary: "Drafted a spec with 3 acceptance criteria touching 1 area.",
+      itemIds: ["q-20261204-spec01"],
+      log: [
+        { at: "2026-12-04T10:05:01.000Z", message: "Worker started." },
+        { at: "2026-12-04T10:20:00.000Z", message: "Proposed the spec. Done." },
+      ],
+    },
+    {
+      id: POLICY_JOB_ID,
+      projectId: "paperboat",
+      type: "relearn-policy",
+      status: "succeeded",
+      budgetUsd: 2,
+      spentUsd: 0.48,
+      worker: "claude",
+      startedBy: OWNER,
+      createdAt: "2026-12-02T07:50:00.000Z",
+      startedAt: "2026-12-02T07:50:01.000Z",
+      finishedAt: "2026-12-02T08:00:30.000Z",
+      summary: "Assessed 2 areas and proposed a tier for each.",
+      itemIds: ["q-20261202-tier01", "q-20261202-tier02"],
+      log: [
+        { at: "2026-12-02T07:50:01.000Z", message: "Gathering change history for 2 areas." },
+        { at: "2026-12-02T08:00:30.000Z", message: "Proposed 2 tier changes. Done." },
+      ],
+    },
     {
       id: STOPPED_JOB_ID,
       projectId: "paperboat",
@@ -319,6 +546,8 @@ export function seed(empty: boolean): MockState {
   ];
 
   const activity: Activity[] = [
+    { at: "2026-12-04T10:20:00.000Z", actor: { kind: "system", id: "shape", via: "job", jobId: SHAPE_JOB_ID }, projectId: "paperboat", action: "work.status", subject: "w-20261204-csv001", detail: "shaping -> spec-review", ref: { type: "work", id: "w-20261204-csv001" } },
+    { at: "2026-12-04T10:00:00.000Z", actor: OWNER, projectId: "paperboat", action: "work.created", subject: "w-20261204-csv001", detail: "Export orders as CSV from the back office", ref: { type: "work", id: "w-20261204-csv001" } },
     { at: "2026-12-03T14:00:00.000Z", actor: AGENT, projectId: "tidepool", action: "project.created", subject: "tidepool", ref: { type: "project", id: "tidepool" } },
     { at: "2026-12-03T09:40:00.000Z", actor: { kind: "system", id: "relearn-map", via: "job", jobId: STOPPED_JOB_ID }, projectId: "paperboat", action: "job.stopped-budget", subject: STOPPED_JOB_ID, ref: { type: "job", id: STOPPED_JOB_ID } },
     { at: "2026-12-03T09:30:00.000Z", actor: AGENT, projectId: "paperboat", action: "job.started", subject: STOPPED_JOB_ID, ref: { type: "job", id: STOPPED_JOB_ID } },
@@ -332,5 +561,5 @@ export function seed(empty: boolean): MockState {
     { at: "2026-12-01T09:00:00.000Z", actor: OWNER, projectId: "paperboat", action: "project.created", subject: "paperboat", ref: { type: "project", id: "paperboat" } },
   ];
 
-  return { projects, policies, queue, memory, jobs, activity };
+  return { projects, policies, queue, memory, jobs, activity, work, specs, issues };
 }

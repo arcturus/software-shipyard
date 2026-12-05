@@ -3,16 +3,24 @@ import path from "node:path";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
-  JOB_TYPES,
   MEMORY_KINDS,
   REVIEW_KINDS,
   ShipyardError,
   type Actor,
   type ErrorCode,
   type MemoryKind,
+  type QueueItem,
   type ShipyardCore,
 } from "../core/types.js";
 import { handleMcpRequest } from "../mcp/server.js";
+import {
+  createProjectSchema,
+  createWorkItemSchema,
+  dropWorkItemSchema,
+  startJobSchema,
+  updateProjectSchema,
+  workQuerySchema,
+} from "./schemas.js";
 import { bearerToken, findAgent, isOwnerToken, type Tokens } from "./tokens.js";
 
 /**
@@ -63,41 +71,32 @@ async function jsonBody(c: Context): Promise<unknown> {
   }
 }
 
+/** Work items that are still open: everything except done and dropped. */
+export async function countOpenWork(core: ShipyardCore, projectId: string): Promise<number> {
+  const items = await core.listWorkItems(projectId);
+  return items.filter((item) => item.status !== "done" && item.status !== "dropped").length;
+}
+
+/** A work item with its accepted spec and the review item holding its latest drafted spec. */
+export async function workItemView(core: ShipyardCore, projectId: string, workItemId: string) {
+  const { item, spec } = await core.getWorkItem(projectId, workItemId);
+  let specItem: QueueItem | undefined;
+  if (item.specItemId !== undefined) {
+    try {
+      specItem = await core.getQueueItem(projectId, item.specItemId);
+    } catch (error) {
+      if (!(error instanceof ShipyardError && error.code === "not_found")) throw error;
+    }
+  }
+  return { item, ...(spec !== undefined ? { spec } : {}), ...(specItem !== undefined ? { specItem } : {}) };
+}
+
 /** Drops keys whose value is undefined, so optional properties stay absent. */
 function compact<T extends Record<string, unknown>>(value: T): { [K in keyof T]: Exclude<T[K], undefined> } {
   const out: Record<string, unknown> = {};
   for (const [key, v] of Object.entries(value)) if (v !== undefined) out[key] = v;
   return out as { [K in keyof T]: Exclude<T[K], undefined> };
 }
-
-const personSchema = z.object({ name: z.string().min(1), role: z.string().optional() });
-
-const createProjectSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  description: z.string().optional(),
-  owner: z.object({ name: z.string().min(1), contact: z.string().optional() }),
-  people: z.array(personSchema).optional(),
-  repo: z
-    .object({
-      path: z
-        .string()
-        .refine((value) => path.isAbsolute(value), "must be an absolute path")
-        .optional(),
-      remote: z.string().optional(),
-      defaultBranch: z.string().optional(),
-    })
-    .optional(),
-  signals: z
-    .array(
-      z.object({ kind: z.enum(["jira", "sentry", "github", "other"]), ref: z.string().min(1), note: z.string().optional() }),
-    )
-    .optional(),
-  mode: z
-    .object({ storage: z.enum(["overlay", "in-repo"]).optional(), access: z.enum(["observe", "act"]).optional() })
-    .optional(),
-  entry: z.enum(["shape", "relearn"]),
-});
 
 const decideSchema = z.object({
   decision: z.enum(["accept", "reject"]),
@@ -112,8 +111,6 @@ const updateMemorySchema = z
   .refine((value) => value.title !== undefined || value.body !== undefined, "give a title or a body to change");
 
 const retireMemorySchema = z.object({ reason: z.string().trim().min(1) });
-
-const startJobSchema = z.object({ type: z.enum(JOB_TYPES), budgetUsd: z.number().positive() });
 
 const queueQuerySchema = z.object({
   status: z.enum(["pending", "accepted", "rejected"]).optional(),
@@ -140,6 +137,17 @@ function query(c: Context, ...names: string[]): Record<string, string | undefine
     out[name] = value === undefined || value === "" ? undefined : value;
   }
   return out;
+}
+
+/** `compact`, applied to nested plain objects and arrays as well. */
+function compactDeep<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((v) => compactDeep(v)) as T;
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value)) if (v !== undefined) out[key] = compactDeep(v);
+    return out as T;
+  }
+  return value;
 }
 
 // ------------------------------------------------------------ static files
@@ -234,12 +242,39 @@ export function createApp(options: AppOptions): Hono {
   api.get("/projects/:id", async (c) => {
     const id = c.req.param("id");
     const project = await core.getProject(id);
-    const [policy, pending, memory] = await Promise.all([
+    const [policy, pending, memory, work] = await Promise.all([
       core.getPolicy(id),
       core.listQueue({ projectId: id, status: "pending" }),
       core.listMemory(id),
+      countOpenWork(core, id),
     ]);
-    return c.json({ project, policy, counts: { pending: pending.length, memory: memory.length } });
+    return c.json({ project, policy, counts: { pending: pending.length, memory: memory.length, work } });
+  });
+
+  api.patch("/projects/:id", async (c) => {
+    const input = parse(updateProjectSchema, await jsonBody(c));
+    return c.json({ project: await core.updateProject(c.req.param("id"), compactDeep(input), OWNER) });
+  });
+
+  api.get("/projects/:id/work", async (c) => {
+    const filter = parse(workQuerySchema, query(c, "status"));
+    return c.json({ items: await core.listWorkItems(c.req.param("id"), compact(filter)) });
+  });
+
+  api.post("/projects/:id/work", async (c) => {
+    const input = parse(createWorkItemSchema, await jsonBody(c));
+    return c.json({ item: await core.createWorkItem(c.req.param("id"), input, OWNER) }, 201);
+  });
+
+  api.get("/projects/:id/work/:workItemId", async (c) => {
+    const { id, workItemId } = c.req.param();
+    return c.json(await workItemView(core, id, workItemId));
+  });
+
+  api.post("/projects/:id/work/:workItemId/drop", async (c) => {
+    const { id, workItemId } = c.req.param();
+    const input = parse(dropWorkItemSchema, await jsonBody(c));
+    return c.json({ item: await core.dropWorkItem(id, workItemId, input, OWNER) });
   });
 
   api.get("/queue", async (c) => {
@@ -306,7 +341,7 @@ export function createApp(options: AppOptions): Hono {
   api.post("/projects/:id/jobs", async (c) => {
     const projectId = c.req.param("id");
     const input = parse(startJobSchema, await jsonBody(c));
-    return c.json({ job: await core.startJob({ projectId, ...input }, OWNER) }, 202);
+    return c.json({ job: await core.startJob({ projectId, ...compact(input) }, OWNER) }, 202);
   });
 
   api.get("/jobs/:jobId", async (c) => {

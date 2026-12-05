@@ -8,6 +8,8 @@ import type {
   QueueStatus,
   ReviewKind,
   Tier,
+  WorkItem,
+  WorkStatus,
 } from "../../../src/core/types";
 
 // Kept as local lists (the contract file is imported for types only). The
@@ -24,6 +26,7 @@ export const REVIEW_KINDS = [
   "tier",
   "drift",
   "budget",
+  "spec",
 ] as const satisfies readonly ReviewKind[];
 
 type Missing<All, Listed> = Exclude<All, Listed>;
@@ -43,6 +46,7 @@ export const KIND_LABEL: Record<ReviewKind, string> = {
   tier: "Tier change",
   drift: "Drift finding",
   budget: "Budget",
+  spec: "Spec",
 };
 
 export const KIND_PLURAL: Record<MemoryKind, string> = {
@@ -93,7 +97,50 @@ export const STATUS_LABEL: Record<QueueStatus, string> = {
 
 export const JOB_TYPE_LABEL: Record<JobType, string> = {
   "relearn-map": "Relearn: map pass",
+  "relearn-policy": "Relearn: policy pass",
+  intake: "Check for new issues",
+  shape: "Shape: draft a spec",
 };
+
+/** Jobs that call no agent and so cost nothing. */
+export const FREE_JOB_TYPES: readonly JobType[] = ["intake"];
+
+export const WORK_STATUS_LABEL: Record<WorkStatus, string> = {
+  new: "New",
+  shaping: "Shaping",
+  "spec-review": "Spec review",
+  ready: "Ready to build",
+  building: "Building",
+  "change-review": "Change review",
+  done: "Done",
+  dropped: "Dropped",
+};
+
+/** The path a work item follows. Only the steps up to "ready" are in use so far. */
+export const WORK_PATH: readonly WorkStatus[] = ["new", "shaping", "spec-review", "ready"];
+
+export const WORK_STATUS_HELP: Record<WorkStatus, string> = {
+  new: "Nobody has shaped it yet. Start Shape to have an agent draft a spec.",
+  shaping: "An agent is reading the memory and the code to draft a spec.",
+  "spec-review": "A drafted spec is waiting for your review.",
+  ready: "You accepted the spec. The work is authorised and ready to build.",
+  building: "An agent is implementing the accepted spec.",
+  "change-review": "A change is waiting for your review.",
+  done: "The change was merged.",
+  dropped: "This work was dropped and will not be done.",
+};
+
+export function isWorkOpen(status: WorkStatus): boolean {
+  return status !== "done" && status !== "dropped";
+}
+
+/** Short text for where a work item came from. */
+export function workSourceLabel(source: WorkItem["source"]): string {
+  return source.type === "github-issue" ? `${source.repo} #${source.number}` : "Added by hand";
+}
+
+export const DEFAULT_EXCLUDE_LABELS = ["human-needed"];
+export const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export const JOB_STATUS_LABEL: Record<JobStatus, string> = {
   queued: "Queued",
@@ -147,6 +194,8 @@ export function acceptEffect(kind: ReviewKind): string {
       return "Accepting records that this finding is real. Nothing else changes yet.";
     case "budget":
       return "Accepting starts a new run of the job with the budget shown above. Rejecting leaves the job stopped.";
+    case "spec":
+      return "Accepting authorises this work: the spec is recorded and the work item becomes ready to build. Rejecting sends the work item back to new, and your note guides the next draft.";
     default:
       return "";
   }

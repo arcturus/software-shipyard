@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, type JobItemSummary } from "../api";
 import { ActorText, ErrorNote, JobStatusBadge, Loading, PageHeader, StatusBadge } from "../components/ui";
-import { JOB_TYPE_LABEL, KIND_LABEL, formatDateTime, formatUsd, isJobActive } from "../lib/model";
+import { FREE_JOB_TYPES, JOB_TYPE_LABEL, KIND_LABEL, formatDateTime, formatUsd, isJobActive } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
 export function JobPage() {
@@ -95,6 +95,18 @@ export function JobPage() {
       ) : null}
       {j.summary ? <p className="job-summary">{j.summary}</p> : null}
 
+      {typeof j.params?.workItemId === "string" ? (
+        <p>
+          For work item{" "}
+          <Link to={`/projects/${j.projectId}/work/${j.params.workItemId}`}>
+            <code>{j.params.workItemId}</code>
+          </Link>
+        </p>
+      ) : null}
+
+      {FREE_JOB_TYPES.includes(j.type) ? (
+        <p className="muted">This job calls no agent, so it costs nothing.</p>
+      ) : (
       <section className="panel">
         <h3>Spend</h3>
         <div
@@ -111,6 +123,7 @@ export function JobPage() {
           <strong>{formatUsd(j.spentUsd)}</strong> of {formatUsd(j.budgetUsd)} budget
         </p>
       </section>
+      )}
 
       <dl className="meta">
         <div>
@@ -141,6 +154,7 @@ export function JobPage() {
         <div className="section-head">
           <h3>Proposed items ({j.itemIds.length})</h3>
           {pendingCount > 0 ? <Link to={`/queue?project=${j.projectId}`}>Review {pendingCount} pending</Link> : null}
+          {j.type === "intake" ? <Link to={`/work?project=${j.projectId}`}>See the project's work items</Link> : null}
         </div>
         {j.itemIds.length === 0 ? (
           <p className="muted">{active ? "Nothing proposed yet." : "This job proposed nothing."}</p>

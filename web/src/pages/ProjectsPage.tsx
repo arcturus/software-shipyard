@@ -80,6 +80,14 @@ export function ProjectsPage() {
                     )}
                   </dd>
                 </div>
+                {counts?.work !== undefined ? (
+                  <div>
+                    <dt>Open work</dt>
+                    <dd>
+                      <Link to={`/work?project=${project.id}`}>{counts.work}</Link>
+                    </dd>
+                  </div>
+                ) : null}
                 <div>
                   <dt>Memory entries</dt>
                   <dd>

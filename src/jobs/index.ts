@@ -1,6 +1,17 @@
 import type { JobHandler } from "../core/types.js";
+import { createGhIssueSource } from "./github.js";
+import { createIntakeHandler } from "./intake.js";
 import { relearnMapHandler } from "./relearn-map.js";
+import { relearnPolicyHandler } from "./relearn-policy.js";
+import { shapeHandler } from "./shape.js";
 
+export { createGhIssueSource, type Issue, type IssueSource } from "./github.js";
+export { createIntakeHandler } from "./intake.js";
 export { relearnMapHandler } from "./relearn-map.js";
+export { relearnPolicyHandler } from "./relearn-policy.js";
+export { shapeHandler } from "./shape.js";
 
-export const handlers: JobHandler[] = [relearnMapHandler];
+/** The intake that reads GitHub through the `gh` command-line tool. */
+export const intakeHandler: JobHandler = createIntakeHandler({ issues: createGhIssueSource() });
+
+export const handlers: JobHandler[] = [relearnMapHandler, relearnPolicyHandler, intakeHandler, shapeHandler];

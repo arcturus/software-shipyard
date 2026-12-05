@@ -1,10 +1,11 @@
 import {
   DEFAULT_KNOWLEDGE_AREAS,
-  POLICY_KINDS,
+  OWNER_ONLY_KINDS,
   ShipyardError,
   type Activity,
   type Actor,
   type CreateProjectInput,
+  type CreateWorkItemInput,
   type DecideInput,
   type Job,
   type MemoryEntry,
@@ -17,6 +18,9 @@ import {
   type ShipyardCore,
   type StartJobInput,
   type Tier,
+  type UpdateProjectInput,
+  type WorkItem,
+  type WorkSpec,
 } from "../src/core/types.js";
 import type { Tokens } from "../src/server/tokens.js";
 
@@ -36,6 +40,8 @@ export interface StubCore extends ShipyardCore {
   memory: MemoryEntry[];
   jobs: Job[];
   activity: Activity[];
+  work: WorkItem[];
+  specs: Map<string, WorkSpec>;
 }
 
 const SYSTEM: Actor = { kind: "system", id: "seed", via: "job" };
@@ -88,6 +94,20 @@ export function makeEntry(projectId: string, id: string, kind: MemoryKind, areaI
   };
 }
 
+export function makeWorkItem(projectId: string, id: string, status: WorkItem["status"] = "new"): WorkItem {
+  return {
+    id,
+    projectId,
+    title: `Work ${id}`,
+    intent: `Please do ${id}.`,
+    source: { type: "manual" },
+    status,
+    createdAt: NOW,
+    createdBy: SYSTEM,
+    updatedAt: NOW,
+  };
+}
+
 export function makeJob(projectId: string, id: string): Job {
   return {
     id,
@@ -112,6 +132,8 @@ export function createStubCore(): StubCore {
   const memory: MemoryEntry[] = [];
   const jobs: Job[] = [];
   const activity: Activity[] = [];
+  const work: WorkItem[] = [];
+  const specs = new Map<string, WorkSpec>();
 
   const record = (method: string, ...args: unknown[]) => calls.push({ method, args });
 
@@ -125,6 +147,17 @@ export function createStubCore(): StubCore {
     const item = items.find((i) => i.projectId === projectId && i.id === itemId);
     if (!item) throw new ShipyardError("not_found", `Item "${itemId}" not found.`);
     return item;
+  };
+  const needWork = (projectId: string, workItemId: string): WorkItem => {
+    needProject(projectId);
+    const item = work.find((w) => w.projectId === projectId && w.id === workItemId);
+    if (!item) throw new ShipyardError("not_found", `Work item "${workItemId}" not found.`);
+    return item;
+  };
+  const ownerOnly = (actor: Actor): void => {
+    if (!(actor.kind === "human" && actor.via === "web")) {
+      throw new ShipyardError("forbidden", "Only the owner, in the web app.");
+    }
   };
   const permission = (item: QueueItem, actor: Actor): Permission => {
     if (actor.kind === "system") return { allowed: false, reason: "A system actor can never decide." };
@@ -142,6 +175,8 @@ export function createStubCore(): StubCore {
     memory,
     jobs,
     activity,
+    work,
+    specs,
 
     async listProjects() {
       record("listProjects");
@@ -171,6 +206,15 @@ export function createStubCore(): StubCore {
       });
       return project;
     },
+    async updateProject(projectId, input: UpdateProjectInput, actor: Actor) {
+      record("updateProject", projectId, input, actor);
+      const project = needProject(projectId);
+      ownerOnly(actor);
+      const { mode, ...rest } = input;
+      Object.assign(project, rest);
+      if (mode) project.mode = { ...project.mode, ...mode };
+      return project;
+    },
 
     async getPolicy(projectId) {
       record("getPolicy", projectId);
@@ -184,7 +228,7 @@ export function createStubCore(): StubCore {
       record("propose", projectId, input, actor);
       needProject(projectId);
       const item: QueueItem = {
-        ...makeItem(projectId, `q-${items.length + 1}`, input.kind, POLICY_KINDS.includes(input.kind) ? 3 : 2),
+        ...makeItem(projectId, `q-${items.length + 1}`, input.kind, OWNER_ONLY_KINDS.includes(input.kind) ? 3 : 2),
         title: input.title,
         body: input.body,
         evidence: input.evidence ?? [],
@@ -276,14 +320,49 @@ export function createStubCore(): StubCore {
     },
     async countsByProject() {
       record("countsByProject");
-      const counts: Record<string, { pending: number; memory: number }> = {};
+      const counts: Record<string, { pending: number; memory: number; work: number }> = {};
       for (const id of projects.keys()) {
         counts[id] = {
           pending: items.filter((i) => i.projectId === id && i.status === "pending").length,
           memory: memory.filter((e) => e.projectId === id).length,
+          work: work.filter((w) => w.projectId === id && w.status !== "done" && w.status !== "dropped").length,
         };
       }
       return counts;
+    },
+
+    async listWorkItems(projectId, filter) {
+      record("listWorkItems", projectId, filter);
+      needProject(projectId);
+      return work.filter((w) => w.projectId === projectId && (!filter?.status || w.status === filter.status));
+    },
+    async getWorkItem(projectId, workItemId) {
+      record("getWorkItem", projectId, workItemId);
+      const item = needWork(projectId, workItemId);
+      const spec = specs.get(`${projectId}/${workItemId}`);
+      return { item, ...(spec ? { spec } : {}) };
+    },
+    async createWorkItem(projectId, input: CreateWorkItemInput, actor: Actor) {
+      record("createWorkItem", projectId, input, actor);
+      needProject(projectId);
+      const item: WorkItem = {
+        ...makeWorkItem(projectId, `w-${work.length + 1}`),
+        title: input.title,
+        intent: input.intent,
+        source: input.source ?? { type: "manual" },
+        createdBy: actor,
+      };
+      work.push(item);
+      return item;
+    },
+    async dropWorkItem(projectId, workItemId, input, actor) {
+      record("dropWorkItem", projectId, workItemId, input, actor);
+      const item = needWork(projectId, workItemId);
+      ownerOnly(actor);
+      if (item.status === "done") throw new ShipyardError("conflict", "A finished work item cannot be dropped.");
+      item.status = "dropped";
+      item.dropReason = input.reason;
+      return item;
     },
 
     async startJob(input: StartJobInput, actor: Actor) {
@@ -292,10 +371,22 @@ export function createStubCore(): StubCore {
       if (jobs.some((j) => j.projectId === input.projectId && (j.status === "queued" || j.status === "running"))) {
         throw new ShipyardError("conflict", "A job is already running for this project.");
       }
+      const usesWorker = input.type !== "intake";
+      if (usesWorker && !(input.budgetUsd !== undefined && input.budgetUsd > 0)) {
+        throw new ShipyardError("invalid", "This job needs a budget above zero.");
+      }
+      if (input.type === "shape") {
+        const workItemId = input.params?.workItemId;
+        if (typeof workItemId !== "string") throw new ShipyardError("invalid", "shape needs params.workItemId.");
+        if (needWork(input.projectId, workItemId).status !== "new") {
+          throw new ShipyardError("conflict", "Only a new work item can be shaped.");
+        }
+      }
       const job: Job = {
         ...makeJob(input.projectId, `job-${jobs.length + 1}`),
         type: input.type,
-        budgetUsd: input.budgetUsd,
+        budgetUsd: usesWorker ? (input.budgetUsd ?? 0) : 0,
+        ...(input.params ? { params: input.params } : {}),
         startedBy: actor,
       };
       jobs.push(job);
@@ -356,12 +447,53 @@ export function seededCore(): StubCore {
     makeItem("mike", "q-map", "system-map", 2),
     makeItem("mike", "q-area", "area", 3),
     makeItem("shipyard", "q-ship", "system-map", 2),
+    {
+      ...makeItem("mike", "q-spec", "spec", 3),
+      payload: {
+        workItemId: "w-review",
+        acceptanceCriteria: ["It works."],
+        areaIds: ["billing"],
+        tier: 3,
+        openQuestions: [],
+        outOfScope: [],
+        memoryRefs: [],
+      },
+    },
   );
   core.memory.push(
     makeEntry("mike", "billing-overview", "system-map", "billing"),
     makeEntry("mike", "why-stripe", "decision", "billing"),
     makeEntry("shipyard", "central-memory", "decision"),
   );
+  core.work.push(
+    {
+      ...makeWorkItem("mike", "w-issue"),
+      title: "Invoices show the wrong VAT",
+      source: {
+        type: "github-issue",
+        repo: "acme/mike",
+        number: 12,
+        url: "https://github.com/acme/mike/issues/12",
+        labels: ["bug"],
+      },
+    },
+    { ...makeWorkItem("mike", "w-review", "spec-review"), specItemId: "q-spec" },
+    makeWorkItem("mike", "w-done", "done"),
+    makeWorkItem("shipyard", "w-ship", "ready"),
+  );
+  core.specs.set("shipyard/w-ship", {
+    workItemId: "w-ship",
+    body: "Build it.",
+    acceptanceCriteria: ["It works."],
+    areaIds: [],
+    tier: null,
+    openQuestions: [],
+    outOfScope: [],
+    memoryRefs: [],
+    anchor: { date: "2026-12-05" },
+    acceptance: { by: { kind: "human", id: "owner", via: "web" }, at: NOW, edited: false },
+    source: { itemId: "q-ship-spec" },
+  });
   core.jobs.push(makeJob("mike", "job-mike"), makeJob("shipyard", "job-ship"));
   core.jobs[0]!.status = "succeeded";
   core.jobs[1]!.status = "succeeded";
