@@ -1,0 +1,187 @@
+import type {
+  Actor,
+  JobStatus,
+  JobType,
+  KnowledgeKind,
+  MemoryKind,
+  QueueItem,
+  QueueStatus,
+  ReviewKind,
+  Tier,
+} from "../../../src/core/types";
+
+// Kept as local lists (the contract file is imported for types only). The
+// `satisfies` checks fail the build if the contract gains or loses a kind.
+export const MEMORY_KINDS = ["system-map", "decision", "incident", "hotspot", "open-question"] as const satisfies
+  readonly MemoryKind[];
+export const REVIEW_KINDS = [
+  "system-map",
+  "decision",
+  "incident",
+  "hotspot",
+  "open-question",
+  "area",
+  "tier",
+  "drift",
+  "budget",
+] as const satisfies readonly ReviewKind[];
+
+type Missing<All, Listed> = Exclude<All, Listed>;
+// Compile-time completeness checks.
+const _allMemory: Missing<MemoryKind, (typeof MEMORY_KINDS)[number]> extends never ? true : false = true;
+const _allReview: Missing<ReviewKind, (typeof REVIEW_KINDS)[number]> extends never ? true : false = true;
+void _allMemory;
+void _allReview;
+
+export const KIND_LABEL: Record<ReviewKind, string> = {
+  "system-map": "System map",
+  decision: "Decision",
+  incident: "Incident",
+  hotspot: "Hotspot",
+  "open-question": "Open question",
+  area: "Code area",
+  tier: "Tier change",
+  drift: "Drift finding",
+  budget: "Budget",
+};
+
+export const KIND_PLURAL: Record<MemoryKind, string> = {
+  "system-map": "System map",
+  decision: "Decisions",
+  incident: "Incidents",
+  hotspot: "Hotspots",
+  "open-question": "Open questions",
+};
+
+export const KIND_HELP: Record<KnowledgeKind, string> = {
+  "system-map": "What exists and how it fits together.",
+  decision: "What was chosen and why.",
+  incident: "What broke, the cause and what changed afterwards.",
+  hotspot: "Areas that cause the most problems.",
+  "open-question": "Things nobody has confirmed yet.",
+  drift: "Places where documents and code disagree.",
+};
+
+export const TIER_NAME: Record<Tier, string> = {
+  0: "Observe",
+  1: "Agent alone",
+  2: "Agent proposes",
+  3: "Human-led",
+};
+
+/** What a tier means for work on code. */
+export const TIER_CODE_HELP: Record<Tier, string> = {
+  0: "Agents read and record only.",
+  1: "The agent acts; you are told afterwards.",
+  2: "The agent proposes; a human approves.",
+  3: "A human leads; the agent only assists.",
+};
+
+/** What a tier means for a review item. */
+export const TIER_REVIEW_HELP: Record<Tier, string> = {
+  0: "Agents read and record only.",
+  1: "Accepted automatically; you are told and can revert.",
+  2: "You decide, here or by instructing an agent.",
+  3: "Only you, here in the web app.",
+};
+
+export const STATUS_LABEL: Record<QueueStatus, string> = {
+  pending: "Pending",
+  accepted: "Accepted",
+  rejected: "Rejected",
+};
+
+export const JOB_TYPE_LABEL: Record<JobType, string> = {
+  "relearn-map": "Relearn: map pass",
+};
+
+export const JOB_STATUS_LABEL: Record<JobStatus, string> = {
+  queued: "Queued",
+  running: "Running",
+  succeeded: "Finished",
+  failed: "Failed",
+  "stopped-budget": "Stopped at budget",
+  cancelled: "Cancelled",
+};
+
+export function isJobActive(status: JobStatus): boolean {
+  return status === "queued" || status === "running";
+}
+
+export const ACCEPTANCE_LABEL: Record<NonNullable<QueueItem["decision"]>["mode"], string> = {
+  "human-web": "Reviewed by a person",
+  "agent-on-instruction": "Accepted by an agent on instruction",
+  auto: "Not reviewed by a person",
+};
+
+export function isMemoryKind(kind: string): kind is MemoryKind {
+  return (MEMORY_KINDS as readonly string[]).includes(kind);
+}
+
+export function actorLabel(actor: Actor): string {
+  switch (actor.kind) {
+    case "human":
+      return actor.id === "owner" ? "Owner" : actor.id;
+    case "agent":
+      return `Agent ${actor.id}`;
+    case "system":
+      return actor.jobId ? `System (job ${actor.jobId})` : `System (${actor.id})`;
+  }
+}
+
+export function actorVia(actor: Actor): string {
+  return actor.via === "web" ? "web app" : actor.via === "mcp" ? "MCP" : "job";
+}
+
+/** What accepting an item of this kind does. */
+export function acceptEffect(kind: ReviewKind): string {
+  if (isMemoryKind(kind)) {
+    return `Accepting adds this to the collective memory as ${kind === "system-map" || kind === "hotspot" || kind === "decision" ? "a" : "an"} ${KIND_LABEL[kind].toLowerCase()} entry.`;
+  }
+  switch (kind) {
+    case "area":
+      return "Accepting adds this code area to the autonomy policy at tier 0 (observe). Its tier is proposed separately.";
+    case "tier":
+      return "Accepting changes the tier in effect in the autonomy policy.";
+    case "drift":
+      return "Accepting records that this finding is real. Nothing else changes yet.";
+    case "budget":
+      return "Accepting records your decision to continue. Nothing else changes yet.";
+    default:
+      return "";
+  }
+}
+
+const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const dateOnly = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
+
+export function formatDateTime(iso: string | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : dateTime.format(d);
+}
+
+export function formatDate(iso: string | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : dateOnly.format(d);
+}
+
+export function formatUsd(value: number): string {
+  return `$${value.toFixed(2)}`;
+}
+
+export function shortCommit(commit: string | undefined): string {
+  return commit ? commit.slice(0, 10) : "";
+}
+
+export function slugify(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 41);
+}
+
+export const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,40}$/;

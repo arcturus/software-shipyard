@@ -1,0 +1,160 @@
+import type {
+  Activity,
+  Actor,
+  CreateProjectInput,
+  DecideInput,
+  ErrorCode,
+  Job,
+  JobType,
+  MemoryEntry,
+  MemoryKind,
+  Permission,
+  Policy,
+  Project,
+  QueueItem,
+  QueueStatus,
+  ReviewKind,
+} from "../../src/core/types";
+
+const TOKEN_KEY = "shipyard.ownerToken";
+export const UNAUTHORIZED_EVENT = "shipyard:unauthorized";
+
+export function getToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setToken(token: string): void {
+  localStorage.setItem(TOKEN_KEY, token.trim());
+}
+
+export function clearToken(): void {
+  localStorage.removeItem(TOKEN_KEY);
+}
+
+/** Reads ?token= from the URL once, stores it and removes it from the address bar. */
+export function captureTokenFromUrl(): void {
+  const url = new URL(window.location.href);
+  const token = url.searchParams.get("token");
+  if (!token) return;
+  setToken(token);
+  url.searchParams.delete("token");
+  window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+}
+
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly code: ErrorCode | "network" | "unknown",
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const token = getToken();
+  if (!token) {
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    throw new ApiError(401, "unauthorized", "No owner token is stored in this browser.");
+  }
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError(0, "network", "Could not reach the shipyard server. Is it running?");
+  }
+  if (response.status === 401) {
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+  }
+  let data: unknown = undefined;
+  const text = await response.text();
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = undefined;
+    }
+  }
+  if (!response.ok) {
+    const err = (data as { error?: { code?: ErrorCode; message?: string } } | undefined)?.error;
+    throw new ApiError(
+      response.status,
+      err?.code ?? "unknown",
+      err?.message ?? `The server answered ${response.status}.`,
+    );
+  }
+  return data as T;
+}
+
+function query(params: Record<string, string | number | undefined | null>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== "") search.set(key, String(value));
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
+const enc = encodeURIComponent;
+
+export interface ProjectDetail {
+  project: Project;
+  policy: Policy;
+  counts: { pending: number; memory: number };
+}
+
+export const api = {
+  me: () => request<{ actor: Actor }>("GET", "/api/me"),
+
+  listProjects: () => request<{ projects: Project[] }>("GET", "/api/projects").then((r) => r.projects),
+  createProject: (input: CreateProjectInput) =>
+    request<{ project: Project }>("POST", "/api/projects", input).then((r) => r.project),
+  getProject: (id: string) => request<ProjectDetail>("GET", `/api/projects/${enc(id)}`),
+
+  listQueue: (filter: { status?: QueueStatus; projectId?: string; kind?: ReviewKind } = {}) =>
+    request<{ items: QueueItem[] }>("GET", `/api/queue${query(filter)}`).then((r) => r.items),
+  getQueueItem: (projectId: string, itemId: string) =>
+    request<{ item: QueueItem; permission: Permission }>(
+      "GET",
+      `/api/projects/${enc(projectId)}/queue/${enc(itemId)}`,
+    ),
+  decide: (projectId: string, itemId: string, input: DecideInput) =>
+    request<{ item: QueueItem }>(
+      "POST",
+      `/api/projects/${enc(projectId)}/queue/${enc(itemId)}/decision`,
+      input,
+    ).then((r) => r.item),
+
+  listMemory: (projectId: string, filter: { kind?: MemoryKind; areaId?: string; q?: string } = {}) =>
+    request<{ entries: MemoryEntry[] }>("GET", `/api/projects/${enc(projectId)}/memory${query(filter)}`).then(
+      (r) => r.entries,
+    ),
+  getMemoryEntry: (projectId: string, kind: MemoryKind, entryId: string) =>
+    request<{ entry: MemoryEntry }>(
+      "GET",
+      `/api/projects/${enc(projectId)}/memory/${enc(kind)}/${enc(entryId)}`,
+    ).then((r) => r.entry),
+
+  listJobs: (projectId?: string) =>
+    request<{ jobs: Job[] }>("GET", `/api/jobs${query({ projectId })}`).then((r) => r.jobs),
+  startJob: (projectId: string, input: { type: JobType; budgetUsd: number }) =>
+    request<{ job: Job }>("POST", `/api/projects/${enc(projectId)}/jobs`, input).then((r) => r.job),
+  getJob: (jobId: string) => request<{ job: Job }>("GET", `/api/jobs/${enc(jobId)}`).then((r) => r.job),
+  cancelJob: (jobId: string) =>
+    request<{ job: Job }>("POST", `/api/jobs/${enc(jobId)}/cancel`).then((r) => r.job),
+
+  listActivity: (filter: { projectId?: string; limit?: number } = {}) =>
+    request<{ activity: Activity[] }>("GET", `/api/activity${query(filter)}`).then((r) => r.activity),
+};

@@ -1,0 +1,357 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { matchArea } from "../src/mcp/server.js";
+import { createApp } from "../src/server/app.js";
+import { MANAGER_TOKEN, OWNER_TOKEN, SCOPED_TOKEN, TOKENS, seededCore, type StubCore } from "./server.stub.js";
+
+/**
+ * The MCP layer, exercised through a real MCP client from the SDK that talks
+ * to the Hono app over its fetch handler (no network port).
+ */
+
+let core: StubCore;
+let app: ReturnType<typeof createApp>;
+const clients: Client[] = [];
+
+beforeEach(() => {
+  core = seededCore();
+  app = createApp({ core, tokens: TOKENS });
+});
+
+afterEach(async () => {
+  await Promise.all(clients.splice(0).map((c) => c.close().catch(() => undefined)));
+});
+
+async function connect(token: string): Promise<Client> {
+  const transport = new StreamableHTTPClientTransport(new URL("http://shipyard.test/mcp"), {
+    requestInit: { headers: { authorization: `Bearer ${token}` } },
+    fetch: (input, init) => Promise.resolve(app.request(input as string | URL | Request, init as RequestInit)),
+  });
+  const client = new Client({ name: "test-client", version: "0.0.0" });
+  await client.connect(transport);
+  clients.push(client);
+  return client;
+}
+
+interface ToolOutcome {
+  isError: boolean;
+  data: any;
+  text: string;
+}
+
+async function callTool(client: Client, name: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
+  const result = await client.callTool({ name, arguments: args });
+  const content = result.content as { type: string; text?: string }[];
+  const text = content.map((part) => part.text ?? "").join("");
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = undefined;
+  }
+  return { isError: result.isError === true, data, text };
+}
+
+const lastCall = (method: string) => core.calls.filter((c) => c.method === method).at(-1);
+const MANAGER = { kind: "agent", id: "local-agent", via: "mcp" };
+const SCOPED = { kind: "agent", id: "mike-worker", via: "mcp" };
+
+const MANAGEMENT_TOOLS = [
+  "list_projects",
+  "get_project",
+  "create_project",
+  "start_job",
+  "get_job",
+  "list_jobs",
+  "list_queue",
+  "get_queue_item",
+  "decide_queue_item",
+  "list_activity",
+];
+const MEMORY_TOOLS = ["list_memory", "read_memory", "search_memory", "get_area_tier", "propose"];
+
+function post(token: string | null) {
+  return app.request("/mcp", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+}
+
+describe("auth on /mcp", () => {
+  it("rejects a request with no token or a wrong token", async () => {
+    expect((await post(null)).status).toBe(401);
+    expect((await post("nope")).status).toBe(401);
+  });
+
+  it("never accepts the owner token", async () => {
+    expect((await post(OWNER_TOKEN)).status).toBe(401);
+    await expect(connect(OWNER_TOKEN)).rejects.toThrow();
+    expect(core.calls).toHaveLength(0);
+  });
+
+  it("accepts an agent token", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    expect(client.getServerVersion()?.name).toBe("shipyard");
+  });
+
+  it("answers GET with 405: the endpoint is stateless", async () => {
+    const res = await app.request("/mcp", { method: "GET", headers: { authorization: `Bearer ${MANAGER_TOKEN}` } });
+    expect(res.status).toBe(405);
+  });
+});
+
+describe("tool listing", () => {
+  it("gives a manager every tool", async () => {
+    const { tools } = await (await connect(MANAGER_TOKEN)).listTools();
+    expect(tools.map((t) => t.name).sort()).toEqual([...MANAGEMENT_TOOLS, ...MEMORY_TOOLS].sort());
+  });
+
+  it("hides the management tools when manage is false", async () => {
+    const client = await connect(SCOPED_TOKEN);
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name).sort()).toEqual([...MEMORY_TOOLS].sort());
+    const result = await callTool(client, "list_projects").catch((error: Error) => ({ isError: true, text: error.message }));
+    expect(result.isError).toBe(true);
+    expect(lastCall("listProjects")).toBeUndefined();
+  });
+
+  it("tells the agent when it may call decide_queue_item", async () => {
+    const { tools } = await (await connect(MANAGER_TOKEN)).listTools();
+    const decide = tools.find((t) => t.name === "decide_queue_item")!;
+    expect(decide.description).toMatch(/owner has told you/);
+    expect(decide.description).toMatch(/web app/);
+  });
+});
+
+describe("management tools", () => {
+  it("lists and gets projects", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const list = await callTool(client, "list_projects");
+    expect(list.data.projects.map((p: { id: string }) => p.id)).toEqual(["mike", "shipyard"]);
+    const one = await callTool(client, "get_project", { projectId: "mike" });
+    expect(one.data.project.id).toBe("mike");
+    expect(one.data.policy.codeAreas).toHaveLength(3);
+    expect(one.data.counts).toEqual({ pending: 2, memory: 2 });
+  });
+
+  it("returns the core's errors as tool errors with their code", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const missing = await callTool(client, "get_project", { projectId: "ghost" });
+    expect(missing.isError).toBe(true);
+    expect(missing.data.error.code).toBe("not_found");
+  });
+
+  it("creates a project as the agent", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const created = await callTool(client, "create_project", {
+      id: "new-one",
+      name: "New",
+      owner: { name: "Me" },
+      entry: "shape",
+    });
+    expect(created.isError).toBe(false);
+    expect(created.data.project.id).toBe("new-one");
+    expect(lastCall("createProject")!.args[1]).toEqual(MANAGER);
+  });
+
+  it("starts, gets and lists jobs as the agent", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const started = await callTool(client, "start_job", { projectId: "mike", type: "relearn-map", budgetUsd: 2 });
+    expect(started.data.job.projectId).toBe("mike");
+    expect(lastCall("startJob")!.args).toEqual([{ projectId: "mike", type: "relearn-map", budgetUsd: 2 }, MANAGER]);
+    expect((await callTool(client, "get_job", { jobId: "job-mike" })).data.job.id).toBe("job-mike");
+    expect((await callTool(client, "list_jobs", { projectId: "shipyard" })).data.jobs).toHaveLength(1);
+  });
+
+  it("lists the queue with whether this agent may decide each item", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const list = await callTool(client, "list_queue", { projectId: "mike", status: "pending" });
+    const byId = Object.fromEntries(list.data.items.map((i: { id: string }) => [i.id, i]));
+    expect(byId["q-map"].canDecide).toBe(true);
+    expect(byId["q-area"].canDecide).toBe(false);
+    expect(byId["q-area"].canDecideReason).toMatch(/web app/);
+    const one = await callTool(client, "get_queue_item", { projectId: "mike", itemId: "q-area" });
+    expect(one.data.permission.allowed).toBe(false);
+    expect(lastCall("canDecide")!.args[2]).toEqual(MANAGER);
+  });
+
+  it("passes the agent as the actor when deciding, and leaves the rule to the core", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const accepted = await callTool(client, "decide_queue_item", {
+      projectId: "mike",
+      itemId: "q-map",
+      decision: "accept",
+      note: "Owner said yes",
+    });
+    expect(accepted.isError).toBe(false);
+    expect(accepted.data.item.status).toBe("accepted");
+    expect(accepted.data.item.decision.mode).toBe("agent-on-instruction");
+    expect(lastCall("decideQueueItem")!.args).toEqual([
+      "mike",
+      "q-map",
+      { decision: "accept", note: "Owner said yes" },
+      MANAGER,
+    ]);
+
+    const refused = await callTool(client, "decide_queue_item", { projectId: "mike", itemId: "q-area", decision: "accept" });
+    expect(refused.isError).toBe(true);
+    expect(refused.data.error.code).toBe("forbidden");
+    expect(core.items.find((i) => i.id === "q-area")!.status).toBe("pending");
+  });
+
+  it("lists activity", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    expect((await callTool(client, "list_activity")).data.activity).toHaveLength(3);
+    expect((await callTool(client, "list_activity", { projectId: "mike", limit: 10 })).data.activity).toHaveLength(1);
+  });
+});
+
+describe("project scoping", () => {
+  it("lets a scoped agent read its own project's memory", async () => {
+    const client = await connect(SCOPED_TOKEN);
+    const list = await callTool(client, "list_memory", { projectId: "mike", kind: "decision" });
+    expect(list.data.entries.map((e: { id: string }) => e.id)).toEqual(["why-stripe"]);
+    const entry = await callTool(client, "read_memory", { projectId: "mike", kind: "decision", entryId: "why-stripe" });
+    expect(entry.data.entry.id).toBe("why-stripe");
+    const found = await callTool(client, "search_memory", { projectId: "mike", query: "billing" });
+    expect(found.data.entries.map((e: { id: string }) => e.id)).toEqual(["billing-overview"]);
+  });
+
+  it("makes other projects look missing on every memory tool, without touching the core", async () => {
+    const client = await connect(SCOPED_TOKEN);
+    const attempts = [
+      callTool(client, "list_memory", { projectId: "shipyard" }),
+      callTool(client, "read_memory", { projectId: "shipyard", kind: "decision", entryId: "central-memory" }),
+      callTool(client, "search_memory", { projectId: "shipyard", query: "memory" }),
+      callTool(client, "get_area_tier", { projectId: "shipyard", path: "src/core" }),
+      callTool(client, "propose", { projectId: "shipyard", kind: "hotspot", title: "T", body: "B" }),
+    ];
+    for (const outcome of await Promise.all(attempts)) {
+      expect(outcome.isError).toBe(true);
+      expect(outcome.data.error.code).toBe("not_found");
+    }
+    expect(core.calls).toHaveLength(0);
+  });
+
+  it("filters management results for a manager limited to some projects", async () => {
+    const limited = createApp({
+      core,
+      tokens: { ownerToken: OWNER_TOKEN, agents: [{ id: "mike-lead", token: "lead-token-0123456789abcdef", manage: true, projects: ["mike"] }] },
+    });
+    app = limited;
+    const client = await connect("lead-token-0123456789abcdef");
+
+    expect((await callTool(client, "list_projects")).data.projects.map((p: { id: string }) => p.id)).toEqual(["mike"]);
+    expect((await callTool(client, "list_queue")).data.items.every((i: { projectId: string }) => i.projectId === "mike")).toBe(true);
+    expect((await callTool(client, "list_jobs")).data.jobs.map((j: { id: string }) => j.id)).toEqual(["job-mike"]);
+    // Activity with no project (yard-wide) is hidden too.
+    expect((await callTool(client, "list_activity")).data.activity).toHaveLength(1);
+
+    for (const outcome of [
+      await callTool(client, "get_project", { projectId: "shipyard" }),
+      await callTool(client, "get_job", { jobId: "job-ship" }),
+      await callTool(client, "list_queue", { projectId: "shipyard" }),
+      await callTool(client, "get_queue_item", { projectId: "shipyard", itemId: "q-ship" }),
+      await callTool(client, "decide_queue_item", { projectId: "shipyard", itemId: "q-ship", decision: "accept" }),
+      await callTool(client, "start_job", { projectId: "shipyard", type: "relearn-map", budgetUsd: 1 }),
+    ]) {
+      expect(outcome.isError).toBe(true);
+      expect(outcome.data.error.code).toBe("not_found");
+    }
+    expect(core.items.find((i) => i.id === "q-ship")!.status).toBe("pending");
+
+    const created = await callTool(client, "create_project", { id: "other", name: "O", owner: { name: "Me" }, entry: "shape" });
+    expect(created.isError).toBe(true);
+    expect(created.data.error.code).toBe("forbidden");
+    expect(lastCall("createProject")).toBeUndefined();
+  });
+});
+
+describe("memory tools", () => {
+  it("proposes what an agent learned, as that agent", async () => {
+    const client = await connect(SCOPED_TOKEN);
+    const proposed = await callTool(client, "propose", {
+      projectId: "mike",
+      kind: "hotspot",
+      title: "Webhook retries",
+      body: "Stripe webhooks are retried without idempotency keys.",
+      areaId: "billing",
+      evidence: ["backend/src/Billing/Webhook.ts"],
+    });
+    expect(proposed.isError).toBe(false);
+    expect(proposed.data.item.status).toBe("pending");
+    expect(lastCall("propose")!.args).toEqual([
+      "mike",
+      {
+        kind: "hotspot",
+        title: "Webhook retries",
+        body: "Stripe webhooks are retried without idempotency keys.",
+        areaId: "billing",
+        evidence: ["backend/src/Billing/Webhook.ts"],
+      },
+      SCOPED,
+    ]);
+    expect((await callTool(client, "propose", { projectId: "mike", kind: "drift", title: "T", body: "B" })).isError).toBe(false);
+  });
+
+  it("rejects policy kinds and budget items on propose, without calling the core", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    for (const kind of ["area", "tier", "budget"]) {
+      const outcome = await callTool(client, "propose", { projectId: "mike", kind, title: "T", body: "B" }).catch(
+        (error: Error) => ({ isError: true, data: undefined, text: error.message }),
+      );
+      expect(outcome.isError).toBe(true);
+    }
+    expect(lastCall("propose")).toBeUndefined();
+  });
+
+  it("finds the area and tier for a path, most specific pattern first", async () => {
+    const client = await connect(SCOPED_TOKEN);
+    const billing = await callTool(client, "get_area_tier", { projectId: "mike", path: "backend/src/Billing/Stripe/Webhook.ts" });
+    expect(billing.data.area.id).toBe("billing");
+    expect(billing.data.tierInEffect).toBe(3);
+    expect(billing.data.access).toBe("observe");
+
+    const backend = await callTool(client, "get_area_tier", { projectId: "mike", path: "./backend/src/Chat/Agent.ts" });
+    expect(backend.data.area.id).toBe("backend");
+    expect(backend.data.tierInEffect).toBe(2);
+
+    const none = await callTool(client, "get_area_tier", { projectId: "mike", path: "evals/run.py" });
+    expect(none.data.area).toBeNull();
+    expect(none.data.tierInEffect).toBeNull();
+  });
+});
+
+describe("matchArea", () => {
+  const area = (id: string, ...paths: string[]) => ({ id, name: id, paths, description: "", tierInEffect: 0 as const });
+
+  it("matches folders, globs and single files", () => {
+    const areas = [
+      area("backend", "backend/"),
+      area("tests", "**/__tests__/**"),
+      area("admin-views", "admin-interface/src/**/*.tsx"),
+      area("compose", "docker-compose*.yml"),
+    ];
+    expect(matchArea(areas, "backend/src/index.ts")?.area.id).toBe("backend");
+    expect(matchArea(areas, "backend")?.area.id).toBe("backend");
+    expect(matchArea(areas, "backend-old/x.ts")).toBeUndefined();
+    expect(matchArea(areas, "backend/__tests__/a.test.ts")?.area.id).toBe("tests");
+    expect(matchArea(areas, "__tests__/a.test.ts")?.area.id).toBe("tests");
+    expect(matchArea(areas, "admin-interface/src/Views/Chat/index.tsx")?.area.id).toBe("admin-views");
+    expect(matchArea(areas, "admin-interface/src/App.tsx")?.area.id).toBe("admin-views");
+    expect(matchArea(areas, "admin-interface/src/Config.ts")).toBeUndefined();
+    expect(matchArea(areas, "docker-compose.prod.yml")?.area.id).toBe("compose");
+    expect(matchArea(areas, "sub/docker-compose.yml")).toBeUndefined();
+  });
+
+  it("treats regex characters in paths literally", () => {
+    expect(matchArea([area("a", "a.b/(c)")], "a.b/(c)/x")?.area.id).toBe("a");
+    expect(matchArea([area("a", "a.b")], "axb")).toBeUndefined();
+  });
+});

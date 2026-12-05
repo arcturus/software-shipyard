@@ -1,0 +1,647 @@
+import { useEffect, useMemo, useState } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import type {
+  AreaPayload,
+  DecideInput,
+  Permission,
+  Project,
+  QueueItem,
+  QueueStatus,
+  ReviewKind,
+  TierPayload,
+} from "../../../src/core/types";
+import { PENDING_CHANGED_EVENT } from "../App";
+import { api } from "../api";
+import {
+  ActorText,
+  AnchorText,
+  Empty,
+  ErrorNote,
+  KindBadge,
+  Loading,
+  Markdown,
+  PageHeader,
+  StatusBadge,
+  TierBadge,
+} from "../components/ui";
+import {
+  ACCEPTANCE_LABEL,
+  KIND_LABEL,
+  REVIEW_KINDS,
+  TIER_NAME,
+  TIER_REVIEW_HELP,
+  acceptEffect,
+  formatDateTime,
+} from "../lib/model";
+import { useAsync } from "../lib/useAsync";
+
+type StatusFilter = QueueStatus | "all";
+const STATUS_FILTERS: { value: StatusFilter; label: string }[] = [
+  { value: "pending", label: "Pending" },
+  { value: "accepted", label: "Accepted" },
+  { value: "rejected", label: "Rejected" },
+  { value: "all", label: "All" },
+];
+
+function isAreaPayload(payload: QueueItem["payload"]): payload is AreaPayload {
+  const p = payload as Partial<AreaPayload> | undefined;
+  return !!p && typeof p.id === "string" && typeof p.name === "string" && Array.isArray(p.paths);
+}
+
+function isTierPayload(payload: QueueItem["payload"]): payload is TierPayload {
+  const p = payload as Partial<TierPayload> | undefined;
+  return !!p && typeof p.target === "object" && p.target !== null && typeof p.from === "number" && typeof p.to === "number";
+}
+
+export function QueuePage() {
+  const { projectId: selectedProject, itemId: selectedItem } = useParams();
+  const [search] = useSearchParams();
+  const navigate = useNavigate();
+
+  const statusParam = search.get("status");
+  const status: StatusFilter = STATUS_FILTERS.some((s) => s.value === statusParam)
+    ? (statusParam as StatusFilter)
+    : "pending";
+  const projectFilter = search.get("project") ?? "";
+  const kindParam = search.get("kind") ?? "";
+  const kindFilter = (REVIEW_KINDS as readonly string[]).includes(kindParam) ? (kindParam as ReviewKind) : "";
+
+  const [flash, setFlash] = useState<string | undefined>(undefined);
+
+  const projects = useAsync(() => api.listProjects(), []);
+  const queue = useAsync(
+    () =>
+      api.listQueue({
+        status: status === "all" ? undefined : status,
+        projectId: projectFilter || undefined,
+        kind: kindFilter || undefined,
+      }),
+    [status, projectFilter, kindFilter],
+  );
+
+  const items = queue.data;
+  const searchText = search.toString() ? `?${search.toString()}` : "";
+
+  // With nothing selected, open the first item so the page always shows one item in full.
+  useEffect(() => {
+    if (selectedItem || !items || items.length === 0) return;
+    const first = items[0]!;
+    navigate(`/queue/${first.projectId}/${first.id}${searchText}`, { replace: true });
+  }, [selectedItem, items, navigate, searchText]);
+
+  function setFilter(key: string, value: string) {
+    const next = new URLSearchParams(search);
+    if (value && !(key === "status" && value === "pending")) next.set(key, value);
+    else next.delete(key);
+    setFlash(undefined);
+    // Changing a filter drops the selection; the first match is opened.
+    const text = next.toString();
+    navigate(`/queue${text ? `?${text}` : ""}`);
+  }
+
+  const projectName = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects.data ?? []) map.set(p.id, p.name);
+    return (id: string) => map.get(id) ?? id;
+  }, [projects.data]);
+
+  async function afterDecision(decided: QueueItem) {
+    window.dispatchEvent(new Event(PENDING_CHANGED_EVENT));
+    const verb = decided.status === "accepted" ? "Accepted" : "Rejected";
+    setFlash(`${verb}: ${decided.title}`);
+    // Next pending item after the one just decided, in the order shown.
+    const list = items ?? [];
+    const index = list.findIndex((i) => i.id === decided.id && i.projectId === decided.projectId);
+    const pendingOthers = (from: number, to: number) =>
+      list.slice(from, to).find((i) => i.status === "pending" && i.id !== decided.id);
+    const next = pendingOthers(index + 1, list.length) ?? pendingOthers(0, Math.max(index, 0));
+    await queue.reload();
+    if (next) navigate(`/queue/${next.projectId}/${next.id}${searchText}`);
+    else if (status === "pending") navigate(`/queue${searchText}`);
+  }
+
+  const noProjects = projects.data !== undefined && projects.data.length === 0;
+  const filtered = projectFilter !== "" || kindFilter !== "" || status !== "pending";
+
+  return (
+    <div className="page queue-page">
+      <PageHeader
+        title="Review queue"
+        lead="Everything agents and jobs propose waits here until it is decided. Nothing reaches the collective memory or the autonomy policy without passing through this queue."
+      />
+
+      <div className="filters" role="group" aria-label="Filters">
+        <label>
+          <span>Status</span>
+          <select value={status} onChange={(e) => setFilter("status", e.target.value)}>
+            {STATUS_FILTERS.map((s) => (
+              <option key={s.value} value={s.value}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          <span>Project</span>
+          <select value={projectFilter} onChange={(e) => setFilter("project", e.target.value)}>
+            <option value="">All projects</option>
+            {(projects.data ?? []).map((p: Project) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          <span>Kind</span>
+          <select value={kindFilter} onChange={(e) => setFilter("kind", e.target.value)}>
+            <option value="">All kinds</option>
+            {REVIEW_KINDS.map((k) => (
+              <option key={k} value={k}>
+                {KIND_LABEL[k]}
+              </option>
+            ))}
+          </select>
+        </label>
+        {items ? (
+          <span className="filters-count muted">
+            {items.length} {items.length === 1 ? "item" : "items"}
+          </span>
+        ) : null}
+      </div>
+
+      {queue.error ? <ErrorNote error={queue.error} onRetry={() => void queue.reload()} /> : null}
+      {queue.loading && !items ? <Loading what="Loading the queue" /> : null}
+
+      {items && items.length === 0 && !selectedItem ? (
+        <>
+          {flash ? (
+            <p className="note note-ok" role="status">
+              {flash}
+            </p>
+          ) : null}
+          {noProjects ? (
+            <Empty title="No projects yet">
+              <p>
+                The queue fills when a project is learned or an agent proposes something. Start by adding a
+                project.
+              </p>
+              <p>
+                <Link className="button primary" to="/projects/new">
+                  Add a project
+                </Link>
+              </p>
+            </Empty>
+          ) : filtered ? (
+            <Empty title="Nothing matches these filters">
+              <p>
+                <Link to="/queue">Show everything pending</Link>
+              </p>
+            </Empty>
+          ) : (
+            <Empty title="Nothing is waiting for review">
+              <p>
+                New items appear when a Relearn pass runs or an agent proposes something it learned. You can
+                start a pass from a project's page.
+              </p>
+              <p>
+                <Link to="/projects">Go to projects</Link>
+              </p>
+            </Empty>
+          )}
+        </>
+      ) : null}
+
+      {items && (items.length > 0 || selectedItem) ? (
+        <div className="queue-layout">
+          <ol className="queue-list" aria-label="Items">
+            {items.map((item) => {
+              const current = item.id === selectedItem && item.projectId === selectedProject;
+              return (
+                <li key={`${item.projectId}/${item.id}`}>
+                  <Link
+                    to={`/queue/${item.projectId}/${item.id}${searchText}`}
+                    className={current ? "queue-link current" : "queue-link"}
+                    aria-current={current ? "true" : undefined}
+                    onClick={() => setFlash(undefined)}
+                  >
+                    <span className="queue-link-title">{item.title}</span>
+                    <span className="queue-link-meta">
+                      {KIND_LABEL[item.kind]} · {projectName(item.projectId)}
+                      {item.status !== "pending" ? ` · ${item.status}` : ""}
+                    </span>
+                  </Link>
+                </li>
+              );
+            })}
+            {items.length === 0 ? <li className="muted queue-list-empty">No other items match.</li> : null}
+          </ol>
+
+          <section className="queue-detail" aria-live="polite">
+            {flash ? (
+              <p className="note note-ok" role="status">
+                {flash}
+              </p>
+            ) : null}
+            {selectedProject && selectedItem ? (
+              <ItemReview
+                key={`${selectedProject}/${selectedItem}`}
+                projectId={selectedProject}
+                itemId={selectedItem}
+                projectName={projectName(selectedProject)}
+                remaining={items.filter((i) => i.status === "pending").length}
+                onDecided={afterDecision}
+              />
+            ) : null}
+          </section>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ItemReview({
+  projectId,
+  itemId,
+  projectName,
+  remaining,
+  onDecided,
+}: {
+  projectId: string;
+  itemId: string;
+  projectName: string;
+  remaining: number;
+  onDecided: (item: QueueItem) => Promise<void>;
+}) {
+  const loaded = useAsync(() => api.getQueueItem(projectId, itemId), [projectId, itemId]);
+
+  if (loaded.error) return <ErrorNote error={loaded.error} onRetry={() => void loaded.reload()} />;
+  if (!loaded.data) return <Loading what="Loading the item" />;
+  return (
+    <ItemReviewLoaded
+      item={loaded.data.item}
+      permission={loaded.data.permission}
+      projectName={projectName}
+      remaining={remaining}
+      onDecided={onDecided}
+      onStale={() => void loaded.reload()}
+    />
+  );
+}
+
+function ItemReviewLoaded({
+  item,
+  permission,
+  projectName,
+  remaining,
+  onDecided,
+  onStale,
+}: {
+  item: QueueItem;
+  permission: Permission;
+  projectName: string;
+  remaining: number;
+  onDecided: (item: QueueItem) => Promise<void>;
+  onStale: () => void;
+}) {
+  const area = item.kind === "area" && isAreaPayload(item.payload) ? item.payload : undefined;
+  const tierChange = item.kind === "tier" && isTierPayload(item.payload) ? item.payload : undefined;
+
+  const [editing, setEditing] = useState(false);
+  const [title, setTitle] = useState(item.title);
+  const [body, setBody] = useState(item.body);
+  const [areaName, setAreaName] = useState(area?.name ?? "");
+  const [areaPaths, setAreaPaths] = useState((area?.paths ?? []).join("\n"));
+  const [areaDescription, setAreaDescription] = useState(area?.description ?? "");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState<"accept" | "reject" | undefined>(undefined);
+  const [error, setError] = useState<Error | undefined>(undefined);
+
+  const pending = item.status === "pending";
+  const canDecide = pending && permission.allowed;
+
+  const editedPaths = areaPaths
+    .split("\n")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const titleChanged = title.trim() !== item.title;
+  const bodyChanged = body !== item.body;
+  const payloadChanged =
+    !!area &&
+    (areaName.trim() !== area.name ||
+      areaDescription.trim() !== area.description ||
+      editedPaths.join("\n") !== area.paths.join("\n"));
+  const changed = editing && (titleChanged || bodyChanged || payloadChanged);
+  const invalid = editing && (!title.trim() || (!!area && (!areaName.trim() || editedPaths.length === 0)));
+
+  function discardEdits() {
+    setTitle(item.title);
+    setBody(item.body);
+    setAreaName(area?.name ?? "");
+    setAreaPaths((area?.paths ?? []).join("\n"));
+    setAreaDescription(area?.description ?? "");
+    setEditing(false);
+  }
+
+  async function decide(decision: DecideInput["decision"]) {
+    setBusy(decision);
+    setError(undefined);
+    const input: DecideInput = { decision };
+    if (note.trim()) input.note = note.trim();
+    if (decision === "accept" && editing) {
+      if (titleChanged) input.editedTitle = title.trim();
+      if (bodyChanged) input.editedBody = body;
+      if (payloadChanged && area) {
+        input.editedPayload = {
+          id: area.id,
+          name: areaName.trim(),
+          paths: editedPaths,
+          description: areaDescription.trim(),
+        } satisfies AreaPayload;
+      }
+    }
+    try {
+      const decided = await api.decide(item.projectId, item.id, input);
+      await onDecided(decided);
+      // Still shown (for example under the "All" filter): show the decided state.
+      setBusy(undefined);
+      setEditing(false);
+      onStale();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+      setBusy(undefined);
+      // Someone else (an agent on instruction) may have decided it meanwhile.
+      onStale();
+    }
+  }
+
+  return (
+    <article className="item">
+      <div className="item-badges">
+        <KindBadge kind={item.kind} />
+        <StatusBadge status={item.status} />
+        <TierBadge tier={item.tier} context="review" />
+        {pending && remaining > 0 ? <span className="muted item-remaining">{remaining} pending in this view</span> : null}
+      </div>
+
+      {editing ? (
+        <label className="field">
+          <span className="field-label">Title</span>
+          <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} />
+        </label>
+      ) : (
+        <h2 className="item-title">{item.title}</h2>
+      )}
+
+      <dl className="meta">
+        <div>
+          <dt>Project</dt>
+          <dd>
+            <Link to={`/projects/${item.projectId}`}>{projectName}</Link>
+          </dd>
+        </div>
+        <div>
+          <dt>Proposed by</dt>
+          <dd>
+            <ActorText actor={item.proposedBy} />
+          </dd>
+        </div>
+        <div>
+          <dt>From job</dt>
+          <dd>{item.jobId ? <Link to={`/jobs/${item.jobId}`}>{item.jobId}</Link> : <span className="muted">None</span>}</dd>
+        </div>
+        <div>
+          <dt>Proposed</dt>
+          <dd>{formatDateTime(item.createdAt)}</dd>
+        </div>
+        <div>
+          <dt>True as of</dt>
+          <dd>
+            <AnchorText anchor={item.anchor} />
+          </dd>
+        </div>
+        {item.areaId ? (
+          <div>
+            <dt>Code area</dt>
+            <dd>
+              <code>{item.areaId}</code>
+            </dd>
+          </div>
+        ) : null}
+      </dl>
+
+      {area ? (
+        <section className="panel">
+          <h3>Proposed code area</h3>
+          {editing ? (
+            <div className="form-grid">
+              <label className="field">
+                <span className="field-label">Name</span>
+                <input type="text" value={areaName} onChange={(e) => setAreaName(e.target.value)} />
+              </label>
+              <label className="field">
+                <span className="field-label">Paths</span>
+                <textarea
+                  rows={Math.max(3, editedPaths.length + 1)}
+                  value={areaPaths}
+                  onChange={(e) => setAreaPaths(e.target.value)}
+                  spellCheck={false}
+                  className="mono"
+                />
+                <span className="field-hint">One path or glob per line, relative to the repository root.</span>
+              </label>
+              <label className="field">
+                <span className="field-label">Description</span>
+                <textarea rows={3} value={areaDescription} onChange={(e) => setAreaDescription(e.target.value)} />
+              </label>
+            </div>
+          ) : (
+            <dl className="meta meta-stacked">
+              <div>
+                <dt>Name</dt>
+                <dd>
+                  {area.name} <code>{area.id}</code>
+                </dd>
+              </div>
+              <div>
+                <dt>Paths</dt>
+                <dd>
+                  <ul className="plain-list mono">
+                    {area.paths.map((p) => (
+                      <li key={p}>{p}</li>
+                    ))}
+                  </ul>
+                </dd>
+              </div>
+              <div>
+                <dt>Description</dt>
+                <dd>{area.description}</dd>
+              </div>
+            </dl>
+          )}
+        </section>
+      ) : null}
+
+      {tierChange ? (
+        <section className="panel">
+          <h3>Proposed tier change</h3>
+          <p>
+            {tierChange.target.type === "code" ? (
+              <>
+                Code area <code>{tierChange.target.areaId}</code>
+              </>
+            ) : (
+              <>Knowledge kind “{KIND_LABEL[tierChange.target.kind]}”</>
+            )}
+            : from <TierBadge tier={tierChange.from} context={tierChange.target.type === "code" ? "code" : "review"} />{" "}
+            to <TierBadge tier={tierChange.to} context={tierChange.target.type === "code" ? "code" : "review"} />
+          </p>
+        </section>
+      ) : null}
+
+      <section>
+        <div className="section-head">
+          <h3>{item.kind === "area" || item.kind === "tier" ? "Reasoning" : "Content"}</h3>
+          {canDecide ? (
+            editing ? (
+              <button type="button" className="link-button" onClick={discardEdits}>
+                Discard edits
+              </button>
+            ) : (
+              <button type="button" className="link-button" onClick={() => setEditing(true)}>
+                Edit before accepting
+              </button>
+            )
+          ) : null}
+        </div>
+        {editing ? (
+          <div className="edit-split">
+            <label className="field">
+              <span className="field-label">Markdown</span>
+              <textarea
+                className="mono body-editor"
+                value={body}
+                onChange={(e) => setBody(e.target.value)}
+                rows={Math.min(30, Math.max(10, body.split("\n").length + 2))}
+              />
+            </label>
+            <div>
+              <span className="field-label">Preview</span>
+              <div className="body-box">
+                <Markdown text={body} />
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="body-box">
+            <Markdown text={item.body} />
+          </div>
+        )}
+      </section>
+
+      <section>
+        <h3>Evidence</h3>
+        {item.evidence.length > 0 ? (
+          <ul className="evidence">
+            {item.evidence.map((e, i) => (
+              <li key={i}>{e}</li>
+            ))}
+          </ul>
+        ) : (
+          <p className="note note-warn">No evidence was given for this item. Check it against the source before accepting.</p>
+        )}
+      </section>
+
+      {pending ? (
+        <section className="decision">
+          <h3>Your decision</h3>
+          <p className="muted">
+            Tier {item.tier} ({TIER_NAME[item.tier]}): {TIER_REVIEW_HELP[item.tier]}
+          </p>
+          {canDecide ? (
+            <>
+              <p>{acceptEffect(item.kind)}</p>
+              {changed ? <p className="note note-info">You have edited this item. It will be recorded as edited by you.</p> : null}
+              <label className="field">
+                <span className="field-label">Note (optional)</span>
+                <textarea
+                  rows={2}
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  placeholder="Why you accepted or rejected this. Kept with the item."
+                />
+              </label>
+              {error ? <ErrorNote error={error} /> : null}
+              <div className="decision-buttons">
+                <button
+                  type="button"
+                  className="button primary"
+                  disabled={busy !== undefined || invalid}
+                  onClick={() => void decide("accept")}
+                >
+                  {busy === "accept" ? "Accepting…" : changed ? "Accept with edits" : "Accept"}
+                </button>
+                <button
+                  type="button"
+                  className="button danger"
+                  disabled={busy !== undefined}
+                  onClick={() => void decide("reject")}
+                >
+                  {busy === "reject" ? "Rejecting…" : "Reject"}
+                </button>
+                {invalid ? <span className="field-error">A title{area ? ", a name and at least one path are" : " is"} needed.</span> : null}
+              </div>
+            </>
+          ) : (
+            <p className="note note-warn" role="status">
+              You can't decide this item here: {permission.reason}
+            </p>
+          )}
+        </section>
+      ) : (
+        <section className="decision">
+          <h3>Decision</h3>
+          {item.decision ? (
+            <dl className="meta">
+              <div>
+                <dt>Outcome</dt>
+                <dd>
+                  <StatusBadge status={item.status} />
+                  {item.decision.edited ? " after edits" : ""}
+                </dd>
+              </div>
+              <div>
+                <dt>By</dt>
+                <dd>
+                  <ActorText actor={item.decision.by} />
+                </dd>
+              </div>
+              <div>
+                <dt>When</dt>
+                <dd>{formatDateTime(item.decision.at)}</dd>
+              </div>
+              <div>
+                <dt>How</dt>
+                <dd>
+                  {item.decision.mode === "auto" ? (
+                    <span className="badge unreviewed">{ACCEPTANCE_LABEL.auto}</span>
+                  ) : (
+                    ACCEPTANCE_LABEL[item.decision.mode]
+                  )}
+                </dd>
+              </div>
+              {item.decision.note ? (
+                <div>
+                  <dt>Note</dt>
+                  <dd>{item.decision.note}</dd>
+                </div>
+              ) : null}
+            </dl>
+          ) : (
+            <p className="muted">This item is {item.status}; no decision details were recorded.</p>
+          )}
+        </section>
+      )}
+    </article>
+  );
+}

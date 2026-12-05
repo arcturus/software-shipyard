@@ -1,0 +1,91 @@
+import { existsSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { serve } from "@hono/node-server";
+import { createCore } from "../core/index.js";
+import { handlers } from "../jobs/index.js";
+import { createClaudeWorker } from "../worker/claude.js";
+import { createFakeWorker } from "../worker/fake.js";
+import { createApp } from "./app.js";
+import { loadOrCreateTokens } from "./tokens.js";
+
+const HOST = "127.0.0.1";
+
+function expandHome(p: string): string {
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+function readConfig() {
+  const yardPath = path.resolve(expandHome(process.env.SHIPYARD_YARD?.trim() || "~/playground/shipyard-yard"));
+
+  const rawPort = process.env.SHIPYARD_PORT?.trim() || "4780";
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`SHIPYARD_PORT must be a port number, got "${rawPort}".`);
+  }
+
+  const workerName = process.env.SHIPYARD_WORKER?.trim() || "claude";
+  if (workerName !== "claude" && workerName !== "fake") {
+    throw new Error(`SHIPYARD_WORKER must be "claude" or "fake", got "${workerName}".`);
+  }
+
+  return { yardPath, port, workerName } as const;
+}
+
+async function main(): Promise<void> {
+  const config = readConfig();
+
+  const worker = config.workerName === "fake" ? createFakeWorker() : createClaudeWorker();
+  // The core creates the yard if it does not exist, so build it before the tokens.
+  const core = await createCore({ yardPath: config.yardPath, worker, handlers });
+  const tokens = await loadOrCreateTokens(config.yardPath);
+
+  const webDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web/dist");
+  const hasWeb = existsSync(path.join(webDist, "index.html"));
+
+  const app = createApp({ core, tokens, ...(hasWeb ? { webDist } : {}) });
+
+  const server = serve({ fetch: app.fetch, port: config.port, hostname: HOST }, (info) => {
+    const base = `http://${HOST}:${info.port}`;
+    const lines = [
+      "",
+      "Shipyard is running.",
+      `  Yard:    ${config.yardPath}`,
+      `  Worker:  ${worker.name}`,
+      "",
+      "Web app (this link carries your owner token; do not share it):",
+      `  ${base}/?token=${tokens.ownerToken}`,
+    ];
+    if (!hasWeb) lines.push("  The web app is not built yet. Run `npm run web:build`, then restart.");
+    lines.push("", `MCP endpoint: ${base}/mcp`);
+    if (tokens.agents.length === 0) {
+      lines.push("  No agent tokens are configured in .state/tokens.json.");
+    }
+    for (const agent of tokens.agents) {
+      const scope = `${agent.manage ? "management and memory tools" : "memory tools only"}, ${
+        agent.projects === "*" ? "all projects" : `projects: ${agent.projects.join(", ") || "none"}`
+      }`;
+      lines.push(
+        `  Agent "${agent.id}" (${scope}). To add it to Claude Code:`,
+        `    claude mcp add --transport http shipyard ${base}/mcp --header "Authorization: Bearer ${agent.token}"`,
+      );
+    }
+    lines.push("");
+    console.log(lines.join("\n"));
+  });
+
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+main().catch((error) => {
+  console.error(error instanceof Error ? error.message : error);
+  process.exit(1);
+});

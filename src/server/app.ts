@@ -1,0 +1,316 @@
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
+import { Hono, type Context } from "hono";
+import { z } from "zod";
+import {
+  JOB_TYPES,
+  MEMORY_KINDS,
+  REVIEW_KINDS,
+  ShipyardError,
+  type Actor,
+  type ErrorCode,
+  type MemoryKind,
+  type ShipyardCore,
+} from "../core/types.js";
+import { handleMcpRequest } from "../mcp/server.js";
+import { bearerToken, findAgent, isOwnerToken, type Tokens } from "./tokens.js";
+
+/**
+ * The HTTP front end: the web API under /api, the MCP endpoint at /mcp and the
+ * built web app. It holds no rules: it authenticates, validates the shape of
+ * the input and calls ShipyardCore.
+ */
+
+export interface AppOptions {
+  core: ShipyardCore;
+  tokens: Tokens;
+  /** Folder of the built web app. Served at / when it exists. */
+  webDist?: string;
+}
+
+const OWNER: Actor = { kind: "human", id: "owner", via: "web" };
+
+const STATUS: Record<ErrorCode, 400 | 401 | 403 | 404 | 409> = {
+  invalid: 400,
+  unauthorized: 401,
+  forbidden: 403,
+  not_found: 404,
+  conflict: 409,
+};
+
+function errorResponse(c: Context, code: ErrorCode, message: string) {
+  return c.json({ error: { code, message } }, STATUS[code]);
+}
+
+// ------------------------------------------------------------- validation
+
+function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+  const result = schema.safeParse(value);
+  if (result.success) return result.data;
+  const message = result.error.issues
+    .map((issue) => (issue.path.length ? `${issue.path.join(".")}: ${issue.message}` : issue.message))
+    .join("; ");
+  throw new ShipyardError("invalid", message);
+}
+
+async function jsonBody(c: Context): Promise<unknown> {
+  const text = await c.req.text();
+  if (text.trim() === "") return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ShipyardError("invalid", "The request body is not valid JSON.");
+  }
+}
+
+/** Drops keys whose value is undefined, so optional properties stay absent. */
+function compact<T extends Record<string, unknown>>(value: T): { [K in keyof T]: Exclude<T[K], undefined> } {
+  const out: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(value)) if (v !== undefined) out[key] = v;
+  return out as { [K in keyof T]: Exclude<T[K], undefined> };
+}
+
+const personSchema = z.object({ name: z.string().min(1), role: z.string().optional() });
+
+const createProjectSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().optional(),
+  owner: z.object({ name: z.string().min(1), contact: z.string().optional() }),
+  people: z.array(personSchema).optional(),
+  repo: z
+    .object({ path: z.string().optional(), remote: z.string().optional(), defaultBranch: z.string().optional() })
+    .optional(),
+  signals: z
+    .array(
+      z.object({ kind: z.enum(["jira", "sentry", "github", "other"]), ref: z.string().min(1), note: z.string().optional() }),
+    )
+    .optional(),
+  mode: z
+    .object({ storage: z.enum(["overlay", "in-repo"]).optional(), access: z.enum(["observe", "act"]).optional() })
+    .optional(),
+  entry: z.enum(["shape", "relearn"]),
+});
+
+const decideSchema = z.object({
+  decision: z.enum(["accept", "reject"]),
+  note: z.string().optional(),
+  editedTitle: z.string().min(1).optional(),
+  editedBody: z.string().optional(),
+  editedPayload: z.record(z.string(), z.unknown()).optional(),
+});
+
+const startJobSchema = z.object({ type: z.enum(JOB_TYPES), budgetUsd: z.number().positive() });
+
+const queueQuerySchema = z.object({
+  status: z.enum(["pending", "accepted", "rejected"]).optional(),
+  projectId: z.string().min(1).optional(),
+  kind: z.enum(REVIEW_KINDS).optional(),
+});
+
+const memoryQuerySchema = z.object({
+  kind: z.enum(MEMORY_KINDS).optional(),
+  areaId: z.string().min(1).optional(),
+  q: z.string().optional(),
+});
+
+const activityQuerySchema = z.object({
+  projectId: z.string().min(1).optional(),
+  limit: z.coerce.number().int().positive().max(1000).optional(),
+});
+
+/** Query values, with empty strings (`?status=`) treated as absent. */
+function query(c: Context, ...names: string[]): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const name of names) {
+    const value = c.req.query(name);
+    out[name] = value === undefined || value === "" ? undefined : value;
+  }
+  return out;
+}
+
+// ------------------------------------------------------------ static files
+
+const CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+async function readStatic(root: string, urlPath: string): Promise<{ body: Buffer; type: string } | undefined> {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(urlPath);
+  } catch {
+    return undefined;
+  }
+  const file = path.resolve(root, "." + path.posix.normalize("/" + decoded));
+  if (file !== root && !file.startsWith(root + path.sep)) return undefined;
+  try {
+    const info = await stat(file);
+    if (!info.isFile()) return undefined;
+    return { body: await readFile(file), type: CONTENT_TYPES[path.extname(file).toLowerCase()] ?? "application/octet-stream" };
+  } catch {
+    return undefined;
+  }
+}
+
+// --------------------------------------------------------------------- app
+
+export function createApp(options: AppOptions): Hono {
+  const { core, tokens } = options;
+  const app = new Hono();
+
+  app.onError((error, c) => {
+    if (error instanceof ShipyardError) return errorResponse(c, error.code, error.message);
+    console.error(error);
+    return c.json({ error: { code: "internal", message: "Something went wrong inside the shipyard." } }, 500);
+  });
+
+  // ------------------------------------------------------------------ /mcp
+  // Agent tokens only. The owner token is never accepted here.
+
+  app.all("/mcp", async (c) => {
+    const agent = findAgent(tokens, bearerToken(c.req.header("authorization")));
+    if (!agent) {
+      return c.json(
+        { jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized: a valid agent token is required." }, id: null },
+        401,
+        { "www-authenticate": "Bearer" },
+      );
+    }
+    return handleMcpRequest(core, agent, c.req.raw);
+  });
+
+  // ------------------------------------------------------------------ /api
+  // Owner token only. An agent token is never accepted here.
+
+  const api = new Hono();
+
+  api.use("*", async (c, next) => {
+    if (!isOwnerToken(tokens, bearerToken(c.req.header("authorization")))) {
+      return errorResponse(c, "unauthorized", "A valid owner token is required.");
+    }
+    await next();
+  });
+
+  api.get("/me", (c) => c.json({ actor: OWNER }));
+
+  api.get("/projects", async (c) => c.json({ projects: await core.listProjects() }));
+
+  api.post("/projects", async (c) => {
+    const input = parse(createProjectSchema, await jsonBody(c));
+    return c.json({ project: await core.createProject(input, OWNER) }, 201);
+  });
+
+  api.get("/projects/:id", async (c) => {
+    const id = c.req.param("id");
+    const project = await core.getProject(id);
+    const [policy, pending, memory] = await Promise.all([
+      core.getPolicy(id),
+      core.listQueue({ projectId: id, status: "pending" }),
+      core.listMemory(id),
+    ]);
+    return c.json({ project, policy, counts: { pending: pending.length, memory: memory.length } });
+  });
+
+  api.get("/queue", async (c) => {
+    const filter = parse(queueQuerySchema, query(c, "status", "projectId", "kind"));
+    return c.json({ items: await core.listQueue(compact(filter)) });
+  });
+
+  api.get("/projects/:id/queue/:itemId", async (c) => {
+    const { id, itemId } = c.req.param();
+    const item = await core.getQueueItem(id, itemId);
+    const permission = await core.canDecide(id, itemId, OWNER);
+    return c.json({ item, permission });
+  });
+
+  api.post("/projects/:id/queue/:itemId/decision", async (c) => {
+    const { id, itemId } = c.req.param();
+    const input = parse(decideSchema, await jsonBody(c));
+    return c.json({ item: await core.decideQueueItem(id, itemId, compact(input), OWNER) });
+  });
+
+  api.get("/projects/:id/memory", async (c) => {
+    const id = c.req.param("id");
+    const { kind, areaId, q } = parse(memoryQuerySchema, query(c, "kind", "areaId", "q"));
+    if (q !== undefined && q.trim() !== "") {
+      const found = await core.searchMemory(id, q);
+      const entries = found.filter(
+        (entry) => (kind === undefined || entry.kind === kind) && (areaId === undefined || entry.areaId === areaId),
+      );
+      return c.json({ entries });
+    }
+    return c.json({ entries: await core.listMemory(id, compact({ kind, areaId })) });
+  });
+
+  api.get("/projects/:id/memory/:kind/:entryId", async (c) => {
+    const { id, kind, entryId } = c.req.param();
+    if (!(MEMORY_KINDS as readonly string[]).includes(kind)) {
+      throw new ShipyardError("invalid", `"${kind}" is not a kind of memory. Use one of: ${MEMORY_KINDS.join(", ")}.`);
+    }
+    return c.json({ entry: await core.getMemoryEntry(id, kind as MemoryKind, entryId) });
+  });
+
+  api.get("/jobs", async (c) => {
+    const { projectId } = query(c, "projectId");
+    return c.json({ jobs: await core.listJobs(projectId !== undefined ? { projectId } : undefined) });
+  });
+
+  api.post("/projects/:id/jobs", async (c) => {
+    const projectId = c.req.param("id");
+    const input = parse(startJobSchema, await jsonBody(c));
+    return c.json({ job: await core.startJob({ projectId, ...input }, OWNER) }, 202);
+  });
+
+  api.get("/jobs/:jobId", async (c) => c.json({ job: await core.getJob(c.req.param("jobId")) }));
+
+  api.post("/jobs/:jobId/cancel", async (c) => c.json({ job: await core.cancelJob(c.req.param("jobId"), OWNER) }));
+
+  api.get("/activity", async (c) => {
+    const filter = parse(activityQuerySchema, query(c, "projectId", "limit"));
+    return c.json({ activity: await core.listActivity(compact(filter)) });
+  });
+
+  api.all("*", (c) => errorResponse(c, "not_found", `No such API route: ${c.req.method} ${c.req.path}`));
+
+  // Thrown errors inside the sub-app must map the same way.
+  api.onError((error, c) => {
+    if (error instanceof ShipyardError) return errorResponse(c, error.code, error.message);
+    console.error(error);
+    return c.json({ error: { code: "internal", message: "Something went wrong inside the shipyard." } }, 500);
+  });
+
+  app.route("/api", api);
+
+  // ------------------------------------------------------------- web app
+
+  const webDist = options.webDist ? path.resolve(options.webDist) : undefined;
+
+  app.get("*", async (c) => {
+    if (webDist) {
+      const requested = c.req.path === "/" ? "/index.html" : c.req.path;
+      const file = (await readStatic(webDist, requested)) ?? (await readStatic(webDist, "/index.html"));
+      if (file) return c.body(new Uint8Array(file.body), 200, { "content-type": file.type });
+    }
+    return c.text(
+      "The shipyard server is running, but the web app has not been built. Run `npm run web:build`.",
+      404,
+    );
+  });
+
+  return app;
+}

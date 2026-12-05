@@ -1,0 +1,194 @@
+import { useState } from "react";
+import { Link, useParams } from "react-router-dom";
+import type { QueueItem } from "../../../src/core/types";
+import { api } from "../api";
+import { ActorText, ErrorNote, JobStatusBadge, Loading, PageHeader, StatusBadge } from "../components/ui";
+import { JOB_TYPE_LABEL, KIND_LABEL, formatDateTime, formatUsd, isJobActive } from "../lib/model";
+import { useAsync } from "../lib/useAsync";
+
+export function JobPage() {
+  const { jobId = "" } = useParams();
+  const job = useAsync(() => api.getJob(jobId), [jobId], {
+    pollMs: 2000,
+    shouldPoll: (j) => isJobActive(j.status),
+  });
+  const projectId = job.data?.projectId;
+  const itemCount = job.data?.itemIds.length ?? 0;
+  const status = job.data?.status;
+  const project = useAsync(
+    async () => (projectId ? (await api.getProject(projectId)).project : undefined),
+    [projectId],
+  );
+  // The job only lists item ids; titles and status come from the project's queue.
+  const items = useAsync(
+    async () => (projectId && itemCount > 0 ? api.listQueue({ projectId }) : []),
+    [projectId, itemCount, status],
+  );
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState<Error | undefined>(undefined);
+
+  if (job.error && !job.data) {
+    return (
+      <div className="page narrow">
+        <PageHeader title="Job" />
+        <ErrorNote error={job.error} onRetry={() => void job.reload()} />
+      </div>
+    );
+  }
+  if (!job.data) {
+    return (
+      <div className="page narrow">
+        <Loading what="Loading the job" />
+      </div>
+    );
+  }
+
+  const j = job.data;
+  const active = isJobActive(j.status);
+  const byId = new Map<string, QueueItem>((items.data ?? []).map((i) => [i.id, i]));
+  const share = j.budgetUsd > 0 ? Math.min(1, j.spentUsd / j.budgetUsd) : 0;
+  const pendingCount = j.itemIds.filter((id) => byId.get(id)?.status === "pending").length;
+
+  async function cancel() {
+    setCancelling(true);
+    setCancelError(undefined);
+    try {
+      await api.cancelJob(j.id);
+      await job.reload();
+    } catch (e) {
+      setCancelError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setCancelling(false);
+    }
+  }
+
+  return (
+    <div className="page narrow">
+      <PageHeader
+        crumbs={
+          <>
+            <Link to="/projects">Projects</Link> /{" "}
+            <Link to={`/projects/${j.projectId}`}>{project.data?.name ?? j.projectId}</Link>
+          </>
+        }
+        title={JOB_TYPE_LABEL[j.type] ?? j.type}
+        actions={
+          active ? (
+            <button type="button" className="button danger" onClick={() => void cancel()} disabled={cancelling}>
+              {cancelling ? "Cancelling…" : "Cancel job"}
+            </button>
+          ) : undefined
+        }
+      />
+      {cancelError ? <ErrorNote error={cancelError} /> : null}
+      {job.error ? (
+        <p className="note note-warn">Couldn't refresh the job just now: {job.error.message}</p>
+      ) : null}
+
+      <div className="item-badges">
+        <JobStatusBadge status={j.status} />
+        <code>{j.id}</code>
+        {active ? <span className="muted">Updating every few seconds</span> : null}
+      </div>
+
+      {j.status === "stopped-budget" ? (
+        <p className="note note-warn">
+          The job reached its budget and stopped. A “continue or not” item is in the review queue.
+        </p>
+      ) : null}
+      {j.status === "failed" && j.error ? (
+        <p className="note note-error" role="alert">
+          {j.error}
+        </p>
+      ) : null}
+      {j.summary ? <p className="job-summary">{j.summary}</p> : null}
+
+      <section className="panel">
+        <h3>Spend</h3>
+        <div
+          className="meter"
+          role="meter"
+          aria-valuemin={0}
+          aria-valuemax={j.budgetUsd}
+          aria-valuenow={j.spentUsd}
+          aria-label="Spend against budget"
+        >
+          <div className={share >= 1 ? "meter-fill full" : "meter-fill"} style={{ width: `${share * 100}%` }} />
+        </div>
+        <p>
+          <strong>{formatUsd(j.spentUsd)}</strong> of {formatUsd(j.budgetUsd)} budget
+        </p>
+      </section>
+
+      <dl className="meta">
+        <div>
+          <dt>Started by</dt>
+          <dd>
+            <ActorText actor={j.startedBy} />
+          </dd>
+        </div>
+        <div>
+          <dt>Worker</dt>
+          <dd>{j.worker}</dd>
+        </div>
+        <div>
+          <dt>Created</dt>
+          <dd>{formatDateTime(j.createdAt)}</dd>
+        </div>
+        <div>
+          <dt>Started</dt>
+          <dd>{j.startedAt ? formatDateTime(j.startedAt) : <span className="muted">Not yet</span>}</dd>
+        </div>
+        <div>
+          <dt>Finished</dt>
+          <dd>{j.finishedAt ? formatDateTime(j.finishedAt) : <span className="muted">Not yet</span>}</dd>
+        </div>
+      </dl>
+
+      <section>
+        <div className="section-head">
+          <h3>Proposed items ({j.itemIds.length})</h3>
+          {pendingCount > 0 ? <Link to={`/queue?project=${j.projectId}`}>Review {pendingCount} pending</Link> : null}
+        </div>
+        {j.itemIds.length === 0 ? (
+          <p className="muted">{active ? "Nothing proposed yet." : "This job proposed nothing."}</p>
+        ) : (
+          <ul className="entry-list">
+            {j.itemIds.map((id) => {
+              const item = byId.get(id);
+              return (
+                <li key={id}>
+                  <Link className="entry-title" to={`/queue/${j.projectId}/${id}?status=all`}>
+                    {item ? item.title : id}
+                  </Link>
+                  {item ? (
+                    <span className="entry-meta">
+                      <span>{KIND_LABEL[item.kind]}</span>
+                      <StatusBadge status={item.status} />
+                    </span>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      <section>
+        <h3>Log</h3>
+        {j.log.length === 0 ? (
+          <p className="muted">No log lines yet.</p>
+        ) : (
+          <ol className="log">
+            {j.log.map((line, i) => (
+              <li key={i}>
+                <time dateTime={line.at}>{new Date(line.at).toLocaleTimeString()}</time>
+                <span>{line.message}</span>
+              </li>
+            ))}
+          </ol>
+        )}
+      </section>
+    </div>
+  );
+}

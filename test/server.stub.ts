@@ -1,0 +1,343 @@
+import {
+  DEFAULT_KNOWLEDGE_AREAS,
+  POLICY_KINDS,
+  ShipyardError,
+  type Activity,
+  type Actor,
+  type CreateProjectInput,
+  type DecideInput,
+  type Job,
+  type MemoryEntry,
+  type MemoryKind,
+  type Permission,
+  type Policy,
+  type Project,
+  type ProposeInput,
+  type QueueItem,
+  type ShipyardCore,
+  type StartJobInput,
+  type Tier,
+} from "../src/core/types.js";
+import type { Tokens } from "../src/server/tokens.js";
+
+/**
+ * An in-memory stand-in for the core, for testing the front ends. It keeps
+ * just enough behaviour to exercise the routes, and records every call with
+ * the actor it was given.
+ */
+
+export const NOW = "2026-12-05T10:00:00.000Z";
+
+export interface StubCore extends ShipyardCore {
+  calls: { method: string; args: unknown[] }[];
+  projects: Map<string, Project>;
+  policies: Map<string, Policy>;
+  items: QueueItem[];
+  memory: MemoryEntry[];
+  jobs: Job[];
+  activity: Activity[];
+}
+
+const SYSTEM: Actor = { kind: "system", id: "seed", via: "job" };
+
+export function makeProject(id: string): Project {
+  return {
+    id,
+    name: id.toUpperCase(),
+    owner: { name: "Owner" },
+    people: [],
+    repo: {},
+    signals: [],
+    mode: { storage: "overlay", access: "observe" },
+    entry: "relearn",
+    createdAt: NOW,
+    createdBy: SYSTEM,
+  };
+}
+
+export function makeItem(projectId: string, id: string, kind: QueueItem["kind"], tier: Tier): QueueItem {
+  return {
+    id,
+    projectId,
+    kind,
+    title: `${kind} ${id}`,
+    body: "Body",
+    anchor: { date: "2026-12-05" },
+    evidence: [],
+    status: "pending",
+    tier,
+    proposedBy: SYSTEM,
+    createdAt: NOW,
+  };
+}
+
+export function makeEntry(projectId: string, id: string, kind: MemoryKind, areaId?: string): MemoryEntry {
+  return {
+    id,
+    projectId,
+    kind,
+    title: `Entry ${id}`,
+    body: `About ${id}`,
+    ...(areaId ? { areaId } : {}),
+    anchor: { date: "2026-12-05" },
+    evidence: [],
+    acceptance: { by: { kind: "human", id: "owner", via: "web" }, at: NOW, mode: "human-web", edited: false },
+    source: { proposedBy: SYSTEM },
+    createdAt: NOW,
+    updatedAt: NOW,
+  };
+}
+
+export function makeJob(projectId: string, id: string): Job {
+  return {
+    id,
+    projectId,
+    type: "relearn-map",
+    status: "queued",
+    budgetUsd: 2,
+    spentUsd: 0,
+    worker: "fake",
+    startedBy: SYSTEM,
+    createdAt: NOW,
+    itemIds: [],
+    log: [],
+  };
+}
+
+export function createStubCore(): StubCore {
+  const calls: StubCore["calls"] = [];
+  const projects = new Map<string, Project>();
+  const policies = new Map<string, Policy>();
+  const items: QueueItem[] = [];
+  const memory: MemoryEntry[] = [];
+  const jobs: Job[] = [];
+  const activity: Activity[] = [];
+
+  const record = (method: string, ...args: unknown[]) => calls.push({ method, args });
+
+  const needProject = (id: string): Project => {
+    const project = projects.get(id);
+    if (!project) throw new ShipyardError("not_found", `Project "${id}" not found.`);
+    return project;
+  };
+  const needItem = (projectId: string, itemId: string): QueueItem => {
+    needProject(projectId);
+    const item = items.find((i) => i.projectId === projectId && i.id === itemId);
+    if (!item) throw new ShipyardError("not_found", `Item "${itemId}" not found.`);
+    return item;
+  };
+  const permission = (item: QueueItem, actor: Actor): Permission => {
+    if (actor.kind === "system") return { allowed: false, reason: "A system actor can never decide." };
+    if (item.tier === 3 && actor.kind !== "human") {
+      return { allowed: false, reason: "Tier 3: only the owner, in the web app." };
+    }
+    return { allowed: true, reason: "Allowed by the policy." };
+  };
+
+  return {
+    calls,
+    projects,
+    policies,
+    items,
+    memory,
+    jobs,
+    activity,
+
+    async listProjects() {
+      record("listProjects");
+      return [...projects.values()];
+    },
+    async getProject(projectId) {
+      record("getProject", projectId);
+      return needProject(projectId);
+    },
+    async createProject(input: CreateProjectInput, actor: Actor) {
+      record("createProject", input, actor);
+      if (!/^[a-z0-9][a-z0-9-]{1,40}$/.test(input.id)) throw new ShipyardError("invalid", "Bad project id.");
+      if (projects.has(input.id)) throw new ShipyardError("conflict", `Project "${input.id}" already exists.`);
+      const project: Project = {
+        ...makeProject(input.id),
+        name: input.name,
+        owner: input.owner,
+        entry: input.entry,
+        createdBy: actor,
+      };
+      projects.set(project.id, project);
+      policies.set(project.id, {
+        projectId: project.id,
+        codeAreas: [],
+        knowledgeAreas: DEFAULT_KNOWLEDGE_AREAS,
+        updatedAt: NOW,
+      });
+      return project;
+    },
+
+    async getPolicy(projectId) {
+      record("getPolicy", projectId);
+      needProject(projectId);
+      return (
+        policies.get(projectId) ?? { projectId, codeAreas: [], knowledgeAreas: DEFAULT_KNOWLEDGE_AREAS, updatedAt: NOW }
+      );
+    },
+
+    async propose(projectId, input: ProposeInput, actor: Actor) {
+      record("propose", projectId, input, actor);
+      needProject(projectId);
+      const item: QueueItem = {
+        ...makeItem(projectId, `q-${items.length + 1}`, input.kind, POLICY_KINDS.includes(input.kind) ? 3 : 2),
+        title: input.title,
+        body: input.body,
+        evidence: input.evidence ?? [],
+        ...(input.areaId ? { areaId: input.areaId } : {}),
+        proposedBy: actor,
+      };
+      items.push(item);
+      return item;
+    },
+    async listQueue(filter) {
+      record("listQueue", filter);
+      return items.filter(
+        (i) =>
+          (!filter?.projectId || i.projectId === filter.projectId) &&
+          (!filter?.status || i.status === filter.status) &&
+          (!filter?.kind || i.kind === filter.kind),
+      );
+    },
+    async getQueueItem(projectId, itemId) {
+      record("getQueueItem", projectId, itemId);
+      return needItem(projectId, itemId);
+    },
+    async canDecide(projectId, itemId, actor) {
+      record("canDecide", projectId, itemId, actor);
+      return permission(needItem(projectId, itemId), actor);
+    },
+    async decideQueueItem(projectId, itemId, input: DecideInput, actor: Actor) {
+      record("decideQueueItem", projectId, itemId, input, actor);
+      const item = needItem(projectId, itemId);
+      if (item.status !== "pending") throw new ShipyardError("conflict", "This item was already decided.");
+      const allowed = permission(item, actor);
+      if (!allowed.allowed) throw new ShipyardError("forbidden", allowed.reason);
+      item.status = input.decision === "accept" ? "accepted" : "rejected";
+      item.decision = {
+        by: actor,
+        at: NOW,
+        ...(input.note ? { note: input.note } : {}),
+        edited: input.editedBody !== undefined || input.editedTitle !== undefined || input.editedPayload !== undefined,
+        mode: actor.kind === "agent" ? "agent-on-instruction" : "human-web",
+      };
+      return item;
+    },
+
+    async listMemory(projectId, filter) {
+      record("listMemory", projectId, filter);
+      needProject(projectId);
+      return memory.filter(
+        (e) =>
+          e.projectId === projectId &&
+          (!filter?.kind || e.kind === filter.kind) &&
+          (!filter?.areaId || e.areaId === filter.areaId),
+      );
+    },
+    async getMemoryEntry(projectId, kind, entryId) {
+      record("getMemoryEntry", projectId, kind, entryId);
+      needProject(projectId);
+      const entry = memory.find((e) => e.projectId === projectId && e.kind === kind && e.id === entryId);
+      if (!entry) throw new ShipyardError("not_found", `Entry "${entryId}" not found.`);
+      return entry;
+    },
+    async searchMemory(projectId, query) {
+      record("searchMemory", projectId, query);
+      needProject(projectId);
+      const q = query.toLowerCase();
+      return memory.filter(
+        (e) => e.projectId === projectId && (e.title.toLowerCase().includes(q) || e.body.toLowerCase().includes(q)),
+      );
+    },
+
+    async startJob(input: StartJobInput, actor: Actor) {
+      record("startJob", input, actor);
+      needProject(input.projectId);
+      if (jobs.some((j) => j.projectId === input.projectId && (j.status === "queued" || j.status === "running"))) {
+        throw new ShipyardError("conflict", "A job is already running for this project.");
+      }
+      const job: Job = {
+        ...makeJob(input.projectId, `job-${jobs.length + 1}`),
+        type: input.type,
+        budgetUsd: input.budgetUsd,
+        startedBy: actor,
+      };
+      jobs.push(job);
+      return job;
+    },
+    async getJob(jobId) {
+      record("getJob", jobId);
+      const job = jobs.find((j) => j.id === jobId);
+      if (!job) throw new ShipyardError("not_found", `Job "${jobId}" not found.`);
+      return job;
+    },
+    async listJobs(filter) {
+      record("listJobs", filter);
+      return jobs.filter((j) => !filter?.projectId || j.projectId === filter.projectId);
+    },
+    async cancelJob(jobId, actor) {
+      record("cancelJob", jobId, actor);
+      const job = jobs.find((j) => j.id === jobId);
+      if (!job) throw new ShipyardError("not_found", `Job "${jobId}" not found.`);
+      job.status = "cancelled";
+      return job;
+    },
+
+    async listActivity(filter) {
+      record("listActivity", filter);
+      const matching = activity.filter((a) => !filter?.projectId || a.projectId === filter.projectId);
+      return filter?.limit ? matching.slice(0, filter.limit) : matching;
+    },
+  };
+}
+
+export const OWNER_TOKEN = "owner-token-0123456789abcdef";
+export const MANAGER_TOKEN = "agent-manager-0123456789abcdef";
+export const SCOPED_TOKEN = "agent-scoped-0123456789abcdef";
+
+/** One manager that sees everything, and one memory-only agent limited to project "mike". */
+export const TOKENS: Tokens = {
+  ownerToken: OWNER_TOKEN,
+  agents: [
+    { id: "local-agent", token: MANAGER_TOKEN, manage: true, projects: "*" },
+    { id: "mike-worker", token: SCOPED_TOKEN, manage: false, projects: ["mike"] },
+  ],
+};
+
+/** A stub with two projects and a little of everything. */
+export function seededCore(): StubCore {
+  const core = createStubCore();
+  for (const id of ["mike", "shipyard"]) {
+    core.projects.set(id, makeProject(id));
+    core.policies.set(id, { projectId: id, codeAreas: [], knowledgeAreas: DEFAULT_KNOWLEDGE_AREAS, updatedAt: NOW });
+  }
+  core.policies.get("mike")!.codeAreas = [
+    { id: "backend", name: "Backend", paths: ["backend"], description: "The API.", tierInEffect: 2 },
+    { id: "billing", name: "Billing", paths: ["backend/src/Billing/**"], description: "Stripe.", tierInEffect: 3 },
+    { id: "admin", name: "Admin", paths: ["admin-interface/src/**/*.tsx"], description: "Backoffice.", tierInEffect: 1 },
+  ];
+  core.items.push(
+    makeItem("mike", "q-map", "system-map", 2),
+    makeItem("mike", "q-area", "area", 3),
+    makeItem("shipyard", "q-ship", "system-map", 2),
+  );
+  core.memory.push(
+    makeEntry("mike", "billing-overview", "system-map", "billing"),
+    makeEntry("mike", "why-stripe", "decision", "billing"),
+    makeEntry("shipyard", "central-memory", "decision"),
+  );
+  core.jobs.push(makeJob("mike", "job-mike"), makeJob("shipyard", "job-ship"));
+  core.jobs[0]!.status = "succeeded";
+  core.jobs[1]!.status = "succeeded";
+  const owner: Actor = { kind: "human", id: "owner", via: "web" };
+  core.activity.push(
+    { at: NOW, actor: owner, projectId: "mike", action: "project.created" },
+    { at: NOW, actor: owner, projectId: "shipyard", action: "project.created" },
+    { at: NOW, actor: owner, action: "yard.created" },
+  );
+  return core;
+}

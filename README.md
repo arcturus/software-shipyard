@@ -1,0 +1,53 @@
+# Software Shipyard
+
+A Software Shipyard is how a team builds, runs and keeps improving its products over their whole lives, with agents doing much of the work and a shared memory so people still understand what they own.
+
+This repository is the kit: the software and the formats. Project data lives in a separate private folder, the yard.
+
+- [`docs/spec.md`](docs/spec.md): what the shipyard is and how it is meant to work.
+- [`docs/contract.md`](docs/contract.md): the yard's file layout, the HTTP API, the MCP tools and the configuration.
+- [`src/core/types.ts`](src/core/types.ts): the shared types every part is written against.
+
+## Run it
+
+Requires Node 22 or later and a working Claude Code login (the worker uses the Claude Agent SDK).
+
+```bash
+npm install
+npm --prefix web install
+npm run web:build
+npm start
+```
+
+On start it prints:
+
+- the web app's address, which carries your owner token;
+- the MCP endpoint, with the command to add it to Claude Code.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SHIPYARD_YARD` | `~/playground/shipyard-yard` | Where the private yard lives |
+| `SHIPYARD_PORT` | `4780` | Port; the server listens on 127.0.0.1 only |
+| `SHIPYARD_WORKER` | `claude` | `claude`, or `fake` to try it without spending anything |
+| `SHIPYARD_MODEL` | the Claude Code default | Model the worker uses |
+
+## What works today
+
+- Registering a project, from the web app or from an agent through MCP.
+- The map pass of Relearn: a read-only agent explores a checkout and proposes code areas and a system map entry for each.
+- The review queue: accept, edit or reject each proposal. Accepted items become memory files or policy changes in the yard, one git commit per action.
+- The autonomy rules for knowledge: tier 3 items can only be decided in the web app, tier 2 items also by an agent on instruction, tightening is automatic and loosening needs the owner.
+- A spending cap on every job.
+
+Not built yet: the policy pass, depth passes, the drift report, ticket briefings, agents acting on a project, and live signals.
+
+## Develop
+
+```bash
+npm test            # unit tests; no agent calls
+npm run typecheck
+npm run dev         # server with reload
+npm run web:dev     # web app with reload, proxying /api to the server
+```
+
+`SHIPYARD_SMOKE=1 npm test` also runs one small real agent call (a few cents).

@@ -1,0 +1,31 @@
+import { Core, type CoreOptions, type TierTarget } from "./core.js";
+import { ShipyardError, type Actor, type Policy, type ShipyardCore, type Tier } from "./types.js";
+
+export * from "./types.js";
+export type { CoreOptions, TierTarget } from "./core.js";
+
+/** Opens (and if needed creates) the yard and returns the core over it. */
+export async function createCore(options: CoreOptions): Promise<ShipyardCore> {
+  const core = new Core(options);
+  await core.init();
+  return core;
+}
+
+/**
+ * Tightens a code or knowledge area's tier at once, with no review item, and
+ * logs `policy.tightened`. Without `to` it moves one step (1 to 2, 2 to 3).
+ * It can never loosen: that only happens through an accepted `tier` item.
+ */
+export async function tighten(
+  core: ShipyardCore,
+  projectId: string,
+  target: TierTarget,
+  reason: string,
+  actor: Actor,
+  to?: Tier,
+): Promise<Policy> {
+  if (!(core instanceof Core)) {
+    throw new ShipyardError("invalid", "tighten needs a core made by createCore.");
+  }
+  return core.tighten(projectId, target, reason, actor, to);
+}
