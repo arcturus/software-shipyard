@@ -79,7 +79,14 @@ const createProjectSchema = z.object({
   owner: z.object({ name: z.string().min(1), contact: z.string().optional() }),
   people: z.array(personSchema).optional(),
   repo: z
-    .object({ path: z.string().optional(), remote: z.string().optional(), defaultBranch: z.string().optional() })
+    .object({
+      path: z
+        .string()
+        .refine((value) => path.isAbsolute(value), "must be an absolute path")
+        .optional(),
+      remote: z.string().optional(),
+      defaultBranch: z.string().optional(),
+    })
     .optional(),
   signals: z
     .array(
@@ -99,6 +106,12 @@ const decideSchema = z.object({
   editedBody: z.string().optional(),
   editedPayload: z.record(z.string(), z.unknown()).optional(),
 });
+
+const updateMemorySchema = z
+  .object({ title: z.string().trim().min(1).optional(), body: z.string().optional() })
+  .refine((value) => value.title !== undefined || value.body !== undefined, "give a title or a body to change");
+
+const retireMemorySchema = z.object({ reason: z.string().trim().min(1) });
 
 const startJobSchema = z.object({ type: z.enum(JOB_TYPES), budgetUsd: z.number().positive() });
 
@@ -208,7 +221,10 @@ export function createApp(options: AppOptions): Hono {
 
   api.get("/me", (c) => c.json({ actor: OWNER }));
 
-  api.get("/projects", async (c) => c.json({ projects: await core.listProjects() }));
+  api.get("/projects", async (c) => {
+    const [projects, counts] = await Promise.all([core.listProjects(), core.countsByProject()]);
+    return c.json({ projects, counts });
+  });
 
   api.post("/projects", async (c) => {
     const input = parse(createProjectSchema, await jsonBody(c));
@@ -257,12 +273,29 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ entries: await core.listMemory(id, compact({ kind, areaId })) });
   });
 
-  api.get("/projects/:id/memory/:kind/:entryId", async (c) => {
-    const { id, kind, entryId } = c.req.param();
+  const memoryKind = (kind: string): MemoryKind => {
     if (!(MEMORY_KINDS as readonly string[]).includes(kind)) {
       throw new ShipyardError("invalid", `"${kind}" is not a kind of memory. Use one of: ${MEMORY_KINDS.join(", ")}.`);
     }
-    return c.json({ entry: await core.getMemoryEntry(id, kind as MemoryKind, entryId) });
+    return kind as MemoryKind;
+  };
+
+  api.get("/projects/:id/memory/:kind/:entryId", async (c) => {
+    const { id, kind, entryId } = c.req.param();
+    return c.json({ entry: await core.getMemoryEntry(id, memoryKind(kind), entryId) });
+  });
+
+  api.patch("/projects/:id/memory/:kind/:entryId", async (c) => {
+    const { id, kind, entryId } = c.req.param();
+    const input = parse(updateMemorySchema, await jsonBody(c));
+    return c.json({ entry: await core.updateMemoryEntry(id, memoryKind(kind), entryId, compact(input), OWNER) });
+  });
+
+  api.delete("/projects/:id/memory/:kind/:entryId", async (c) => {
+    const { id, kind, entryId } = c.req.param();
+    const input = parse(retireMemorySchema, await jsonBody(c));
+    await core.retireMemoryEntry(id, memoryKind(kind), entryId, input, OWNER);
+    return c.body(null, 204);
   });
 
   api.get("/jobs", async (c) => {
@@ -276,7 +309,16 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ job: await core.startJob({ projectId, ...input }, OWNER) }, 202);
   });
 
-  api.get("/jobs/:jobId", async (c) => c.json({ job: await core.getJob(c.req.param("jobId")) }));
+  api.get("/jobs/:jobId", async (c) => {
+    const job = await core.getJob(c.req.param("jobId"));
+    const queue = job.itemIds.length > 0 ? await core.listQueue({ projectId: job.projectId }) : [];
+    const byId = new Map(queue.map((item) => [item.id, item]));
+    const items = job.itemIds.flatMap((id) => {
+      const item = byId.get(id);
+      return item ? [{ id: item.id, title: item.title, kind: item.kind, status: item.status }] : [];
+    });
+    return c.json({ job, items });
+  });
 
   api.post("/jobs/:jobId/cancel", async (c) => c.json({ job: await core.cancelJob(c.req.param("jobId"), OWNER) }));
 

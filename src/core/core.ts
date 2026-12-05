@@ -3,10 +3,12 @@
  * this and hold no logic of their own.
  */
 import fs from "node:fs";
+import path from "node:path";
 import { Yard, trimEnd } from "./store.js";
 import {
   BudgetStop,
   DEFAULT_KNOWLEDGE_AREAS,
+  JOB_TYPES,
   MEMORY_KINDS,
   POLICY_KINDS,
   RESTRICTIVENESS,
@@ -16,6 +18,7 @@ import {
   type Activity,
   type Actor,
   type AreaPayload,
+  type BudgetPayload,
   type CodeArea,
   type CreateProjectInput,
   type DecideInput,
@@ -23,6 +26,7 @@ import {
   type JobContext,
   type JobHandler,
   type JobStatus,
+  type JobType,
   type KnowledgeArea,
   type KnowledgeKind,
   type KnowledgeTier,
@@ -96,6 +100,7 @@ export class Core implements ShipyardCore {
             projectId: job.projectId,
             action: "job.failed",
             subject: job.id,
+            ref: { type: "job", id: job.id },
             detail: "interrupted by restart",
           });
         }
@@ -132,6 +137,13 @@ export class Core implements ShipyardCore {
     if (input.entry !== "shape" && input.entry !== "relearn") {
       throw new ShipyardError("invalid", 'The entry must be "shape" or "relearn".');
     }
+    const repoPath = input.repo?.path;
+    if (repoPath !== undefined && repoPath !== null && typeof repoPath !== "string") {
+      throw new ShipyardError("invalid", "repo.path must be a string.");
+    }
+    if (isText(repoPath) && !path.isAbsolute(repoPath.trim())) {
+      throw new ShipyardError("invalid", "repo.path must be an absolute path to a local checkout.");
+    }
     const storage = input.mode?.storage ?? "overlay";
     const access = input.mode?.access ?? "observe";
     if (storage !== "overlay" && storage !== "in-repo") {
@@ -153,7 +165,7 @@ export class Core implements ShipyardCore {
         owner: clean({ name: input.owner.name.trim(), contact: input.owner.contact }),
         people: (input.people ?? []).map((person) => clean({ name: person.name, role: person.role })),
         repo: clean({
-          path: input.repo?.path,
+          path: isText(repoPath) ? path.normalize(repoPath.trim()) : undefined,
           remote: input.repo?.remote,
           defaultBranch: input.repo?.defaultBranch,
         }),
@@ -173,7 +185,14 @@ export class Core implements ShipyardCore {
       };
       this.yard.writeYaml(project, "projects", project.id, "project.yaml");
       this.yard.writeYaml(policy, "projects", project.id, "policy.yaml");
-      this.record({ actor, projectId: project.id, action: "project.created", subject: project.id, detail: project.name });
+      this.record({
+        actor,
+        projectId: project.id,
+        action: "project.created",
+        subject: project.id,
+        ref: { type: "project", id: project.id },
+        detail: project.name,
+      });
       await this.yard.commit(`project.created ${project.id} by ${describe(actor)}`);
       return project;
     });
@@ -192,7 +211,12 @@ export class Core implements ShipyardCore {
    */
   async tighten(projectId: string, target: TierTarget, reason: string, actor: Actor, to?: Tier): Promise<Policy> {
     this.loadProject(projectId);
-    return this.yard.exclusive(async () => {
+    return this.yard.exclusive(() => this.tightenLocked(projectId, target, reason, actor, to));
+  }
+
+  /** The body of `tighten`. Call only while holding the yard's lock. */
+  private async tightenLocked(projectId: string, target: TierTarget, reason: string, actor: Actor, to?: Tier): Promise<Policy> {
+    {
       const policy = this.loadPolicy(projectId);
       const area = this.findTarget(policy, target);
       const from: Tier = area.tierInEffect;
@@ -214,11 +238,12 @@ export class Core implements ShipyardCore {
         projectId,
         action: "policy.tightened",
         subject,
+        ref: { type: "project", id: projectId },
         detail: `tier ${from} to ${next}: ${reason}`,
       });
       await this.yard.commit(`policy.tightened ${projectId}/${subject} by ${describe(actor)}`);
       return policy;
-    });
+    }
   }
 
   // ------------------------------------------------------------------ queue
@@ -240,6 +265,7 @@ export class Core implements ShipyardCore {
       let payload = input.payload;
       if (input.kind === "area") payload = checkAreaPayload(payload);
       if (input.kind === "tier") payload = this.checkTierPayload(policy, payload);
+      if (input.kind === "budget" && payload !== undefined) payload = checkBudgetPayload(payload);
 
       const at = this.iso();
       const item: QueueItem = {
@@ -258,7 +284,8 @@ export class Core implements ShipyardCore {
         ...(input.jobId ? { jobId: input.jobId } : {}),
         createdAt: at,
       };
-      this.record({ actor, projectId, action: "item.proposed", subject: item.id, detail: `${item.kind}: ${item.title}` });
+      const ref = { type: "item" as const, id: item.id };
+      this.record({ actor, projectId, action: "item.proposed", subject: item.id, ref, detail: `${item.kind}: ${item.title}` });
 
       if (item.tier === 1) {
         const system: Actor = clean({ kind: "system" as const, id: "policy", via: "job" as const, jobId: input.jobId });
@@ -266,7 +293,7 @@ export class Core implements ShipyardCore {
         item.decision = { by: system, at, edited: false, mode: "auto", note: "Accepted automatically: this kind is at tier 1." };
         this.applyAccepted(policy, item);
         this.saveItem(item);
-        this.record({ actor: system, projectId, action: "item.accepted", subject: item.id, detail: `auto: ${item.title}` });
+        this.record({ actor: system, projectId, action: "item.accepted", subject: item.id, ref, detail: `auto: ${item.title}` });
         await this.yard.commit(`item.accepted ${projectId}/${item.id} by ${describe(system)} (auto)`);
         return item;
       }
@@ -326,12 +353,13 @@ export class Core implements ShipyardCore {
       const at = this.iso();
       const mode: "human-web" | "agent-on-instruction" = actor.kind === "human" ? "human-web" : "agent-on-instruction";
       const note = isText(input.note) ? input.note.trim() : undefined;
+      const ref = { type: "item" as const, id: item.id };
 
       if (input.decision === "reject") {
         item.status = "rejected";
         item.decision = clean({ by: actor, at, note, edited: false, mode });
         this.saveItem(item);
-        this.record({ actor, projectId, action: "item.rejected", subject: item.id, detail: item.title });
+        this.record({ actor, projectId, action: "item.rejected", subject: item.id, ref, detail: item.title });
         await this.yard.commit(`item.rejected ${projectId}/${item.id} by ${describe(actor)}`);
         return item;
       }
@@ -350,14 +378,27 @@ export class Core implements ShipyardCore {
         status: "accepted",
         decision: clean({ by: actor, at, note, edited, mode }),
       };
+      // Accepting a budget item starts the job again. Check that it can start before accepting anything.
+      let restart: { project: Project; handler: JobHandler; input: StartJobInput } | undefined;
+      if (accepted.kind === "budget") {
+        const budget = checkBudgetPayload(accepted.payload);
+        accepted.payload = budget;
+        const jobInput: StartJobInput = { projectId, type: budget.type, budgetUsd: budget.budgetUsd };
+        restart = { ...this.checkJobInput(jobInput), input: jobInput };
+        this.assertProjectFree(projectId);
+      }
       // Side effects first: if the policy refuses (for example a tier past its cap) the item stays pending.
       const policyChange = this.applyAccepted(policy, accepted);
       this.saveItem(accepted);
-      this.record({ actor, projectId, action: "item.accepted", subject: accepted.id, detail: accepted.title });
+      this.record({ actor, projectId, action: "item.accepted", subject: accepted.id, ref, detail: accepted.title });
       if (policyChange) {
-        this.record({ actor, projectId, action: policyChange.action, subject: policyChange.subject, detail: policyChange.detail });
+        this.record({ actor, projectId, action: policyChange.action, subject: policyChange.subject, ref, detail: policyChange.detail });
       }
       await this.yard.commit(`item.accepted ${projectId}/${accepted.id} by ${describe(actor)}`);
+      if (restart) {
+        const job = await this.createJob(restart.project, restart.input, actor);
+        this.schedule(job, restart.project, restart.handler);
+      }
       return accepted;
     });
   }
@@ -402,9 +443,102 @@ export class Core implements ShipyardCore {
     });
   }
 
+  async updateMemoryEntry(
+    projectId: string,
+    kind: MemoryKind,
+    entryId: string,
+    input: { title?: string; body?: string },
+    actor: Actor,
+  ): Promise<MemoryEntry> {
+    ownerOnly(actor, "edit a memory entry");
+    if (!input || typeof input !== "object") throw new ShipyardError("invalid", "Give a new title or body.");
+    if (input.title !== undefined && !isText(input.title)) throw new ShipyardError("invalid", "The title cannot be empty.");
+    if (input.body !== undefined && typeof input.body !== "string") throw new ShipyardError("invalid", "The body must be text.");
+    if (input.title === undefined && input.body === undefined) throw new ShipyardError("invalid", "Give a new title or body.");
+    return this.yard.exclusive(async () => {
+      const entry = await this.getMemoryEntry(projectId, kind, entryId);
+      const at = this.iso();
+      if (input.title !== undefined) entry.title = input.title.trim();
+      if (input.body !== undefined) entry.body = trimEnd(input.body);
+      entry.acceptance = { by: actor, at, mode: "human-web", edited: true };
+      entry.updatedAt = at;
+      this.saveEntry(entry);
+      this.record({
+        actor,
+        projectId,
+        action: "memory.updated",
+        subject: `${kind}/${entryId}`,
+        ref: { type: "memory", id: entryId, kind },
+        detail: entry.title,
+      });
+      await this.yard.commit(`memory.updated ${projectId}/${kind}/${entryId} by ${describe(actor)}`);
+      return entry;
+    });
+  }
+
+  async retireMemoryEntry(
+    projectId: string,
+    kind: MemoryKind,
+    entryId: string,
+    input: { reason: string },
+    actor: Actor,
+  ): Promise<void> {
+    ownerOnly(actor, "retire a memory entry");
+    if (!input || !isText(input.reason)) throw new ShipyardError("invalid", "Say why the entry is being retired.");
+    const reason = input.reason.trim();
+    await this.yard.exclusive(async () => {
+      const entry = await this.getMemoryEntry(projectId, kind, entryId);
+      this.yard.remove("projects", projectId, "memory", kind, `${entryId}.md`);
+      this.record({
+        actor,
+        projectId,
+        action: "memory.retired",
+        subject: `${kind}/${entryId}`,
+        // The file is gone, so link to the item it came from when there is one.
+        ref: entry.source.itemId ? { type: "item", id: entry.source.itemId } : { type: "project", id: projectId },
+        detail: `${entry.title}: ${reason}`,
+      });
+      await this.yard.commit(`memory.retired ${projectId}/${kind}/${entryId} by ${describe(actor)}`);
+      if (entry.acceptance.mode === "auto") {
+        // Nobody reviewed this entry and it was wrong: that kind loses a step of autonomy at once.
+        await this.tightenLocked(
+          projectId,
+          { type: "knowledge", kind },
+          `An automatically accepted entry was retired ("${entry.title}"): ${reason}`,
+          { kind: "system", id: "policy", via: "job" },
+        );
+      }
+    });
+  }
+
+  async countsByProject(): Promise<Record<string, { pending: number; memory: number }>> {
+    const counts: Record<string, { pending: number; memory: number }> = {};
+    for (const project of await this.listProjects()) {
+      let pending = 0;
+      for (const file of this.yard.list("projects", project.id, "queue")) {
+        if (file.endsWith(".md") && this.readItem(project.id, file.slice(0, -3)).status === "pending") pending++;
+      }
+      let memory = 0;
+      for (const kind of MEMORY_KINDS) {
+        memory += this.yard.list("projects", project.id, "memory", kind).filter((file) => file.endsWith(".md")).length;
+      }
+      counts[project.id] = { pending, memory };
+    }
+    return counts;
+  }
+
   // ------------------------------------------------------------------- jobs
 
   async startJob(input: StartJobInput, actor: Actor): Promise<Job> {
+    const { project, handler } = this.checkJobInput(input);
+    const job = await this.yard.exclusive(() => this.createJob(project, input, actor));
+    const snapshot = structuredClone(job);
+    this.schedule(job, project, handler);
+    return snapshot;
+  }
+
+  /** Validates a job request without starting anything. */
+  private checkJobInput(input: StartJobInput): { project: Project; handler: JobHandler } {
     if (!input || typeof input !== "object") throw new ShipyardError("invalid", "A job definition is required.");
     const project = this.loadProject(input.projectId);
     const handler = this.handlers.get(input.type);
@@ -414,42 +548,74 @@ export class Core implements ShipyardCore {
     }
     if (input.type === "relearn-map") {
       const repoPath = project.repo.path;
-      if (!repoPath || !fs.existsSync(repoPath)) {
+      if (!repoPath || !path.isAbsolute(repoPath) || !fs.existsSync(repoPath)) {
         throw new ShipyardError("invalid", "This job needs the project's repo.path to be an existing local checkout.");
       }
     }
+    return { project, handler };
+  }
 
-    const job = await this.yard.exclusive(async () => {
-      for (const running of this.active.values()) {
-        if (running.job.projectId === project.id) {
-          throw new ShipyardError("conflict", `Project ${project.id} already has a job running (${running.job.id}).`);
-        }
-      }
-      const created: Job = {
-        id: this.newId("job", (id) => this.yard.exists(".state", "jobs", `${id}.json`)),
+  /** One job per project. A cancelled job keeps the slot until its handler has actually returned. */
+  private assertProjectFree(projectId: string): void {
+    for (const running of this.active.values()) {
+      if (running.job.projectId !== projectId) continue;
+      const state = running.job.status === "cancelled" ? "was cancelled and is still stopping" : "is running";
+      throw new ShipyardError("conflict", `Project ${projectId} already has a job that ${state} (${running.job.id}).`);
+    }
+  }
+
+  /** Stores a queued job and takes the project's slot. Call only while holding the yard's lock. */
+  private async createJob(project: Project, input: StartJobInput, actor: Actor): Promise<Job> {
+    this.assertProjectFree(project.id);
+    const created: Job = {
+      id: this.newId("job", (id) => this.yard.exists(".state", "jobs", `${id}.json`)),
+      projectId: project.id,
+      type: input.type,
+      status: "queued",
+      budgetUsd: input.budgetUsd,
+      spentUsd: 0,
+      worker: this.worker.name,
+      startedBy: actor,
+      createdAt: this.iso(),
+      itemIds: [],
+      log: [],
+    };
+    this.saveJob(created);
+    this.active.set(created.id, { job: created, controller: new AbortController() });
+    try {
+      this.record({
+        actor,
         projectId: project.id,
-        type: input.type,
-        status: "queued",
-        budgetUsd: input.budgetUsd,
-        spentUsd: 0,
-        worker: this.worker.name,
-        startedBy: actor,
-        createdAt: this.iso(),
-        itemIds: [],
-        log: [],
-      };
-      this.active.set(created.id, { job: created, controller: new AbortController() });
-      this.saveJob(created);
-      this.record({ actor, projectId: project.id, action: "job.started", subject: created.id, detail: `${created.type}, budget $${created.budgetUsd}` });
+        action: "job.started",
+        subject: created.id,
+        ref: { type: "job", id: created.id },
+        detail: `${created.type}, budget $${created.budgetUsd}`,
+      });
       await this.yard.commit(`job.started ${project.id}/${created.id} by ${describe(actor)}`);
-      return created;
-    });
+    } catch (error) {
+      // Nothing will run this job, so it must not keep the project's slot.
+      this.active.delete(created.id);
+      created.status = "failed";
+      created.error = errorText(error);
+      created.finishedAt = this.iso();
+      try {
+        this.saveJob(created);
+      } catch {
+        // The original error is the one worth reporting.
+      }
+      throw error;
+    }
+    return created;
+  }
 
-    const snapshot = structuredClone(job);
+  /** Runs the job on a later tick. runJob never rejects; the catch is a last line of defence. */
+  private schedule(job: Job, project: Project, handler: JobHandler): void {
     setImmediate(() => {
-      void this.runJob(job, project, handler);
+      this.runJob(job, project, handler).catch((error: unknown) => {
+        console.warn(`shipyard: job ${job.id} ended unexpectedly: ${errorText(error)}`);
+        this.active.delete(job.id);
+      });
     });
-    return snapshot;
   }
 
   async getJob(jobId: string): Promise<Job> {
@@ -487,8 +653,8 @@ export class Core implements ShipyardCore {
       job.log.push({ at: job.finishedAt, message: `Cancelled by ${describe(actor)}.` });
       this.saveJob(job);
       running.controller.abort();
-      this.active.delete(jobId);
-      this.record({ actor, projectId: job.projectId, action: "job.cancelled", subject: job.id });
+      // The slot stays taken until the handler has actually returned; runJob frees it.
+      this.record({ actor, projectId: job.projectId, action: "job.cancelled", subject: job.id, ref: { type: "job", id: job.id } });
       await this.yard.commit(`job.cancelled ${job.projectId}/${job.id} by ${describe(actor)}`);
       return structuredClone(job);
     });
@@ -512,76 +678,101 @@ export class Core implements ShipyardCore {
 
   // ------------------------------------------------------------ job runner
 
+  /**
+   * Runs one job to its end. It never rejects and never leaves the project
+   * blocked: whatever fails, the job gets a final status and its slot is freed,
+   * and the slot is only freed once the handler has actually returned.
+   */
   private async runJob(job: Job, project: Project, handler: JobHandler): Promise<void> {
     const running = this.active.get(job.id);
-    if (!running || job.status !== "queued") return;
-    const { controller } = running;
-    job.status = "running";
-    job.startedAt = this.iso();
-    this.saveJob(job);
-
-    const actor: Actor = { kind: "system", id: job.type, via: "job", jobId: job.id };
-    const ctx: JobContext = {
-      job,
-      project,
-      policy: this.loadPolicy(project.id),
-      worker: this.worker,
-      actor,
-      remainingBudgetUsd: () => Math.max(0, job.budgetUsd - job.spentUsd),
-      addSpend: (usd: number) => {
-        if (Number.isFinite(usd) && usd > 0) {
-          job.spentUsd = Math.round((job.spentUsd + usd) * 1e6) / 1e6;
-          this.saveJob(job);
-        }
-      },
-      log: (text: string) => {
-        job.log.push({ at: this.iso(), message: text });
-        this.saveJob(job);
-      },
-      propose: async (input: ProposeInput) => {
-        if (job.status !== "running") throw new ShipyardError("conflict", `Job ${job.id} is no longer running.`);
-        const item = await this.propose(project.id, { ...input, jobId: job.id }, actor);
-        job.itemIds.push(item.id);
-        this.saveJob(job);
-        return item;
-      },
-      listMemory: (filter) => this.listMemory(project.id, filter),
-      signal: controller.signal,
-    };
-
+    if (!running) return;
     try {
-      const { summary } = await handler.run(ctx);
-      await this.finishJob(job, "succeeded", { summary });
-    } catch (error) {
-      if (isBudgetStop(error)) {
-        if (job.status === "running") {
-          try {
-            const item = await this.propose(
-              project.id,
-              {
-                kind: "budget",
-                title: `Job ${job.id} reached its budget of $${job.budgetUsd}`,
-                body: [
-                  `The ${job.type} job stopped after spending $${job.spentUsd.toFixed(2)} of its $${job.budgetUsd} budget.`,
-                  "",
-                  `It proposed ${job.itemIds.length} item(s) before stopping.`,
-                  "",
-                  "Accept to record that it should continue with a new job; reject to leave it stopped.",
-                ].join("\n"),
-                jobId: job.id,
-                payload: { jobId: job.id, type: job.type, budgetUsd: job.budgetUsd, spentUsd: job.spentUsd },
-              },
-              actor,
-            );
-            job.itemIds.push(item.id);
-          } catch (proposeError) {
-            job.log.push({ at: this.iso(), message: `Could not add the budget item: ${errorText(proposeError)}` });
+      if (job.status !== "queued") return; // cancelled before it started
+      const { controller } = running;
+      job.status = "running";
+      job.startedAt = this.iso();
+      this.saveJob(job);
+
+      const actor: Actor = { kind: "system", id: job.type, via: "job", jobId: job.id };
+      const ctx: JobContext = {
+        job,
+        project,
+        policy: this.loadPolicy(project.id),
+        worker: this.worker,
+        actor,
+        remainingBudgetUsd: () => Math.max(0, job.budgetUsd - job.spentUsd),
+        // Spend is recorded whatever the job's status, so a cancelled or failing run still shows its cost.
+        addSpend: (usd: number) => {
+          if (Number.isFinite(usd) && usd > 0) {
+            job.spentUsd = Math.round((job.spentUsd + usd) * 1e6) / 1e6;
+            this.saveJob(job);
           }
-        }
-        await this.finishJob(job, "stopped-budget", { error: errorText(error) });
-      } else {
-        await this.finishJob(job, "failed", { error: errorText(error) });
+        },
+        log: (text: string) => {
+          job.log.push({ at: this.iso(), message: text });
+          this.saveJob(job);
+        },
+        propose: async (input: ProposeInput) => {
+          if (job.status !== "running") throw new ShipyardError("conflict", `Job ${job.id} is no longer running.`);
+          const item = await this.propose(project.id, { ...input, jobId: job.id }, actor);
+          job.itemIds.push(item.id);
+          this.saveJob(job);
+          return item;
+        },
+        listMemory: (filter) => this.listMemory(project.id, filter),
+        listQueue: (filter) => this.listQueue({ ...filter, projectId: project.id }),
+        signal: controller.signal,
+      };
+
+      let outcome: { status: JobStatus; summary?: string; error?: string };
+      try {
+        const { summary } = await handler.run(ctx);
+        outcome = { status: "succeeded", summary };
+      } catch (error) {
+        outcome = { status: isBudgetStop(error) ? "stopped-budget" : "failed", error: errorText(error) };
       }
+
+      if (outcome.status === "stopped-budget" && job.status === "running") {
+        try {
+          const payload: BudgetPayload = { jobId: job.id, type: job.type, budgetUsd: job.budgetUsd };
+          const item = await this.propose(
+            project.id,
+            {
+              kind: "budget",
+              title: `Job ${job.id} reached its budget of $${job.budgetUsd}`,
+              body: [
+                `The ${job.type} job stopped after spending $${job.spentUsd.toFixed(2)} of its $${job.budgetUsd} budget.`,
+                "",
+                `It proposed ${job.itemIds.length} item(s) before stopping.`,
+                "",
+                `Accept to start a new ${job.type} job with a budget of $${job.budgetUsd}; it continues from what is already proposed. Reject to leave it stopped.`,
+              ].join("\n"),
+              jobId: job.id,
+              payload,
+            },
+            actor,
+          );
+          job.itemIds.push(item.id);
+        } catch (proposeError) {
+          job.log.push({ at: this.iso(), message: `Could not add the budget item: ${errorText(proposeError)}` });
+        }
+      }
+      await this.finishJob(job, outcome.status, outcome);
+    } catch (error) {
+      // The bookkeeping itself failed (a damaged policy file, a full disk). Still end the job.
+      console.warn(`shipyard: job ${job.id} could not be completed cleanly: ${errorText(error)}`);
+      if (!TERMINAL.includes(job.status)) {
+        job.status = "failed";
+        job.error = errorText(error);
+        job.finishedAt = this.iso();
+      }
+    } finally {
+      try {
+        this.saveJob(job);
+      } catch (error) {
+        console.warn(`shipyard: could not save job ${job.id}: ${errorText(error)}`);
+      }
+      this.active.delete(job.id);
     }
   }
 
@@ -594,6 +785,7 @@ export class Core implements ShipyardCore {
         projectId: job.projectId,
         action: `job.${status}`,
         subject: job.id,
+        ref: { type: "job", id: job.id },
         detail: result.summary ?? result.error,
       });
       await this.yard.commit(`job.${status} ${job.projectId}/${job.id}`);
@@ -602,7 +794,6 @@ export class Core implements ShipyardCore {
       if (result.summary !== undefined) job.summary = result.summary;
       if (result.error !== undefined) job.error = result.error;
       this.saveJob(job);
-      this.active.delete(job.id);
     });
   }
 
@@ -795,7 +986,7 @@ export class Core implements ShipyardCore {
       };
     }
 
-    return undefined; // drift, budget: nothing beyond the status yet
+    return undefined; // drift: nothing beyond the status yet. budget: decideQueueItem starts the new job.
   }
 
   private savePolicy(policy: Policy, at: string): void {
@@ -869,6 +1060,29 @@ function checkAreaPayload(payload: unknown): AreaPayload {
     paths: candidate.paths.map((entry) => entry.trim()),
     description: typeof candidate.description === "string" ? candidate.description.trim() : "",
   };
+}
+
+function checkBudgetPayload(payload: unknown): BudgetPayload {
+  const candidate = payload as Partial<BudgetPayload> | undefined;
+  if (!candidate || typeof candidate !== "object") {
+    throw new ShipyardError("invalid", "A budget item needs a payload with jobId, type and budgetUsd.");
+  }
+  if (typeof candidate.jobId !== "string" || candidate.jobId === "") {
+    throw new ShipyardError("invalid", "A budget item needs the id of the job that stopped.");
+  }
+  if (!(JOB_TYPES as readonly string[]).includes(candidate.type as string)) {
+    throw new ShipyardError("invalid", `Unknown job type "${String(candidate.type)}".`);
+  }
+  if (typeof candidate.budgetUsd !== "number" || !Number.isFinite(candidate.budgetUsd) || candidate.budgetUsd <= 0) {
+    throw new ShipyardError("invalid", "The budget must be a number of US dollars greater than 0.");
+  }
+  return { jobId: candidate.jobId, type: candidate.type as JobType, budgetUsd: candidate.budgetUsd };
+}
+
+function ownerOnly(actor: Actor, what: string): void {
+  if (actor.kind !== "human" || actor.via !== "web") {
+    throw new ShipyardError("forbidden", `Only the owner can ${what}, in the web app.`);
+  }
 }
 
 function checkMemoryKind(kind: string): asserts kind is MemoryKind {

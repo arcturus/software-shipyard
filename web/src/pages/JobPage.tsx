@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import type { QueueItem } from "../../../src/core/types";
-import { api } from "../api";
+import { api, type JobItemSummary } from "../api";
 import { ActorText, ErrorNote, JobStatusBadge, Loading, PageHeader, StatusBadge } from "../components/ui";
 import { JOB_TYPE_LABEL, KIND_LABEL, formatDateTime, formatUsd, isJobActive } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
@@ -10,19 +9,12 @@ export function JobPage() {
   const { jobId = "" } = useParams();
   const job = useAsync(() => api.getJob(jobId), [jobId], {
     pollMs: 2000,
-    shouldPoll: (j) => isJobActive(j.status),
+    shouldPoll: (d) => isJobActive(d.job.status),
   });
-  const projectId = job.data?.projectId;
-  const itemCount = job.data?.itemIds.length ?? 0;
-  const status = job.data?.status;
+  const projectId = job.data?.job.projectId;
   const project = useAsync(
     async () => (projectId ? (await api.getProject(projectId)).project : undefined),
     [projectId],
-  );
-  // The job only lists item ids; titles and status come from the project's queue.
-  const items = useAsync(
-    async () => (projectId && itemCount > 0 ? api.listQueue({ projectId }) : []),
-    [projectId, itemCount, status],
   );
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<Error | undefined>(undefined);
@@ -43,9 +35,9 @@ export function JobPage() {
     );
   }
 
-  const j = job.data;
+  const j = job.data.job;
   const active = isJobActive(j.status);
-  const byId = new Map<string, QueueItem>((items.data ?? []).map((i) => [i.id, i]));
+  const byId = new Map<string, JobItemSummary>(job.data.items.map((i) => [i.id, i]));
   const share = j.budgetUsd > 0 ? Math.min(1, j.spentUsd / j.budgetUsd) : 0;
   const pendingCount = j.itemIds.filter((id) => byId.get(id)?.status === "pending").length;
 

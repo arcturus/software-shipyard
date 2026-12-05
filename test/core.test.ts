@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   BudgetStop,
   ShipyardError,
+  WorkerError,
   createCore,
   tighten,
   type Actor,
@@ -436,6 +437,8 @@ describe("jobs", () => {
     const cancelled = await core.cancelJob(first.id, owner);
     expect(cancelled.status).toBe("cancelled");
     expect(aborted).toBe(true);
+    // The handler has not returned yet, so the project's slot is still taken.
+    await expectCode(core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner), "conflict");
     release();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect((await core.getJob(first.id)).status).toBe("cancelled");
@@ -478,5 +481,224 @@ describe("jobs", () => {
     // The project is free again.
     const next = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
     expect((await waitForJob(next.id)).status).toBe("succeeded");
+  });
+
+  it("records the spend of a cancelled job and of a failing one", async () => {
+    let release: () => void = () => undefined;
+    run = (ctx) =>
+      new Promise((resolve) => {
+        ctx.addSpend(0.25);
+        release = () => {
+          ctx.addSpend(0.5); // the worker reports its cost as it stops
+          resolve({ summary: "late" });
+        };
+      });
+    const first = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 2 }, owner);
+    for (let i = 0; i < 100 && (await core.getJob(first.id)).status !== "running"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await core.cancelJob(first.id, owner);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const cancelled = await core.getJob(first.id);
+    expect(cancelled).toMatchObject({ status: "cancelled", spentUsd: 0.75 });
+    expect(JSON.parse(fs.readFileSync(path.join(yardPath, ".state/jobs", `${first.id}.json`), "utf8")).spentUsd).toBe(0.75);
+
+    run = async (ctx) => {
+      ctx.addSpend(1.2);
+      throw new WorkerError("the run hit its turn limit", 1.2);
+    };
+    const failed = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 2 }, owner)).id);
+    expect(failed).toMatchObject({ status: "failed", spentUsd: 1.2, error: "the run hit its turn limit" });
+  });
+
+  it("a damaged policy file fails the job without blocking the project or crashing", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const warn = console.warn;
+    console.warn = () => undefined;
+    try {
+      const policyFile = path.join(yardPath, "projects/mike/policy.yaml");
+      const good = fs.readFileSync(policyFile, "utf8");
+      fs.writeFileSync(policyFile, "codeAreas: [unclosed\n  : : :\n");
+      const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+      expect(job.status).toBe("failed");
+      expect(job.error).toBeTruthy();
+      expect(JSON.parse(fs.readFileSync(path.join(yardPath, ".state/jobs", `${job.id}.json`), "utf8")).status).toBe("failed");
+
+      fs.writeFileSync(policyFile, good);
+      const next = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+      expect((await waitForJob(next.id)).status).toBe("succeeded");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      console.warn = warn;
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("gives a job its project's queue, so it can avoid proposing twice", async () => {
+    await core.createProject({ id: "other", name: "Other", owner: { name: "F" }, entry: "shape" }, owner);
+    await core.propose("other", { kind: "hotspot", title: "Elsewhere", body: "b" }, system);
+    await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
+    let seen: string[] = [];
+    let pendingAreas = 0;
+    run = async (ctx) => {
+      seen = (await ctx.listQueue()).map((item) => `${item.projectId}:${item.title}`);
+      pendingAreas = (await ctx.listQueue({ status: "pending", kind: "area" })).length;
+      return { summary: "looked" };
+    };
+    await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    expect(seen).toEqual(["mike:Billing"]);
+    expect(pendingAreas).toBe(1);
+  });
+
+  it("accepting a budget item starts a new job with that budget; rejecting does not", async () => {
+    run = async (ctx) => {
+      ctx.addSpend(1);
+      throw new BudgetStop();
+    };
+    const stopped = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const [item] = await core.listQueue({ projectId: "mike", kind: "budget" });
+    expect(item?.payload).toEqual({ jobId: stopped.id, type: "relearn-map", budgetUsd: 1 });
+
+    run = async () => ({ summary: "continued" });
+    await core.decideQueueItem("mike", item!.id, { decision: "accept" }, agent);
+    let jobs = await core.listJobs({ projectId: "mike" });
+    expect(jobs).toHaveLength(2);
+    const restarted = await waitForJob(jobs[0]!.id);
+    expect(restarted).toMatchObject({ status: "succeeded", budgetUsd: 1, type: "relearn-map", startedBy: agent, summary: "continued" });
+
+    // The owner can change the budget before accepting, and a rejected item starts nothing.
+    run = async () => {
+      throw new BudgetStop();
+    };
+    await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const pending = await core.listQueue({ projectId: "mike", kind: "budget", status: "pending" });
+    expect(pending).toHaveLength(1);
+    await core.decideQueueItem("mike", pending[0]!.id, { decision: "reject" }, owner);
+    expect(await core.listJobs({ projectId: "mike" })).toHaveLength(3);
+
+    await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const again = (await core.listQueue({ projectId: "mike", kind: "budget", status: "pending" }))[0]!;
+    run = async () => ({ summary: "bigger" });
+    await core.decideQueueItem("mike", again.id, { decision: "accept", editedPayload: { ...(again.payload as object), budgetUsd: 4 } }, owner);
+    jobs = await core.listJobs({ projectId: "mike" });
+    expect(jobs).toHaveLength(5);
+    expect(await waitForJob(jobs[0]!.id)).toMatchObject({ status: "succeeded", budgetUsd: 4, startedBy: owner });
+  });
+
+  it("a budget item cannot be accepted while the project has a job running", async () => {
+    run = async () => {
+      throw new BudgetStop();
+    };
+    await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const item = (await core.listQueue({ projectId: "mike", kind: "budget" }))[0]!;
+
+    let release: () => void = () => undefined;
+    run = () => new Promise((resolve) => (release = () => resolve({ summary: "done" })));
+    const busy = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+    await expectCode(core.decideQueueItem("mike", item.id, { decision: "accept" }, owner), "conflict");
+    expect((await core.getQueueItem("mike", item.id)).status).toBe("pending");
+    for (let i = 0; i < 100 && (await core.getJob(busy.id)).status !== "running"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    release();
+    await waitForJob(busy.id);
+  });
+});
+
+describe("after the first run", () => {
+  it("refuses a relative repo.path", async () => {
+    for (const repo of [".", "checkouts/mike", "./mike", "../mike"]) {
+      await expectCode(core.createProject({ id: "rel", name: "Rel", owner: { name: "F" }, entry: "relearn", repo: { path: repo } }, agent), "invalid");
+    }
+    const project = await core.createProject({ id: "abs", name: "Abs", owner: { name: "F" }, entry: "relearn", repo: { path: repoPath } }, agent);
+    expect(project.repo.path).toBe(repoPath);
+    const blank = await core.createProject({ id: "blank", name: "Blank", owner: { name: "F" }, entry: "shape", repo: { path: "  " } }, agent);
+    expect(blank.repo.path).toBeUndefined();
+  });
+
+  it("the owner can edit a memory entry, which marks it as reviewed and edited by a human", async () => {
+    await makeProject();
+    const item = await core.propose("mike", { kind: "system-map", title: "Backend", body: "An Express API." }, system);
+    await core.decideQueueItem("mike", item.id, { decision: "accept" }, agent);
+    await expectCode(core.updateMemoryEntry("mike", "system-map", "backend", { body: "x" }, agent), "forbidden");
+    await expectCode(core.updateMemoryEntry("mike", "system-map", "backend", { body: "x" }, system), "forbidden");
+    await expectCode(core.updateMemoryEntry("mike", "system-map", "backend", {}, owner), "invalid");
+    await expectCode(core.updateMemoryEntry("mike", "system-map", "backend", { title: " " }, owner), "invalid");
+    await expectCode(core.updateMemoryEntry("mike", "system-map", "missing", { body: "x" }, owner), "not_found");
+
+    const commits = commitCount();
+    const updated = await core.updateMemoryEntry("mike", "system-map", "backend", { title: "Backend API", body: "An Express API on port 3001.\n" }, owner);
+    expect(updated).toMatchObject({ id: "backend", title: "Backend API", body: "An Express API on port 3001.", acceptance: { by: owner, mode: "human-web", edited: true } });
+    expect(await core.getMemoryEntry("mike", "system-map", "backend")).toEqual(updated);
+    expect(updated.source.itemId).toBe(item.id);
+    expect(commitCount()).toBe(commits + 1);
+    expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({
+      action: "memory.updated",
+      actor: owner,
+      ref: { type: "memory", id: "backend", kind: "system-map" },
+    });
+  });
+
+  it("the owner can retire an entry; retiring an automatically accepted one tightens that kind", async () => {
+    await makeProject();
+    const reviewed = await core.propose("mike", { kind: "system-map", title: "Reviewed", body: "b" }, system);
+    await core.decideQueueItem("mike", reviewed.id, { decision: "accept" }, owner);
+    const loosen = await core.propose("mike", { kind: "tier", title: "System map to tier 1", body: "b", payload: { target: { type: "knowledge", kind: "system-map" }, from: 2, to: 1 } }, system);
+    await core.decideQueueItem("mike", loosen.id, { decision: "accept" }, owner);
+    await core.propose("mike", { kind: "system-map", title: "Unreviewed", body: "wrong" }, system);
+    const tierNow = async () => (await core.getPolicy("mike")).knowledgeAreas.find((area) => area.kind === "system-map")?.tierInEffect;
+    expect(await tierNow()).toBe(1);
+
+    await expectCode(core.retireMemoryEntry("mike", "system-map", "reviewed", { reason: "x" }, agent), "forbidden");
+    await expectCode(core.retireMemoryEntry("mike", "system-map", "reviewed", { reason: " " }, owner), "invalid");
+    await expectCode(core.retireMemoryEntry("mike", "system-map", "missing", { reason: "x" }, owner), "not_found");
+
+    // A human-reviewed entry: retired, and the tier is left alone.
+    await core.retireMemoryEntry("mike", "system-map", "reviewed", { reason: "Out of date." }, owner);
+    expect(fs.existsSync(path.join(yardPath, "projects/mike/memory/system-map/reviewed.md"))).toBe(false);
+    await expectCode(core.getMemoryEntry("mike", "system-map", "reviewed"), "not_found");
+    expect(await tierNow()).toBe(1);
+    expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({ action: "memory.retired", actor: owner, ref: { type: "item", id: reviewed.id } });
+    expect((await core.listActivity({ limit: 1 }))[0]?.detail).toContain("Out of date.");
+
+    // An automatically accepted entry: retired, and the kind is tightened at once.
+    await core.retireMemoryEntry("mike", "system-map", "unreviewed", { reason: "It was wrong." }, owner);
+    expect(await tierNow()).toBe(2);
+    const [tightened, retired] = await core.listActivity({ limit: 2 });
+    expect(tightened).toMatchObject({ action: "policy.tightened", subject: "knowledge:system-map", actor: { kind: "system" } });
+    expect(retired?.action).toBe("memory.retired");
+    expect(await core.listMemory("mike")).toHaveLength(0);
+    expect(execFileSync("git", ["status", "--porcelain"], { cwd: yardPath }).toString().trim()).toBe("");
+    // The file's history is still in git.
+    expect(execFileSync("git", ["log", "--format=%s", "--", "projects/mike/memory/system-map/unreviewed.md"], { cwd: yardPath }).toString()).toContain("memory.retired");
+  });
+
+  it("counts pending items and memory entries per project", async () => {
+    await makeProject();
+    await core.createProject({ id: "empty", name: "Empty", owner: { name: "F" }, entry: "shape" }, owner);
+    const a = await core.propose("mike", { kind: "system-map", title: "A", body: "b" }, system);
+    await core.propose("mike", { kind: "hotspot", title: "B", body: "b" }, system);
+    const c = await core.propose("mike", { kind: "hotspot", title: "C", body: "b" }, system);
+    await core.decideQueueItem("mike", a.id, { decision: "accept" }, owner);
+    await core.decideQueueItem("mike", c.id, { decision: "reject" }, owner);
+    expect(await core.countsByProject()).toEqual({ mike: { pending: 1, memory: 1 }, empty: { pending: 0, memory: 0 } });
+  });
+
+  it("activity lines link to what they are about", async () => {
+    await makeProject();
+    const item = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
+    await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const byAction = new Map((await core.listActivity()).map((entry) => [entry.action, entry.ref]));
+    expect(byAction.get("project.created")).toEqual({ type: "project", id: "mike" });
+    expect(byAction.get("item.proposed")).toEqual({ type: "item", id: item.id });
+    expect(byAction.get("item.accepted")).toEqual({ type: "item", id: item.id });
+    expect(byAction.get("policy.area-added")).toEqual({ type: "item", id: item.id });
+    expect(byAction.get("job.started")).toEqual({ type: "job", id: job.id });
+    expect(byAction.get("job.succeeded")).toEqual({ type: "job", id: job.id });
   });
 });

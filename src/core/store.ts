@@ -131,6 +131,11 @@ export class Yard {
     this.write(`${JSON.stringify(value, null, 2)}\n`, ...parts);
   }
 
+  /** Deletes a file. Git keeps its history. */
+  remove(...parts: string[]): void {
+    fs.rmSync(this.path(...parts), { force: true });
+  }
+
   appendLine(line: string, ...parts: string[]): void {
     const file = this.path(...parts);
     fs.mkdirSync(path.dirname(file), { recursive: true });

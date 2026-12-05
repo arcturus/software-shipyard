@@ -5,11 +5,13 @@ import { z } from "zod";
 import {
   BudgetStop,
   ShipyardError,
+  WorkerError,
   type AreaPayload,
   type JobContext,
   type JobHandler,
   type Policy,
   type Project,
+  type WorkerResult,
 } from "../core/types.js";
 
 const run = promisify(execFile);
@@ -148,16 +150,23 @@ export const relearnMapHandler: JobHandler = {
     const anchor = { ...(commit ? { commit } : {}), date: new Date().toISOString().slice(0, 10) };
     ctx.log(commit ? `Mapping ${repoPath} at commit ${commit.slice(0, 12)}` : `Mapping ${repoPath} (not a git checkout)`);
 
-    const result = await ctx.worker.run({
-      instructions: buildInstructions(ctx.project, ctx.policy),
-      cwd: repoPath,
-      access: "read-only",
-      outputSchema: relearnMapJsonSchema,
-      budgetUsd: ctx.remainingBudgetUsd(),
-      maxTurns: 150,
-      onProgress: (message) => ctx.log(message),
-      signal: ctx.signal,
-    });
+    let result: WorkerResult;
+    try {
+      result = await ctx.worker.run({
+        instructions: buildInstructions(ctx.project, ctx.policy),
+        cwd: repoPath,
+        access: "read-only",
+        outputSchema: relearnMapJsonSchema,
+        budgetUsd: ctx.remainingBudgetUsd(),
+        maxTurns: 150,
+        onProgress: (message) => ctx.log(message),
+        signal: ctx.signal,
+      });
+    } catch (error) {
+      // A failed run still cost money; record it before the job fails.
+      if (error instanceof WorkerError && error.costUsd > 0) ctx.addSpend(error.costUsd);
+      throw error;
+    }
     ctx.addSpend(result.costUsd);
 
     if (result.output === undefined) {
@@ -173,17 +182,40 @@ export const relearnMapHandler: JobHandler = {
     }
     const output = parsed.data;
 
-    // Accepted areas are in the policy; accepted system-map entries are in the memory.
-    // Pending items are not visible to a handler, so a pending duplicate is possible on a re-run.
-    const acceptedAreas = new Set(ctx.policy.codeAreas.map((area) => area.id));
+    // What already exists, so a second run never proposes the same thing twice:
+    // confirmed areas are in the policy, accepted maps are in the memory, and the rest is in the queue.
+    const queue = await ctx.listQueue();
+    const live = queue.filter((item) => item.status === "pending" || item.status === "accepted");
+    const knownAreas = new Set(ctx.policy.codeAreas.map((area) => area.id));
+    for (const item of live) {
+      if (item.kind !== "area") continue;
+      const id = (item.payload as Partial<AreaPayload> | undefined)?.id ?? item.areaId;
+      if (id) knownAreas.add(id);
+    }
     const existingMaps = await ctx.listMemory({ kind: "system-map" });
-    const mappedAreas = new Set(existingMaps.map((entry) => entry.areaId).filter(Boolean));
-    const hasOverview = existingMaps.some((entry) => !entry.areaId);
+    const pendingMaps = queue.filter((item) => item.kind === "system-map" && item.status === "pending");
+    const mappedAreas = new Set(
+      [...existingMaps, ...pendingMaps].map((entry) => entry.areaId).filter((id): id is string => Boolean(id)),
+    );
+    const hasOverview = [...existingMaps, ...pendingMaps].some((entry) => !entry.areaId);
 
     const seen = new Set<string>();
     let areasProposed = 0;
     let mapsProposed = 0;
     let skipped = 0;
+
+    // The overview first, then each area followed by its system map, so they are reviewed in that order.
+    if (!hasOverview) {
+      await ctx.propose({
+        kind: "system-map",
+        title: `${ctx.project.name}: system overview`,
+        body: output.overview,
+        anchor,
+        evidence: [],
+        jobId: ctx.job.id,
+      });
+      mapsProposed++;
+    }
 
     for (const area of output.areas) {
       const id = slug(area.id) || slug(area.name);
@@ -194,7 +226,7 @@ export const relearnMapHandler: JobHandler = {
       }
       seen.add(id);
 
-      if (acceptedAreas.has(id)) {
+      if (knownAreas.has(id)) {
         skipped++;
       } else {
         const payload: AreaPayload = { id, name: area.name, paths: area.paths, description: area.description };
@@ -225,23 +257,11 @@ export const relearnMapHandler: JobHandler = {
       }
     }
 
-    if (!hasOverview) {
-      await ctx.propose({
-        kind: "system-map",
-        title: `${ctx.project.name}: system overview`,
-        body: output.overview,
-        anchor,
-        evidence: [],
-        jobId: ctx.job.id,
-      });
-      mapsProposed++;
-    }
-
     const parts = [
       `Mapped ${output.areas.length} area${output.areas.length === 1 ? "" : "s"}`,
       `proposed ${areasProposed} area item${areasProposed === 1 ? "" : "s"} and ${mapsProposed} system map item${mapsProposed === 1 ? "" : "s"}`,
     ];
-    if (skipped) parts.push(`left out ${skipped} already confirmed or repeated`);
+    if (skipped) parts.push(`left out ${skipped} already proposed, confirmed or repeated`);
     const summary = `${parts.join(", ")}. Cost $${result.costUsd.toFixed(2)}.${
       result.stoppedForBudget ? " The worker reached its budget, so the map may be incomplete." : ""
     }`;

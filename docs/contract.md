@@ -162,3 +162,41 @@ Input: a project with a local checkout. It asks the worker (read-only, in the ch
 ```
 
 It then proposes one `area` item and one `system-map` item per area (with `areaId`), plus one `system-map` item for the overview. Aim for 6 to 15 areas; an area is a part of the product a person would name (billing, auth, admin interface), not a folder for its own sake. The anchor is the checkout's `HEAD` commit and today's date. It skips an area whose id already has a pending or accepted `area` item, so the job can be run again.
+
+## Changes after the first run
+
+These override anything above that disagrees.
+
+**Core**
+- `repo.path` must be absolute (`invalid` otherwise), in `createProject`.
+- `runJob` can never leave an unhandled rejection or a project stuck: everything is inside try/catch/finally, the job is always removed from the active set when the handler has actually returned, and never before. A cancelled job keeps the project's one-job slot until its handler settles, and its spend is recorded.
+- When a handler throws `WorkerError`, add its `costUsd` to the job before marking it failed (the handler may already have done so; do not count it twice: the handler owns `addSpend`, the core only records what is on the job).
+- `JobContext.listQueue` lists the project's items.
+- `budget` items carry a `BudgetPayload`. Accepting one starts a new job of that type with that budget, started by the deciding actor; rejecting does nothing more. A re-run must not repeat what earlier runs proposed.
+- `updateMemoryEntry` and `retireMemoryEntry`: a `human` via `web` only (`forbidden` otherwise). Update sets `acceptance` to `{ by: actor, at: now, mode: "human-web", edited: true }` and `updatedAt`. Retire deletes the file, logs `memory.retired` with the reason, and if the entry's acceptance mode was `auto` it tightens that knowledge kind by one step (`policy.tightened`). Update logs `memory.updated`.
+- `countsByProject`.
+- Every activity line sets `ref` where there is something to link to.
+- Activity actions in use: `project.created`, `item.proposed`, `item.accepted`, `item.rejected`, `job.started`, `job.succeeded`, `job.failed`, `job.stopped-budget`, `job.cancelled`, `policy.area-added`, `policy.area-updated`, `policy.tier-changed`, `policy.loosened`, `policy.tightened`, `memory.updated`, `memory.retired`.
+
+**Worker and jobs**
+- The Claude worker throws `WorkerError` (with the real cost) for any failed run that cost money; the relearn-map handler calls `ctx.addSpend` with that cost and rethrows.
+- The read-only gate also refuses Glob/Grep patterns that are absolute or contain `..` segments, and any other argument that could point outside the working directory.
+- relearn-map proposes the overview first, then for each area the `area` item followed by its `system-map` item. It skips an area that already has a pending or accepted `area` item with the same id (`ctx.listQueue`), and skips a system-map item when a pending item or a memory entry already exists for that `areaId` (or, for the overview, with no `areaId`).
+
+**HTTP API**
+- `GET /api/projects` returns `{ projects, counts }` where `counts` is `Record<projectId, { pending, memory }>`.
+- `GET /api/jobs/:jobId` returns `{ job, items }` where `items` is `{ id, title, kind, status }[]` for the job's `itemIds`, in order.
+- `PATCH /api/projects/:id/memory/:kind/:entryId` with `{ title?, body? }` returns `{ entry }`.
+- `DELETE /api/projects/:id/memory/:kind/:entryId` with `{ reason }` returns 204.
+
+**MCP**
+- `list_activity` for an agent limited to some projects must return that agent's entries up to the limit (filter before limiting).
+- `get_area_tier` resolves `.` and `..` segments first and returns no match for a path that escapes the repository.
+- No memory update or retire tools: those are owner-only.
+
+**Web**
+- Pending items are shown oldest first, so an area comes before its system map entry.
+- Memory entry page: the owner can edit an entry and retire it (with a reason, and a clear warning that retiring an automatically accepted entry tightens that kind).
+- Activity: label every action above, highlight both `policy.tightened` and `policy.loosened`, and link `ref` to the item, job, memory entry or project.
+- Project list uses `counts`; job page uses `items`; the project page reloads its counts, policy and memory when a watched job finishes.
+- Project id suggestion strips accents properly.

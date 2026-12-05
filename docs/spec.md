@@ -163,27 +163,23 @@ Each pass ends in a review small enough to read properly, and later passes build
 
 ## Version one
 
-Version one has to prove, on an existing product in observe mode and without writing anything to it, that the shipyard produces knowledge worth keeping:
+Version one is reached when the shipyard can take one piece of work on itself from intent to merged change, under its own policy, reading its memory before and writing to it after. That covers Shape, Build and Learn with the memory in the middle.
 
-1. The memory from Relearn.
-2. Proposed areas and tiers, with reasoning.
-3. A drift report: where documents and code disagree.
-4. Ticket briefings: for a new ticket, the relevant decisions, related incidents, hotspots touched and the tier it falls in.
-
-The owner judges these first, then the team.
+It is proven on the shipyard project first. Other projects, existing ones included, are tests of it, and a small test project is as valid as a large one.
 
 ### Build order
 
-0. Shape the shipyard: this spec, and the planning decisions as the first proposed logbook entries.
-1. Thin slice: register a project, run the map pass, review its proposals in the web app; a small set of MCP tools.
-2. Run it on an existing product, read-only.
-3. Policy pass, drift report and ticket briefings.
-4. Show the team.
+0. **Housekeeping.** Fix what the first run exposed, and review the code.
+1. **Use it on itself.** Agents building the shipyard reach its memory through the MCP layer. The map pass gives the shipyard its own code areas and system map.
+2. **Policy pass.** The system proposes a tier for each confirmed area, with evidence, and the owner confirms.
+3. **Shape: work items.** The owner states an intent, or one arrives from a signal such as an issue tracker. An agent drafts a short spec with acceptance criteria and a briefing from memory. The owner reviews it.
+4. **Build under tiers.** With the project in act mode, an agent implements an approved work item on its own branch. The shipyard checks every changed path against the policy in code. The result is a change for the owner to review; changes that only touch tier 1 areas merge without waiting.
+5. **Learn after merge.** A job proposes the memory updates the change implies: a decision entry, and a refreshed system map for the areas touched.
 
-### Later
+### After version one
 
-- Agents acting under tiers 1 and 2, first on the shipyard itself, with tier enforcement in code.
-- Live signals from the tracker and the error monitor; incident entries.
-- Keeping memory current as a project changes.
+- Relearn in depth on existing products: depth passes, a drift report (where documents and code disagree) and ticket briefings.
+- Live signals from an error monitor; incident entries.
+- Keeping memory current as a project changes outside the shipyard.
 - Product signals, end of life, and the portfolio view across projects.
 - Hosting for a team.

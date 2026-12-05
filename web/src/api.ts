@@ -115,10 +115,18 @@ export interface ProjectDetail {
   counts: { pending: number; memory: number };
 }
 
+export type ProjectCounts = { pending: number; memory: number };
+export type JobItemSummary = Pick<QueueItem, "id" | "title" | "kind" | "status">;
+
 export const api = {
   me: () => request<{ actor: Actor }>("GET", "/api/me"),
 
   listProjects: () => request<{ projects: Project[] }>("GET", "/api/projects").then((r) => r.projects),
+  /** Projects with their pending and memory counts, in one request. */
+  listProjectsWithCounts: () =>
+    request<{ projects: Project[]; counts?: Record<string, ProjectCounts> }>("GET", "/api/projects").then((r) =>
+      r.projects.map((project) => ({ project, counts: r.counts?.[project.id] })),
+    ),
   createProject: (input: CreateProjectInput) =>
     request<{ project: Project }>("POST", "/api/projects", input).then((r) => r.project),
   getProject: (id: string) => request<ProjectDetail>("GET", `/api/projects/${enc(id)}`),
@@ -146,12 +154,25 @@ export const api = {
       "GET",
       `/api/projects/${enc(projectId)}/memory/${enc(kind)}/${enc(entryId)}`,
     ).then((r) => r.entry),
+  updateMemoryEntry: (projectId: string, kind: MemoryKind, entryId: string, input: { title?: string; body?: string }) =>
+    request<{ entry: MemoryEntry }>(
+      "PATCH",
+      `/api/projects/${enc(projectId)}/memory/${enc(kind)}/${enc(entryId)}`,
+      input,
+    ).then((r) => r.entry),
+  retireMemoryEntry: (projectId: string, kind: MemoryKind, entryId: string, input: { reason: string }) =>
+    request<void>("DELETE", `/api/projects/${enc(projectId)}/memory/${enc(kind)}/${enc(entryId)}`, input),
 
   listJobs: (projectId?: string) =>
     request<{ jobs: Job[] }>("GET", `/api/jobs${query({ projectId })}`).then((r) => r.jobs),
   startJob: (projectId: string, input: { type: JobType; budgetUsd: number }) =>
     request<{ job: Job }>("POST", `/api/projects/${enc(projectId)}/jobs`, input).then((r) => r.job),
-  getJob: (jobId: string) => request<{ job: Job }>("GET", `/api/jobs/${enc(jobId)}`).then((r) => r.job),
+  /** The job with a summary of each item it proposed, in the order it proposed them. */
+  getJob: (jobId: string) =>
+    request<{ job: Job; items?: JobItemSummary[] }>("GET", `/api/jobs/${enc(jobId)}`).then((r) => ({
+      job: r.job,
+      items: r.items ?? [],
+    })),
   cancelJob: (jobId: string) =>
     request<{ job: Job }>("POST", `/api/jobs/${enc(jobId)}/cancel`).then((r) => r.job),
 

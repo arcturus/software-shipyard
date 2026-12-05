@@ -16,6 +16,7 @@ import type {
   Activity,
   Actor,
   AreaPayload,
+  BudgetPayload,
   CreateProjectInput,
   DecideInput,
   ErrorCode,
@@ -89,6 +90,32 @@ function createApi(state: MockState) {
       ? { allowed: false, reason: `this item is already ${i.status}.` }
       : { allowed: true, reason: i.tier === 3 ? "Tier 3: the owner decides in the web app." : "Tier 2: the owner may decide." };
 
+  function startJob(projectId: string, budgetUsd: number): Job {
+    const p = project(projectId);
+    if (!(typeof budgetUsd === "number" && budgetUsd > 0)) throw new HttpError(400, "invalid", "The budget must be above zero.");
+    if (!p.repo.path) throw new HttpError(400, "invalid", "This project has no local checkout path.");
+    if (state.jobs.some((j) => j.projectId === projectId && (j.status === "queued" || j.status === "running"))) {
+      throw new HttpError(409, "conflict", "A job is already running for this project.");
+    }
+    const created: Job = {
+      id: `job-mock-${rand()}`,
+      projectId,
+      type: "relearn-map",
+      status: "queued",
+      budgetUsd,
+      spentUsd: 0,
+      worker: "fake",
+      startedBy: OWNER,
+      createdAt: now(),
+      itemIds: [],
+      log: [{ at: now(), message: "Job queued." }],
+    };
+    state.jobs.unshift(created);
+    log({ actor: OWNER, projectId, action: "job.started", subject: created.id, ref: { type: "job", id: created.id } });
+    simulateJob(created);
+    return created;
+  }
+
   function simulateJob(j: Job) {
     const steps: [number, () => void][] = [
       [600, () => ((j.status = "running"), (j.startedAt = now()), j.log.push({ at: now(), message: "Worker started (mock)." }))],
@@ -138,7 +165,7 @@ function createApi(state: MockState) {
           j.finishedAt = now();
           j.summary = "Found 1 new area and proposed 2 items for review.";
           j.log.push({ at: now(), message: "Proposed 2 items. Done." });
-          log({ actor: OWNER, projectId: j.projectId, action: "job.succeeded", subject: j.id });
+          log({ actor: OWNER, projectId: j.projectId, action: "job.succeeded", subject: j.id, ref: { type: "job", id: j.id } });
         },
       ],
     ];
@@ -188,6 +215,7 @@ function createApi(state: MockState) {
         if (existing) Object.assign(existing, { name: p.name, paths: p.paths, description: p.description });
         else pol.codeAreas.push({ ...p, tierInEffect: 0 });
         pol.updatedAt = now();
+        log({ actor: OWNER, projectId: i.projectId, action: existing ? "policy.area-updated" : "policy.area-added", subject: p.id, detail: p.name });
       } else if (i.kind === "tier") {
         const p = i.payload as TierPayload;
         if (p.target.type === "code") {
@@ -203,12 +231,17 @@ function createApi(state: MockState) {
           }
         }
         pol.updatedAt = now();
+        log({ actor: OWNER, projectId: i.projectId, action: p.to !== 0 && (p.from === 0 || p.to < p.from) ? "policy.loosened" : "policy.tier-changed", subject: p.target.type === "code" ? p.target.areaId : p.target.kind, detail: `Tier ${p.from} to tier ${p.to}.` });
+      } else if (i.kind === "budget") {
+        const p = i.payload as BudgetPayload | undefined;
+        // Checked before the status changes, so a refused start leaves the item pending.
+        if (p && typeof p.budgetUsd === "number") startJob(i.projectId, p.budgetUsd);
       }
     }
     i.status = input.decision === "accept" ? "accepted" : "rejected";
     i.decision = { by: OWNER, at: now(), edited, mode: "human-web" };
     if (input.note) i.decision.note = input.note;
-    log({ actor: OWNER, projectId: i.projectId, action: `item.${i.status}`, subject: i.id, detail: i.title });
+    log({ actor: OWNER, projectId: i.projectId, action: `item.${i.status}`, subject: i.id, detail: i.title, ref: { type: "item", id: i.id } });
     return i;
   }
 
@@ -221,7 +254,16 @@ function createApi(state: MockState) {
     if (method === "GET" && a === "me" && !b) return [200, { actor: OWNER }];
 
     if (a === "projects" && !b) {
-      if (method === "GET") return [200, { projects: state.projects }];
+      if (method === "GET") {
+        const counts: Record<string, { pending: number; memory: number }> = {};
+        for (const p of state.projects) {
+          counts[p.id] = {
+            pending: state.queue.filter((i) => i.projectId === p.id && i.status === "pending").length,
+            memory: (state.memory[p.id] ?? []).length,
+          };
+        }
+        return [200, { projects: state.projects, counts }];
+      }
       if (method === "POST") {
         const input = body as CreateProjectInput;
         if (!input?.id || !/^[a-z0-9][a-z0-9-]{1,40}$/.test(input.id)) throw new HttpError(400, "invalid", "The project id is not valid.");
@@ -255,7 +297,7 @@ function createApi(state: MockState) {
           updatedAt: now(),
         };
         state.memory[created.id] = [];
-        log({ actor: OWNER, projectId: created.id, action: "project.created", subject: created.id });
+        log({ actor: OWNER, projectId: created.id, action: "project.created", subject: created.id, ref: { type: "project", id: created.id } });
         return [201, { project: created }];
       }
     }
@@ -290,6 +332,35 @@ function createApi(state: MockState) {
       if (method === "POST" && e === "decision") return [200, { item: decide(i, body as DecideInput) }];
     }
 
+    if (a === "projects" && b && c === "memory" && d && e && (method === "PATCH" || method === "DELETE")) {
+      project(b);
+      const list = state.memory[b] ?? [];
+      const entry = list.find((m) => m.kind === d && m.id === e);
+      if (!entry) throw notFound("That memory entry");
+      if (method === "PATCH") {
+        const input = (body ?? {}) as { title?: string; body?: string };
+        if (input.title !== undefined && !input.title.trim()) throw new HttpError(400, "invalid", "The title can't be empty.");
+        if (input.title !== undefined) entry.title = input.title.trim();
+        if (input.body !== undefined) entry.body = input.body.trimEnd();
+        entry.acceptance = { by: OWNER, at: now(), mode: "human-web", edited: true };
+        entry.updatedAt = now();
+        log({ actor: OWNER, projectId: b, action: "memory.updated", subject: entry.id, detail: entry.title, ref: { type: "memory", id: entry.id, kind: entry.kind } });
+        return [200, { entry }];
+      }
+      const reason = ((body ?? {}) as { reason?: string }).reason?.trim();
+      if (!reason) throw new HttpError(400, "invalid", "A reason is needed to retire an entry.");
+      state.memory[b] = list.filter((m) => m !== entry);
+      log({ actor: OWNER, projectId: b, action: "memory.retired", subject: entry.id, detail: reason, ref: { type: "memory", id: entry.id, kind: entry.kind } });
+      if (entry.acceptance.mode === "auto") {
+        const k = state.policies[b]!.knowledgeAreas.find((x) => x.kind === entry.kind);
+        if (k && k.tierInEffect < 3) {
+          k.tierInEffect = (k.tierInEffect + 1) as 2 | 3;
+          log({ actor: { kind: "system", id: "policy", via: "job" }, projectId: b, action: "policy.tightened", subject: entry.kind, detail: `An automatically accepted entry was retired: ${reason}` });
+        }
+      }
+      return [204, undefined];
+    }
+
     if (a === "projects" && b && c === "memory" && method === "GET") {
       project(b);
       const all = state.memory[b] ?? [];
@@ -316,42 +387,26 @@ function createApi(state: MockState) {
     }
 
     if (a === "projects" && b && c === "jobs" && !d && method === "POST") {
-      const p = project(b);
       const input = body as { type?: string; budgetUsd?: number };
       if (input?.type !== "relearn-map") throw new HttpError(400, "invalid", "Unknown job type.");
-      if (!(typeof input.budgetUsd === "number" && input.budgetUsd > 0)) throw new HttpError(400, "invalid", "The budget must be above zero.");
-      if (!p.repo.path) throw new HttpError(400, "invalid", "This project has no local checkout path.");
-      if (state.jobs.some((j) => j.projectId === b && (j.status === "queued" || j.status === "running"))) {
-        throw new HttpError(409, "conflict", "A job is already running for this project.");
-      }
-      const created: Job = {
-        id: `job-mock-${rand()}`,
-        projectId: b,
-        type: "relearn-map",
-        status: "queued",
-        budgetUsd: input.budgetUsd,
-        spentUsd: 0,
-        worker: "fake",
-        startedBy: OWNER,
-        createdAt: now(),
-        itemIds: [],
-        log: [{ at: now(), message: "Job queued." }],
-      };
-      state.jobs.unshift(created);
-      log({ actor: OWNER, projectId: b, action: "job.started", subject: created.id });
-      simulateJob(created);
-      return [202, { job: created }];
+      return [202, { job: startJob(b, input.budgetUsd as number) }];
     }
 
     if (a === "jobs" && b) {
       const j = job(b);
-      if (method === "GET" && !c) return [200, { job: j }];
+      if (method === "GET" && !c) {
+        const items = j.itemIds.flatMap((id) => {
+          const i = state.queue.find((x) => x.projectId === j.projectId && x.id === id);
+          return i ? [{ id: i.id, title: i.title, kind: i.kind, status: i.status }] : [];
+        });
+        return [200, { job: j, items }];
+      }
       if (method === "POST" && c === "cancel") {
         if (j.status !== "queued" && j.status !== "running") throw new HttpError(409, "conflict", "This job is not running.");
         j.status = "cancelled";
         j.finishedAt = now();
         j.log.push({ at: now(), message: "Cancelled by the owner." });
-        log({ actor: OWNER, projectId: j.projectId, action: "job.cancelled", subject: j.id });
+        log({ actor: OWNER, projectId: j.projectId, action: "job.cancelled", subject: j.id, ref: { type: "job", id: j.id } });
         return [200, { job: j }];
       }
     }
@@ -389,6 +444,7 @@ export function mockApi(): Plugin {
     if (!req.url || !req.url.startsWith("/api")) return next();
     const send = (status: number, body: unknown) => {
       res.statusCode = status;
+      if (body === undefined) return void res.end();
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify(body));
     };
@@ -397,7 +453,7 @@ export function mockApi(): Plugin {
         if (req.headers.authorization !== `Bearer ${MOCK_TOKEN}`) {
           throw new HttpError(401, "unauthorized", "The owner token is missing or wrong.");
         }
-        const body = req.method === "POST" ? await readBody(req) : undefined;
+        const body = req.method === "POST" || req.method === "PATCH" || req.method === "DELETE" ? await readBody(req) : undefined;
         const [status, result] = route(req.method ?? "GET", new URL(req.url!, "http://mock"), body);
         send(status, result);
       } catch (e) {

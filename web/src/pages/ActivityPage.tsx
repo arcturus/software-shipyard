@@ -1,4 +1,5 @@
 import { Link, useSearchParams } from "react-router-dom";
+import type { Activity } from "../../../src/core/types";
 import { api } from "../api";
 import { ActorText, Empty, ErrorNote, Loading, PageHeader } from "../components/ui";
 import { formatDateTime } from "../lib/model";
@@ -14,10 +15,36 @@ const ACTION_LABEL: Record<string, string> = {
   "job.failed": "Job failed",
   "job.cancelled": "Cancelled a job",
   "job.stopped-budget": "Job stopped at its budget",
+  "policy.area-added": "Added a code area to the autonomy policy",
+  "policy.area-updated": "Updated a code area in the autonomy policy",
+  "policy.tier-changed": "Changed a tier in the autonomy policy",
+  "policy.loosened": "Autonomy loosened: agents may do more",
   "policy.tightened": "Autonomy tightened automatically",
-  "policy.changed": "Autonomy policy changed",
-  "memory.written": "Memory entry written",
+  "memory.updated": "Edited a memory entry",
+  "memory.retired": "Retired a memory entry",
 };
+
+/** Changes to how much agents may do; shown highlighted so they are not missed. */
+const ATTENTION = new Set(["policy.tightened", "policy.loosened"]);
+
+/** Where an activity line's subject lives in the app, if it can be linked. */
+function refLink(a: Activity): string | undefined {
+  const ref = a.ref;
+  if (!ref) return undefined;
+  switch (ref.type) {
+    case "project":
+      return `/projects/${ref.id}`;
+    case "job":
+      return `/jobs/${ref.id}`;
+    case "item":
+      return a.projectId ? `/queue/${a.projectId}/${ref.id}?status=all` : undefined;
+    case "memory":
+      // A retired entry no longer exists, so there is nothing to open.
+      return a.projectId && ref.kind && a.action !== "memory.retired"
+        ? `/projects/${a.projectId}/memory/${ref.kind}/${ref.id}`
+        : undefined;
+  }
+}
 
 const LIMITS = [50, 200, 1000];
 
@@ -97,17 +124,23 @@ export function ActivityPage() {
             </thead>
             <tbody>
               {activity.data.map((a, i) => (
-                <tr key={`${a.at}-${i}`} className={a.action === "policy.tightened" ? "row-attention" : undefined}>
+                <tr key={`${a.at}-${i}`} className={ATTENTION.has(a.action) ? "row-attention" : undefined}>
                   <td className="nowrap">{formatDateTime(a.at)}</td>
                   <td>
                     <ActorText actor={a.actor} />
                   </td>
                   <td>
                     <strong>{ACTION_LABEL[a.action] ?? a.action}</strong>
-                    {a.subject ? (
+                    {a.subject ?? a.ref?.id ? (
                       <>
                         {" "}
-                        <code>{a.subject}</code>
+                        {refLink(a) ? (
+                          <Link to={refLink(a)!}>
+                            <code>{a.subject ?? a.ref?.id}</code>
+                          </Link>
+                        ) : (
+                          <code>{a.subject ?? a.ref?.id}</code>
+                        )}
                       </>
                     ) : null}
                     {a.detail ? <div className="muted">{a.detail}</div> : null}

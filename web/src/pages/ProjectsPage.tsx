@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom";
-import { api, type ProjectDetail } from "../api";
+import { api } from "../api";
 import { Empty, ErrorNote, Loading, PageHeader } from "../components/ui";
 import { useAsync } from "../lib/useAsync";
 
@@ -14,14 +14,7 @@ export const STORAGE_LABEL = {
 } as const;
 
 export function ProjectsPage() {
-  const projects = useAsync(async () => {
-    const list = await api.listProjects();
-    // Counts come from the per-project route; a failure there should not hide the list.
-    const details = await Promise.all(
-      list.map((p) => api.getProject(p.id).catch((): ProjectDetail | undefined => undefined)),
-    );
-    return list.map((project, i) => ({ project, counts: details[i]?.counts }));
-  }, []);
+  const projects = useAsync(() => api.listProjectsWithCounts(), []);
 
   return (
     <div className="page">

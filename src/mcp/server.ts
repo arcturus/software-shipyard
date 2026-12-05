@@ -1,3 +1,4 @@
+import nodePath from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
@@ -71,6 +72,18 @@ function normalizePath(p: string): string {
   return p.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
 }
 
+/**
+ * A repo path with `.` and `..` segments resolved. Undefined when the path
+ * escapes the repository, or names nothing inside it.
+ */
+function resolveRepoPath(p: string): string | undefined {
+  const cleaned = normalizePath(p);
+  if (cleaned === "") return undefined;
+  const resolved = nodePath.posix.normalize(cleaned).replace(/\/+$/, "");
+  if (resolved === "" || resolved === "." || resolved === ".." || resolved.startsWith("../")) return undefined;
+  return resolved;
+}
+
 /** How specific a pattern is: the number of literal characters in it. */
 function specificity(pattern: string): number {
   return pattern.replace(/[*?]/g, "").length;
@@ -81,7 +94,8 @@ function specificity(pattern: string): number {
  * the most specific matching pattern wins.
  */
 export function matchArea(areas: CodeArea[], repoPath: string): { area: CodeArea; pattern: string } | undefined {
-  const target = normalizePath(repoPath);
+  const target = resolveRepoPath(repoPath);
+  if (target === undefined) return undefined;
   let best: { area: CodeArea; pattern: string; score: number } | undefined;
   for (const area of areas) {
     for (const raw of area.paths) {
@@ -96,6 +110,9 @@ export function matchArea(areas: CodeArea[], repoPath: string): { area: CodeArea
 }
 
 // ------------------------------------------------------------------ server
+
+/** The core's own default for listActivity. */
+const DEFAULT_ACTIVITY_LIMIT = 200;
 
 const PROPOSABLE_KINDS = [...MEMORY_KINDS, "drift"] as const;
 
@@ -168,7 +185,11 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
           people: z.array(z.object({ name: z.string().min(1), role: z.string().optional() })).optional(),
           repo: z
             .object({
-              path: z.string().optional().describe("Absolute path of a local checkout."),
+              path: z
+                .string()
+                .refine((value) => nodePath.isAbsolute(value), "must be an absolute path")
+                .optional()
+                .describe("Absolute path of a local checkout."),
               remote: z.string().optional(),
               defaultBranch: z.string().optional(),
             })
@@ -311,16 +332,18 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
       },
       ({ projectId, limit }) =>
         run(async () => {
-          if (projectId !== undefined) assertVisible(projectId);
-          const activity = await core.listActivity({
-            ...(projectId !== undefined ? { projectId } : {}),
-            ...(limit !== undefined ? { limit } : {}),
-          });
-          return {
-            activity: activity.filter((entry) =>
-              entry.projectId === undefined ? agent.projects === "*" : canSee(entry.projectId),
-            ),
-          };
+          const limited = limit !== undefined ? { limit } : {};
+          if (projectId !== undefined) {
+            assertVisible(projectId);
+            return { activity: await core.listActivity({ projectId, ...limited }) };
+          }
+          if (agent.projects === "*") return { activity: await core.listActivity(limited) };
+          // A limited agent: ask for each of its projects, so that other
+          // projects' activity cannot crowd its own out of the limit.
+          const visible = (await core.listProjects()).filter((p) => canSee(p.id));
+          const perProject = await Promise.all(visible.map((p) => core.listActivity({ projectId: p.id, ...limited })));
+          const merged = perProject.flat().sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+          return { activity: merged.slice(0, limit ?? DEFAULT_ACTIVITY_LIMIT) };
         }),
     );
   }

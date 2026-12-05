@@ -11,6 +11,7 @@ export interface MockState {
 
 const OWNER: Actor = { kind: "human", id: "owner", via: "web" };
 const JOB_ID = "job-20261201-a1b2c3";
+const STOPPED_JOB_ID = "job-20261203-d4e5f6";
 const JOB_ACTOR: Actor = { kind: "system", id: "relearn-map", via: "job", jobId: JOB_ID };
 const AGENT: Actor = { kind: "agent", id: "local-agent", via: "mcp" };
 const COMMIT = "4be7a90c1f2d3e4a5b6c7d8e9f00112233445566";
@@ -181,6 +182,21 @@ export function seed(empty: boolean): MockState {
       createdAt: "2026-12-02T11:30:00.000Z",
     },
     {
+      id: "q-20261203-bud001",
+      projectId: "paperboat",
+      kind: "budget",
+      title: "Relearn map pass stopped at its budget",
+      body: "The map pass reached its $2.00 budget before it finished reading the repository. It had not proposed anything new when it stopped.",
+      anchor: { commit: COMMIT, date: "2026-12-03T09:40:00.000Z" },
+      evidence: [],
+      payload: { jobId: STOPPED_JOB_ID, type: "relearn-map", budgetUsd: 2 },
+      status: "pending",
+      tier: 2,
+      proposedBy: { kind: "system", id: "relearn-map", via: "job", jobId: STOPPED_JOB_ID },
+      jobId: STOPPED_JOB_ID,
+      createdAt: "2026-12-03T09:40:00.000Z",
+    },
+    {
       ...base,
       id: "q-20261201-sto001",
       kind: "area",
@@ -263,6 +279,24 @@ export function seed(empty: boolean): MockState {
 
   const jobs: Job[] = [
     {
+      id: STOPPED_JOB_ID,
+      projectId: "paperboat",
+      type: "relearn-map",
+      status: "stopped-budget",
+      budgetUsd: 2,
+      spentUsd: 2,
+      worker: "claude",
+      startedBy: AGENT,
+      createdAt: "2026-12-03T09:30:00.000Z",
+      startedAt: "2026-12-03T09:30:01.000Z",
+      finishedAt: "2026-12-03T09:40:00.000Z",
+      itemIds: ["q-20261203-bud001"],
+      log: [
+        { at: "2026-12-03T09:30:01.000Z", message: "Worker started." },
+        { at: "2026-12-03T09:40:00.000Z", message: "Reached the budget of $2.00. Stopped." },
+      ],
+    },
+    {
       id: JOB_ID,
       projectId: "paperboat",
       type: "relearn-map",
@@ -285,13 +319,17 @@ export function seed(empty: boolean): MockState {
   ];
 
   const activity: Activity[] = [
-    { at: "2026-12-03T14:00:00.000Z", actor: AGENT, projectId: "tidepool", action: "project.created", subject: "tidepool" },
+    { at: "2026-12-03T14:00:00.000Z", actor: AGENT, projectId: "tidepool", action: "project.created", subject: "tidepool", ref: { type: "project", id: "tidepool" } },
+    { at: "2026-12-03T09:40:00.000Z", actor: { kind: "system", id: "relearn-map", via: "job", jobId: STOPPED_JOB_ID }, projectId: "paperboat", action: "job.stopped-budget", subject: STOPPED_JOB_ID, ref: { type: "job", id: STOPPED_JOB_ID } },
+    { at: "2026-12-03T09:30:00.000Z", actor: AGENT, projectId: "paperboat", action: "job.started", subject: STOPPED_JOB_ID, ref: { type: "job", id: STOPPED_JOB_ID } },
     { at: "2026-12-02T16:05:00.000Z", actor: AGENT, projectId: "paperboat", action: "item.accepted", subject: "q-20261202-hot001", detail: "Back office uses the old table component" },
+    { at: "2026-12-02T13:00:00.000Z", actor: OWNER, projectId: "paperboat", action: "policy.loosened", subject: "open-question", detail: "Open question entries: tier 2 to tier 1." },
     { at: "2026-12-02T12:00:00.000Z", actor: { kind: "system", id: "policy", via: "job" }, projectId: "paperboat", action: "policy.tightened", subject: "open-question", detail: "An automatically accepted entry was found to be wrong." },
-    { at: "2026-12-01T10:02:00.000Z", actor: OWNER, projectId: "paperboat", action: "item.rejected", subject: "q-20261201-rej001", detail: "Area: Utilities" },
-    { at: "2026-12-01T10:00:00.000Z", actor: OWNER, projectId: "paperboat", action: "item.accepted", subject: "q-20261201-sto001", detail: "Area: Storefront" },
-    { at: "2026-12-01T09:05:00.000Z", actor: OWNER, projectId: "paperboat", action: "job.started", subject: JOB_ID },
-    { at: "2026-12-01T09:00:00.000Z", actor: OWNER, projectId: "paperboat", action: "project.created", subject: "paperboat" },
+    { at: "2026-12-01T10:05:00.000Z", actor: OWNER, projectId: "paperboat", action: "policy.area-added", subject: "storefront", detail: "Storefront" },
+    { at: "2026-12-01T10:02:00.000Z", actor: OWNER, projectId: "paperboat", action: "item.rejected", subject: "q-20261201-rej001", detail: "Area: Utilities", ref: { type: "item", id: "q-20261201-rej001" } },
+    { at: "2026-12-01T10:00:00.000Z", actor: OWNER, projectId: "paperboat", action: "item.accepted", subject: "q-20261201-sto001", detail: "Area: Storefront", ref: { type: "item", id: "q-20261201-sto001" } },
+    { at: "2026-12-01T09:05:00.000Z", actor: OWNER, projectId: "paperboat", action: "job.started", subject: JOB_ID, ref: { type: "job", id: JOB_ID } },
+    { at: "2026-12-01T09:00:00.000Z", actor: OWNER, projectId: "paperboat", action: "project.created", subject: "paperboat", ref: { type: "project", id: "paperboat" } },
   ];
 
   return { projects, policies, queue, memory, jobs, activity };

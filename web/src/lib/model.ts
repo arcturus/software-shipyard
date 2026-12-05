@@ -146,7 +146,7 @@ export function acceptEffect(kind: ReviewKind): string {
     case "drift":
       return "Accepting records that this finding is real. Nothing else changes yet.";
     case "budget":
-      return "Accepting records your decision to continue. Nothing else changes yet.";
+      return "Accepting starts a new run of the job with the budget shown above. Rejecting leaves the job stopped.";
     default:
       return "";
   }
@@ -179,6 +179,7 @@ export function slugify(text: string): string {
   return text
     .toLowerCase()
     .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 41);

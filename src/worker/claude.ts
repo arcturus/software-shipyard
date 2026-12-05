@@ -1,7 +1,7 @@
 import path from "node:path";
 import { realpathSync } from "node:fs";
 import { query, type CanUseTool, type Options } from "@anthropic-ai/claude-agent-sdk";
-import type { Worker, WorkerResult, WorkerTask } from "../core/types.js";
+import { WorkerError, type Worker, type WorkerResult, type WorkerTask } from "../core/types.js";
 
 /** The only tools the agent is given. Nothing here can change a file or run a command. */
 const READ_TOOLS = ["Read", "Grep", "Glob"] as const;
@@ -32,27 +32,64 @@ const SYSTEM_PROMPT = [
   "When you have finished, return the final answer in the required structured format.",
 ].join("\n");
 
-function isInside(root: string, candidate: string): boolean {
-  const resolved = path.resolve(root, candidate);
-  let real = resolved;
-  try {
-    real = realpathSync(resolved);
-  } catch {
-    // The path may not exist (a glob, or a file the agent guessed); judge it as written.
+/**
+ * Resolves symlinks in the part of the path that exists, so a link inside the
+ * directory that points outside is caught even when the final file is missing.
+ */
+function realish(resolved: string): string {
+  let existing = resolved;
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      return path.join(realpathSync(existing), ...rest);
+    } catch {
+      const parent = path.dirname(existing);
+      if (parent === existing) return resolved;
+      rest.unshift(path.basename(existing));
+      existing = parent;
+    }
   }
-  const rel = path.relative(root, real);
+}
+
+function isInside(root: string, candidate: string): boolean {
+  const rel = path.relative(root, realish(path.resolve(root, candidate)));
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-/** Second layer: deny every tool that is not a read inside the working directory. */
-function readOnlyGate(root: string): CanUseTool {
+/** True for a glob that is absolute, starts from the home directory, or climbs with a `..` segment. */
+function escapes(pattern: string): boolean {
+  if (path.isAbsolute(pattern) || path.win32.isAbsolute(pattern) || pattern.startsWith("~")) return true;
+  // `..` as a whole segment, also inside a brace list such as {..,src}/x
+  return /(^|[\\/{,])\.\.($|[\\/},])/.test(pattern);
+}
+
+const DENY_OUTSIDE = "Only files inside the working directory can be read.";
+
+/**
+ * Second layer: deny every tool that is not a read inside the working directory.
+ *
+ * Fields that can carry a location, per the SDK's tool input types:
+ * - Read: `file_path`
+ * - Glob: `pattern` (a glob), `path`
+ * - Grep: `path`, `glob`. Its `pattern` is a regular expression matched against file contents, not a location.
+ * Any other text argument that looks like a location outside the directory is refused as well.
+ */
+export function readOnlyGate(root: string): CanUseTool {
   return async (toolName, input) => {
     if (!(READ_TOOLS as readonly string[]).includes(toolName)) {
       return { behavior: "deny", message: `${toolName} is not available: this worker is read-only.` };
     }
-    const target = input["file_path"] ?? input["path"];
-    if (typeof target === "string" && !isInside(root, target)) {
-      return { behavior: "deny", message: "Only files inside the working directory can be read." };
+    if (toolName === "Read" && typeof input["file_path"] !== "string") {
+      return { behavior: "deny", message: "Read needs a file path inside the working directory." };
+    }
+    for (const [key, value] of Object.entries(input)) {
+      if (typeof value !== "string") continue;
+      if (key === "file_path" || key === "path") {
+        if (!isInside(root, value)) return { behavior: "deny", message: DENY_OUTSIDE };
+        continue;
+      }
+      if (toolName === "Grep" && key === "pattern") continue;
+      if (escapes(value)) return { behavior: "deny", message: DENY_OUTSIDE };
     }
     return { behavior: "allow", updatedInput: input };
   };
@@ -131,7 +168,7 @@ export function createClaudeWorker(options: { model?: string } = {}): Worker {
               try {
                 output = JSON.parse(message.result);
               } catch {
-                throw new Error("The worker finished without output in the required format.");
+                throw new WorkerError("The worker finished without output in the required format.", costUsd);
               }
             }
             return { output, costUsd, stoppedForBudget: false };
@@ -140,12 +177,14 @@ export function createClaudeWorker(options: { model?: string } = {}): Worker {
             return { costUsd, stoppedForBudget: true };
           }
           const detail = message.errors?.length ? `: ${message.errors.join("; ")}` : "";
-          throw new Error(`The worker stopped (${message.subtype})${detail}`);
+          throw new WorkerError(`The worker stopped (${message.subtype})${detail}`, costUsd);
         }
         throw new Error("The worker ended without a result.");
       } catch (error) {
-        if (abortController.signal.aborted) throw new Error("The worker was cancelled.");
-        throw error;
+        // Whatever went wrong, a run that cost money reports the cost with its failure.
+        if (abortController.signal.aborted) throw new WorkerError("The worker was cancelled.", costUsd);
+        if (error instanceof WorkerError || !(costUsd > 0)) throw error;
+        throw new WorkerError(error instanceof Error ? error.message : String(error), costUsd);
       } finally {
         task.signal?.removeEventListener("abort", onAbort);
       }

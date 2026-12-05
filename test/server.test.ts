@@ -313,3 +313,72 @@ describe("web app and tokens on disk", () => {
     expect(await readFile(tokensPath(dir), "utf8")).toBe('{"ownerToken": 1}');
   });
 });
+
+describe("changes after the first run", () => {
+  it("returns pending and memory counts with the project list", async () => {
+    const body = await (await call("GET", "/api/projects")).json();
+    expect(body.counts).toEqual({ mike: { pending: 2, memory: 2 }, shipyard: { pending: 1, memory: 1 } });
+  });
+
+  it("rejects a repo path that is not absolute, without calling the core", async () => {
+    const input = { id: "rel-path", name: "Rel", owner: { name: "Me" }, entry: "relearn" };
+    const res = await call("POST", "/api/projects", { ...input, repo: { path: "." } });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error.message).toContain("repo.path");
+    expect(lastCall("createProject")).toBeUndefined();
+    expect((await call("POST", "/api/projects", { ...input, repo: { path: "/srv/checkouts/rel" } })).status).toBe(201);
+  });
+
+  it("returns a job with a summary of the items it proposed, in the job's order", async () => {
+    core.jobs[0]!.itemIds = ["q-area", "q-gone", "q-map"];
+    const body = await (await call("GET", "/api/jobs/job-mike")).json();
+    expect(body.job.id).toBe("job-mike");
+    expect(body.items).toEqual([
+      { id: "q-area", title: "area q-area", kind: "area", status: "pending" },
+      { id: "q-map", title: "system-map q-map", kind: "system-map", status: "pending" },
+    ]);
+    expect((await (await call("GET", "/api/jobs/job-ship")).json()).items).toEqual([]);
+  });
+
+  it("updates a memory entry as the owner", async () => {
+    const res = await call("PATCH", "/api/projects/mike/memory/decision/why-stripe", { title: "Why Stripe", body: "New body" });
+    expect(res.status).toBe(200);
+    const { entry } = await res.json();
+    expect(entry.title).toBe("Why Stripe");
+    expect(entry.acceptance).toMatchObject({ mode: "human-web", edited: true });
+    const args = lastCall("updateMemoryEntry")!.args;
+    expect(args.slice(0, 4)).toEqual(["mike", "decision", "why-stripe", { title: "Why Stripe", body: "New body" }]);
+    expect(args[4]).toEqual(OWNER);
+  });
+
+  it("validates a memory update and maps not found", async () => {
+    expect((await call("PATCH", "/api/projects/mike/memory/decision/why-stripe", {})).status).toBe(400);
+    expect((await call("PATCH", "/api/projects/mike/memory/decision/why-stripe", { title: " " })).status).toBe(400);
+    expect((await call("PATCH", "/api/projects/mike/memory/nonsense/why-stripe", { body: "x" })).status).toBe(400);
+    expect(lastCall("updateMemoryEntry")).toBeUndefined();
+    expect((await call("PATCH", "/api/projects/mike/memory/decision/ghost", { body: "x" })).status).toBe(404);
+  });
+
+  it("retires a memory entry with a reason and answers 204", async () => {
+    const url = "/api/projects/mike/memory/decision/why-stripe";
+    expect((await call("DELETE", url)).status).toBe(400);
+    expect((await call("DELETE", url, { reason: "  " })).status).toBe(400);
+    expect(lastCall("retireMemoryEntry")).toBeUndefined();
+
+    const res = await call("DELETE", url, { reason: "It was wrong." });
+    expect(res.status).toBe(204);
+    expect(await res.text()).toBe("");
+    const args = lastCall("retireMemoryEntry")!.args;
+    expect(args).toEqual(["mike", "decision", "why-stripe", { reason: "It was wrong." }, OWNER]);
+    expect(core.memory.some((e) => e.id === "why-stripe")).toBe(false);
+    expect((await call("DELETE", url, { reason: "Again." })).status).toBe(404);
+    expect((await call("DELETE", "/api/projects/mike/memory/nonsense/x", { reason: "r" })).status).toBe(400);
+  });
+
+  it("never lets an agent token update or retire memory", async () => {
+    const url = "/api/projects/mike/memory/decision/why-stripe";
+    expect((await call("PATCH", url, { body: "x" }, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("DELETE", url, { reason: "r" }, MANAGER_TOKEN)).status).toBe(401);
+    expect(core.calls).toHaveLength(0);
+  });
+});

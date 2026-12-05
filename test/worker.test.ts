@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { createClaudeWorker } from "../src/worker/claude.js";
+import { createClaudeWorker, readOnlyGate } from "../src/worker/claude.js";
 import { createFakeWorker, FAKE_RELEARN_MAP_OUTPUT } from "../src/worker/fake.js";
 import type { WorkerTask } from "../src/core/types.js";
 
@@ -34,6 +34,54 @@ describe("fake worker", () => {
     const controller = new AbortController();
     controller.abort();
     await expect(createFakeWorker().run(task({ signal: controller.signal }))).rejects.toThrow(/cancelled/);
+  });
+});
+
+describe("read-only gate", () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-gate-")));
+  mkdirSync(path.join(root, "src"));
+  writeFileSync(path.join(root, "src", "a.ts"), "export {};\n");
+  symlinkSync(tmpdir(), path.join(root, "link-out"));
+  const gate = readOnlyGate(root);
+  const ask = async (tool: string, input: Record<string, unknown>) =>
+    (await gate(tool, input, { signal: new AbortController().signal } as never))?.behavior;
+
+  it("allows reads and searches inside the working directory", async () => {
+    expect(await ask("Read", { file_path: path.join(root, "src/a.ts") })).toBe("allow");
+    expect(await ask("Read", { file_path: "src/a.ts", offset: 1, limit: 10, pages: "1-5" })).toBe("allow");
+    expect(await ask("Glob", { pattern: "**/*.ts" })).toBe("allow");
+    expect(await ask("Glob", { pattern: "src/{a,b}/*.ts", path: root })).toBe("allow");
+    expect(await ask("Glob", { pattern: "docs/..hidden/*" })).toBe("allow");
+    expect(await ask("Grep", { pattern: "a\\.\\./b|^/etc", path: "src", glob: "*.{ts,tsx}", output_mode: "content" })).toBe("allow");
+  });
+
+  it("refuses every tool that is not a read", async () => {
+    for (const tool of ["Bash", "Write", "Edit", "WebFetch", "Agent", "mcp__anything__tool"]) {
+      expect(await ask(tool, { file_path: path.join(root, "x") })).toBe("deny");
+    }
+  });
+
+  it("refuses a file or directory outside the working directory", async () => {
+    expect(await ask("Read", { file_path: "/etc/passwd" })).toBe("deny");
+    expect(await ask("Read", { file_path: "../outside.txt" })).toBe("deny");
+    expect(await ask("Read", { file_path: path.join(root, "src/../../outside.txt") })).toBe("deny");
+    expect(await ask("Read", { file_path: path.join(root, "link-out", "x.txt") })).toBe("deny");
+    expect(await ask("Read", {})).toBe("deny");
+    expect(await ask("Glob", { pattern: "*", path: path.dirname(root) })).toBe("deny");
+    expect(await ask("Grep", { pattern: "secret", path: "/etc" })).toBe("deny");
+    expect(await ask("Grep", { pattern: "secret", path: "link-out" })).toBe("deny");
+  });
+
+  it("refuses a glob that is absolute or climbs out", async () => {
+    for (const pattern of ["../../**/*.env", "/etc/*", "~/.ssh/*", "src/../../*", "{..,src}/*", "src/..", "..\\x"]) {
+      expect(await ask("Glob", { pattern })).toBe("deny");
+      expect(await ask("Grep", { pattern: "x", glob: pattern })).toBe("deny");
+    }
+  });
+
+  it("refuses an unknown text argument that points outside", async () => {
+    expect(await ask("Glob", { pattern: "*", cwd: "/etc" })).toBe("deny");
+    expect(await ask("Grep", { pattern: "x", directory: "../.." })).toBe("deny");
   });
 });
 

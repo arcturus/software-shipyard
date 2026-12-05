@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type {
   AreaPayload,
+  BudgetPayload,
   DecideInput,
   Permission,
   Project,
@@ -26,12 +27,14 @@ import {
 } from "../components/ui";
 import {
   ACCEPTANCE_LABEL,
+  JOB_TYPE_LABEL,
   KIND_LABEL,
   REVIEW_KINDS,
   TIER_NAME,
   TIER_REVIEW_HELP,
   acceptEffect,
   formatDateTime,
+  formatUsd,
 } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
@@ -46,6 +49,11 @@ const STATUS_FILTERS: { value: StatusFilter; label: string }[] = [
 function isAreaPayload(payload: QueueItem["payload"]): payload is AreaPayload {
   const p = payload as Partial<AreaPayload> | undefined;
   return !!p && typeof p.id === "string" && typeof p.name === "string" && Array.isArray(p.paths);
+}
+
+function isBudgetPayload(payload: QueueItem["payload"]): payload is BudgetPayload {
+  const p = payload as Partial<BudgetPayload> | undefined;
+  return !!p && typeof p.jobId === "string" && typeof p.type === "string" && typeof p.budgetUsd === "number";
 }
 
 function isTierPayload(payload: QueueItem["payload"]): payload is TierPayload {
@@ -69,15 +77,17 @@ export function QueuePage() {
   const [flash, setFlash] = useState<string | undefined>(undefined);
 
   const projects = useAsync(() => api.listProjects(), []);
-  const queue = useAsync(
-    () =>
-      api.listQueue({
-        status: status === "all" ? undefined : status,
-        projectId: projectFilter || undefined,
-        kind: kindFilter || undefined,
-      }),
-    [status, projectFilter, kindFilter],
-  );
+  const queue = useAsync(async () => {
+    const list = await api.listQueue({
+      status: status === "all" ? undefined : status,
+      projectId: projectFilter || undefined,
+      kind: kindFilter || undefined,
+    });
+    // The API lists newest first. Pending items are reviewed in the order they were
+    // proposed, so a code area comes before the system map entry that describes it.
+    if (status !== "pending") return list;
+    return [...list].reverse().sort((x, y) => x.createdAt.localeCompare(y.createdAt));
+  }, [status, projectFilter, kindFilter]);
 
   const items = queue.data;
   const searchText = search.toString() ? `?${search.toString()}` : "";
@@ -306,6 +316,7 @@ function ItemReviewLoaded({
 }) {
   const area = item.kind === "area" && isAreaPayload(item.payload) ? item.payload : undefined;
   const tierChange = item.kind === "tier" && isTierPayload(item.payload) ? item.payload : undefined;
+  const budget = item.kind === "budget" && isBudgetPayload(item.payload) ? item.payload : undefined;
 
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(item.title);
@@ -499,9 +510,44 @@ function ItemReviewLoaded({
         </section>
       ) : null}
 
+      {item.kind === "budget" ? (
+        <section className="panel">
+          <h3>Continue or not</h3>
+          {budget ? (
+            <>
+              <dl className="meta">
+                <div>
+                  <dt>Job that stopped</dt>
+                  <dd>
+                    <Link to={`/jobs/${budget.jobId}`}>{JOB_TYPE_LABEL[budget.type] ?? budget.type}</Link>{" "}
+                    <code>{budget.jobId}</code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Budget for a new run</dt>
+                  <dd>
+                    <strong>{formatUsd(budget.budgetUsd)}</strong>
+                  </dd>
+                </div>
+              </dl>
+              <p>
+                Accepting starts a new run of this job with a budget of {formatUsd(budget.budgetUsd)}. It spends
+                real money, up to that amount. The new run does not repeat what earlier runs already proposed.
+                Rejecting leaves the job stopped and spends nothing.
+              </p>
+            </>
+          ) : (
+            <p className="note note-warn">
+              This item does not say which job stopped or what budget a new run would get, so accepting it only
+              records your decision.
+            </p>
+          )}
+        </section>
+      ) : null}
+
       <section>
         <div className="section-head">
-          <h3>{item.kind === "area" || item.kind === "tier" ? "Reasoning" : "Content"}</h3>
+          <h3>{item.kind === "area" || item.kind === "tier" || item.kind === "budget" ? "Reasoning" : "Content"}</h3>
           {canDecide ? (
             editing ? (
               <button type="button" className="link-button" onClick={discardEdits}>
@@ -560,7 +606,11 @@ function ItemReviewLoaded({
           </p>
           {canDecide ? (
             <>
-              <p>{acceptEffect(item.kind)}</p>
+              <p>
+                {item.kind === "budget" && !budget
+                  ? "Accepting records your decision. Nothing else changes."
+                  : acceptEffect(item.kind)}
+              </p>
               {changed ? <p className="note note-info">You have edited this item. It will be recorded as edited by you.</p> : null}
               <label className="field">
                 <span className="field-label">Note (optional)</span>

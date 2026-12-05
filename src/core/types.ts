@@ -153,6 +153,13 @@ export interface AreaPayload {
   description: string;
 }
 
+/** Payload of a `budget` item. Accepting it starts a new job of the same type with this budget. */
+export interface BudgetPayload {
+  jobId: string;
+  type: JobType;
+  budgetUsd: number;
+}
+
 /** Payload of a `tier` item. */
 export interface TierPayload {
   target: { type: "code"; areaId: string } | { type: "knowledge"; kind: KnowledgeKind };
@@ -173,7 +180,7 @@ export interface QueueItem {
   /** Why the proposer believes this: file paths, observations. */
   evidence: string[];
   /** Structured content for `area` and `tier` items. */
-  payload?: AreaPayload | TierPayload | Record<string, unknown>;
+  payload?: AreaPayload | TierPayload | BudgetPayload | Record<string, unknown>;
   status: QueueStatus;
   /** The tier that governed this item when it was proposed. */
   tier: Tier;
@@ -277,6 +284,8 @@ export interface Activity {
   /** e.g. project.created, item.proposed, item.accepted, item.rejected, job.started, policy.tightened */
   action: string;
   subject?: string;
+  /** What the action was about, so interfaces can link to it. */
+  ref?: { type: "project" | "item" | "job" | "memory"; id: string; kind?: MemoryKind };
   detail?: string;
 }
 
@@ -317,6 +326,17 @@ export interface WorkerResult {
   stoppedForBudget: boolean;
 }
 
+/** Thrown by a worker when a run fails after spending money, so the cost is not lost. */
+export class WorkerError extends Error {
+  constructor(
+    message: string,
+    public readonly costUsd: number,
+  ) {
+    super(message);
+    this.name = "WorkerError";
+  }
+}
+
 export interface Worker {
   name: string;
   run(task: WorkerTask): Promise<WorkerResult>;
@@ -338,6 +358,8 @@ export interface JobContext {
   /** Adds a review item (auto-accepted if its tier is 1). Records it on the job. */
   propose(input: ProposeInput): Promise<QueueItem>;
   listMemory(filter?: { kind?: MemoryKind; areaId?: string }): Promise<MemoryEntry[]>;
+  /** This project's review items, so a job can avoid proposing something twice. */
+  listQueue(filter?: { status?: QueueStatus; kind?: ReviewKind }): Promise<QueueItem[]>;
   signal: AbortSignal;
 }
 
@@ -379,6 +401,27 @@ export interface ShipyardCore {
   getMemoryEntry(projectId: string, kind: MemoryKind, entryId: string): Promise<MemoryEntry>;
   /** Plain case-insensitive text search over title and body. */
   searchMemory(projectId: string, query: string): Promise<MemoryEntry[]>;
+  /** Owner in the web app only. The entry is then marked as reviewed and edited by a human. */
+  updateMemoryEntry(
+    projectId: string,
+    kind: MemoryKind,
+    entryId: string,
+    input: { title?: string; body?: string },
+    actor: Actor,
+  ): Promise<MemoryEntry>;
+  /**
+   * Owner in the web app only. Removes the entry from memory (git keeps its history).
+   * Retiring an entry that was accepted automatically tightens that kind by one tier.
+   */
+  retireMemoryEntry(
+    projectId: string,
+    kind: MemoryKind,
+    entryId: string,
+    input: { reason: string },
+    actor: Actor,
+  ): Promise<void>;
+  /** Pending review items and memory entries per project id. */
+  countsByProject(): Promise<Record<string, { pending: number; memory: number }>>;
 
   startJob(input: StartJobInput, actor: Actor): Promise<Job>;
   getJob(jobId: string): Promise<Job>;

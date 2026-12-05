@@ -135,3 +135,11 @@ About $1.50 of agent spend through the shipyard itself: $1.40 for the map pass a
 - Yard: `~/playground/shipyard-yard`, 73 commits.
 - Shipyard project: 17 decisions in memory, no code areas yet.
 - Second project: 31 proposals pending review.
+
+## Follow-up the same day
+
+- The kit got its first commit.
+- A code review of the source found 10 issues, 7 of them worth fixing before going further: a failed run losing its cost, a damaged policy file able to crash the server or block a project, a cancelled job freeing its slot too early, search patterns escaping the worker's read-only check, a tier lookup fooled by `..` in a path, relative repository paths, and an empty activity list for restricted agents. None was a hole in the approval rules.
+- All 10 were fixed, together with gaps 1 to 7 above. Fixing the read-only check exposed one more hole the review had missed, a symlink case, which was closed too.
+- The test count went from 88 to 119.
+- The spec's "Version one" section was rewritten after the owner's rejection: version one is proven on the shipyard itself, taking one piece of work from intent to merged change, and other projects are tests.

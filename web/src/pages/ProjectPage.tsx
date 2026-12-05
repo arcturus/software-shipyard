@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import type { MemoryKind, Policy, Project } from "../../../src/core/types";
 import { api } from "../api";
@@ -32,6 +32,22 @@ export function ProjectPage() {
     shouldPoll: (list) => list.some((j) => isJobActive(j.status)),
   });
   const memory = useAsync(() => api.listMemory(projectId), [projectId]);
+
+  // While a job runs it adds review items, and it may change the policy and memory.
+  // Reload them as its proposals arrive and once more when it finishes.
+  const jobSignature = (jobs.data ?? []).map((j) => `${j.id}:${j.status}:${j.itemIds.length}`).join("|");
+  const seenSignature = useRef<{ projectId: string; signature: string } | undefined>(undefined);
+  const reloadDetail = detail.reload;
+  const reloadMemory = memory.reload;
+  useEffect(() => {
+    if (jobs.data === undefined) return;
+    const seen = seenSignature.current;
+    seenSignature.current = { projectId, signature: jobSignature };
+    // The first list for a project is the starting point, not a change.
+    if (!seen || seen.projectId !== projectId || seen.signature === jobSignature) return;
+    void reloadDetail();
+    void reloadMemory();
+  }, [projectId, jobSignature, jobs.data, reloadDetail, reloadMemory]);
 
   if (detail.error) {
     return (

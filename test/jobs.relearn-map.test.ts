@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   BudgetStop,
   DEFAULT_KNOWLEDGE_AREAS,
+  WorkerError,
   type Actor,
   type AreaPayload,
   type Job,
@@ -38,7 +39,7 @@ beforeAll(() => {
 
 afterAll(() => rmSync(repo, { recursive: true, force: true }));
 
-function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memory?: MemoryEntry[]; budget?: number; repoPath?: string } = {}) {
+function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memory?: MemoryEntry[]; queue?: Partial<QueueItem>[]; budget?: number; repoPath?: string } = {}) {
   const project: Project = {
     id: "demo",
     name: "Demo",
@@ -90,6 +91,10 @@ function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memo
     },
     listMemory: async (filter) =>
       (overrides.memory ?? []).filter((entry) => (!filter?.kind || entry.kind === filter.kind) && (!filter?.areaId || entry.areaId === filter.areaId)),
+    listQueue: async (filter) =>
+      ((overrides.queue ?? []) as QueueItem[]).filter(
+        (item) => (!filter?.status || item.status === filter.status) && (!filter?.kind || item.kind === filter.kind),
+      ),
     signal: new AbortController().signal,
   };
   return { ctx, proposed, logs, job };
@@ -125,8 +130,16 @@ describe("relearn-map handler", () => {
       description: "The HTTP API that owns the data and the business rules.",
     });
     expect(maps).toHaveLength(3);
-    expect(maps.map((item) => item.areaId)).toEqual(["api", "web", undefined]);
-    expect(maps[2]?.title).toContain("overview");
+    expect(maps.map((item) => item.areaId)).toEqual([undefined, "api", "web"]);
+    expect(maps[0]?.title).toContain("overview");
+    // Reviewed in this order: the overview, then each area followed by its system map.
+    expect(proposed.map((item) => `${item.kind}:${item.areaId ?? ""}`)).toEqual([
+      "system-map:",
+      "area:api",
+      "system-map:api",
+      "area:web",
+      "system-map:web",
+    ]);
 
     for (const item of proposed) {
       expect(item.anchor?.commit).toBe(head);
@@ -176,6 +189,43 @@ describe("relearn-map handler", () => {
 
     expect(proposed.map((item) => `${item.kind}:${item.areaId}`)).toEqual(["area:web", "system-map:web"]);
     expect(buildInstructions(ctx.project, ctx.policy)).toContain("`api` (API)");
+  });
+
+  it("does not repeat what an earlier run left pending or had accepted", async () => {
+    const { ctx, proposed, logs } = stubContext(createFakeWorker(), {
+      queue: [
+        { kind: "area", status: "pending", areaId: "api", payload: { id: "api", name: "API", paths: [], description: "" } },
+        { kind: "system-map", status: "pending", areaId: "api" },
+        { kind: "area", status: "accepted", payload: { id: "web", name: "Web", paths: [], description: "" } },
+        { kind: "system-map", status: "pending" },
+        { kind: "system-map", status: "rejected", areaId: "web" },
+      ],
+    });
+
+    await relearnMapHandler.run(ctx);
+
+    // Only the web system map is new: its earlier proposal was rejected, so it may be proposed again.
+    expect(proposed.map((item) => `${item.kind}:${item.areaId ?? ""}`)).toEqual(["system-map:web"]);
+    expect(logs.at(-1)).toContain("left out 2 already proposed");
+  });
+
+  it("proposes an area again after its earlier proposal was rejected", async () => {
+    const { ctx, proposed } = stubContext(createFakeWorker(), {
+      queue: [{ kind: "area", status: "rejected", areaId: "api", payload: { id: "api", name: "API", paths: [], description: "" } }],
+    });
+    await relearnMapHandler.run(ctx);
+    expect(proposed.filter((item) => item.kind === "area").map((item) => item.areaId)).toEqual(["api", "web"]);
+  });
+
+  it("records what a failed worker run cost before failing", async () => {
+    const worker = createFakeWorker(() => {
+      throw new WorkerError("The worker stopped (error_max_turns)", 2.4);
+    });
+    const { ctx, proposed, job } = stubContext(worker, { budget: 5 });
+
+    await expect(relearnMapHandler.run(ctx)).rejects.toBeInstanceOf(WorkerError);
+    expect(job.spentUsd).toBeCloseTo(2.4);
+    expect(proposed).toHaveLength(0);
   });
 
   it("rejects output that does not match the format, and still records the spend", async () => {

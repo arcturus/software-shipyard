@@ -254,6 +254,38 @@ export function createStubCore(): StubCore {
       );
     },
 
+    async updateMemoryEntry(projectId, kind, entryId, input, actor) {
+      record("updateMemoryEntry", projectId, kind, entryId, input, actor);
+      needProject(projectId);
+      if (actor.kind !== "human") throw new ShipyardError("forbidden", "Only the owner, in the web app.");
+      const entry = memory.find((e) => e.projectId === projectId && e.kind === kind && e.id === entryId);
+      if (!entry) throw new ShipyardError("not_found", `Entry "${entryId}" not found.`);
+      if (input.title !== undefined) entry.title = input.title;
+      if (input.body !== undefined) entry.body = input.body;
+      entry.acceptance = { by: actor, at: NOW, mode: "human-web", edited: true };
+      entry.updatedAt = NOW;
+      return entry;
+    },
+    async retireMemoryEntry(projectId, kind, entryId, input, actor) {
+      record("retireMemoryEntry", projectId, kind, entryId, input, actor);
+      needProject(projectId);
+      if (actor.kind !== "human") throw new ShipyardError("forbidden", "Only the owner, in the web app.");
+      const index = memory.findIndex((e) => e.projectId === projectId && e.kind === kind && e.id === entryId);
+      if (index < 0) throw new ShipyardError("not_found", `Entry "${entryId}" not found.`);
+      memory.splice(index, 1);
+    },
+    async countsByProject() {
+      record("countsByProject");
+      const counts: Record<string, { pending: number; memory: number }> = {};
+      for (const id of projects.keys()) {
+        counts[id] = {
+          pending: items.filter((i) => i.projectId === id && i.status === "pending").length,
+          memory: memory.filter((e) => e.projectId === id).length,
+        };
+      }
+      return counts;
+    },
+
     async startJob(input: StartJobInput, actor: Actor) {
       record("startJob", input, actor);
       needProject(input.projectId);

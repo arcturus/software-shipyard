@@ -355,3 +355,102 @@ describe("matchArea", () => {
     expect(matchArea([area("a", "a.b")], "axb")).toBeUndefined();
   });
 });
+
+describe("changes after the first run", () => {
+  const LEAD = "lead-token-0123456789abcdef";
+  const owner = { kind: "human", id: "owner", via: "web" } as const;
+
+  function limitedTo(...projects: string[]) {
+    app = createApp({
+      core,
+      tokens: { ownerToken: OWNER_TOKEN, agents: [{ id: "lead", token: LEAD, manage: true, projects }] },
+    });
+    return connect(LEAD);
+  }
+
+  it("gives a limited agent its own activity even when other projects are busier", async () => {
+    // Newest first, as the core returns it: five recent entries for a project this agent cannot see.
+    core.activity.unshift(
+      ...[5, 4, 3, 2, 1].map((n) => ({
+        at: `2026-12-05T11:00:0${n}.000Z`,
+        actor: owner,
+        projectId: "shipyard",
+        action: "item.proposed",
+      })),
+    );
+    core.activity.push({ at: "2026-12-05T09:00:00.000Z", actor: owner, projectId: "mike", action: "job.started" });
+    const client = await limitedTo("mike");
+
+    const two = await callTool(client, "list_activity", { limit: 2 });
+    expect(two.data.activity.map((a: { projectId: string }) => a.projectId)).toEqual(["mike", "mike"]);
+    // Newest first.
+    expect(two.data.activity.map((a: { action: string }) => a.action)).toEqual(["project.created", "job.started"]);
+
+    expect((await callTool(client, "list_activity", { limit: 1 })).data.activity).toHaveLength(1);
+    const all = await callTool(client, "list_activity");
+    expect(all.data.activity).toHaveLength(2);
+    expect(all.data.activity.every((a: { projectId?: string }) => a.projectId === "mike")).toBe(true);
+  });
+
+  it("merges activity across a limited agent's projects, newest first, within the limit", async () => {
+    core.activity.length = 0;
+    core.activity.push(
+      { at: "2026-12-05T10:00:03.000Z", actor: owner, projectId: "mike", action: "c" },
+      { at: "2026-12-05T10:00:02.000Z", actor: owner, projectId: "shipyard", action: "b" },
+      { at: "2026-12-05T10:00:01.000Z", actor: owner, projectId: "mike", action: "a" },
+      { at: "2026-12-05T10:00:04.000Z", actor: owner, action: "yard-wide" },
+    );
+    const client = await limitedTo("mike", "shipyard");
+    const listed = await callTool(client, "list_activity", { limit: 2 });
+    expect(listed.data.activity.map((a: { action: string }) => a.action)).toEqual(["c", "b"]);
+    expect((await callTool(client, "list_activity")).data.activity.map((a: { action: string }) => a.action)).toEqual(["c", "b", "a"]);
+  });
+
+  it("resolves dot segments before looking up a path's tier", async () => {
+    const client = await connect(SCOPED_TOKEN);
+    const sneaky = await callTool(client, "get_area_tier", {
+      projectId: "mike",
+      path: "admin-interface/src/../../backend/src/Billing/Charge.ts",
+    });
+    expect(sneaky.data.area.id).toBe("billing");
+    expect(sneaky.data.tierInEffect).toBe(3);
+
+    for (const path of ["../outside/file.ts", "backend/../../etc/passwd", "backend/..", ".", ".."]) {
+      const outcome = await callTool(client, "get_area_tier", { projectId: "mike", path });
+      expect(outcome.isError).toBe(false);
+      expect(outcome.data.area).toBeNull();
+      expect(outcome.data.tierInEffect).toBeNull();
+    }
+  });
+
+  it("does not let .. segments borrow a looser area's tier", () => {
+    const area = (id: string, tier: 1 | 3, ...paths: string[]) => ({ id, name: id, paths, description: "", tierInEffect: tier });
+    const areas = [area("docs", 1, "docs/**"), area("billing", 3, "src/billing/**")];
+    expect(matchArea(areas, "docs/../src/billing/charge.ts")?.area.id).toBe("billing");
+    expect(matchArea(areas, "docs/./guide.md")?.area.id).toBe("docs");
+    expect(matchArea(areas, "docs/../../docs/guide.md")).toBeUndefined();
+    expect(matchArea(areas, "/docs/guide.md")?.area.id).toBe("docs");
+  });
+
+  it("refuses to create a project whose repo path is not absolute", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const input = { id: "rel-path", name: "Rel", owner: { name: "Me" }, entry: "relearn" };
+    const relative = await callTool(client, "create_project", { ...input, repo: { path: "." } }).catch((error) => ({
+      isError: true,
+      text: String(error),
+      data: undefined,
+    }));
+    expect(relative.isError).toBe(true);
+    expect(relative.text).toContain("absolute");
+    expect(lastCall("createProject")).toBeUndefined();
+
+    const absolute = await callTool(client, "create_project", { ...input, repo: { path: "/srv/checkouts/rel" } });
+    expect(absolute.isError).toBe(false);
+  });
+
+  it("offers no tool to update or retire memory", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    expect(names.filter((n) => /update|retire|delete|remove/.test(n))).toEqual([]);
+  });
+});
