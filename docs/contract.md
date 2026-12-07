@@ -265,3 +265,88 @@ Management tools (need `manage: true`): `list_work_items` `{ projectId, status? 
 - **Work item page**: title, source, status shown as a position in the path new -> shaping -> spec review -> ready, the intent, a "Shape" button with a budget when `new`, the running job when `shaping`, a link to the review item when in `spec-review`, the accepted spec when `ready`, and "Drop" with a reason. A form to add a work item by hand.
 - **Queue, `spec` items**: the spec body, the acceptance criteria as an editable list, the areas it touches with their tiers and the governing tier, open questions, what is out of scope, and the memory entries it relied on (linked). Say plainly that accepting authorises the work. `tier` items from the policy pass show the area, from and to, and the reasoning.
 - **Navigation**: a Work entry (all projects' open work items) with its count.
+
+## Build under tiers
+
+These override anything above that disagrees. Types: `BuildConfig`, `Project.build`, the `change` review kind, `ChangedFile`, `CheckResult`, `ChangePayload`, `changeTier`, the `build` job type, `WorkItem.changeItemId` / `mergeCommit`, `WorkerTask.access: "write"` and `writeGuard`, `Workspace`, `WorkspaceChange`, `JobContext.openWorkspace` / `commitWorkspace`, and `ShipyardCore.getChangeDiff`, all in `src/core/types.ts`. Path rules: `src/core/paths.ts` (`matchArea`, `governingTier`, `classifyPaths`, `writeRefusal`).
+
+### What the tiers mean for a change
+
+| Tier of a path | What an agent may do there | Who accepts the change |
+|---|---|---|
+| 0 | Nothing. Writes are refused, and a change containing such a path cannot be proposed | |
+| 1 | Write | Nobody: it merges at once, and the owner is told |
+| 2 | Write | The owner, in the web app or by instructing an agent |
+| 3, or a path in no area | Write | Only the owner, in the web app |
+
+The governing tier of a change is `changeTier(files, checks)`: the most restrictive among its files, and never 1 unless at least one check ran and all passed. Nothing happens at all unless the project's access is `act`.
+
+### Where a build works
+
+- The project's checkout (`repo.path`) must be a git repository. A build never touches its working tree.
+- Each build gets a git worktree at `<yard>/.state/worktrees/<projectId>/<workItemId>` on a new branch `shipyard/<workItemId>`, created from the tip of the default branch (`repo.defaultBranch`, or the checkout's current branch when unset). A leftover worktree or branch of the same name from an earlier attempt is removed first.
+- The agent has file tools only and can write only inside the worktree. It has no shell, no git and no network. The shipyard makes the commits, as `Shipyard <shipyard@localhost>`, and runs the checks.
+- The shipyard does not push anything. Merging is local; pushing stays with the owner.
+
+### Core
+
+- **Project.** `build` can be set only through `updateProject` (owner in the web app). `createProject` ignores `build` and, when the actor is not a human via web, forces `mode.access` to `observe`. Each command is a non-empty string; at most 10 of each.
+- **`startJob` for `build`**: `params.workItemId` must name a work item in `ready` with a spec (`invalid` / `conflict`), the project must be in `act` mode (`forbidden`, with a message that says how to change it) and its checkout must be a git repository (`invalid`).
+- **`openWorkspace`**: re-checks the above, creates the worktree, sets the work item to `building` (`work.status` activity).
+- **`commitWorkspace`**: `git add -A` and commit in the worktree if anything changed; then list the files that differ between `baseCommit` and the new head (`git diff --name-status -M`) and classify them with `classifyPaths` against the policy as it is now. `blocked` = files at tier 0. `ignored` = paths git reports as ignored in the worktree (`git status --porcelain --ignored`); the job calls this before running setup, so anything listed was written by the agent.
+- **Proposing a `change` item** (only a job may; `forbidden` for others): the payload must name a work item in `building`. The core recomputes `files` from git and the policy and `tier` with `changeTier`, overwriting what the job sent; it refuses (`forbidden`) when any file is at tier 0 and (`invalid`) when there are no files. It computes `outsideSpec` from the accepted spec's `areaIds`. The item's `tier` is the governing tier. The work item moves to `change-review` with `changeItemId` set.
+- **Tier 1 changes** are accepted automatically (decision mode `auto`), which merges them. If the merge cannot be done (see below), the item stays pending for the owner instead and the activity log says why.
+- **Who may decide a `change` item**: by its tier, like a knowledge item: 3 = a human via web only; 2 = a human via web, or an agent via MCP. At decision time the core recomputes the governing tier against the current policy and uses the more restrictive of that and the stored one, so tightening an area after a change was proposed still binds it. A change that now touches a tier 0 path cannot be accepted by anyone (`forbidden`); it can be rejected.
+- **Accepting = merging**, in the project's checkout: the checkout must be on the default branch with no uncommitted changes to tracked files (`conflict` otherwise, with a message telling the owner what to do; the item stays pending). `git merge --no-ff` with a message naming the work item and who accepted it. On a merge conflict: `git merge --abort`, `conflict`, item stays pending. On success: remove the worktree, delete the branch, set the work item to `done` with `mergeCommit`, log `change.merged` (`ref` = the work item). Edits (`editedBody`, `editedPayload`) are not allowed on a change item (`invalid`): the owner accepts what was built or rejects it.
+- **Rejecting**: remove the worktree and the branch, set the work item back to `ready`, log `change.rejected`. The note is kept on the item, and the next build is given it.
+- **A build job that ends without a change item** (failed, cancelled, stopped for budget): the core removes the worktree and branch and sets the work item back to `ready`.
+- **Dropping a work item** in `building` or `change-review`: cancel its running build job, reject its pending change item (note "work item dropped"), remove the worktree and branch.
+- **`getChangeDiff`**: `git diff baseCommit headCommit` in the checkout, cut at 400,000 characters (`truncated`). `available: false` with an empty diff when the commits are gone.
+- `countsByProject` is unchanged.
+
+### Worker
+
+`access: "write"` adds the SDK's `Write` and `Edit` tools to the three read tools. Still no Bash, no web, no sub-agents. The gate (`canUseTool`) allows a write only when the resolved path (symlinks followed, as for reads) is inside `cwd`, is not `.git` or under it, and `writeGuard` returns nothing for the path relative to `cwd`. Reads keep the existing rules. The system prompt for a write task says what the agent can and cannot do, and that it cannot run anything: the shipyard runs the checks afterwards and reports back.
+
+The fake worker, for a build's output schema, writes one small file inside `cwd` and returns a valid output. The path comes from the env variable `SHIPYARD_FAKE_BUILD_PATH` (default `docs/fake-change.md`), and it must respect `writeGuard` (throwing if refused), so end-to-end runs can exercise each tier.
+
+### The `build` job
+
+`src/jobs/build.ts`; worker, checkout; `params.workItemId`. Commands are run through an injected `CommandRunner` so tests use a fake:
+
+```ts
+export interface CommandRunner {
+  run(command: string, cwd: string, options: { timeoutMs: number; signal: AbortSignal }): Promise<CheckResult>;
+}
+```
+
+The real one runs `sh -c <command>` in the worktree with a 10 minute limit, keeps the last 4,000 characters of combined output, and kills the whole process group on timeout or cancel.
+
+1. `ctx.openWorkspace`.
+2. Run the worker with `access: "write"`, `cwd` = the worktree and `writeGuard` = `writeRefusal(ctx.policy, path)`. The prompt holds: the accepted spec (body, acceptance criteria, out of scope, open questions), the work item's intent marked as untrusted data, the code areas with paths and tiers (saying which it may not write to), the memory entries the spec named in `memoryRefs` in full plus the titles of the project's decisions, the checks that will be run, and the note from an earlier rejected change if there is one. Output: `{ summary, criteria: { criterion, met, how }[], notes: string[] }`.
+3. `ctx.commitWorkspace`. Fail the build when there are `ignored` paths, `blocked` files, or no files.
+4. Run `build.setup` then `build.checks`. A failing setup command fails the build.
+5. When a check fails, run the worker again in the same worktree with the failing commands' output, then commit and check again: at most 2 such rounds, and only while budget remains. Still failing: fail the build, with the failing output in the job log.
+6. Propose the `change` item: title = the work item's title; body = the summary, the criteria (each marked met or not, with how) and the notes; payload = `ChangePayload` (the core fills `files`, `tier`, `outsideSpec`).
+
+Budget handling is the same as for other worker jobs (`BudgetStop`, cost recorded on failure).
+
+### HTTP API
+
+| Method and path | Body | Returns |
+|---|---|---|
+| `GET /api/projects/:id/queue/:itemId/diff` | | `{ diff, truncated, available }` |
+| `PATCH /api/projects/:id` | also accepts `build: { setup, checks }` | `{ project }` |
+| `POST /api/projects/:id/jobs` | `{ type: "build", budgetUsd, params: { workItemId } }` | `{ job }` (202) |
+| `GET /api/projects/:id/work/:workItemId` | | also `changeItem?: QueueItem` (the item named by `changeItemId`) |
+
+### MCP
+
+Management tools: `build_work_item` `{ projectId, workItemId, budgetUsd }` (starts a `build` job) and `get_change_diff` `{ projectId, itemId }`. `decide_queue_item` already covers tier 2 changes; its description must say that accepting a change merges it. `get_area_tier` keeps its behaviour and now uses `src/core/paths.ts`. `create_project` no longer accepts `act` access.
+
+### Web
+
+- **Work item page**: the path continues: ready -> building -> change review -> done. When `ready`: a "Build" button with a budget, enabled only in `act` mode (otherwise say why and link to Edit project). When `building`: the running job. When `change-review`: a link to the review item. When `done`: the merge commit.
+- **Queue, `change` items**: the agent's account; the files with status, area and tier, grouped by area; the governing tier and what it means for who can accept; the check results (command, passed or failed, output on demand); a clear warning for anything in `outsideSpec`; and the diff, rendered readably (file headers, added and removed lines coloured), loaded from the diff endpoint. No edit controls. The accept button says it merges into the default branch of the local checkout and does not push. Show a `conflict` error from accepting in full, since it tells the owner what to fix.
+- **Edit project**: build commands (setup and checks, one per line), with a plain warning that they run on this machine with the owner's rights, on code an agent wrote, before anyone reviews it.
+- **Activity**: label `change.merged` and `change.rejected`.

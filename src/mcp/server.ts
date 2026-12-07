@@ -1,4 +1,3 @@
-import nodePath from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
@@ -14,6 +13,7 @@ import {
   type ShipyardCore,
 } from "../core/types.js";
 import { jobParamsSchema, modeSchema, ownerSchema, personSchema, repoSchema, signalSchema } from "../server/schemas.js";
+import { matchArea } from "../core/paths.js";
 import type { AgentToken } from "../server/tokens.js";
 
 /**
@@ -44,72 +44,7 @@ async function run(body: () => Promise<unknown>): Promise<ToolResult> {
 
 // ----------------------------------------------------------- path matching
 
-function globToRegExp(glob: string): RegExp {
-  let source = "";
-  for (let i = 0; i < glob.length; i++) {
-    const ch = glob[i]!;
-    if (ch === "*") {
-      if (glob[i + 1] === "*") {
-        i++;
-        if (glob[i + 1] === "/") {
-          i++;
-          source += "(?:.*/)?";
-        } else {
-          source += ".*";
-        }
-      } else {
-        source += "[^/]*";
-      }
-    } else if (ch === "?") {
-      source += "[^/]";
-    } else {
-      source += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-    }
-  }
-  // A pattern also covers everything beneath what it matches.
-  return new RegExp(`^${source}(?:/.*)?$`);
-}
-
-function normalizePath(p: string): string {
-  return p.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
-}
-
-/**
- * A repo path with `.` and `..` segments resolved. Undefined when the path
- * escapes the repository, or names nothing inside it.
- */
-function resolveRepoPath(p: string): string | undefined {
-  const cleaned = normalizePath(p);
-  if (cleaned === "") return undefined;
-  const resolved = nodePath.posix.normalize(cleaned).replace(/\/+$/, "");
-  if (resolved === "" || resolved === "." || resolved === ".." || resolved.startsWith("../")) return undefined;
-  return resolved;
-}
-
-/** How specific a pattern is: the number of literal characters in it. */
-function specificity(pattern: string): number {
-  return pattern.replace(/[*?]/g, "").length;
-}
-
-/**
- * The code area a repo path falls in. When several areas match, the one with
- * the most specific matching pattern wins.
- */
-export function matchArea(areas: CodeArea[], repoPath: string): { area: CodeArea; pattern: string } | undefined {
-  const target = resolveRepoPath(repoPath);
-  if (target === undefined) return undefined;
-  let best: { area: CodeArea; pattern: string; score: number } | undefined;
-  for (const area of areas) {
-    for (const raw of area.paths) {
-      const pattern = normalizePath(raw);
-      if (pattern === "") continue;
-      if (!globToRegExp(pattern).test(target)) continue;
-      const score = specificity(pattern);
-      if (!best || score > best.score) best = { area, pattern: raw, score };
-    }
-  }
-  return best && { area: best.area, pattern: best.pattern };
-}
+export { matchArea };
 
 // ------------------------------------------------------------------ server
 

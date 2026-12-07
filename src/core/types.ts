@@ -69,10 +69,24 @@ export interface Project {
     /** observe: agents never write to the project. act: tiers apply. */
     access: "observe" | "act";
   };
+  /** How the shipyard prepares and checks a change an agent built. Owner only. */
+  build?: BuildConfig;
   /** How the project entered: shape (new) or relearn (existing). */
   entry: "shape" | "relearn";
   createdAt: string;
   createdBy: Actor;
+}
+
+/**
+ * Shell commands the shipyard runs in a build's worktree, on this machine, with the
+ * rights of the user running the shipyard. They execute code an agent wrote, before
+ * any person has read it. Only the owner, in the web app, may set them.
+ */
+export interface BuildConfig {
+  /** Run once before the checks, e.g. `npm ci`. A failure fails the build. */
+  setup: string[];
+  /** Each must exit 0 for the change to be proposed, e.g. `npm run typecheck`, `npm test`. */
+  checks: string[];
 }
 
 export interface CreateProjectInput {
@@ -97,6 +111,7 @@ export interface UpdateProjectInput {
   repo?: Project["repo"];
   signals?: Signal[];
   mode?: Partial<Project["mode"]>;
+  build?: BuildConfig;
 }
 
 // ----------------------------------------------------------------- policy
@@ -112,8 +127,10 @@ export type MemoryKind = (typeof MEMORY_KINDS)[number];
  * - drift: a place where documents and code disagree.
  * - budget: a job reached its cap; continue or not.
  * - spec: a drafted spec for a work item. Accepting it authorises the work.
+ * - change: a change an agent built for a work item, on its own branch. Accepting it merges it.
+ *   Its tier is the most restrictive tier among the paths it touches (see `changeTier`).
  */
-export const REVIEW_KINDS = [...MEMORY_KINDS, "area", "tier", "drift", "budget", "spec"] as const;
+export const REVIEW_KINDS = [...MEMORY_KINDS, "area", "tier", "drift", "budget", "spec", "change"] as const;
 export type ReviewKind = (typeof REVIEW_KINDS)[number];
 
 /** Review kinds that change the policy. Always tier 3; cannot be earned. */
@@ -203,6 +220,56 @@ export interface SpecPayload {
   memoryRefs: { kind: MemoryKind; id: string; why: string }[];
 }
 
+/** One path a change touches, with the area and tier that govern it. */
+export interface ChangedFile {
+  /** Relative to the repo root. For a rename, the new path. */
+  path: string;
+  status: "added" | "modified" | "deleted" | "renamed";
+  /** The code area the path falls in; null when it is in no area. */
+  areaId: string | null;
+  /** The area's tier in effect. A path in no area is governed as tier 3. */
+  tier: Tier;
+}
+
+export interface CheckResult {
+  command: string;
+  ok: boolean;
+  exitCode: number | null;
+  durationMs: number;
+  /** The last part of the command's output. */
+  outputTail: string;
+}
+
+/**
+ * Payload of a `change` item. The item's body is the agent's account of what it did.
+ * The core recomputes `files` and `tier` from git and the policy; a job cannot set them.
+ */
+export interface ChangePayload {
+  workItemId: string;
+  branch: string;
+  baseCommit: string;
+  headCommit: string;
+  files: ChangedFile[];
+  /** The governing tier: see `changeTier`. */
+  tier: Tier;
+  checks: CheckResult[];
+  /** Areas the change touches that the accepted spec did not name. "(no area)" stands for unmapped paths. */
+  outsideSpec: string[];
+}
+
+/**
+ * The tier that governs a change: the most restrictive among its files. A change
+ * that would be tier 1 (merge without waiting) is held at tier 2 unless at least
+ * one check ran and all passed. A file at tier 0 makes the change inadmissible;
+ * callers must refuse it before asking.
+ */
+export function changeTier(files: ChangedFile[], checks: CheckResult[]): Tier {
+  let tier: Tier = 1;
+  for (const file of files) if (RESTRICTIVENESS[file.tier] > RESTRICTIVENESS[tier]) tier = file.tier;
+  if (tier === 1 && (checks.length === 0 || checks.some((check) => !check.ok))) return 2;
+  return tier;
+}
+
 /** Payload of a `tier` item. */
 export interface TierPayload {
   target: { type: "code"; areaId: string } | { type: "knowledge"; kind: KnowledgeKind };
@@ -223,7 +290,7 @@ export interface QueueItem {
   /** Why the proposer believes this: file paths, observations. */
   evidence: string[];
   /** Structured content for `area` and `tier` items. */
-  payload?: AreaPayload | TierPayload | BudgetPayload | SpecPayload | Record<string, unknown>;
+  payload?: AreaPayload | TierPayload | BudgetPayload | SpecPayload | ChangePayload | Record<string, unknown>;
   status: QueueStatus;
   /** The tier that governed this item when it was proposed. */
   tier: Tier;
@@ -292,8 +359,10 @@ export interface MemoryEntry {
  * relearn-policy: propose a tier for each confirmed code area (worker, needs a checkout).
  * intake: turn open issues from the project's github signals into work items (no worker, no cost).
  * shape: draft a spec for one work item; params: { workItemId } (worker, needs a checkout).
+ * build: implement a ready work item on its own branch; params: { workItemId } (worker, needs a
+ *   git checkout and `act` access).
  */
-export const JOB_TYPES = ["relearn-map", "relearn-policy", "intake", "shape"] as const;
+export const JOB_TYPES = ["relearn-map", "relearn-policy", "intake", "shape", "build"] as const;
 export type JobType = (typeof JOB_TYPES)[number];
 
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "stopped-budget" | "cancelled";
@@ -333,7 +402,7 @@ export interface StartJobInput {
 /**
  * A piece of work on a project, from intent to merged change.
  * new -> shaping -> spec-review -> ready -> building -> change-review -> done; or dropped.
- * Only the states up to `ready` are used so far.
+ * A failed or rejected build returns the item to `ready`.
  */
 export const WORK_STATUSES = [
   "new",
@@ -361,6 +430,10 @@ export interface WorkItem {
   status: WorkStatus;
   /** The review item holding the latest drafted spec, if any. */
   specItemId?: string;
+  /** The review item holding the latest built change, if any. */
+  changeItemId?: string;
+  /** Set when the change was merged. */
+  mergeCommit?: string;
   dropReason?: string;
   createdAt: string;
   createdBy: Actor;
@@ -413,12 +486,23 @@ export class ShipyardError extends Error {
 
 // ------------------------------------------------------------------ worker
 
-/** A task given to an agent. The worker never writes to the project. */
+/**
+ * A task given to an agent.
+ * - read-only: read and search tools only, inside `cwd`.
+ * - write: also create and edit files, inside `cwd` only. Still no commands, no git, no network.
+ *   `cwd` must be a build worktree, never a project's own checkout.
+ */
 export interface WorkerTask {
   instructions: string;
-  /** Directory the agent works in (the project's checkout). */
+  /** Directory the agent works in: the project's checkout, or a build worktree. */
   cwd: string;
-  access: "read-only";
+  access: "read-only" | "write";
+  /**
+   * write only: called with each path the agent wants to create or change, relative to `cwd`,
+   * already resolved (no `..`, symlinks followed). Return a reason to refuse it, or undefined to allow.
+   * The worker itself always refuses paths outside `cwd` and anything under `.git`.
+   */
+  writeGuard?: (relativePath: string) => string | undefined;
   /** JSON Schema the final output must match. */
   outputSchema: Record<string, unknown>;
   budgetUsd: number;
@@ -474,9 +558,36 @@ export interface JobContext {
   createWorkItem(input: CreateWorkItemInput): Promise<WorkItem>;
   /** For the shape job: new -> shaping, and shaping -> new on failure. Other moves belong to the core. */
   setWorkStatus(workItemId: string, status: "new" | "shaping"): Promise<WorkItem>;
+  /**
+   * For the build job. Creates a git worktree on a new branch from the default branch and
+   * moves the work item ready -> building. Throws unless the project is in `act` mode and the
+   * work item is `ready` with an accepted spec.
+   */
+  openWorkspace(workItemId: string): Promise<Workspace>;
+  /**
+   * Commits whatever the agent changed in the workspace (if anything) and classifies the whole
+   * change since `baseCommit` against the policy. `files` is empty when nothing differs from the base.
+   */
+  commitWorkspace(workItemId: string, message: string): Promise<WorkspaceChange>;
   /** Records what the system suggests for a code area. It has no effect on the tier in effect. */
   setProposedTier(areaId: string, tier: Tier, evidence: string[]): Promise<void>;
   signal: AbortSignal;
+}
+
+export interface Workspace {
+  /** Absolute path of the worktree. The only place a build agent may write. */
+  path: string;
+  branch: string;
+  baseCommit: string;
+}
+
+export interface WorkspaceChange {
+  headCommit: string;
+  files: ChangedFile[];
+  /** Files in a tier 0 area. A change with any of these cannot be proposed. */
+  blocked: ChangedFile[];
+  /** Paths the agent created that git ignores. They would escape review, so a build with any must fail. */
+  ignored: string[];
 }
 
 export interface JobHandler {
@@ -552,6 +663,12 @@ export interface ShipyardCore {
   createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem>;
   /** Owner in the web app only. Not allowed once the item is done. */
   dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem>;
+
+  /**
+   * The unified diff of a `change` item, base to head. `available` is false once the branch is
+   * gone and its commits can no longer be found (for example after a rejection).
+   */
+  getChangeDiff(projectId: string, itemId: string): Promise<{ diff: string; truncated: boolean; available: boolean }>;
 
   startJob(input: StartJobInput, actor: Actor): Promise<Job>;
   getJob(jobId: string): Promise<Job>;
