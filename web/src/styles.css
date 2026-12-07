@@ -976,6 +976,9 @@ details summary {
 .badge.work-building {
   background: var(--surface-2);
 }
+.badge.work-in-review {
+  background: var(--surface-2);
+}
 .badge.work-spec-review,
 .badge.work-change-review {
   background: var(--accent-soft);
@@ -1366,4 +1369,111 @@ details summary {
 }
 .build-commands textarea {
   font-family: var(--mono);
+}
+
+/* ---------------------------------------------------------- pipeline */
+
+.pipeline-pr {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+.pipeline-table td {
+  vertical-align: top;
+}
+.pipeline-table .num {
+  text-align: right;
+}
+.pipeline-by {
+  font-size: 0.85em;
+}
+.pipeline-detail {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.pipeline-row.pipeline-next td,
+.pipeline-row.pipeline-held td {
+  background: var(--surface-2);
+}
+.badge.pipeline-running,
+.badge.pipeline-waiting {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.pipeline-budget {
+  margin: 0.75rem 0;
+}
+.pipeline-held form {
+  margin-top: 0.5rem;
+}
+.pipeline-earlier,
+.last-attempt {
+  margin-top: 0.75rem;
+}
+.pipeline-earlier summary,
+.last-attempt > summary {
+  cursor: pointer;
+}
+
+.review-round {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin: 0.5rem 0;
+  background: var(--surface);
+}
+.review-round > summary {
+  cursor: pointer;
+  padding: 0.5rem 0.75rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.review-round.review-failed {
+  border-left: 3px solid var(--danger, #b42318);
+}
+.review-round.review-passed {
+  border-left: 3px solid var(--ok);
+}
+.review-body {
+  padding: 0 0.75rem 0.75rem;
+}
+.review-body h4 {
+  margin: 0.75rem 0 0.35rem;
+}
+.findings,
+.review-criteria {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.finding {
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--border);
+}
+.finding:first-child {
+  border-top: none;
+}
+.finding-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.finding p {
+  margin: 0.3rem 0 0;
+}
+.review-criteria li {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  padding: 0.2rem 0;
+}
+.review-evidence {
+  display: block;
+}
+.preserve {
+  white-space: pre-wrap;
 }

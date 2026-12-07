@@ -99,12 +99,71 @@ export function fakeBuild(task: WorkerTask) {
   };
 }
 
+/** How the fake reviewer answers: `pass` (default), `fail-once` or `fail`, from SHIPYARD_FAKE_REVIEW. */
+export function fakeReviewMode(): "pass" | "fail-once" | "fail" {
+  const mode = process.env["SHIPYARD_FAKE_REVIEW"]?.trim();
+  return mode === "fail-once" || mode === "fail" ? mode : "pass";
+}
+
+/**
+ * The fake reviewer. It reads nothing: it copies the acceptance criteria from the instructions
+ * and marks them met, and adds one blocking finding when its mode says so. `fail-once` fails
+ * the first round only; the round is read from the instructions ("This is review round N").
+ */
+export function fakeReview(instructions: string) {
+  const round = Number(/^This is review round (\d+)/m.exec(instructions)?.[1] ?? 1);
+  const section = /^### Acceptance criteria to verify\n\n((?:- .*\n?)*)/m.exec(instructions)?.[1] ?? "";
+  const criteria = section
+    .split("\n")
+    .filter((line) => line.startsWith("- "))
+    .map((line) => line.slice(2).trim())
+    .filter(Boolean);
+  const mode = fakeReviewMode();
+  const fails = mode === "fail" || (mode === "fail-once" && round === 1);
+  return {
+    summary: fails
+      ? `Placeholder from the fake reviewer (round ${round}): it reports one blocking finding because it was told to. No model read the change.`
+      : `Placeholder from the fake reviewer (round ${round}): it passes the change without reading it. No model read the change.`,
+    findings: fails
+      ? [
+          {
+            severity: "blocking",
+            title: "Placeholder finding from the fake reviewer",
+            detail: "The fake reviewer was asked to fail this round (SHIPYARD_FAKE_REVIEW). Nothing is known to be wrong with the change.",
+            file: fakeBuildPath(),
+            line: 1,
+          },
+        ]
+      : [],
+    criteria: criteria.map((criterion) => ({
+      criterion,
+      met: true,
+      evidence: "Not verified: the fake reviewer marks every criterion as met.",
+    })),
+  };
+}
+
 /** Picks the canned output that fits the task, by the shape of the output it asks for. */
 export function fakeOutputFor(task: WorkerTask): unknown {
   const properties = (task.outputSchema.properties ?? {}) as Record<string, unknown>;
   if ("assessments" in properties) return fakeRelearnPolicyOutput(task.instructions);
   if ("acceptanceCriteria" in properties) return fakeShapeOutput(task.instructions);
-  if ("criteria" in properties && task.access === "write") return fakeBuild(task);
+  if ("findings" in properties && "criteria" in properties) return fakeReview(task.instructions);
+  // A revision is a build that also answers the review's findings.
+  if ("criteria" in properties && task.access === "write") {
+    return "answers" in properties
+      ? {
+          ...fakeBuild(task),
+          answers: [
+            {
+              finding: "Placeholder finding from the fake reviewer",
+              action: "fixed",
+              explanation: "The fake worker added a line to the same file. It fixed nothing.",
+            },
+          ],
+        }
+      : fakeBuild(task);
+  }
   return structuredClone(FAKE_RELEARN_MAP_OUTPUT);
 }
 

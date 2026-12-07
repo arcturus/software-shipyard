@@ -90,7 +90,7 @@ export function WorkPage() {
           <Empty title={showAll || projectFilter ? "Nothing matches these filters" : "No open work"}>
             <p>
               Work items come from a project's GitHub issues, or you add them by hand. Open a project to check
-              for new issues or add one.
+              GitHub for new issues or add one.
             </p>
             <p>
               <Link to="/projects">Go to projects</Link>

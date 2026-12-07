@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/server/app.js";
 import { loadOrCreateTokens, tokensPath } from "../src/server/tokens.js";
-import { MANAGER_TOKEN, OWNER_TOKEN, TOKENS, seedChange, seededCore, type StubCore } from "./server.stub.js";
+import { MANAGER_TOKEN, OWNER_TOKEN, TOKENS, seedChange, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
 
 const OWNER = { kind: "human", id: "owner", via: "web" };
 
@@ -678,5 +678,119 @@ describe("build under tiers", () => {
     ).toBe(401);
     expect((await call("GET", "/api/projects/shipyard/queue/q-change/diff", undefined, null)).status).toBe(401);
     expect(core.calls).toHaveLength(0);
+  });
+});
+
+describe("the review pipeline", () => {
+  it("returns a work item's change and its jobs, oldest first", async () => {
+    seedPipeline(core);
+    const res = await call("GET", "/api/projects/shipyard/work/w-loop");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.item.status).toBe("in-review");
+    expect(body.change.next).toBe("revise");
+    expect(body.change.pr).toEqual({
+      repo: "arcturus/software-shipyard",
+      number: 7,
+      url: "https://github.com/arcturus/software-shipyard/pull/7",
+    });
+    expect(body.change.reviews[0].passed).toBe(false);
+    expect(body.change.reviews[0].findings[0].severity).toBe("blocking");
+    expect(body.jobs.map((j: { id: string }) => j.id)).toEqual(["job-build-1", "job-review-1"]);
+    expect(body.changeItem).toBeUndefined();
+  });
+
+  it("returns an empty job list and no change for a work item that was never built", async () => {
+    const body = await (await call("GET", "/api/projects/shipyard/work/w-ship")).json();
+    expect(body.jobs).toEqual([]);
+    expect(body.change).toBeUndefined();
+  });
+
+  it("finds the review item through the change when the work item does not name it", async () => {
+    seedChange(core);
+    const work = core.work.find((w) => w.id === "w-built")!;
+    delete work.changeItemId;
+    core.changes.set("shipyard/w-built", { ...seedPipeline(core, "decision"), workItemId: "w-built", itemId: "q-change" });
+    const body = await (await call("GET", "/api/projects/shipyard/work/w-built")).json();
+    expect(body.changeItem.id).toBe("q-change");
+    expect(body.change.next).toBe("decision");
+  });
+
+  it("returns a change's diff by work item, before any review item exists", async () => {
+    seedPipeline(core);
+    const res = await call("GET", "/api/projects/shipyard/work/w-loop/diff");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ diff: expect.stringContaining("+hello"), truncated: false, available: true });
+    expect(lastCall("getWorkChangeDiff")!.args).toEqual(["shipyard", "w-loop"]);
+
+    core.workDiffs.clear();
+    expect(await (await call("GET", "/api/projects/shipyard/work/w-loop/diff")).json()).toEqual({
+      diff: "",
+      truncated: false,
+      available: false,
+    });
+  });
+
+  it("maps the core's errors on the work item diff route", async () => {
+    seedPipeline(core);
+    expect((await call("GET", "/api/projects/shipyard/work/w-nope/diff")).status).toBe(404);
+    expect((await call("GET", "/api/projects/nope/work/w-loop/diff")).status).toBe(404);
+    expect((await call("GET", "/api/projects/shipyard/work/w-ship/diff")).status).toBe(400);
+  });
+
+  it("starts each chain task as the owner, passing the work item and the budget through", async () => {
+    for (const [type, budgetUsd] of [
+      ["open-pr", undefined],
+      ["review", 2],
+      ["revise", 3],
+      ["merge", undefined],
+    ] as const) {
+      core = seededCore();
+      app = createApp({ core, tokens: TOKENS });
+      seedPipeline(core, type);
+      const res = await call("POST", "/api/projects/shipyard/jobs", {
+        type,
+        ...(budgetUsd !== undefined ? { budgetUsd } : {}),
+        params: { workItemId: "w-loop" },
+      });
+      expect(res.status, type).toBe(202);
+      const body = await res.json();
+      expect(body.job.type).toBe(type);
+      expect(lastCall("startJob")!.args).toEqual([
+        { projectId: "shipyard", type, ...(budgetUsd !== undefined ? { budgetUsd } : {}), params: { workItemId: "w-loop" } },
+        OWNER,
+      ]);
+    }
+  });
+
+  it("returns the core's refusal when the task is not the change's next one", async () => {
+    seedPipeline(core, "revise");
+    const res = await call("POST", "/api/projects/shipyard/jobs", { type: "merge", params: { workItemId: "w-loop" } });
+    expect(res.status).toBe(409);
+    expect((await res.json()).error.message).toMatch(/revise/);
+
+    const noBudget = await call("POST", "/api/projects/shipyard/jobs", { type: "revise", params: { workItemId: "w-loop" } });
+    expect(noBudget.status).toBe(400);
+  });
+
+  it("refuses an unknown job type before calling the core", async () => {
+    const before = core.calls.length;
+    const res = await call("POST", "/api/projects/shipyard/jobs", { type: "deploy", params: { workItemId: "w-loop" } });
+    expect(res.status).toBe(400);
+    expect(core.calls.length).toBe(before);
+  });
+
+  it("refuses an agent token on every pipeline route, without calling the core", async () => {
+    seedPipeline(core, "review");
+    const before = core.calls.length;
+    for (const token of [MANAGER_TOKEN, null, "nonsense"]) {
+      expect((await call("GET", "/api/projects/shipyard/work/w-loop", undefined, token)).status).toBe(401);
+      expect((await call("GET", "/api/projects/shipyard/work/w-loop/diff", undefined, token)).status).toBe(401);
+      for (const type of ["open-pr", "review", "revise", "merge"]) {
+        const res = await call("POST", "/api/projects/shipyard/jobs", { type, budgetUsd: 2, params: { workItemId: "w-loop" } }, token);
+        expect(res.status).toBe(401);
+      }
+    }
+    expect(core.calls.length).toBe(before);
   });
 });

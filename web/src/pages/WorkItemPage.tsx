@@ -3,16 +3,22 @@ import { Link, useParams } from "react-router-dom";
 import type { Job, Project, WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api, type WorkDetail } from "../api";
+import { ChangeAlerts, ChangeDetails, ChangeDiffView, PullRequestLink, reviewsOf } from "../components/change";
+import { ChangePipeline } from "../components/pipeline";
 import { ActorText, AnchorText, ErrorNote, Loading, Markdown, PageHeader, TierBadge } from "../components/ui";
 import { SpecDetails, WorkPath, WorkSourceText, WorkStatusBadge } from "../components/work";
-import { formatDateTime, formatUsd, isJobActive, shortCommit } from "../lib/model";
+import { MAX_REVIEW_ROUNDS, formatDateTime, formatUsd, isJobActive, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
 export function WorkItemPage() {
   const { projectId = "", workItemId = "" } = useParams();
   const work = useAsync(() => api.getWorkItem(projectId, workItemId), [projectId, workItemId], {
     pollMs: 2500,
-    shouldPoll: (d) => d.item.status === "shaping" || d.item.status === "building",
+    // In review, tasks follow one another on their own, so the page keeps up with them.
+    shouldPoll: (d) =>
+      d.item.status === "shaping" ||
+      d.item.status === "building" ||
+      (d.item.status === "in-review" && !d.change?.held),
   });
   const detail = useAsync(() => api.getProject(projectId), [projectId]);
   const status = work.data?.item.status;
@@ -42,7 +48,7 @@ export function WorkItemPage() {
     );
   }
 
-  const { item, spec, specItem, changeItem } = work.data;
+  const { item, spec, specItem, changeItem, change } = work.data;
   const project = detail.data?.project;
   const areas = detail.data?.policy.codeAreas;
   const activeJob = (jobs.data ?? []).find((j) => isJobActive(j.status));
@@ -50,6 +56,18 @@ export function WorkItemPage() {
   // The API lists jobs newest first, so this is the latest build of this work item.
   const buildJob = (jobs.data ?? []).find((j) => j.type === "build" && j.params?.workItemId === item.id);
   const closed = item.status === "done" || item.status === "dropped";
+  // This work item's jobs, oldest first. An older server does not send them, so fall back to the project's list.
+  const itemJobs =
+    work.data.jobs ??
+    (jobs.data ?? [])
+      .filter((j) => j.params?.workItemId === item.id)
+      .sort((x, y) => x.createdAt.localeCompare(y.createdAt));
+  const inFlight = item.status === "in-review" || item.status === "change-review" || item.status === "done";
+  const reload = () => {
+    void work.reload();
+    void jobs.reload();
+  };
+  const lastRound = change ? reviewsOf(change).at(-1) : undefined;
 
   return (
     <div className="page narrow">
@@ -186,8 +204,9 @@ export function WorkItemPage() {
             or reach the network. When it finishes, the shipyard commits its work and runs the project's checks.
           </p>
           <p>
-            Your checkout's working tree is not touched. The result will wait in the review queue as a change, unless
-            every file it touches is in a tier 1 area and the checks pass, in which case it merges at once.
+            Your checkout's working tree is not touched. When the build ends, the shipyard opens a pull request if the
+            project has a GitHub repository, and a second agent reviews the change. Only then does it merge (tier 1)
+            or come to you (tier 2 and 3).
           </p>
           {buildJob ? (
             <p>
@@ -204,13 +223,41 @@ export function WorkItemPage() {
         </section>
       ) : null}
 
+      {item.status === "in-review" ? (
+        <section className="panel">
+          <h3>In review</h3>
+          <p>
+            The change is built. It now goes through the tasks below, each a job of its own: a pull request, a review
+            by a second agent, and a revision for each round that asks for changes. After a passed review it merges
+            if every file is in a tier 1 area; otherwise it comes to you. After {MAX_REVIEW_ROUNDS} rounds without a
+            pass it comes to you whatever its tier.
+          </p>
+          {change ? (
+            <p>
+              Governing tier so far: <TierBadge tier={change.tier} context="change" />
+            </p>
+          ) : (
+            <p className="note note-warn">The record of this change could not be found.</p>
+          )}
+        </section>
+      ) : null}
+
       {item.status === "change-review" ? (
         <section className="panel">
-          <h3>A built change is waiting for review</h3>
+          <h3>A built change is waiting for you</h3>
+          {change ? <ChangeAlerts change={change} /> : null}
           <p>
-            Read it in the review queue: the agent's account, the files with their areas and tiers, the check results
-            and the diff. Accepting it merges it into the default branch of the local checkout. Rejecting it discards
-            the branch and sends this item back to ready.
+            Read it in the review queue: the agent's account, the files with their areas and tiers, the check results,
+            the agent review and the diff. Accepting it merges it
+            {change?.pr ? (
+              <>
+                {" "}
+                through pull request <PullRequestLink pr={change.pr} />
+              </>
+            ) : (
+              " into the default branch of the local checkout"
+            )}
+            . Rejecting it discards the branch and sends this item back to ready.
           </p>
           {changeItem ? (
             <p>
@@ -232,22 +279,41 @@ export function WorkItemPage() {
       {item.status === "done" ? (
         <section className="panel">
           <h3>Done</h3>
-          <p>
-            The change was merged into the default branch of the local checkout
-            {item.mergeCommit ? (
-              <>
-                {" "}
-                as commit <code title={item.mergeCommit}>{shortCommit(item.mergeCommit)}</code>
-              </>
-            ) : null}
-            . The shipyard does not push; publishing the merge is up to you.
-          </p>
+          {change?.pr ? (
+            <p>
+              The change was merged on GitHub through pull request <PullRequestLink pr={change.pr} />
+              {item.mergeCommit ? (
+                <>
+                  {" "}
+                  as commit <code title={item.mergeCommit}>{shortCommit(item.mergeCommit)}</code>
+                </>
+              ) : null}
+              . The local checkout is brought up to date when it is on its default branch and clean.
+            </p>
+          ) : (
+            <p>
+              The change was merged into the default branch of the local checkout
+              {item.mergeCommit ? (
+                <>
+                  {" "}
+                  as commit <code title={item.mergeCommit}>{shortCommit(item.mergeCommit)}</code>
+                </>
+              ) : null}
+              . Nothing was pushed; publishing the merge is up to you.
+            </p>
+          )}
           {changeItem?.decision ? (
             <p className="muted">
               {changeItem.decision.mode === "auto" ? (
                 <>
-                  <span className="badge unreviewed">Not reviewed by a person</span> Merged automatically because every
-                  file was in a tier 1 area and the checks passed
+                  <span className="badge unreviewed">Not reviewed by a person</span> Merged automatically: every file
+                  was in a tier 1 area, the checks passed and a second agent's review passed
+                </>
+              ) : changeItem.decision.mode === "outside" ? (
+                <>
+                  <span className="badge unreviewed">Decided on GitHub</span> The pull request was merged on GitHub, not
+                  through the shipyard, so the tier rules were not applied to that decision. The shipyard noticed and
+                  recorded it
                 </>
               ) : (
                 <>
@@ -269,6 +335,74 @@ export function WorkItemPage() {
         <section className="panel">
           <h3>Dropped</h3>
           <p>{item.dropReason ?? "No reason was recorded."}</p>
+        </section>
+      ) : null}
+
+      {change && inFlight ? (
+        <>
+          <section className="section">
+            <h2>From build to merge</h2>
+            <p className="section-lead">Every task this change went through, each one a job with its own log.</p>
+            {item.status === "in-review" ? <ChangeAlerts change={change} /> : null}
+            <ChangePipeline
+              item={item}
+              change={change}
+              jobs={itemJobs}
+              changeItem={changeItem}
+              project={project}
+              activeJob={activeJob}
+              onStarted={reload}
+            />
+          </section>
+          <section className="section">
+            <h2>The change</h2>
+            <p className="section-lead">
+              {item.status === "change-review" && change.itemId ? (
+                <>
+                  This is what you decide on. <Link to={`/queue/${projectId}/${change.itemId}`}>Open it in the review queue</Link>{" "}
+                  to accept or reject it.
+                </>
+              ) : (
+                "What was built, as it stands now."
+              )}
+            </p>
+            <h3>The builder's account</h3>
+            <p className="muted">
+              Written by the agent that built the change. The reviewing agent does not see it; the files, tiers,
+              checks, review and diff below come from the shipyard.
+            </p>
+            <div className="body-box">
+              <Markdown text={change.account} />
+            </div>
+            <ChangeDetails change={change} areas={areas} />
+            <section>
+              <h3>Diff</h3>
+              <ChangeDiffView projectId={projectId} workItemId={item.id} version={change.headCommit} />
+            </section>
+          </section>
+        </>
+      ) : null}
+
+      {change && !inFlight && change.next === null ? (
+        <section className="section">
+          <details className="last-attempt">
+            <summary>The last attempt at this work item</summary>
+            <ChangePipeline
+              item={item}
+              change={change}
+              jobs={itemJobs}
+              changeItem={changeItem}
+              project={project}
+              activeJob={activeJob}
+              onStarted={reload}
+            />
+            {lastRound ? (
+              <p className="muted">
+                Its last review round {lastRound.passed ? "passed" : "asked for changes"}. A new build is given that
+                round's findings and the rejection note.
+              </p>
+            ) : null}
+          </details>
         </section>
       ) : null}
 
@@ -492,7 +626,8 @@ function NextStepBuild({
         Build asks an agent to implement the accepted spec on its own branch, in a separate worktree. The agent can
         only create and edit files there. The shipyard then runs the project's checks, compares every changed path
         with the autonomy policy, and puts the change in the review queue. Nothing reaches the default branch until
-        the change is accepted, except a change that only touches tier 1 areas and passes its checks.
+        the change is accepted, except a change that only touches tier 1 areas, passes its checks and passes a
+        second agent's review. The budget you give covers the whole change: build, reviews and revisions.
       </p>
       {!project ? null : project.mode.access !== "act" ? (
         <p className="note note-info">
@@ -540,8 +675,8 @@ function NextStepBuild({
                 onChange={(e) => setBudget(e.target.value)}
               />
               <span className="field-hint">
-                The build stops when it reaches this amount, its branch is removed and you are asked whether to try
-                again.
+                One budget for the whole change, from build to merge. If the build itself reaches it, its branch is
+                removed. If a later task would exceed it, the chain stops and waits for you.
               </span>
             </label>
             <button type="submit" className="button primary" disabled={busy || !valid}>
@@ -595,7 +730,8 @@ function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }
           Dropping means this work will not be done. The item is kept with your reason
           {item.status === "spec-review" ? ", and the spec waiting for review is rejected" : ""}
           {item.status === "building" ? ", the running build is cancelled and its branch is removed" : ""}
-          {item.status === "change-review" ? ", and the change waiting for review is rejected and its branch removed" : ""}
+          {item.status === "in-review" ? ", any running task is cancelled, the branch is removed and its pull request is closed" : ""}
+          {item.status === "change-review" ? ", and the change waiting for review is rejected, its branch removed and its pull request closed" : ""}
           {item.source.type === "github-issue" ? ". The GitHub issue is not changed, and it will not be picked up again" : ""}.
         </p>
         <label className="field">

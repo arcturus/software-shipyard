@@ -113,6 +113,28 @@ function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memo
     commitWorkspace: async () => {
       throw new Error("not used by the map pass");
     },
+    getWorkspace: async () => {
+      throw new Error("not used by the map pass");
+    },
+    submitChange: async () => {
+      throw new Error("not used by the map pass");
+    },
+    getChange: async () => {
+      throw new Error("not used by the map pass");
+    },
+    getChangeDiff: async () => {
+      throw new Error("not used by the map pass");
+    },
+    openPullRequest: async () => {
+      throw new Error("not used by the map pass");
+    },
+    recordReview: async () => {
+      throw new Error("not used by the map pass");
+    },
+    finalizeChange: async () => {
+      throw new Error("not used by the map pass");
+    },
+    syncPullRequests: async () => ({ merged: [], closed: [] }),
     signal: new AbortController().signal,
   };
   return { ctx, proposed, logs, job };

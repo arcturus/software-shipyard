@@ -15,6 +15,7 @@ import type {
   QueueStatus,
   ReviewKind,
   UpdateProjectInput,
+  WorkChange,
   WorkItem,
   WorkSpec,
   WorkStatus,
@@ -128,6 +129,10 @@ export interface WorkDetail {
   specItem?: QueueItem;
   /** The review item holding the latest built change, if it exists. */
   changeItem?: QueueItem;
+  /** The change from the end of the build to the merge; kept afterwards as the record of what happened. */
+  change?: WorkChange;
+  /** Every job run for this work item, oldest first. Absent on a server that does not send it yet. */
+  jobs?: Job[];
 }
 /** The unified diff of a change item. `available` is false once its commits are gone. */
 export interface ChangeDiff {
@@ -176,6 +181,9 @@ export const api = {
     ),
   getChangeDiff: (projectId: string, itemId: string) =>
     request<ChangeDiff>("GET", `/api/projects/${enc(projectId)}/queue/${enc(itemId)}/diff`),
+  /** The same diff by work item: available as soon as the change is built, before any review item exists. */
+  getWorkChangeDiff: (projectId: string, workItemId: string) =>
+    request<ChangeDiff>("GET", `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/diff`),
   decide: (projectId: string, itemId: string, input: DecideInput) =>
     request<{ item: QueueItem }>(
       "POST",

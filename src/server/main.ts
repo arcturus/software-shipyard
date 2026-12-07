@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { createCore } from "../core/index.js";
+import { createGhChangeHost } from "../host/github.js";
 import { handlers } from "../jobs/index.js";
 import { createClaudeWorker } from "../worker/claude.js";
 import { createFakeWorker } from "../worker/fake.js";
@@ -42,7 +43,13 @@ function readConfig() {
     throw new Error(`SHIPYARD_WORKER must be "claude" or "fake", got "${workerName}".`);
   }
 
-  return { yardPath, port, workerName } as const;
+  // Pull requests: the only thing the shipyard writes outside this machine. On unless switched off.
+  const rawGithubWrite = process.env.SHIPYARD_GITHUB_WRITE?.trim().toLowerCase() || "on";
+  if (rawGithubWrite !== "on" && rawGithubWrite !== "off") {
+    throw new Error(`SHIPYARD_GITHUB_WRITE must be "on" or "off", got "${rawGithubWrite}".`);
+  }
+
+  return { yardPath, port, workerName, githubWrite: rawGithubWrite === "on" } as const;
 }
 
 async function main(): Promise<void> {
@@ -50,7 +57,12 @@ async function main(): Promise<void> {
 
   const worker = config.workerName === "fake" ? createFakeWorker() : createClaudeWorker();
   // The core creates the yard if it does not exist, so build it before the tokens.
-  const core = await createCore({ yardPath: config.yardPath, worker, handlers });
+  const core = await createCore({
+    yardPath: config.yardPath,
+    worker,
+    handlers,
+    ...(config.githubWrite ? { changeHost: createGhChangeHost() } : {}),
+  });
   const tokens = await loadOrCreateTokens(config.yardPath);
 
   const webDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web/dist");
@@ -66,6 +78,9 @@ async function main(): Promise<void> {
       `  Listen:  ${HOST}:${info.port}${HOST === "127.0.0.1" ? "" : " (reachable from the network, over plain HTTP)"}`,
       `  Yard:    ${config.yardPath}`,
       `  Worker:  ${worker.name}`,
+      config.githubWrite
+        ? "  GitHub:  writing is on. For a project in act mode with a GitHub repository, the shipyard pushes branches, opens and comments on pull requests, and merges tier 1 changes that pass review. Set SHIPYARD_GITHUB_WRITE=off to keep everything local."
+        : "  GitHub:  writing is off (SHIPYARD_GITHUB_WRITE=off). Changes are reviewed and merged in the local checkout only.",
       "",
       "Web app (this link carries your owner token; do not share it):",
       `  ${base}/?token=${tokens.ownerToken}`,

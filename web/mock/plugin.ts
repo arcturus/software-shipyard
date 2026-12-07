@@ -30,9 +30,12 @@ import type {
   Policy,
   Project,
   QueueItem,
+  ReviewRound,
   SpecPayload,
+  Tier,
   TierPayload,
   UpdateProjectInput,
+  WorkChange,
   WorkItem,
 } from "../../src/core/types";
 import { seed, type MockState } from "./fixtures.ts";
@@ -113,17 +116,32 @@ function createApi(state: MockState) {
       ? { allowed: false, reason: `this item is already ${i.status}.` }
       : { allowed: true, reason: i.tier === 3 ? "Tier 3: the owner decides in the web app." : "Tier 2: the owner may decide." };
 
-  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape", "build"];
+  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape", "build", "open-pr", "review", "revise", "merge"];
+  /** The tasks of a built change. Each runs only when it is the change's `next`. */
+  const CHAIN: JobType[] = ["open-pr", "review", "revise", "merge"];
+  const FREE: JobType[] = ["intake", "open-pr", "merge"];
+  const PIPELINE: Actor = { kind: "system", id: "pipeline", via: "job" };
+  const MAX_REVIEW_ROUNDS = 3;
+  const usd = (n: number) => `$${n.toFixed(2)}`;
+  const githubRepo = (p: Project): string | undefined =>
+    /^(?:https:\/\/github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(p.repo.remote ?? "")?.[1];
 
   /** Removes a build's pretend worktree and branch: its diff can no longer be shown. */
-  const discardBranch = (changeItemId: string | undefined) => {
+  const discardBranch = (changeItemId: string | undefined, workItemId?: string) => {
     if (changeItemId) delete state.diffs[changeItemId];
+    if (workItemId) delete state.diffs[workItemId];
   };
 
-  function startJob(projectId: string, type: JobType, budgetUsd: number | undefined, params?: Record<string, unknown>): Job {
+  function startJob(
+    projectId: string,
+    type: JobType,
+    budgetUsd: number | undefined,
+    params?: Record<string, unknown>,
+    by: Actor = OWNER,
+  ): Job {
     const p = project(projectId);
     if (!JOB_TYPES.includes(type)) throw new HttpError(400, "invalid", "Unknown job type.");
-    const free = type === "intake";
+    const free = FREE.includes(type);
     if (!free && !(typeof budgetUsd === "number" && budgetUsd > 0)) throw new HttpError(400, "invalid", "The budget must be above zero.");
     if (!free && !p.repo.path) throw new HttpError(400, "invalid", "This project has no local checkout path.");
     if (state.jobs.some((j) => j.projectId === projectId && (j.status === "queued" || j.status === "running"))) {
@@ -143,6 +161,25 @@ function createApi(state: MockState) {
         throw new HttpError(403, "forbidden", "This project is observe-only, so agents may not write to it. Edit the project and switch its access to act to allow building.");
       }
     }
+    if (CHAIN.includes(type)) {
+      const id = params?.workItemId;
+      if (typeof id !== "string") throw new HttpError(400, "invalid", `${type} needs params.workItemId.`);
+      workItem(projectId, id);
+      const change = state.changes[id];
+      if (!change || change.next !== type) {
+        const next = change?.next;
+        throw new HttpError(
+          409,
+          "conflict",
+          `This change is not waiting for ${type}. ${next === "decision" ? "It is waiting for a person's decision." : next ? `Its next task is ${next}.` : "It has no next task."}`,
+        );
+      }
+      // Started by hand: this is how a held or failed step is resumed. The budget given is added to the change's.
+      if (by.kind === "human") {
+        if (!free) change.budgetUsd += budgetUsd as number;
+        delete change.held;
+      }
+    }
     const created: Job = {
       id: `job-mock-${rand()}`,
       projectId,
@@ -151,17 +188,21 @@ function createApi(state: MockState) {
       budgetUsd: free ? 0 : (budgetUsd as number),
       spentUsd: 0,
       worker: free ? "none" : "fake",
-      startedBy: OWNER,
+      startedBy: by,
       createdAt: now(),
       itemIds: [],
       log: [{ at: now(), message: "Job queued." }],
     };
     if (params) created.params = params;
     state.jobs.unshift(created);
-    log({ actor: OWNER, projectId, action: "job.started", subject: created.id, ref: { type: "job", id: created.id } });
+    log({ actor: by, projectId, action: "job.started", subject: created.id, ...(by === PIPELINE ? { detail: `${type}, started by the chain` } : {}), ref: { type: "job", id: created.id } });
     if (type === "intake") simulateIntake(created);
     else if (type === "shape") simulateShape(created);
     else if (type === "build") simulateBuild(created);
+    else if (type === "open-pr") simulateOpenPr(created);
+    else if (type === "review") simulateReview(created);
+    else if (type === "revise") simulateRevise(created);
+    else if (type === "merge") simulateMerge(created);
     else if (type === "relearn-policy") simulatePolicy(created);
     else simulateJob(created);
     return created;
@@ -217,7 +258,10 @@ function createApi(state: MockState) {
           log({ actor, projectId: j.projectId, action: "work.created", subject: w.id, detail: w.title, ref: { type: "work", id: w.id } });
         }
       }
-      finish(j, `Created ${created} work ${created === 1 ? "item" : "items"}. Skipped ${skipped} for a label. ${known} already known.`);
+      finish(
+        j,
+        `${p.signals.some((x) => x.kind === "github") ? `Created ${created} work ${created === 1 ? "item" : "items"}. Skipped ${skipped} for a label. ${known} already known.` : "No GitHub signal, so no issues were read."} No pull request was merged or closed on GitHub.`,
+      );
     });
   }
 
@@ -268,6 +312,7 @@ function createApi(state: MockState) {
     j.finishedAt = now();
     j.error = error;
     j.log.push({ at: now(), message: error });
+    if (CHAIN.includes(j.type)) settle(j);
     log({ actor: { kind: "system", id: j.type, via: "job", jobId: j.id }, projectId: j.projectId, action: "job.failed", subject: j.id, ref: { type: "job", id: j.id } });
   }
 
@@ -317,38 +362,24 @@ function createApi(state: MockState) {
         tier: governing,
         checks,
         outsideSpec: [],
+        reviews: [],
       };
       const rejected = state.queue.find((i) => i.projectId === j.projectId && i.id === w.changeItemId && i.status === "rejected");
-      const change: QueueItem = {
-        id: `q-mock-${rand()}`,
-        projectId: j.projectId,
-        kind: "change",
-        title: w.title,
-        body: [
-          "## What I did",
-          "",
-          `Implemented “${w.title}” in ${files.length} files.`,
-          "",
-          "## Acceptance criteria",
-          "",
-          ...spec.acceptanceCriteria.map((c) => `- **Met.** *${c}* Covered by the new code (mock).`),
-          "",
-          "## Notes",
-          "",
-          "- The first check run failed; I fixed it and the second run passed.",
-          ...(rejected?.decision?.note ? [`- The earlier change was rejected with the note “${rejected.decision.note}”; this build takes it into account.`] : []),
-        ].join("\n"),
-        anchor: { commit: payload.baseCommit, date: now() },
-        evidence: [],
-        payload,
-        status: "pending",
-        tier: governing,
-        proposedBy: actor,
-        jobId: j.id,
-        createdAt: now(),
-      };
-      state.queue.unshift(change);
-      state.diffs[change.id] = [
+      const account = [
+        "## What I did",
+        "",
+        `Implemented “${w.title}” in ${files.length} files.`,
+        "",
+        "## Acceptance criteria",
+        "",
+        ...spec.acceptanceCriteria.map((c) => `- **Met.** *${c}* Covered by the new code (mock).`),
+        "",
+        "## Notes",
+        "",
+        "- The first check run failed; I fixed it and the second run passed.",
+        ...(rejected?.decision?.note ? [`- The earlier change was rejected with the note “${rejected.decision.note}”; this build takes it into account.`] : []),
+      ].join("\n");
+      state.diffs[w.id] = [
         `diff --git a/${files[0]!.path} b/${files[0]!.path}`,
         "new file mode 100644",
         "--- /dev/null",
@@ -366,21 +397,193 @@ function createApi(state: MockState) {
         " // end",
         "",
       ].join("\n");
-      j.itemIds.push(change.id);
       j.spentUsd = 1.74;
-      w.changeItemId = change.id;
-      setWorkStatus(w, "change-review", actor);
-      say(`Checks passed. Proposed the change. Governing tier ${governing}.`);
-      if (governing === 1) {
-        // Tier 1: accepted, and so merged, without waiting.
-        merge(change, w, { kind: "system", id: "auto-accept", via: "job" }, "auto");
+      // The first submitChange: the change now exists, with one budget for everything up to the merge.
+      state.changes[w.id] = {
+        ...payload,
+        account,
+        next: githubRepo(p) ? "open-pr" : "review",
+        budgetUsd: j.budgetUsd,
+        spentUsd: 0,
+        updatedAt: now(),
+      };
+      delete w.changeItemId;
+      setWorkStatus(w, "in-review", actor);
+      say(`Checks passed. Recorded the change. Governing tier ${governing}.`);
+      finish(j, `Built “${w.title}”: ${files.length} files changed, ${checks.length} ${checks.length === 1 ? "check" : "checks"} passed, governing tier ${governing}.`);
+      settle(j);
+    });
+  }
+
+  /** The `ChangePayload` part of a change: what a review item carries. */
+  function payloadOf(c: WorkChange): ChangePayload {
+    const { account: _a, next: _n, itemId: _i, budgetUsd: _b, spentUsd: _s, held: _h, updatedAt: _u, ...payload } = c;
+    return payload;
+  }
+
+  /** A chain job ended: its cost goes on the change, and when it succeeded the next task starts by itself. */
+  function settle(j: Job) {
+    const id = j.params?.workItemId as string;
+    const change = state.changes[id];
+    if (!change) return;
+    change.spentUsd = Math.round((change.spentUsd + j.spentUsd) * 100) / 100;
+    change.updatedAt = now();
+    if (j.status !== "succeeded") {
+      if (j.type !== "build") change.held = j.error ?? `The ${j.type} task was ${j.status}.`;
+      return;
+    }
+    const next = change.next;
+    if (next === null || next === "decision") return;
+    const free = FREE.includes(next);
+    const left = Math.round((change.budgetUsd - change.spentUsd) * 100) / 100;
+    if (!free && left < 0.1) {
+      change.held = `Only ${usd(Math.max(0, left))} of this change's ${usd(change.budgetUsd)} budget is left, which is less than the $0.10 a task needs. Start the task with more budget to carry on.`;
+      log({ actor: PIPELINE, projectId: j.projectId, action: "change.held", subject: id, detail: `Out of budget before ${next}.`, ref: { type: "work", id } });
+      return;
+    }
+    startJob(j.projectId, next, free ? undefined : left, { workItemId: id }, PIPELINE);
+  }
+
+  function simulateOpenPr(j: Job) {
+    const w = workItem(j.projectId, j.params!.workItemId as string);
+    const change = state.changes[w.id]!;
+    const repo = githubRepo(project(j.projectId))!;
+    later(j, 400, () => ((j.status = "running"), (j.startedAt = now()), j.log.push({ at: now(), message: `Checked that ${change.baseCommit.slice(0, 10)} is on GitHub's default branch.` })));
+    later(j, 1400, () => {
+      const number = 20 + Object.values(state.changes).filter((c) => c.pr).length;
+      change.pr = { repo, number, url: `https://github.com/${repo}/pull/${number}` };
+      change.next = "review";
+      j.log.push({ at: now(), message: `Pushed ${change.branch}.` });
+      finish(j, `Pushed ${change.branch} and opened pull request #${number}: ${change.pr.url}`);
+      settle(j);
+    });
+  }
+
+  /**
+   * A pretend review. The first round of a change asks for one fix and the next passes, so the
+   * loop can be seen. A work item whose title contains "[fail]" never passes, to see an escalation.
+   */
+  function simulateReview(j: Job) {
+    const w = workItem(j.projectId, j.params!.workItemId as string);
+    const change = state.changes[w.id]!;
+    const spec = state.specs[w.id];
+    later(j, 400, () => ((j.status = "running"), (j.startedAt = now()), j.log.push({ at: now(), message: "Worker started with read-only access to the worktree. It is not given the builder's account." })));
+    later(j, 1500, () => ((j.spentUsd = 0.2), j.log.push({ at: now(), message: `The reviewer is reading ${change.files[0]?.path ?? "the diff"}.` })));
+    later(j, 3000, () => {
+      j.spentUsd = Math.min(0.4, j.budgetUsd);
+      const number = change.reviews.length + 1;
+      const fails = w.title.includes("[fail]") || number === 1;
+      const criteria = (spec?.acceptanceCriteria ?? []).map((criterion, i) => ({
+        criterion,
+        met: !(fails && i === 0),
+        evidence: fails && i === 0 ? "See the blocking finding." : "Found in the changed files (mock).",
+      }));
+      const round: ReviewRound = {
+        round: number,
+        jobId: j.id,
+        at: now(),
+        headCommit: change.headCommit,
+        passed: !fails,
+        summary: fails
+          ? "Most of the spec is covered. One case the first criterion needs is not handled."
+          : "The earlier finding is dealt with and every criterion holds.",
+        findings: fails
+          ? [
+              {
+                severity: "blocking",
+                title: "An empty input is not handled",
+                detail: `\`run\` in ${change.files[0]?.path ?? "the new file"} does nothing when there is no input, so the first criterion is not met in that case.`,
+                ...(change.files[0] ? { file: change.files[0].path, line: 2 } : {}),
+              },
+              { severity: "suggestion", title: "The new file has no comment saying what it is for", detail: "A one-line comment would help the next reader." },
+            ]
+          : [],
+        criteria,
+      };
+      change.reviews.push(round);
+      if (round.passed) change.next = "merge";
+      else if (change.reviews.length < MAX_REVIEW_ROUNDS) change.next = "revise";
+      else {
+        change.next = "merge";
+        change.escalated = `${change.reviews.length} review rounds ran and 1 blocking finding remains.`;
       }
-      finish(j, governing === 1 ? "Built the change; it touched only tier 1 areas and the checks passed, so it was merged." : "Built the change and proposed it for review.");
+      j.log.push({ at: now(), message: change.pr ? `Posted the review on pull request #${change.pr.number}.` : "Recorded the review." });
+      finish(j, `Round ${number}: ${round.passed ? "passed. No findings" : "changes requested. 1 blocking finding, 1 suggestion"}, ${criteria.filter((c) => c.met).length} of ${criteria.length} criteria met.`);
+      settle(j);
+    });
+  }
+
+  function simulateRevise(j: Job) {
+    const w = workItem(j.projectId, j.params!.workItemId as string);
+    const change = state.changes[w.id]!;
+    later(j, 400, () => ((j.status = "running"), (j.startedAt = now()), j.log.push({ at: now(), message: "Worker started with write access to the worktree only. Given the last round's findings." })));
+    later(j, 1800, () => ((j.spentUsd = 0.35), j.log.push({ at: now(), message: "Worker finished. Committed 1 file." })));
+    later(j, 3200, () => {
+      j.spentUsd = Math.min(0.6, j.budgetUsd);
+      const round = change.reviews.length;
+      change.headCommit = `${rand()}${rand()}${rand()}0a1b2c3d4e5f60718293a4b5c6d7e8f9`.replace(/[^0-9a-f]/g, "c").slice(0, 40);
+      change.account += `\n\n## Answer to review round ${round}\n\n- **Fixed.** *An empty input is not handled.* \`run\` now returns early with a clear result; a test covers it.\n- **Taken.** Added the comment the reviewer suggested.`;
+      change.next = "review";
+      if (state.diffs[w.id]) state.diffs[w.id] = state.diffs[w.id]!.replace("+export function run(): void {", "+export function run(input?: string): void {\n+  if (!input) return;");
+      j.log.push({ at: now(), message: "Checks passed." });
+      if (change.pr) j.log.push({ at: now(), message: `Pushed to pull request #${change.pr.number} and commented on what changed.` });
+      finish(j, `Applied 1 blocking finding and 1 suggestion from round ${round}. Checks passed.${change.pr ? ` Pushed to pull request #${change.pr.number}.` : ""}`);
+      settle(j);
+    });
+  }
+
+  /** The merge task: merge when the policy allows it without a person, otherwise hand the change to a person. */
+  function simulateMerge(j: Job) {
+    const actor: Actor = { kind: "system", id: "merge", via: "job", jobId: j.id };
+    const w = workItem(j.projectId, j.params!.workItemId as string);
+    const change = state.changes[w.id]!;
+    later(j, 400, () => ((j.status = "running"), (j.startedAt = now())));
+    later(j, 1200, () => {
+      const last = change.reviews.at(-1);
+      const auto = change.tier === 1 && !change.escalated && !!last && last.passed && last.headCommit === change.headCommit;
+      const tier: Tier = change.escalated && change.tier === 1 ? 2 : change.tier;
+      const i: QueueItem = {
+        id: `q-mock-${rand()}`,
+        projectId: j.projectId,
+        kind: "change",
+        title: w.title,
+        body: change.account,
+        anchor: { commit: change.baseCommit, date: now() },
+        evidence: [],
+        payload: payloadOf(change),
+        status: "pending",
+        tier,
+        proposedBy: actor,
+        jobId: j.id,
+        createdAt: now(),
+      };
+      state.queue.unshift(i);
+      if (state.diffs[w.id]) state.diffs[i.id] = state.diffs[w.id]!;
+      j.itemIds.push(i.id);
+      change.itemId = i.id;
+      w.changeItemId = i.id;
+      if (auto) {
+        merge(i, w, { kind: "system", id: "auto-accept", via: "job" }, "auto");
+        finish(j, `Governing tier 1, the checks passed and the review passed: merged ${change.pr ? `pull request #${change.pr.number}` : "into the local checkout"} without waiting for a person.`);
+      } else {
+        change.next = "decision";
+        setWorkStatus(w, "change-review", actor);
+        finish(
+          j,
+          `${change.escalated ? `${change.escalated} So a person decides, whatever the tier. ` : ""}Governing tier ${tier}: ${tier === 3 ? "only the owner, in the web app" : "the owner, here or by instructing an agent"}. The change is in the review queue${change.pr ? ", and the pull request says so" : ""}.`,
+        );
+      }
+      settle(j);
     });
   }
 
   function merge(i: QueueItem, w: WorkItem, by: Actor, mode: NonNullable<QueueItem["decision"]>["mode"]) {
     w.mergeCommit = "f60718293a4b5c6d7e8f90123456789ab0c1d2e3";
+    const change = state.changes[w.id];
+    if (change) {
+      change.next = null;
+      change.updatedAt = now();
+    }
     setWorkStatus(w, "done", by);
     i.status = "accepted";
     i.decision = { by, at: now(), edited: false, mode };
@@ -514,7 +717,8 @@ function createApi(state: MockState) {
         merge(i, w, OWNER, "human-web");
         if (input.note) i.decision!.note = input.note;
       } else {
-        discardBranch(i.id);
+        discardBranch(i.id, w.id);
+        if (state.changes[w.id]) state.changes[w.id]!.next = null;
         setWorkStatus(w, "ready", OWNER);
         i.status = "rejected";
         i.decision = { by: OWNER, at: now(), edited: false, mode: "human-web" };
@@ -717,7 +921,16 @@ function createApi(state: MockState) {
         if (!e && method === "GET") {
           const specItem = w.specItemId ? state.queue.find((i) => i.projectId === b && i.id === w.specItemId) : undefined;
           const changeItem = w.changeItemId ? state.queue.find((i) => i.projectId === b && i.id === w.changeItemId) : undefined;
-          return [200, { item: w, spec: state.specs[w.id], specItem, changeItem }];
+          const jobs = state.jobs
+            .filter((j) => j.projectId === b && j.params?.workItemId === w.id)
+            .sort((x, y) => x.createdAt.localeCompare(y.createdAt));
+          return [200, { item: w, spec: state.specs[w.id], specItem, changeItem, change: state.changes[w.id], jobs }];
+        }
+        if (e === "diff" && method === "GET") {
+          const change = state.changes[w.id];
+          if (!change) throw notFound(`A change for work item “${w.id}”`);
+          const diff = state.diffs[w.id] ?? (change.itemId ? state.diffs[change.itemId] : undefined);
+          return [200, diff === undefined ? { diff: "", truncated: false, available: false } : { diff, truncated: false, available: true }];
         }
         if (e === "drop" && method === "POST") {
           const reason = ((body ?? {}) as { reason?: string }).reason?.trim();
@@ -729,8 +942,9 @@ function createApi(state: MockState) {
             pendingSpec.status = "rejected";
             pendingSpec.decision = { by: OWNER, at: now(), edited: false, mode: "human-web", note: "work item dropped" };
           }
+          // Any running task of this work item: the build, or a later task of its change.
           const runningBuild = state.jobs.find(
-            (j) => j.projectId === b && j.type === "build" && j.params?.workItemId === w.id && (j.status === "queued" || j.status === "running"),
+            (j) => j.projectId === b && j.type !== "shape" && j.params?.workItemId === w.id && (j.status === "queued" || j.status === "running"),
           );
           if (runningBuild) {
             runningBuild.status = "cancelled";
@@ -742,6 +956,13 @@ function createApi(state: MockState) {
             pendingChange.status = "rejected";
             pendingChange.decision = { by: OWNER, at: now(), edited: false, mode: "human-web", note: "work item dropped" };
             discardBranch(pendingChange.id);
+          }
+          // The branch goes, and the pull request is closed; the record of the change stays.
+          const droppedChange = state.changes[w.id];
+          if (droppedChange && droppedChange.next !== null) {
+            droppedChange.next = null;
+            delete droppedChange.held;
+            discardBranch(undefined, w.id);
           }
           w.status = "dropped";
           w.dropReason = reason;
@@ -767,7 +988,7 @@ function createApi(state: MockState) {
       if (method === "GET" && !e) return [200, { item: i, permission: permission(i) }];
       if (method === "GET" && e === "diff") {
         if (i.kind !== "change") throw new HttpError(400, "invalid", "Only a change item has a diff.");
-        const diff = state.diffs[i.id];
+        const diff = state.diffs[i.id] ?? state.diffs[(i.payload as ChangePayload | undefined)?.workItemId ?? ""];
         return [200, diff === undefined ? { diff: "", truncated: false, available: false } : { diff, truncated: false, available: true }];
       }
       if (method === "POST" && e === "decision") return [200, { item: decide(i, body as DecideInput) }];
@@ -850,6 +1071,11 @@ function createApi(state: MockState) {
           // A build that ends without a change: the branch is removed and the work item is ready again.
           const w = state.work.find((x) => x.projectId === j.projectId && x.id === j.params?.workItemId);
           if (w && w.status === "building") setWorkStatus(w, "ready", OWNER);
+        }
+        // A cancelled task of a change leaves the change as it is, held, so the task can be started again.
+        if (CHAIN.includes(j.type)) {
+          j.error = "The task was cancelled by the owner.";
+          settle(j);
         }
         log({ actor: OWNER, projectId: j.projectId, action: "job.cancelled", subject: j.id, ref: { type: "job", id: j.id } });
         return [200, { job: j }];

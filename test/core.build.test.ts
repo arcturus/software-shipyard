@@ -8,14 +8,18 @@ import {
   createCore,
   tighten,
   type Actor,
+  type ChangeHost,
   type ChangePayload,
   type CheckResult,
   type Job,
   type JobContext,
   type JobHandler,
+  type PullRequestRef,
   type QueueItem,
+  type ReviewInput,
   type ShipyardCore,
   type Tier,
+  type WorkChange,
   type Worker,
 } from "../src/core/index.js";
 
@@ -36,9 +40,141 @@ let yardPath: string;
 let repoPath: string;
 let core: ShipyardCore;
 let run: (ctx: JobContext) => Promise<{ summary: string }>;
+/** What the reviewing agent says in each round (1-based). Default: it passes. */
+let reviewOf: (round: number) => ReviewInput;
+/** What the revising agent writes. Default: one more line in docs/readme.md of the workspace. */
+let reviseIn: (workspacePath: string, round: number) => void;
+/** Dollars each review and revise job spends. */
+let taskCost = 0;
+let synced: { merged: string[]; closed: string[] } | undefined;
+let host: FakeHost | undefined;
 
+const pass: ReviewInput = { summary: "Fine.", findings: [], criteria: [{ criterion: "It greets", met: true, evidence: "src" }] };
+const fail: ReviewInput = {
+  summary: "Not yet.",
+  findings: [{ severity: "blocking", title: "Wrong greeting", detail: "It says bye.", file: "src/hello.ts", line: 1 }],
+  criteria: [{ criterion: "It greets", met: false, evidence: "It says bye." }],
+};
+
+const wid = (ctx: JobContext): string => String(ctx.job.params?.workItemId);
 const buildHandler: JobHandler = { type: "build", run: (ctx) => run(ctx) };
 const shapeHandler: JobHandler = { type: "shape", run: (ctx) => run(ctx) };
+const openPrHandler: JobHandler = {
+  type: "open-pr",
+  usesWorker: false,
+  run: async (ctx) => ({ summary: (await ctx.openPullRequest(wid(ctx))).pr?.url ?? "no pull request" }),
+};
+const reviewHandler: JobHandler = {
+  type: "review",
+  run: async (ctx) => {
+    const change = await ctx.getChange(wid(ctx));
+    await ctx.getWorkspace(wid(ctx));
+    ctx.addSpend(taskCost);
+    const after = await ctx.recordReview(wid(ctx), reviewOf(change.reviews.length + 1));
+    return { summary: `next: ${after.next}` };
+  },
+};
+const reviseHandler: JobHandler = {
+  type: "revise",
+  run: async (ctx) => {
+    const change = await ctx.getChange(wid(ctx));
+    const workspace = await ctx.getWorkspace(wid(ctx), { reset: true });
+    reviseIn(workspace.path, change.reviews.length);
+    ctx.addSpend(taskCost);
+    await ctx.commitWorkspace(wid(ctx), `Revise after round ${change.reviews.length}`);
+    await ctx.submitChange(wid(ctx), { account: `Revised after round ${change.reviews.length}.`, checks: change.checks });
+    return { summary: "revised" };
+  },
+};
+const mergeHandler: JobHandler = {
+  type: "merge",
+  usesWorker: false,
+  run: async (ctx) => ({ summary: (await ctx.finalizeChange(wid(ctx))).merged ? "merged" : "handed to a person" }),
+};
+const intakeHandler: JobHandler = {
+  type: "intake",
+  usesWorker: false,
+  needsCheckout: false,
+  run: async (ctx) => {
+    synced = await ctx.syncPullRequests();
+    return { summary: "synced" };
+  },
+};
+const allHandlers = [buildHandler, shapeHandler, openPrHandler, reviewHandler, reviseHandler, mergeHandler, intakeHandler];
+
+/** A stand-in for GitHub that records every call. Its "remote" branches are commits in the local repository. */
+class FakeHost implements ChangeHost {
+  calls: string[] = [];
+  comments: string[] = [];
+  remote = new Map<string, string>();
+  prs = new Map<number, { head: string; base: string; state: "open" | "merged" | "closed"; mergeCommit?: string; body: string; title: string }>();
+  refuse: { push?: string; merge?: string; close?: string } = {};
+  private ref(pr: PullRequestRef) {
+    const found = this.prs.get(pr.number);
+    if (!found) throw new ShipyardError("conflict", "no such pull request");
+    return found;
+  }
+  async fetchBranch(repo: string, checkoutPath: string, branch: string): Promise<string> {
+    this.calls.push(`fetch ${branch}`);
+    const tip = this.remote.get(branch);
+    if (!tip) throw new ShipyardError("conflict", `no branch ${branch} on ${repo}`);
+    return tip;
+  }
+  async pushBranch(repo: string, checkoutPath: string, branch: string): Promise<void> {
+    this.calls.push(`push ${branch}`);
+    if (this.refuse.push) throw new ShipyardError("conflict", this.refuse.push);
+    this.remote.set(branch, git(["rev-parse", branch], checkoutPath));
+  }
+  async openPullRequest(repo: string, input: { head: string; base: string; title: string; body: string }): Promise<PullRequestRef> {
+    this.calls.push(`open ${input.head} -> ${input.base}`);
+    const number = this.prs.size + 1;
+    this.prs.set(number, { ...input, state: "open" });
+    return { repo, number, url: `https://github.com/${repo}/pull/${number}` };
+  }
+  async comment(pr: PullRequestRef, body: string): Promise<void> {
+    this.calls.push(`comment ${pr.number}`);
+    this.comments.push(body);
+  }
+  async getState(pr: PullRequestRef): Promise<{ state: "open" | "merged" | "closed"; mergeCommit?: string }> {
+    const found = this.ref(pr);
+    return { state: found.state, ...(found.mergeCommit ? { mergeCommit: found.mergeCommit } : {}) };
+  }
+  /** Merges on the "remote": a real merge commit in the object store, with no local branch moved. */
+  mergeOnRemote(number: number): string {
+    const found = this.prs.get(number)!;
+    const base = this.remote.get(found.base)!;
+    const head = this.remote.get(found.head)!;
+    const tree = git(["merge-tree", "--write-tree", base, head]);
+    const commit = git(["commit-tree", tree, "-p", base, "-p", head, "-m", `Merge pull request #${number}`]);
+    this.remote.set(found.base, commit);
+    this.remote.delete(found.head);
+    found.state = "merged";
+    found.mergeCommit = commit;
+    return commit;
+  }
+  async merge(pr: PullRequestRef): Promise<{ mergeCommit: string }> {
+    this.calls.push(`merge ${pr.number}`);
+    if (this.refuse.merge) throw new ShipyardError("conflict", this.refuse.merge);
+    return { mergeCommit: this.mergeOnRemote(pr.number) };
+  }
+  async close(pr: PullRequestRef, comment: string): Promise<void> {
+    this.calls.push(`close ${pr.number}`);
+    if (this.refuse.close) throw new ShipyardError("conflict", this.refuse.close);
+    const found = this.ref(pr);
+    found.state = "closed";
+    this.remote.delete(found.head);
+    this.comments.push(comment);
+  }
+}
+
+/** Reopens the yard with a GitHub host, and gives the project a GitHub remote whose main is the local main. */
+async function withHost(): Promise<FakeHost> {
+  host = new FakeHost();
+  host.remote.set("main", git(["rev-parse", "main"]));
+  core = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers, changeHost: host });
+  await core.updateProject("ship", { repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" } }, owner);
+  return host;
+}
 
 function git(args: string[], cwd = repoPath): string {
   return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", ...args], {
@@ -73,6 +209,32 @@ async function waitForJob(jobId: string): Promise<Job> {
   throw new Error("job did not finish");
 }
 
+/** Starts a job, waiting out the short moment in which an ended job still holds the project's slot. */
+async function start(input: Parameters<ShipyardCore["startJob"]>[0], actor: Actor = owner): Promise<Job> {
+  for (let i = 0; ; i++) {
+    try {
+      return await core.startJob(input, actor);
+    } catch (error) {
+      if (i > 200 || !(error instanceof ShipyardError) || !/already has a job/.test(error.message)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+}
+
+/** Waits until the chain has stopped: no job of the project is queued or running. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 1000; i++) {
+    const jobs = await core.listJobs({ projectId: "ship" });
+    if (!jobs.some((job) => ["queued", "running"].includes(job.status))) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("the chain did not settle");
+}
+
+const changeOf = async (workItemId: string): Promise<WorkChange> => (await core.getWorkItem("ship", workItemId)).change!;
+const jobTypes = async (): Promise<string[]> =>
+  (await core.listJobs({ projectId: "ship" })).reverse().map((job) => job.type);
+
 /** Adds a code area and puts it at the given tier, as the owner. */
 async function area(id: string, paths: string[], tier: Tier): Promise<void> {
   const item = await core.propose("ship", { kind: "area", title: id, body: "", payload: { id, name: id, paths, description: id } }, agent);
@@ -104,14 +266,17 @@ async function readyWork(areaIds: string[] = ["app"]): Promise<string> {
   return work.id;
 }
 
-/** Runs a build job whose agent writes the given files (null deletes), then proposes the change. */
+/**
+ * Runs a build job whose agent writes the given files (null deletes) and submits the change,
+ * then lets the chain run until it stops. `item` is the change's review item, if one exists by then.
+ */
 async function build(
   workItemId: string,
   files: Record<string, string | null>,
   checks: CheckResult[] = passed,
   inside?: (ctx: JobContext, workspacePath: string) => Promise<void>,
-): Promise<{ job: Job; item?: QueueItem }> {
-  let item: QueueItem | undefined;
+  budgetUsd = 1,
+): Promise<{ job: Job; item?: QueueItem; change?: WorkChange }> {
   run = async (ctx) => {
     const workspace = await ctx.openWorkspace(workItemId);
     for (const [file, text] of Object.entries(files)) {
@@ -119,27 +284,21 @@ async function build(
       else write(workspace.path, file, text);
     }
     if (inside) await inside(ctx, workspace.path);
-    const change = await ctx.commitWorkspace(workItemId, "Build the greeting");
-    item = await ctx.propose({
-      kind: "change",
-      title: "Add a greeting",
-      body: "Done.",
-      payload: {
-        workItemId,
-        branch: "lies",
-        baseCommit: "0000000",
-        headCommit: change.headCommit,
-        files: [{ path: "nothing", status: "added", areaId: "docs", tier: 1 }],
-        tier: 1,
-        checks,
-        outsideSpec: [],
-      },
-    });
+    await ctx.commitWorkspace(workItemId, "Build the greeting");
+    await ctx.submitChange(workItemId, { account: "Done.", checks });
     return { summary: "built" };
   };
-  const started = await core.startJob({ projectId: "ship", type: "build", budgetUsd: 1, params: { workItemId } }, owner);
-  const job = await waitForJob(started.id);
-  return { job, ...(item ? { item: await core.getQueueItem("ship", item.id) } : {}) };
+  const started = await core.startJob({ projectId: "ship", type: "build", budgetUsd, params: { workItemId } }, owner);
+  await waitForJob(started.id);
+  await settle();
+  const job = await core.getJob(started.id);
+  const change = (await core.getWorkItem("ship", workItemId)).change;
+  const fresh = job.status === "succeeded" ? change : undefined;
+  return {
+    job,
+    ...(fresh ? { change: fresh } : {}),
+    ...(fresh?.itemId ? { item: await core.getQueueItem("ship", fresh.itemId) } : {}),
+  };
 }
 
 const branches = (): string => git(["branch", "--list", "shipyard/*"]);
@@ -158,7 +317,12 @@ beforeEach(async () => {
   git(["add", "-A"]);
   git(["commit", "-q", "-m", "first"]);
   run = async () => ({ summary: "done" });
-  core = await createCore({ yardPath, worker: fakeWorker, handlers: [buildHandler, shapeHandler] });
+  reviewOf = () => pass;
+  reviseIn = (workspacePath, round) => fs.appendFileSync(path.join(workspacePath, "docs/readme.md"), `revised ${round}\n`);
+  taskCost = 0;
+  synced = undefined;
+  host = undefined;
+  core = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers });
   await core.createProject({ id: "ship", name: "Ship", owner: { name: "F" }, entry: "relearn", repo: { path: repoPath }, mode: { access: "act" } }, owner);
   await area("app", ["src"], 2);
   await area("docs", ["docs"], 1);
@@ -597,5 +761,520 @@ describe("the diff of a change", () => {
     git(["reflog", "expire", "--expire=now", "--all"]);
     git(["gc", "-q", "--prune=now"]);
     expect(await core.getChangeDiff("ship", item!.id)).toEqual({ diff: "", truncated: false, available: false });
+  });
+});
+
+// ------------------------------------------------------------ the pipeline
+
+describe("the chain without a pull request", () => {
+  it("nobody can propose a change item, not even a job", async () => {
+    const workItemId = await readyWork(["docs"]);
+    let refused: unknown;
+    await build(workItemId, { "docs/readme.md": "# A\n" }, passed, async (ctx) => {
+      refused = await ctx.propose({ kind: "change", title: "t", body: "b", payload: { workItemId } }).catch((error: unknown) => error);
+    });
+    expect((refused as ShipyardError).code).toBe("forbidden");
+  });
+
+  it("tier 1: build, review, merge, each its own job, with no person and no pull request", async () => {
+    const workItemId = await readyWork(["docs"]);
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(await jobTypes()).toEqual(["build", "review", "merge"]);
+    expect(item).toMatchObject({ status: "accepted", tier: 1, decision: { mode: "auto" } });
+    expect(change).toMatchObject({ next: null, itemId: item!.id });
+    expect(change!.pr).toBeUndefined();
+    expect(change!.reviews).toHaveLength(1);
+    expect(change!.reviews[0]).toMatchObject({ round: 1, passed: true, headCommit: change!.headCommit });
+    expect((item!.payload as ChangePayload).reviews).toHaveLength(1);
+    expect(await status(workItemId)).toBe("done");
+    expect(fs.readFileSync(path.join(repoPath, "docs/readme.md"), "utf8")).toBe("# Better\n");
+    const jobs = await core.listJobs({ projectId: "ship" });
+    expect(jobs.find((job) => job.type === "review")!.startedBy).toMatchObject({ kind: "system", id: "pipeline" });
+    expect(fs.existsSync(path.join(yardPath, "projects", "ship", "work", workItemId, "change.yaml"))).toBe(true);
+  });
+
+  it("the work item is in review while the chain runs, and the diff is there before any item exists", async () => {
+    const workItemId = await readyWork(["docs"]);
+    let seen: { status: string; diff: string; items: number } | undefined;
+    const usual = reviewHandler.run;
+    reviewHandler.run = async (ctx) => {
+      seen = {
+        status: await status(workItemId),
+        diff: (await ctx.getChangeDiff(workItemId)).diff,
+        items: (await core.listQueue({ projectId: "ship", kind: "change" })).length,
+      };
+      return usual(ctx);
+    };
+    try {
+      await build(workItemId, { "docs/readme.md": "# Better\n" });
+    } finally {
+      reviewHandler.run = usual;
+    }
+    expect(seen).toMatchObject({ status: "in-review", items: 0 });
+    expect(seen!.diff).toContain("+# Better");
+    expect((await core.getWorkChangeDiff("ship", workItemId)).available).toBe(true);
+  });
+
+  it("fail once, revise, then pass", async () => {
+    const workItemId = await readyWork(["docs"]);
+    reviewOf = (round) => (round === 1 ? fail : pass);
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(await jobTypes()).toEqual(["build", "review", "revise", "review", "merge"]);
+    expect(change!.reviews.map((round) => round.passed)).toEqual([false, true]);
+    expect(change!.reviews[1]!.headCommit).not.toBe(change!.reviews[0]!.headCommit);
+    expect(change!.account).toBe("Revised after round 1.");
+    expect(item).toMatchObject({ status: "accepted", decision: { mode: "auto" } });
+    expect(fs.readFileSync(path.join(repoPath, "docs/readme.md"), "utf8")).toBe("# Better\nrevised 1\n");
+  });
+
+  it("three failed rounds escalate to a person, even for tier 1 paths", async () => {
+    const workItemId = await readyWork(["docs"]);
+    reviewOf = () => fail;
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(await jobTypes()).toEqual(["build", "review", "revise", "review", "revise", "review", "merge"]);
+    expect(change!.reviews).toHaveLength(3);
+    expect(change!.escalated).toMatch(/3 rounds/);
+    expect(change).toMatchObject({ next: "decision", tier: 2 });
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect((item!.payload as ChangePayload).escalated).toMatch(/blocking/);
+    expect(await status(workItemId)).toBe("change-review");
+    expect(git(["rev-parse", "HEAD"])).toBe(git(["rev-parse", "main"]));
+    expect(fs.readFileSync(path.join(repoPath, "docs/readme.md"), "utf8")).toBe("# Readme\n");
+    // A person can still accept it, knowing the findings.
+    await core.decideQueueItem("ship", item!.id, { decision: "accept" }, owner);
+    expect(await status(workItemId)).toBe("done");
+  });
+
+  it("the reviewer cannot pass a change by saying so: blocking findings, unmet or missing criteria all fail", async () => {
+    const workItemId = await readyWork(["docs"]);
+    const rounds: ReviewInput[] = [
+      { summary: "ok", findings: [], criteria: [] }, // skipped the spec's criterion
+      { summary: "ok", findings: [{ severity: "weird" as "blocking", title: "x", detail: "" }], criteria: pass.criteria },
+      { summary: "ok", findings: [], criteria: [{ criterion: "It greets", met: "yes" as unknown as boolean, evidence: "" }] },
+    ];
+    reviewOf = (round) => rounds[round - 1]!;
+    const { change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(change!.reviews.map((round) => round.passed)).toEqual([false, false, false]);
+    expect(change!.reviews[1]!.findings[0]!.severity).toBe("blocking");
+    expect(change!.next).toBe("decision");
+  });
+
+  it("a passed review of an older commit does not allow an automatic merge", async () => {
+    const workItemId = await readyWork(["docs"]);
+    const usual = mergeHandler.run;
+    mergeHandler.run = async (ctx) => {
+      // Something moved the branch after the review.
+      const worktree = worktreeOf(workItemId);
+      write(worktree, "docs/sneaky.md", "unreviewed\n");
+      git(["add", "-A"], worktree);
+      git(["commit", "-q", "-m", "sneaky"], worktree);
+      const file = path.join(yardPath, "projects", "ship", "work", workItemId, "change.yaml");
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/^headCommit: .*$/m, `headCommit: ${git(["rev-parse", "HEAD"], worktree)}`));
+      return usual(ctx);
+    };
+    let result: Awaited<ReturnType<typeof build>>;
+    try {
+      result = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    } finally {
+      mergeHandler.run = usual;
+    }
+    expect(result.item).toMatchObject({ status: "pending", tier: 2 });
+    expect(await status(workItemId)).toBe("change-review");
+    expect(fs.existsSync(path.join(repoPath, "docs/sneaky.md"))).toBe(false);
+  });
+
+  it("tier 2 waits for a person after a passed review; tightening later still binds", async () => {
+    const workItemId = await readyWork(["app"]);
+    const { item, change } = await build(workItemId, { "src/hello.ts": "export const hello = 1;\n" });
+    expect(await jobTypes()).toEqual(["build", "review", "merge"]);
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(change).toMatchObject({ next: "decision", itemId: item!.id });
+    await tighten(core, "ship", { type: "code", areaId: "app" }, "incident", owner, 3);
+    await expectCode(core.decideQueueItem("ship", item!.id, { decision: "accept" }, agent), "forbidden");
+    await core.decideQueueItem("ship", item!.id, { decision: "accept" }, owner);
+    expect((await changeOf(workItemId)).next).toBeNull();
+  });
+
+  it("a tier tightened during review is used when the change is finalized", async () => {
+    const workItemId = await readyWork(["docs"]);
+    const usual = reviewHandler.run;
+    reviewHandler.run = async (ctx) => {
+      await tighten(core, "ship", { type: "code", areaId: "docs" }, "incident", owner, 3);
+      return usual(ctx);
+    };
+    let result: Awaited<ReturnType<typeof build>>;
+    try {
+      result = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    } finally {
+      reviewHandler.run = usual;
+    }
+    expect(result.item).toMatchObject({ status: "pending", tier: 3 });
+    await expectCode(core.decideQueueItem("ship", result.item!.id, { decision: "accept" }, agent), "forbidden");
+  });
+
+  it("rejecting keeps the record, and the next build starts a fresh change", async () => {
+    const workItemId = await readyWork(["app"]);
+    const first = await build(workItemId, { "src/hello.ts": "x\n" });
+    await core.decideQueueItem("ship", first.item!.id, { decision: "reject", note: "wrong" }, owner);
+    expect(await status(workItemId)).toBe("ready");
+    expect(await changeOf(workItemId)).toMatchObject({ next: null, itemId: first.item!.id });
+    const second = await build(workItemId, { "src/hello.ts": "y\n" });
+    expect(second.change!.reviews).toHaveLength(1);
+    expect(second.item!.id).not.toBe(first.item!.id);
+    expect(second.change).toMatchObject({ next: "decision", spentUsd: 0 });
+  });
+});
+
+describe("the change's budget and held tasks", () => {
+  it("one budget covers the whole chain; out of budget holds it, and a manual start resumes and adds budget", async () => {
+    const workItemId = await readyWork(["docs"]);
+    reviewOf = (round) => (round === 1 ? fail : pass);
+    taskCost = 0.45;
+    const { change } = await build(workItemId, { "docs/readme.md": "# Better\n" }, passed, undefined, 1);
+    // review 0.45, revise 0.45: 0.10 left is not below the floor, so the second review runs with $0.10 and ends the budget.
+    expect(await jobTypes()).toEqual(["build", "review", "revise", "review", "merge"]);
+    expect(change!.spentUsd).toBeCloseTo(1.35);
+    const reviews = (await core.listJobs({ projectId: "ship" })).filter((job) => job.type === "review").reverse();
+    expect(reviews.map((job) => job.budgetUsd)).toEqual([1, 0.1]);
+
+    const next = await readyWork(["docs"]);
+    reviewOf = () => fail;
+    taskCost = 0.95;
+    const held = await build(next, { "docs/readme.md": "# Better\nrevised 1\nmore\n" }, passed, undefined, 1);
+    expect(held.change).toMatchObject({ next: "revise", spentUsd: 0.95 });
+    expect(held.change!.held).toMatch(/Out of budget/);
+    expect(await status(next)).toBe("in-review");
+    expect(fs.existsSync(worktreeOf(next))).toBe(true);
+    expect((await core.listActivity({ projectId: "ship" })).some((entry) => entry.action === "change.held")).toBe(true);
+
+    await expectCode(core.startJob({ projectId: "ship", type: "review", budgetUsd: 1, params: { workItemId: next } }, owner), "conflict");
+    await expectCode(core.startJob({ projectId: "ship", type: "merge", params: { workItemId: next } }, owner), "conflict");
+    await expectCode(core.startJob({ projectId: "ship", type: "revise", params: { workItemId: next } }, owner), "invalid"); // needs a budget
+    reviewOf = () => pass;
+    taskCost = 0.1;
+    const resumed = await start({ projectId: "ship", type: "revise", budgetUsd: 2, params: { workItemId: next } }, agent);
+    await waitForJob(resumed.id);
+    await settle();
+    const after = await changeOf(next);
+    expect(after.budgetUsd).toBe(3);
+    expect(after.held).toBeUndefined();
+    expect(after.next).toBeNull();
+    expect(await status(next)).toBe("done");
+  });
+
+  it("a failed review keeps the workspace and the change, and can be started again", async () => {
+    const workItemId = await readyWork(["docs"]);
+    reviewOf = () => {
+      throw new Error("the reviewer crashed");
+    };
+    const { change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(change).toMatchObject({ next: "review" });
+    expect(change!.held).toMatch(/review task failed: the reviewer crashed/);
+    expect(await status(workItemId)).toBe("in-review");
+    expect(fs.existsSync(worktreeOf(workItemId))).toBe(true);
+    expect(branches()).toContain(workItemId);
+    reviewOf = () => pass;
+    const again = await start({ projectId: "ship", type: "review", budgetUsd: 1, params: { workItemId } }, owner);
+    await waitForJob(again.id);
+    await settle();
+    expect(await status(workItemId)).toBe("done");
+  });
+
+  it("a task cannot be started for a work item with no change, or in observe mode", async () => {
+    const workItemId = await readyWork(["docs"]);
+    await expectCode(core.startJob({ projectId: "ship", type: "review", budgetUsd: 1, params: { workItemId } }, owner), "conflict");
+    await expectCode(core.startJob({ projectId: "ship", type: "review", budgetUsd: 1, params: { workItemId: "w-nope" } }, owner), "invalid");
+    reviewOf = () => {
+      throw new Error("stop here");
+    };
+    await build(workItemId, { "docs/readme.md": "# Better\n" });
+    await core.updateProject("ship", { mode: { access: "observe" } }, owner);
+    await expectCode(core.startJob({ projectId: "ship", type: "review", budgetUsd: 1, params: { workItemId } }, owner), "forbidden");
+  });
+
+  it("a task interrupted by a restart is held, not lost", async () => {
+    const workItemId = await readyWork(["docs"]);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const usual = reviewHandler.run;
+    reviewHandler.run = async (ctx) => {
+      ctx.addSpend(0.2);
+      await gate;
+      return usual(ctx);
+    };
+    try {
+      run = async (ctx) => {
+        const workspace = await ctx.openWorkspace(workItemId);
+        write(workspace.path, "docs/readme.md", "# Better\n");
+        await ctx.commitWorkspace(workItemId, "b");
+        await ctx.submitChange(workItemId, { account: "Done.", checks: passed });
+        return { summary: "built" };
+      };
+      const started = await core.startJob({ projectId: "ship", type: "build", budgetUsd: 1, params: { workItemId } }, owner);
+      await waitForJob(started.id);
+      for (let i = 0; i < 500 && (await changeOf(workItemId)).spentUsd === 0; i++) {
+        const review = (await core.listJobs({ projectId: "ship" })).find((job) => job.type === "review");
+        if (review && review.spentUsd > 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const reopened = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers });
+      const change = (await reopened.getWorkItem("ship", workItemId)).change!;
+      expect(change.next).toBe("review");
+      expect(change.held).toMatch(/interrupted by a restart/);
+      expect(change.spentUsd).toBeCloseTo(0.2);
+    } finally {
+      release();
+      reviewHandler.run = usual;
+      await settle().catch(() => undefined);
+    }
+  });
+});
+
+describe("the chain with a pull request", () => {
+  it("opens a pull request, comments each review on it, and tier 1 merges through GitHub", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["docs"]);
+    reviewOf = (round) => (round === 1 ? fail : pass);
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(await jobTypes()).toEqual(["build", "open-pr", "review", "revise", "review", "merge"]);
+    expect(change!.pr).toEqual({ repo: "acme/ship", number: 1, url: "https://github.com/acme/ship/pull/1" });
+    const pr = gh.prs.get(1)!;
+    expect(pr).toMatchObject({ head: `shipyard/${workItemId}`, base: "main", title: "Add a greeting", state: "merged" });
+    expect(pr.body).toContain("It greets");
+    expect(pr.body).toContain("docs/readme.md");
+    expect(pr.body).toContain(workItemId);
+    expect(pr.body).toContain("Tier 1");
+    expect(gh.calls.filter((call) => call.startsWith("push"))).toHaveLength(2); // the build, then the revision
+    expect(gh.comments.some((text) => text.includes("round 1: changes needed") && text.includes("Wrong greeting") && text.includes("src/hello.ts:1"))).toBe(true);
+    expect(gh.comments.some((text) => text.includes("round 2: passed"))).toBe(true);
+    expect(gh.comments.some((text) => text.startsWith("**Revised**"))).toBe(true);
+    expect(gh.calls).toContain("merge 1");
+    expect(item).toMatchObject({ status: "accepted", decision: { mode: "auto" } });
+    expect((item!.payload as ChangePayload).pr?.number).toBe(1);
+    // The local checkout followed the merge on GitHub.
+    const work = (await core.getWorkItem("ship", workItemId)).item;
+    expect(work).toMatchObject({ status: "done", mergeCommit: pr.mergeCommit });
+    expect(git(["rev-parse", "main"])).toBe(pr.mergeCommit);
+    expect(fs.readFileSync(path.join(repoPath, "docs/readme.md"), "utf8")).toBe("# Better\nrevised 1\n");
+    expect(branches()).toBe("");
+  });
+
+  it("a github issue in the same repository is referenced, not closed", async () => {
+    const gh = await withHost();
+    const work = await core.createWorkItem(
+      "ship",
+      { title: "From an issue", intent: "x", source: { type: "github-issue", repo: "acme/ship", number: 7, url: "https://github.com/acme/ship/issues/7", labels: [] } },
+      agent,
+    );
+    const spec = await core.propose(
+      "ship",
+      { kind: "spec", title: "Spec", body: "s", payload: { workItemId: work.id, acceptanceCriteria: ["It greets"], areaIds: ["app"], tier: 2, openQuestions: [], outOfScope: [], memoryRefs: [] } },
+      agent,
+    );
+    await core.decideQueueItem("ship", spec.id, { decision: "accept" }, owner);
+    await build(work.id, { "src/hello.ts": "x\n" });
+    expect(gh.prs.get(1)!.body).toContain("Refs #7");
+    expect(gh.prs.get(1)!.body).not.toMatch(/closes|fixes/i);
+  });
+
+  it("tier 2: the item waits, an agent may accept, and accepting merges the pull request", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "export const hello = 1;\n" });
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(gh.prs.get(1)!.state).toBe("open");
+    expect(gh.comments.some((text) => text.includes("Ready for a person") && text.includes("Tier 2"))).toBe(true);
+    await core.decideQueueItem("ship", item!.id, { decision: "accept" }, agent);
+    expect(gh.calls).toContain("merge 1");
+    expect(gh.prs.get(1)!.state).toBe("merged");
+    expect(await status(workItemId)).toBe("done");
+    expect(fs.existsSync(path.join(repoPath, "src/hello.ts"))).toBe(true);
+    const merged = (await core.listActivity({ projectId: "ship" })).find((entry) => entry.action === "change.merged");
+    expect(merged?.detail).toContain("pull/1");
+  });
+
+  it("a dirty local checkout does not stop a merge on GitHub; the log says the checkout was not updated", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    const before = git(["rev-parse", "main"]);
+    write(repoPath, "src/app.ts", "uncommitted\n");
+    await core.decideQueueItem("ship", item!.id, { decision: "accept" }, owner);
+    expect(gh.prs.get(1)!.state).toBe("merged");
+    expect(await status(workItemId)).toBe("done");
+    expect(git(["rev-parse", "main"])).toBe(before);
+    const merged = (await core.listActivity({ projectId: "ship" })).find((entry) => entry.action === "change.merged");
+    expect(merged?.detail).toMatch(/uncommitted changes/);
+  });
+
+  it("GitHub refusing the merge leaves the item pending, with the reason", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    gh.refuse.merge = "the base branch has a conflict";
+    const error = await expectCode(core.decideQueueItem("ship", item!.id, { decision: "accept" }, owner), "conflict");
+    expect(error.message).toContain("conflict");
+    expect((await core.getQueueItem("ship", item!.id)).status).toBe("pending");
+    expect(await status(workItemId)).toBe("change-review");
+    expect(fs.existsSync(worktreeOf(workItemId))).toBe(true);
+    gh.refuse = {};
+    await core.decideQueueItem("ship", item!.id, { decision: "accept" }, owner);
+    expect(await status(workItemId)).toBe("done");
+  });
+
+  it("a tier 1 merge that GitHub refuses is handed to a person, with the reason", async () => {
+    const gh = await withHost();
+    gh.refuse.merge = "branch protection";
+    const workItemId = await readyWork(["docs"]);
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(item).toMatchObject({ status: "pending", tier: 1 });
+    expect(change).toMatchObject({ next: "decision" });
+    expect(change!.held).toMatch(/branch protection/);
+    expect(await status(workItemId)).toBe("change-review");
+  });
+
+  it("a branch that moved on GitHub after the review cannot be merged", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    gh.remote.set(`shipyard/${workItemId}`, git(["rev-parse", "main"]));
+    const error = await expectCode(core.decideQueueItem("ship", item!.id, { decision: "accept" }, owner), "conflict");
+    expect(error.message).toMatch(/changed on GitHub/);
+    expect(gh.calls).not.toContain("merge 1");
+  });
+
+  it("a refused push fails the open-pr task, which can be started again", async () => {
+    const gh = await withHost();
+    gh.refuse.push = "permission denied";
+    const workItemId = await readyWork(["docs"]);
+    const { change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(await jobTypes()).toEqual(["build", "open-pr"]);
+    expect(change).toMatchObject({ next: "open-pr" });
+    expect(change!.held).toMatch(/permission denied/);
+    expect(change!.pr).toBeUndefined();
+    gh.refuse = {};
+    const again = await start({ projectId: "ship", type: "open-pr", params: { workItemId } }, owner);
+    await waitForJob(again.id);
+    await settle();
+    expect(await status(workItemId)).toBe("done");
+    expect(gh.prs.get(1)!.state).toBe("merged");
+  });
+
+  it("a local default branch ahead of GitHub is a conflict on open-pr, before anything is pushed", async () => {
+    const gh = await withHost();
+    write(repoPath, "loose.txt", "local only\n");
+    git(["commit", "-qam", "not pushed"]);
+    const workItemId = await readyWork(["docs"]);
+    const { change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(change!.next).toBe("open-pr");
+    expect(change!.held).toMatch(/not on GitHub/);
+    expect(gh.calls.some((call) => call.startsWith("push"))).toBe(false);
+    expect(gh.prs.size).toBe(0);
+  });
+
+  it("rejecting closes the pull request; if it was merged meanwhile the rejection is refused", async () => {
+    const gh = await withHost();
+    const first = await readyWork(["app"]);
+    const one = await build(first, { "src/hello.ts": "x\n" });
+    await core.decideQueueItem("ship", one.item!.id, { decision: "reject", note: "not this way" }, owner);
+    expect(gh.prs.get(1)!.state).toBe("closed");
+    expect(gh.comments.at(-1)).toContain("not this way");
+    expect(await status(first)).toBe("ready");
+    expect(branches()).toBe("");
+
+    const second = await readyWork(["app"]);
+    const two = await build(second, { "src/other.ts": "y\n" });
+    gh.mergeOnRemote(2);
+    gh.refuse.close = "already merged";
+    await expectCode(core.decideQueueItem("ship", two.item!.id, { decision: "reject" }, owner), "conflict");
+    expect((await core.getQueueItem("ship", two.item!.id)).status).toBe("pending");
+  });
+
+  it("no GitHub remote on the project: no pull request, and the merge is local", async () => {
+    const gh = await withHost();
+    await core.updateProject("ship", { repo: { path: repoPath, remote: "https://gitlab.com/acme/ship.git", defaultBranch: "main" } }, owner);
+    const workItemId = await readyWork(["docs"]);
+    const { change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(await jobTypes()).toEqual(["build", "review", "merge"]);
+    expect(change!.pr).toBeUndefined();
+    expect(gh.calls).toEqual([]);
+    expect(await status(workItemId)).toBe("done");
+    expect(git(["rev-list", "--parents", "-1", "HEAD"]).split(" ")).toHaveLength(3);
+  });
+
+  it("dropping a work item in review closes its pull request", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    await core.dropWorkItem("ship", workItemId, { reason: "not needed" }, owner);
+    expect(gh.prs.get(1)!.state).toBe("closed");
+    expect((await core.getQueueItem("ship", item!.id)).status).toBe("rejected");
+    expect((await changeOf(workItemId)).next).toBeNull();
+    expect(branches()).toBe("");
+    expect(fs.existsSync(worktreeOf(workItemId))).toBe(false);
+  });
+});
+
+describe("pull requests decided on GitHub", () => {
+  const sync = async (): Promise<void> => {
+    const job = await start({ projectId: "ship", type: "intake" });
+    expect((await waitForJob(job.id)).status).toBe("succeeded");
+  };
+
+  it("a merge on GitHub is recorded as done, marked as decided outside", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["rules"]);
+    const { item } = await build(workItemId, { "src/policy/rule.ts": "x\n" });
+    expect(item).toMatchObject({ status: "pending", tier: 3 });
+    const commit = gh.mergeOnRemote(1);
+    await sync();
+    expect(synced).toEqual({ merged: [workItemId], closed: [] });
+    expect(await core.getQueueItem("ship", item!.id)).toMatchObject({ status: "accepted", decision: { mode: "outside", by: { kind: "system" } } });
+    expect((await core.getWorkItem("ship", workItemId)).item).toMatchObject({ status: "done", mergeCommit: commit });
+    expect(git(["rev-parse", "main"])).toBe(commit);
+    expect(branches()).toBe("");
+    expect((await core.listActivity({ projectId: "ship" })).some((entry) => entry.action === "change.merged-outside")).toBe(true);
+    await sync();
+    expect(synced).toEqual({ merged: [], closed: [] });
+  });
+
+  it("a merge on GitHub before any item existed creates the record", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["docs"]);
+    reviewOf = () => {
+      throw new Error("stop before the review");
+    };
+    await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(await status(workItemId)).toBe("in-review");
+    gh.mergeOnRemote(1);
+    await sync();
+    expect(synced!.merged).toEqual([workItemId]);
+    const change = await changeOf(workItemId);
+    expect(change.next).toBeNull();
+    expect(await core.getQueueItem("ship", change.itemId!)).toMatchObject({ kind: "change", status: "accepted", decision: { mode: "outside" } });
+    expect(await status(workItemId)).toBe("done");
+  });
+
+  it("a pull request closed on GitHub sends the work item back to ready", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    gh.prs.get(1)!.state = "closed";
+    await sync();
+    expect(synced).toEqual({ merged: [], closed: [workItemId] });
+    expect(await core.getQueueItem("ship", item!.id)).toMatchObject({ status: "rejected", decision: { mode: "outside" } });
+    expect(await status(workItemId)).toBe("ready");
+    expect(fs.existsSync(worktreeOf(workItemId))).toBe(false);
+    expect((await core.listActivity({ projectId: "ship" })).some((entry) => entry.action === "change.closed-outside")).toBe(true);
+  });
+
+  it("accepting an item whose pull request was already merged records the merge instead of failing", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    const commit = gh.mergeOnRemote(1);
+    await core.decideQueueItem("ship", item!.id, { decision: "accept" }, owner);
+    expect(gh.calls).not.toContain("merge 1");
+    expect((await core.getWorkItem("ship", workItemId)).item).toMatchObject({ status: "done", mergeCommit: commit });
   });
 });

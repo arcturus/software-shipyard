@@ -24,8 +24,7 @@ import {
   MEMORY_KINDS,
   formatDateTime,
   formatUsd,
-  isJobActive,
-} from "../lib/model";
+  isJobActive, githubRepoOf } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 import { ACCESS_LABEL, ENTRY_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
@@ -150,7 +149,7 @@ export function ProjectPage() {
           <p className="muted">
             No open work items.{" "}
             {githubSignals.length > 0
-              ? "Check for new issues, or add one by hand."
+              ? "Check GitHub for new issues, or add one by hand."
               : "Add one by hand, or add a GitHub signal to pick up issues."}
           </p>
         ) : null}
@@ -469,7 +468,10 @@ function StartJob({
   );
 }
 
-/** "Check for new issues": runs the intake job, which reads GitHub and costs nothing. */
+/**
+ * "Check GitHub": runs the intake job. It reads open issues from the project's GitHub signals, and
+ * notices pull requests of this project's changes that were merged or closed there. It costs nothing.
+ */
 function Intake({
   project,
   githubRepos,
@@ -487,7 +489,9 @@ function Intake({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
 
-  if (githubRepos.length === 0) {
+  // Pull requests live in the project's own repository, whether or not it is also a signal.
+  const ownRepo = project.mode.access === "act" ? githubRepoOf(project.repo.remote) : undefined;
+  if (githubRepos.length === 0 && !ownRepo) {
     return (
       <p className="note note-info">
         This project has no GitHub signal, so work items are only added by hand.{" "}
@@ -522,16 +526,29 @@ function Intake({
           onClick={() => void check()}
           disabled={running || (activeJob !== undefined && activeJob.id !== startedId)}
         >
-          {running ? "Checking…" : "Check for new issues"}
+          {running ? "Checking…" : "Check GitHub"}
         </button>
         <span className="field-hint">
-          Reads open issues in {githubRepos.map((r, i) => (
-            <span key={r}>
-              {i > 0 ? ", " : ""}
-              <code>{r}</code>
-            </span>
-          ))}{" "}
-          and adds a work item for each new one. It costs nothing and never writes to GitHub.
+          {githubRepos.length > 0 ? (
+            <>
+              Looks for new open issues in {githubRepos.map((r, i) => (
+                <span key={r}>
+                  {i > 0 ? ", " : ""}
+                  <code>{r}</code>
+                </span>
+              ))}{" "}
+              and adds a work item for each.{" "}
+            </>
+          ) : (
+            <>This project has no GitHub signal, so no issues are picked up. </>
+          )}
+          {ownRepo ? (
+            <>
+              Also looks for pull requests of this project's changes that were merged or closed on GitHub
+              {githubRepos.includes(ownRepo) ? "" : <> (<code>{ownRepo}</code>)</>}, and records them here.{" "}
+            </>
+          ) : null}
+          The check costs nothing and itself writes nothing to GitHub.
         </span>
       </div>
       {activeJob && activeJob.id !== startedId ? (
@@ -543,7 +560,7 @@ function Intake({
       {mine && !isJobActive(mine.status) ? (
         <p className={mine.status === "succeeded" ? "note note-ok" : "note note-error"} role="status">
           {mine.status === "succeeded"
-            ? (mine.summary ?? "Checked for new issues.")
+            ? (mine.summary ?? "Checked GitHub.")
             : `The check did not finish: ${mine.error ?? mine.status}.`}{" "}
           <Link to={`/jobs/${mine.id}`}>Details</Link>
         </p>

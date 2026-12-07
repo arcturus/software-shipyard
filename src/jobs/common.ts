@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { BudgetStop, ShipyardError, WorkerError, type Anchor, type JobContext, type WorkerResult } from "../core/types.js";
+import { BudgetStop, ShipyardError, WorkerError, type Anchor, type JobContext, type WorkChange, type WorkerResult } from "../core/types.js";
 
 const run = promisify(execFile);
 
@@ -100,4 +100,31 @@ export async function runWorkerTask<T>(
 
 export function plural(count: number, one: string, many = `${one}s`): string {
   return `${count} ${count === 1 ? one : many}`;
+}
+
+/** The `workItemId` a change task was started with. */
+export function requireWorkItemId(ctx: JobContext): string {
+  const workItemId = ctx.job.params?.workItemId;
+  if (typeof workItemId !== "string" || !workItemId) {
+    throw new ShipyardError("invalid", `The ${ctx.job.type} job needs params.workItemId.`);
+  }
+  return workItemId;
+}
+
+/** One sentence on what follows in a change's chain. */
+export function nextStep(next: WorkChange["next"]): string {
+  switch (next) {
+    case "open-pr":
+      return "Next: open the pull request.";
+    case "review":
+      return "Next: the agent review.";
+    case "revise":
+      return "Next: a revision to deal with the review's findings.";
+    case "merge":
+      return "Next: the merge step.";
+    case "decision":
+      return "It now waits for a person.";
+    default:
+      return "Nothing further is planned.";
+  }
 }

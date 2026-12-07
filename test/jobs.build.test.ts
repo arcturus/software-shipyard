@@ -137,28 +137,27 @@ describe("build handler", () => {
     expect(calls.map((call) => call.command)).toEqual(["npm ci", "npm run typecheck", "npm test"]);
     expect(calls.every((call) => call.cwd === stub.workspace() && call.timeoutMs === 600_000)).toBe(true);
     expect(stub.commits).toHaveLength(1);
-    expect(stub.statusMoves).toEqual(["ready->building"]);
 
-    expect(stub.proposed).toHaveLength(1);
-    const item = stub.proposed[0]!;
-    expect(item.kind).toBe("change");
-    expect(item.title).toBe("Refuse negative budgets");
-    expect(item.jobId).toBe("job-1");
-    expect(item.anchor?.commit).toBe("head1");
-    expect(item.body).toContain("Added the check");
-    expect(item.body).toContain("**Met:** Starting a job with a negative budget returns a 400 error.");
-    expect(item.body).toContain("**Not met:** The existing tests pass.");
-    expect(item.body).toContain("The web form is unchanged.");
-    const payload = item.payload as ChangePayload;
-    expect(payload).toMatchObject({ workItemId: "w-1", branch: "shipyard/w-1", baseCommit: "base000000000000", headCommit: "head1", tier: 2, outsideSpec: [] });
-    expect(payload.files.map((file) => `${file.path}:${file.areaId}:${file.tier}`).sort()).toEqual([
-      "src/api/jobs.test.ts:api:2",
-      "src/api/jobs.ts:api:2",
-    ]);
-    expect(payload.checks.map((check) => [check.command, check.ok])).toEqual([
+    // The change is submitted to the core, not proposed as a review item: the review comes first.
+    expect(stub.proposed).toEqual([]);
+    expect(stub.submitted).toHaveLength(1);
+    const account = stub.submitted[0]!.account;
+    expect(account).toContain("Added the check");
+    expect(account).toContain("**Met:** Starting a job with a negative budget returns a 400 error.");
+    expect(account).toContain("**Not met:** The existing tests pass.");
+    expect(account).toContain("The web form is unchanged.");
+    expect(stub.submitted[0]!.checks.map((check) => [check.command, check.ok])).toEqual([
       ["npm run typecheck", true],
       ["npm test", true],
     ]);
+    const change = stub.change()!;
+    expect(change).toMatchObject({ workItemId: "w-1", branch: "shipyard/w-1", headCommit: "head1", tier: 2, next: "review" });
+    expect(change.files.map((file) => `${file.path}:${file.areaId}:${file.tier}`).sort()).toEqual([
+      "src/api/jobs.test.ts:api:2",
+      "src/api/jobs.ts:api:2",
+    ]);
+    expect(stub.statusMoves).toEqual(["ready->building", "building->in-review"]);
+    expect(result.summary).toContain("Next: the agent review.");
     expect(stub.job.spentUsd).toBeCloseTo(0.1);
     expect(result.summary).toContain("2 files changed");
     expect(result.summary).toContain("governing tier 2");
@@ -171,18 +170,18 @@ describe("build handler", () => {
     delete noChecks.project.build;
     await handler(runner).run(noChecks.ctx);
     expect(calls).toEqual([]);
-    expect((noChecks.proposed[0]!.payload as ChangePayload).tier).toBe(2);
+    expect(noChecks.change()!.tier).toBe(2);
     expect(noChecks.logs.join("\n")).toMatch(/no checks configured/);
 
     const withChecks = setup(writingWorker([{ files: { "src/web/a.ts": "x" } }]));
     await handler(fakeRunner().runner).run(withChecks.ctx);
-    expect((withChecks.proposed[0]!.payload as ChangePayload).tier).toBe(1);
+    expect(withChecks.change()!.tier).toBe(1);
   });
 
   it("treats a file in no area as tier 3", async () => {
     const stub = setup(writingWorker([{ files: { "src/web/a.ts": "x", "scripts/release.sh": "y" } }]));
     await handler(fakeRunner().runner).run(stub.ctx);
-    const payload = stub.proposed[0]!.payload as ChangePayload;
+    const payload = stub.change()!;
     expect(payload.tier).toBe(3);
     expect(payload.files.find((file) => file.path === "scripts/release.sh")).toMatchObject({ areaId: null, tier: 3 });
   });
@@ -192,7 +191,7 @@ describe("build handler", () => {
     const stub = setup(writingWorker([{ files: {} }]));
     await expect(handler(runner).run(stub.ctx)).rejects.toThrow(/changed nothing/);
     expect(calls).toEqual([]);
-    expect(stub.proposed).toEqual([]);
+    expect(stub.submitted).toEqual([]);
     expect(stub.job.spentUsd).toBeCloseTo(0.1);
   });
 
@@ -203,7 +202,7 @@ describe("build handler", () => {
     expect(seen[0]!.writeGuard?.("node_modules/pkg/index.js")).toMatch(/ignored by git/);
     expect(existsSync(path.join(stub.workspace()!, "src/core/rules.ts"))).toBe(false);
     expect(existsSync(path.join(stub.workspace()!, "node_modules"))).toBe(false);
-    expect((stub.proposed[0]!.payload as ChangePayload).files.map((file) => file.path)).toEqual(["src/api/a.ts"]);
+    expect(stub.change()!.files.map((file) => file.path)).toEqual(["src/api/a.ts"]);
   });
 
   it("fails when the committed change holds a tier 0 file", async () => {
@@ -216,7 +215,7 @@ describe("build handler", () => {
     });
     await expect(handler(runner).run(stub.ctx)).rejects.toThrow(/tier 0.*src\/core\/rules\.ts/s);
     expect(calls).toEqual([]);
-    expect(stub.proposed).toEqual([]);
+    expect(stub.submitted).toEqual([]);
   });
 
   it("fails when the agent left paths that git ignores", async () => {
@@ -226,7 +225,7 @@ describe("build handler", () => {
     });
     await expect(handler(runner).run(stub.ctx)).rejects.toThrow(/git ignores.*dist\/out\.js/s);
     expect(calls).toEqual([]);
-    expect(stub.proposed).toEqual([]);
+    expect(stub.submitted).toEqual([]);
   });
 
   it("fails when a setup command fails, before any check", async () => {
@@ -234,7 +233,7 @@ describe("build handler", () => {
     const stub = setup(writingWorker([{ files: { "src/api/a.ts": "x" } }]));
     await expect(handler(runner).run(stub.ctx)).rejects.toThrow(/Setup failed.*npm ci.*FAIL npm ci/s);
     expect(calls.map((call) => call.command)).toEqual(["npm ci"]);
-    expect(stub.proposed).toEqual([]);
+    expect(stub.submitted).toEqual([]);
   });
 
   it("asks for a repair when a check fails, then proposes once it passes", async () => {
@@ -261,11 +260,10 @@ describe("build handler", () => {
     expect(stub.commits).toHaveLength(2);
     expect(readFileSync(path.join(stub.workspace()!, "src/api/a.ts"), "utf8")).toBe("fixed");
 
-    const item = stub.proposed[0]!;
-    expect(item.body).toContain("Repaired attempt.");
-    const payload = item.payload as ChangePayload;
-    expect(payload.headCommit).toBe("head2");
-    expect(payload.checks.every((check) => check.ok)).toBe(true);
+    expect(stub.submitted).toHaveLength(1);
+    expect(stub.submitted[0]!.account).toContain("Repaired attempt.");
+    expect(stub.change()!.headCommit).toBe("head2");
+    expect(stub.submitted[0]!.checks.every((check) => check.ok)).toBe(true);
     expect(stub.job.spentUsd).toBeCloseTo(0.2);
     expect(stub.logs.join("\n")).toContain("FAIL npm test run 1");
   });
@@ -278,7 +276,7 @@ describe("build handler", () => {
     expect(MAX_FIX_ROUNDS).toBe(2);
     expect(seen).toHaveLength(3);
     expect(seen[2]!.instructions).toContain("repair round 2 of 2");
-    expect(stub.proposed).toEqual([]);
+    expect(stub.submitted).toEqual([]);
     expect(stub.logs.join("\n")).toContain("FAIL npm test run 3");
   });
 
@@ -288,7 +286,7 @@ describe("build handler", () => {
         n === 1 ? change : { ...change, blocked: [{ path: "src/core/x.ts", status: "added", areaId: "core", tier: 0 }] },
     });
     await expect(handler(fakeRunner({ "npm test": [false, true] }).runner).run(stub.ctx)).rejects.toThrow(/tier 0/);
-    expect(stub.proposed).toEqual([]);
+    expect(stub.submitted).toEqual([]);
   });
 
   it("stops for budget when checks fail and no money is left for a repair", async () => {
@@ -296,7 +294,7 @@ describe("build handler", () => {
     const stub = setup(writingWorker([{ files: { "src/api/a.ts": "x" }, costUsd: 1 }], seen), { budget: 1 });
     await expect(handler(fakeRunner({ "npm test": [false] }).runner).run(stub.ctx)).rejects.toBeInstanceOf(BudgetStop);
     expect(seen).toHaveLength(1);
-    expect(stub.proposed).toEqual([]);
+    expect(stub.submitted).toEqual([]);
     expect(stub.job.spentUsd).toBe(1);
   });
 
@@ -304,7 +302,7 @@ describe("build handler", () => {
     const stub = setup(createFakeWorker(() => ({ stoppedForBudget: true, costUsd: 2 })));
     await expect(handler(fakeRunner().runner).run(stub.ctx)).rejects.toBeInstanceOf(BudgetStop);
     expect(stub.job.spentUsd).toBe(2);
-    expect(stub.proposed).toEqual([]);
+    expect(stub.submitted).toEqual([]);
   });
 
   it("records the cost of a failed worker run", async () => {
@@ -315,12 +313,23 @@ describe("build handler", () => {
     );
     await expect(handler(fakeRunner().runner).run(stub.ctx)).rejects.toThrow(/error_max_turns/);
     expect(stub.job.spentUsd).toBeCloseTo(0.7);
-    expect(stub.proposed).toEqual([]);
+    expect(stub.submitted).toEqual([]);
   });
 
   it("rejects output in the wrong format", async () => {
     const stub = setup(createFakeWorker(() => ({ output: { summary: "", criteria: "none" } })));
     await expect(handler(fakeRunner().runner).run(stub.ctx)).rejects.toThrow(/did not match the expected format/);
+  });
+
+  it("says a pull request is next when the core plans one, and fails when the core refuses the change", async () => {
+    const withPr = setup(writingWorker([{ files: { "src/api/a.ts": "x" } }]), { nextAfterBuild: "open-pr" });
+    const result = await handler(fakeRunner().runner).run(withPr.ctx);
+    expect(result.summary).toContain("Next: open the pull request.");
+
+    const refused = setup(writingWorker([{ files: { "src/api/a.ts": "x" } }]), {
+      submitError: new ShipyardError("forbidden", "A file is at tier 0."),
+    });
+    await expect(handler(fakeRunner().runner).run(refused.ctx)).rejects.toThrow(/tier 0/);
   });
 
   it("needs a work item id, a spec and whatever openWorkspace demands", async () => {
@@ -343,7 +352,7 @@ describe("build handler", () => {
       },
     };
     await expect(handler(runner).run(stub.ctx)).rejects.toThrow(/cancelled/);
-    expect(stub.proposed).toEqual([]);
+    expect(stub.submitted).toEqual([]);
   });
 });
 

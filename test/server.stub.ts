@@ -19,6 +19,7 @@ import {
   type StartJobInput,
   type Tier,
   type UpdateProjectInput,
+  type WorkChange,
   type WorkItem,
   type WorkSpec,
 } from "../src/core/types.js";
@@ -44,6 +45,10 @@ export interface StubCore extends ShipyardCore {
   specs: Map<string, WorkSpec>;
   /** Diffs of change items, by `<projectId>/<itemId>`. A change item with none has lost its commits. */
   diffs: Map<string, string>;
+  /** The state of built changes, by `<projectId>/<workItemId>`. */
+  changes: Map<string, WorkChange>;
+  /** Diffs by work item, `<projectId>/<workItemId>`. */
+  workDiffs: Map<string, string>;
 }
 
 const SYSTEM: Actor = { kind: "system", id: "seed", via: "job" };
@@ -137,6 +142,8 @@ export function createStubCore(): StubCore {
   const work: WorkItem[] = [];
   const specs = new Map<string, WorkSpec>();
   const diffs = new Map<string, string>();
+  const changes = new Map<string, WorkChange>();
+  const workDiffs = new Map<string, string>();
 
   const record = (method: string, ...args: unknown[]) => calls.push({ method, args });
 
@@ -181,6 +188,8 @@ export function createStubCore(): StubCore {
     work,
     specs,
     diffs,
+    changes,
+    workDiffs,
 
     async listProjects() {
       record("listProjects");
@@ -350,7 +359,8 @@ export function createStubCore(): StubCore {
       record("getWorkItem", projectId, workItemId);
       const item = needWork(projectId, workItemId);
       const spec = specs.get(`${projectId}/${workItemId}`);
-      return { item, ...(spec ? { spec } : {}) };
+      const change = changes.get(`${projectId}/${workItemId}`);
+      return { item, ...(spec ? { spec } : {}), ...(change ? { change } : {}) };
     },
     async createWorkItem(projectId, input: CreateWorkItemInput, actor: Actor) {
       record("createWorkItem", projectId, input, actor);
@@ -383,13 +393,23 @@ export function createStubCore(): StubCore {
       return diff === undefined ? { diff: "", truncated: false, available: false } : { diff, truncated: false, available: true };
     },
 
+    async getWorkChangeDiff(projectId, workItemId) {
+      record("getWorkChangeDiff", projectId, workItemId);
+      needWork(projectId, workItemId);
+      if (!changes.has(`${projectId}/${workItemId}`)) {
+        throw new ShipyardError("invalid", "This work item has no built change.");
+      }
+      const diff = workDiffs.get(`${projectId}/${workItemId}`);
+      return diff === undefined ? { diff: "", truncated: false, available: false } : { diff, truncated: false, available: true };
+    },
+
     async startJob(input: StartJobInput, actor: Actor) {
       record("startJob", input, actor);
       needProject(input.projectId);
       if (jobs.some((j) => j.projectId === input.projectId && (j.status === "queued" || j.status === "running"))) {
         throw new ShipyardError("conflict", "A job is already running for this project.");
       }
-      const usesWorker = input.type !== "intake";
+      const usesWorker = input.type !== "intake" && input.type !== "open-pr" && input.type !== "merge";
       if (usesWorker && !(input.budgetUsd !== undefined && input.budgetUsd > 0)) {
         throw new ShipyardError("invalid", "This job needs a budget above zero.");
       }
@@ -409,6 +429,18 @@ export function createStubCore(): StubCore {
         if (needProject(input.projectId).mode.access !== "act") {
           throw new ShipyardError("forbidden", "The project is in observe mode. The owner can switch it to act in Edit project.");
         }
+      }
+      if (input.type === "open-pr" || input.type === "review" || input.type === "revise" || input.type === "merge") {
+        const workItemId = input.params?.workItemId;
+        if (typeof workItemId !== "string") throw new ShipyardError("invalid", `${input.type} needs params.workItemId.`);
+        needWork(input.projectId, workItemId);
+        const change = changes.get(`${input.projectId}/${workItemId}`);
+        if (!change) throw new ShipyardError("conflict", "This work item has no built change.");
+        if (change.next !== input.type) {
+          throw new ShipyardError("conflict", `The next step of this change is "${String(change.next)}", not "${input.type}".`);
+        }
+        if (usesWorker) change.budgetUsd += input.budgetUsd ?? 0;
+        delete change.held;
       }
       const job: Job = {
         ...makeJob(input.projectId, `job-${jobs.length + 1}`),
@@ -555,4 +587,53 @@ export function seedChange(core: StubCore, tier: Tier = 2): QueueItem {
   core.work.push({ ...makeWorkItem("shipyard", "w-built", "change-review"), changeItemId: "q-change" });
   core.diffs.set("shipyard/q-change", "diff --git a/docs/hello.md b/docs/hello.md\n+hello\n");
   return item;
+}
+
+/**
+ * Adds a change in the agent review loop to the shipyard project (act mode): work item `w-loop`
+ * (`in-review`), one failed review round, `next` as given, a pull request, a build job and a
+ * review job, and a diff by work item.
+ */
+export function seedPipeline(core: StubCore, next: WorkChange["next"] = "revise"): WorkChange {
+  const project = core.projects.get("shipyard");
+  if (project) project.mode.access = "act";
+  const change: WorkChange = {
+    workItemId: "w-loop",
+    branch: "shipyard/w-loop",
+    baseCommit: "aaa111",
+    headCommit: "ccc333",
+    files: [{ path: "docs/hello.md", status: "added", areaId: "docs", tier: 2 }],
+    tier: 2,
+    checks: [{ command: "npm test", ok: true, exitCode: 0, durationMs: 900, outputTail: "ok" }],
+    outsideSpec: [],
+    pr: { repo: "arcturus/software-shipyard", number: 7, url: "https://github.com/arcturus/software-shipyard/pull/7" },
+    reviews: [
+      {
+        round: 1,
+        jobId: "job-review-1",
+        at: "2026-12-07T10:05:00.000Z",
+        headCommit: "ccc333",
+        passed: false,
+        summary: "The greeting is missing a test.",
+        findings: [{ severity: "blocking", title: "No test", detail: "Nothing checks the greeting.", file: "docs/hello.md", line: 1 }],
+        criteria: [{ criterion: "A greeting exists", met: true, evidence: "docs/hello.md" }],
+      },
+    ],
+    account: "Added a greeting.",
+    next,
+    budgetUsd: 5,
+    spentUsd: 1.5,
+    ...(next === "review" ? { held: "Less than $0.10 of the budget is left." } : {}),
+    updatedAt: "2026-12-07T10:05:00.000Z",
+  };
+  core.work.push(makeWorkItem("shipyard", "w-loop", "in-review"));
+  core.changes.set("shipyard/w-loop", change);
+  core.workDiffs.set("shipyard/w-loop", "diff --git a/docs/hello.md b/docs/hello.md\n+hello\n");
+  // Newest first, as the core lists them; the view must return them oldest first.
+  core.jobs.push(
+    { ...makeJob("shipyard", "job-review-1"), type: "review", status: "succeeded", params: { workItemId: "w-loop" }, createdAt: "2026-12-07T10:04:00.000Z" },
+    { ...makeJob("shipyard", "job-build-1"), type: "build", status: "succeeded", params: { workItemId: "w-loop" }, createdAt: "2026-12-07T10:00:00.000Z" },
+    { ...makeJob("shipyard", "job-other"), type: "build", status: "failed", params: { workItemId: "w-else" }, createdAt: "2026-12-07T09:00:00.000Z" },
+  );
+  return change;
 }

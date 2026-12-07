@@ -1,10 +1,13 @@
-import { mkdtempSync, readdirSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
 import { classifyPaths } from "../src/core/paths.js";
 import {
   DEFAULT_KNOWLEDGE_AREAS,
+  MAX_REVIEW_ROUNDS,
   ShipyardError,
+  changeTier,
+  reviewPassed,
   type Actor,
   type CodeArea,
   type CreateWorkItemInput,
@@ -16,7 +19,9 @@ import {
   type Project,
   type ProposeInput,
   type QueueItem,
+  type ReviewInput,
   type Tier,
+  type WorkChange,
   type Worker,
   type WorkItem,
   type WorkSpec,
@@ -81,6 +86,38 @@ export interface StubOptions {
   openWorkspaceError?: Error;
   /** Changes what commitWorkspace returns; `n` counts the calls from 1. */
   onCommit?: (change: WorkspaceChange, n: number) => WorkspaceChange;
+  /** A change that is already built, for the review, revise, open-pr and merge jobs. */
+  change?: WorkChange;
+  /** What the first submitChange sets as next. Default "review". */
+  nextAfterBuild?: WorkChange["next"];
+  diff?: { diff: string; truncated: boolean; available: boolean };
+  /** What finalizeChange answers. Default: not merged, waiting for a person. */
+  finalize?: { merged: boolean; mergeCommit?: string; held?: string };
+  /** What syncPullRequests answers, or the error it throws. */
+  synced?: { merged: string[]; closed: string[] } | Error;
+  /** Makes submitChange fail, as the core does for a tier 0 file. */
+  submitError?: Error;
+}
+
+/** A built change waiting for its next task. */
+export function workChange(workItemId: string, extra: Partial<WorkChange> = {}): WorkChange {
+  return {
+    workItemId,
+    branch: `shipyard/${workItemId}`,
+    baseCommit: "base000000000000",
+    headCommit: "head000000000000",
+    files: [{ path: "src/api/jobs.ts", status: "modified", areaId: "api", tier: 2 }],
+    tier: 2,
+    checks: [{ command: "npm test", ok: true, exitCode: 0, durationMs: 10, outputTail: "ok\n" }],
+    outsideSpec: [],
+    reviews: [],
+    account: "BUILDER-ACCOUNT: I changed `src/api/jobs.ts`.",
+    next: "review",
+    budgetUsd: 5,
+    spentUsd: 1,
+    updatedAt: "2026-12-05T00:00:00.000Z",
+    ...extra,
+  };
 }
 
 /** Every file under `dir`, relative, with forward slashes. `.git` is left out. */
@@ -135,6 +172,17 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
   const proposedTiers: { areaId: string; tier: Tier; evidence: string[] }[] = [];
   const commits: string[] = [];
   let workspacePath: string | undefined;
+  let change: WorkChange | undefined = options.change ? structuredClone(options.change) : undefined;
+  const submitted: { account: string; checks: WorkChange["checks"] }[] = [];
+  const reviews: ReviewInput[] = [];
+  const workspaceRequests: { id: string; reset: boolean }[] = [];
+  const calls: string[] = [];
+  let lastCommit: WorkspaceChange | undefined;
+
+  const requireChange = (): WorkChange => {
+    if (!change) throw new ShipyardError("not_found", "This work item has no built change.");
+    return change;
+  };
 
   const find = (id: string) => {
     const item = workItems.find((candidate) => candidate.id === id);
@@ -209,9 +257,131 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
         blocked: files.filter((file) => file.tier === 0),
         ignored: [],
       };
-      return options.onCommit ? options.onCommit(change, commits.length) : change;
+      lastCommit = options.onCommit ? options.onCommit(change, commits.length) : change;
+      return lastCommit;
+    },
+    getWorkspace: async (id, opts) => {
+      find(id);
+      requireChange();
+      workspaceRequests.push({ id, reset: opts?.reset === true });
+      workspacePath ??= mkdtempSync(nodePath.join(tmpdir(), "shipyard-ws-"));
+      return { path: workspacePath, branch: requireChange().branch, baseCommit: requireChange().baseCommit };
+    },
+    submitChange: async (id, input) => {
+      if (options.submitError) throw options.submitError;
+      const item = find(id);
+      if (!lastCommit) throw new Error("submitChange before commitWorkspace");
+      submitted.push(input);
+      const files = lastCommit.files;
+      const base = {
+        files,
+        tier: changeTier(files, input.checks),
+        checks: input.checks,
+        account: input.account,
+        headCommit: lastCommit.headCommit,
+        updatedAt: "2026-12-06T00:00:00.000Z",
+      };
+      if (change) {
+        change = { ...change, ...base, next: "review" };
+      } else {
+        statusMoves.push(`${item.status}->in-review`);
+        item.status = "in-review";
+        change = {
+          workItemId: id,
+          branch: `shipyard/${id}`,
+          baseCommit: "base000000000000",
+          outsideSpec: [],
+          reviews: [],
+          next: options.nextAfterBuild ?? "review",
+          budgetUsd: job.budgetUsd,
+          spentUsd: 0,
+          ...base,
+        };
+      }
+      return change;
+    },
+    getChange: async (id) => {
+      find(id);
+      return requireChange();
+    },
+    getChangeDiff: async (id) => {
+      find(id);
+      return options.diff ?? { diff: "diff --git a/src/api/jobs.ts b/src/api/jobs.ts\n+DIFF-LINE\n", truncated: false, available: true };
+    },
+    openPullRequest: async (id) => {
+      find(id);
+      calls.push("openPullRequest");
+      change = {
+        ...requireChange(),
+        ...(project.repo.remote
+          ? { pr: { repo: "acme/demo", number: 7, url: "https://github.com/acme/demo/pull/7" } }
+          : {}),
+        next: "review",
+      };
+      return change;
+    },
+    recordReview: async (id, review) => {
+      find(id);
+      const current = requireChange();
+      reviews.push(review);
+      const passed = reviewPassed(review);
+      const rounds = [
+        ...current.reviews,
+        { round: current.reviews.length + 1, jobId: job.id, at: "2026-12-06T00:00:00.000Z", headCommit: current.headCommit, passed, ...review },
+      ];
+      const exhausted = !passed && rounds.length >= MAX_REVIEW_ROUNDS;
+      change = {
+        ...current,
+        reviews: rounds,
+        next: passed || exhausted ? "merge" : "revise",
+        ...(exhausted ? { escalated: `The review did not pass after ${rounds.length} rounds.` } : {}),
+      };
+      return change;
+    },
+    finalizeChange: async (id) => {
+      const item = find(id);
+      calls.push("finalizeChange");
+      const answer = options.finalize ?? { merged: false };
+      if (answer.merged) {
+        item.status = "done";
+        if (answer.mergeCommit) item.mergeCommit = answer.mergeCommit;
+        change = { ...requireChange(), next: null };
+      } else {
+        item.status = "change-review";
+        change = { ...requireChange(), next: "decision", itemId: "q-change", ...(answer.held ? { held: answer.held } : {}) };
+      }
+      return { merged: answer.merged, change };
+    },
+    syncPullRequests: async () => {
+      calls.push("syncPullRequests");
+      if (options.synced instanceof Error) throw options.synced;
+      return options.synced ?? { merged: [], closed: [] };
     },
     signal: new AbortController().signal,
   };
-  return { ctx, proposed, logs, job, project, policy, workItems, statusMoves, proposedTiers, commits, workspace: () => workspacePath };
+  return {
+    ctx,
+    proposed,
+    logs,
+    job,
+    project,
+    policy,
+    workItems,
+    statusMoves,
+    proposedTiers,
+    commits,
+    submitted,
+    reviews,
+    workspaceRequests,
+    calls,
+    change: () => change,
+    workspace: () => workspacePath,
+    /** Uses this folder as the worktree of an already built change. */
+    useWorkspace: (dir: string) => {
+      workspacePath = dir;
+    },
+    cleanup: () => {
+      if (workspacePath) rmSync(workspacePath, { recursive: true, force: true });
+    },
+  };
 }

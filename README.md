@@ -30,6 +30,7 @@ On start it prints:
 | `SHIPYARD_PORT` | `4780` | Port |
 | `SHIPYARD_HOST` | `127.0.0.1` | Address to listen on. `0.0.0.0` makes it reachable from the network, over plain HTTP with only the tokens as protection |
 | `SHIPYARD_YARD_PUSH` | on | If the yard has an `origin` remote, it is pushed after each commit as a backup. `off` disables this |
+| `SHIPYARD_GITHUB_WRITE` | `on` | `off` stops the shipyard from writing anything to GitHub; changes are then merged locally |
 | `SHIPYARD_WORKER` | `claude` | `claude`, or `fake` to try it without spending anything |
 | `SHIPYARD_MODEL` | the Claude Code default | Model the worker uses |
 
@@ -42,8 +43,10 @@ On start it prints:
 - Shape: an agent drafts a spec for a work item, with acceptance criteria, the areas it touches and their tiers, open questions and the memory it relied on. Only the owner can accept a spec.
 - The review queue: accept, edit or reject each proposal. Accepted items become memory files, policy changes or specs in the yard, one git commit per action.
 - The autonomy rules for knowledge: tier 3 items can only be decided in the web app, tier 2 items also by an agent on instruction, tightening is automatic and loosening needs the owner.
-- Build: with the project in act mode, an agent implements a ready work item on its own branch, in a separate git worktree. It can only read and write files there: no shell, no git, no network. The shipyard commits its work, runs the project's check commands, and checks every changed path against the policy. The result is a change to review, with the diff. Accepting it merges it into the local checkout; nothing is pushed.
-- The tiers for code: tier 0 paths cannot be written; a tier 1 change merges at once if its checks passed; tier 2 needs the owner, in the web app or through an agent on instruction; tier 3, and any path in no area, needs the owner in the web app.
+- Build: with the project in act mode, an agent implements a ready work item on its own branch, in a separate git worktree. It can only read and write files there: no shell, no git, no network. The shipyard commits its work, runs the project's check commands, and checks every changed path against the policy.
+- The review pipeline: every built change goes through granular tasks that chain automatically: build, open a pull request, review by a second agent, revise and review again (at most three rounds), then merge. The reviewer does not see the builder's account, and the shipyard, not the reviewer, decides whether a review passed. One budget covers the whole change.
+- The tiers for code: tier 0 paths cannot be written; a tier 1 change merges once its checks and the agent review pass; tier 2 needs the owner, in the web app or through an agent on instruction; tier 3, and any path in no area, needs the owner in the web app. A change that still fails review after three rounds goes to the owner whatever its tier.
+- GitHub: for a project with a GitHub repository the shipyard pushes `shipyard/...` branches, opens pull requests, comments on them with each review, and merges them when the policy or the owner allows. Pull requests merged or closed on GitHub are noticed by "Check GitHub". Without a GitHub repository the same chain runs and merges locally.
 - A spending cap on every job that uses an agent.
 - A backup of the yard: if it has an `origin` remote, it is pushed after each commit.
 

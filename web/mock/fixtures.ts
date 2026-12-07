@@ -7,7 +7,10 @@ import type {
   Policy,
   Project,
   QueueItem,
+  ReviewFinding,
+  ReviewRound,
   SpecPayload,
+  WorkChange,
   WorkItem,
   WorkSpec,
 } from "../../src/core/types";
@@ -33,8 +36,10 @@ export interface MockState {
   /** Accepted specs, keyed by work item id. */
   specs: Record<string, WorkSpec>;
   issues: MockIssue[];
-  /** Unified diffs of change items, keyed by item id. A missing key means the commits are gone. */
+  /** Unified diffs of changes, keyed by review item id or by work item id. A missing key means the commits are gone. */
   diffs: Record<string, string>;
+  /** The change of a work item from the end of its build to the merge, keyed by work item id. */
+  changes: Record<string, WorkChange>;
   /** Change items whose first accept is refused because the pretend checkout has uncommitted changes. */
   dirtyCheckoutFor: string[];
 }
@@ -220,7 +225,7 @@ index 9c8b7a6..5f4e3d2 100644
 
 export function seed(empty: boolean): MockState {
   if (empty) {
-    return { projects: [], policies: {}, queue: [], memory: {}, jobs: [], activity: [], work: [], specs: {}, issues: [], diffs: {}, dirtyCheckoutFor: [] };
+    return { projects: [], policies: {}, queue: [], memory: {}, jobs: [], activity: [], work: [], specs: {}, issues: [], diffs: {}, changes: {}, dirtyCheckoutFor: [] };
   }
 
   const projects: Project[] = [
@@ -260,15 +265,43 @@ export function seed(empty: boolean): MockState {
     {
       id: "lantern",
       name: "Lantern",
-      description: "A small reading-list app. Agents may act here, so this is where changes get built.",
+      description: "A small reading-list app on GitHub. Agents may act here, so this is where changes get built, reviewed and merged.",
       owner: { name: "Sample Owner" },
       people: [],
-      repo: { path: "/srv/checkouts/lantern", remote: "git@example.com:sample/lantern.git", defaultBranch: "main" },
+      repo: { path: "/srv/checkouts/lantern", remote: "https://github.com/sample/lantern.git", defaultBranch: "main" },
       signals: [],
       mode: { storage: "overlay", access: "act" },
       build: { setup: ["npm ci"], checks: ["npm run typecheck", "npm test"] },
       entry: "relearn",
       createdAt: "2026-12-02T09:00:00.000Z",
+      createdBy: OWNER,
+    },
+    {
+      id: "skiff",
+      name: "Skiff",
+      description: "A small e-book reader. Its one change is stopped half way: the budget ran out before a revision.",
+      owner: { name: "Sample Owner" },
+      people: [],
+      repo: { path: "/srv/checkouts/skiff", remote: "https://github.com/sample/skiff", defaultBranch: "main" },
+      signals: [],
+      mode: { storage: "overlay", access: "act" },
+      build: { setup: ["npm ci"], checks: ["npm run typecheck", "npm test"] },
+      entry: "relearn",
+      createdAt: "2026-12-04T09:00:00.000Z",
+      createdBy: OWNER,
+    },
+    {
+      id: "beacon",
+      name: "Beacon",
+      description: "A small status page. One change is in the middle of its agent review right now.",
+      owner: { name: "Sample Owner" },
+      people: [],
+      repo: { path: "/srv/checkouts/beacon", remote: "git@github.com:sample/beacon.git", defaultBranch: "main" },
+      signals: [{ kind: "github", ref: "sample/beacon" }],
+      mode: { storage: "overlay", access: "act" },
+      build: { setup: ["npm ci"], checks: ["npm test"] },
+      entry: "relearn",
+      createdAt: "2026-12-03T09:00:00.000Z",
       createdBy: OWNER,
     },
   ];
@@ -318,7 +351,41 @@ export function seed(empty: boolean): MockState {
       knowledgeAreas: knowledge(),
       updatedAt: "2026-12-02T12:00:00.000Z",
     },
+    skiff: {
+      projectId: "skiff",
+      codeAreas: [{ id: "reader", name: "Reader", paths: ["app/reader/**"], description: "The reading view.", tierInEffect: 2 }],
+      knowledgeAreas: knowledge(),
+      updatedAt: "2026-12-04T12:00:00.000Z",
+    },
+    beacon: {
+      projectId: "beacon",
+      codeAreas: [{ id: "site", name: "Status site", paths: ["site/**"], description: "The public status page.", tierInEffect: 2 }],
+      knowledgeAreas: knowledge(),
+      updatedAt: "2026-12-03T12:00:00.000Z",
+    },
   };
+
+  /** A review round as the core records it: the verdict is worked out, never taken from the reviewer. */
+  const reviewRound = (
+    round: number,
+    jobId: string,
+    at: string,
+    headCommit: string,
+    summary: string,
+    findings: ReviewFinding[],
+    criteria: ReviewRound["criteria"],
+  ): ReviewRound => ({
+    round,
+    jobId,
+    at,
+    headCommit,
+    passed: findings.every((f) => f.severity !== "blocking") && criteria.every((c) => c.met),
+    summary,
+    findings,
+    criteria,
+  });
+  const LANTERN_REPO = "sample/lantern";
+  const lanternPr = (number: number) => ({ repo: LANTERN_REPO, number, url: `https://github.com/${LANTERN_REPO}/pull/${number}` });
 
   const BUILD_ACTOR = (jobId: string): Actor => ({ kind: "system", id: "build", via: "job", jobId });
   const LANTERN_COMMIT = "7c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f60718293";
@@ -348,6 +415,50 @@ export function seed(empty: boolean): MockState {
       },
     ],
     outsideSpec: ["docs"],
+    pr: lanternPr(12),
+    reviews: [
+      reviewRound(
+        1,
+        "job-20261205-rev011",
+        "2026-12-05T10:52:00.000Z",
+        "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a291807",
+        "The control and the three sizes are there and medium is unchanged. The chosen size is not kept in one case the spec covers.",
+        [
+          {
+            severity: "blocking",
+            title: "The chosen size is lost when the settings store has no saved value yet",
+            detail: "`useReaderSettings` returns its defaults when nothing is stored, and `FontSize` writes the new size only into component state. A first-time reader who picks Large and reloads is back at Medium, so the second criterion is not met.",
+            file: "app/reader/settings/FontSize.tsx",
+            line: 27,
+          },
+          {
+            severity: "suggestion",
+            title: "The size names are repeated in two files",
+            detail: "`small`, `medium` and `large` are listed in both `FontSize.tsx` and `ReaderView.tsx`. One exported list would keep them in step.",
+            file: "app/reader/ReaderView.tsx",
+            line: 14,
+          },
+        ],
+        [
+          { criterion: "The reader settings offer small, medium and large.", met: true, evidence: "FontSize.tsx renders the three options." },
+          { criterion: "The chosen size is kept after a reload.", met: false, evidence: "Not when nothing was stored before: see the blocking finding." },
+          { criterion: "Medium looks exactly as the reader does today.", met: true, evidence: "Medium maps to 1rem, the current value in ReaderView.tsx." },
+        ],
+      ),
+      reviewRound(
+        2,
+        "job-20261205-rev012",
+        "2026-12-05T11:06:00.000Z",
+        "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "The earlier blocking finding is fixed: the size is now written through the settings store, and a new test covers a first-time reader. The suggestion was taken too.",
+        [],
+        [
+          { criterion: "The reader settings offer small, medium and large.", met: true, evidence: "FontSize.tsx renders the three options." },
+          { criterion: "The chosen size is kept after a reload.", met: true, evidence: "FontSize.test.tsx, \"keeps the size for a first-time reader\"." },
+          { criterion: "Medium looks exactly as the reader does today.", met: true, evidence: "Unchanged since round 1." },
+        ],
+      ),
+    ],
   };
 
   const exportChange: ChangePayload = {
@@ -370,6 +481,57 @@ export function seed(empty: boolean): MockState {
       { command: "npm test", ok: true, exitCode: 0, durationMs: 19050, outputTail: " Test Files  15 passed (15)\n      Tests  101 passed (101)\n" },
     ],
     outsideSpec: ["accounts", "(no area)"],
+    pr: lanternPr(13),
+    escalated: "3 review rounds ran and 1 blocking finding remains.",
+    reviews: [
+      reviewRound(
+        1,
+        "job-20261205-rev021",
+        "2026-12-05T11:40:00.000Z",
+        "1f2e3d4c5b6a79880716253443526170f8e9d0c1",
+        "The export works for small lists. Two problems would make it wrong for the lists the spec names, and the change reaches into the accounts area.",
+        [
+          { severity: "blocking", title: "The whole list is built as one string in memory", detail: "`exportList` joins every line before creating the file. Nothing shows it works for more than 1,000 books, which the third criterion requires.", file: "app/reader/export/exportList.ts", line: 18 },
+          { severity: "blocking", title: "A title containing a line break splits into two lines", detail: "Titles are written as they are. A title with a newline produces a line with no author, so \"each line holds the title and the author\" does not hold.", file: "app/reader/export/format.ts", line: 9 },
+        ],
+        [
+          { criterion: "An Export button downloads the current list as a .txt file.", met: true, evidence: "ExportButton.tsx." },
+          { criterion: "Each line holds the title and the author.", met: false, evidence: "Not for titles with a line break." },
+          { criterion: "The export works for lists of more than 1,000 books.", met: false, evidence: "No test or measurement covers it." },
+        ],
+      ),
+      reviewRound(
+        2,
+        "job-20261205-rev022",
+        "2026-12-05T12:05:00.000Z",
+        "2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d",
+        "Line breaks in titles are now replaced with spaces. The large-list question is still open.",
+        [
+          { severity: "blocking", title: "Still nothing shows the export works for more than 1,000 books", detail: "The revision added a comment saying it should be fine. There is no test with a large list and no measurement.", file: "app/reader/export/exportList.ts", line: 18 },
+        ],
+        [
+          { criterion: "An Export button downloads the current list as a .txt file.", met: true, evidence: "ExportButton.tsx." },
+          { criterion: "Each line holds the title and the author.", met: true, evidence: "format.ts replaces line breaks; covered by a new test." },
+          { criterion: "The export works for lists of more than 1,000 books.", met: false, evidence: "No test or measurement covers it." },
+        ],
+      ),
+      reviewRound(
+        3,
+        "job-20261205-rev023",
+        "2026-12-05T12:31:00.000Z",
+        "b2c3d4e5f60718293a4b5c6d7e8f90123456789a",
+        "A script now compares an export with its list, but it is not run by the checks and uses a list of 20 books. The third criterion is still not shown to be met.",
+        [
+          { severity: "blocking", title: "The large-list criterion is still unproven", detail: "`scripts/check-export.mjs` is not part of `npm test`, sits in no code area, and its fixture has 20 books. The builder says it has no way to make a large fixture; a person should decide whether the criterion stays.", file: "scripts/check-export.mjs", line: 4 },
+          { severity: "suggestion", title: "The display name is read from the session for a header line the spec did not ask for", detail: "Dropping the header would remove the need to touch `app/accounts`.", file: "app/accounts/session.ts", line: 41 },
+        ],
+        [
+          { criterion: "An Export button downloads the current list as a .txt file.", met: true, evidence: "ExportButton.tsx." },
+          { criterion: "Each line holds the title and the author.", met: true, evidence: "Covered by tests." },
+          { criterion: "The export works for lists of more than 1,000 books.", met: false, evidence: "The only check uses 20 books." },
+        ],
+      ),
+    ],
   };
 
   const typoChange: ChangePayload = {
@@ -384,6 +546,12 @@ export function seed(empty: boolean): MockState {
       { command: "npm test", ok: true, exitCode: 0, durationMs: 17800, outputTail: " Test Files  14 passed (14)\n      Tests  92 passed (92)\n" },
     ],
     outsideSpec: [],
+    pr: lanternPr(9),
+    reviews: [
+      reviewRound(1, "job-20261204-rev031", "2026-12-04T15:20:30.000Z", "c3d4e5f60718293a4b5c6d7e8f90123456789ab0", "One line changed, and it now names the package that exists. Nothing else is touched.", [], [
+        { criterion: "The guide shows the current package name.", met: true, evidence: "docs/getting-started.md line 12 reads `npm install @lantern/reader`, the name in package.json." },
+      ]),
+    ],
   };
 
   const darkChange: ChangePayload = {
@@ -401,6 +569,15 @@ export function seed(empty: boolean): MockState {
       { command: "npm test", ok: true, exitCode: 0, durationMs: 18000, outputTail: " Test Files  14 passed (14)\n      Tests  92 passed (92)\n" },
     ],
     outsideSpec: [],
+    pr: lanternPr(10),
+    reviews: [
+      reviewRound(1, "job-20261204-rev041", "2026-12-04T16:33:00.000Z", "d4e5f60718293a4b5c6d7e8f90123456789ab0c1", "The dark scheme and the toggle work. The toggle starts from the system setting on first load.", [
+        { severity: "suggestion", title: "The toggle's label does not say which mode is on", detail: "It reads \"Theme\" in both states.", file: "app/reader/ReaderView.tsx", line: 52 },
+      ], [
+        { criterion: "The reader has a dark mode.", met: true, evidence: "theme.ts defines it; ReaderView.tsx applies it." },
+        { criterion: "It follows the system setting by default.", met: true, evidence: "theme.ts reads prefers-color-scheme." },
+      ]),
+    ],
   };
 
   const base = { projectId: "paperboat", anchor, status: "pending" as const, proposedBy: JOB_ACTOR, jobId: JOB_ID };
@@ -481,7 +658,7 @@ export function seed(empty: boolean): MockState {
       proposedBy: BUILD_ACTOR("job-20261204-bld003"),
       jobId: "job-20261204-bld003",
       createdAt: "2026-12-04T15:20:00.000Z",
-      decision: { by: { kind: "system", id: "auto-accept", via: "job" }, at: "2026-12-04T15:20:01.000Z", edited: false, mode: "auto" },
+      decision: { by: { kind: "system", id: "auto-accept", via: "job" }, at: "2026-12-04T15:20:41.000Z", edited: false, mode: "auto" },
     },
     {
       id: "q-20261204-chg004",
@@ -745,6 +922,8 @@ export function seed(empty: boolean): MockState {
     ],
     tidepool: [],
     lantern: [],
+    beacon: [],
+    skiff: [],
   };
 
   const work: WorkItem[] = [
@@ -1073,5 +1252,320 @@ export function seed(empty: boolean): MockState {
     { at: "2026-12-01T09:00:00.000Z", actor: OWNER, projectId: "paperboat", action: "project.created", subject: "paperboat", ref: { type: "project", id: "paperboat" } },
   ];
 
-  return { projects, policies, queue, memory, jobs, activity, work, specs, issues, diffs, dirtyCheckoutFor: ["q-20261205-chg002"] };
+  // ------------------------------------------------- the review pipeline
+
+  const PIPELINE: Actor = { kind: "system", id: "pipeline", via: "job" };
+  /** One task of a change's chain. Started by the pipeline unless said otherwise. */
+  const chainJob = (
+    id: string,
+    projectId: string,
+    type: Job["type"],
+    workItemId: string,
+    at: string,
+    opts: { spent?: number; budget?: number; summary?: string; status?: Job["status"]; error?: string; by?: Actor; log?: string[]; finishedAt?: string } = {},
+  ): Job => {
+    const status = opts.status ?? "succeeded";
+    const free = type === "open-pr" || type === "merge";
+    const running = status === "running" || status === "queued";
+    return {
+      id,
+      projectId,
+      type,
+      status,
+      budgetUsd: free ? 0 : (opts.budget ?? 3),
+      spentUsd: free ? 0 : (opts.spent ?? 0),
+      params: { workItemId },
+      worker: free ? "none" : "claude",
+      startedBy: opts.by ?? PIPELINE,
+      createdAt: at,
+      startedAt: at,
+      ...(running ? {} : { finishedAt: opts.finishedAt ?? at }),
+      ...(opts.summary ? { summary: opts.summary } : {}),
+      ...(opts.error ? { error: opts.error } : {}),
+      itemIds: [],
+      log: (opts.log ?? [opts.summary ?? opts.error ?? "Started."]).map((message) => ({ at, message })),
+    };
+  };
+  const miniDiff = (path: string, before: string, after: string) =>
+    [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, "@@ -1,3 +1,3 @@", " // top of file", `-${before}`, `+${after}`, " // end of file", ""].join("\n");
+  const itemBody = (id: string) => queue.find((i) => i.id === id)?.body ?? "";
+  const changes: Record<string, WorkChange> = {};
+
+  // Font size: failed round 1, was revised, passed round 2, and now waits for the owner (tier 2).
+  changes["w-20261205-font01"] = { ...fontChange, account: itemBody("q-20261205-chg001"), next: "decision", itemId: "q-20261205-chg001", budgetUsd: 5, spentUsd: 3.31, updatedAt: "2026-12-05T11:07:00.000Z" };
+  jobs.push(
+    chainJob("job-20261205-opr011", "lantern", "open-pr", "w-20261205-font01", "2026-12-05T10:41:00.000Z", { summary: "Pushed shipyard/w-20261205-font01 and opened pull request #12: https://github.com/sample/lantern/pull/12" }),
+    chainJob("job-20261205-rev011", "lantern", "review", "w-20261205-font01", "2026-12-05T10:42:00.000Z", { spent: 0.52, summary: "Round 1: changes requested. 1 blocking finding, 1 suggestion, 1 of 3 criteria not met." }),
+    chainJob("job-20261205-rvs011", "lantern", "revise", "w-20261205-font01", "2026-12-05T10:53:00.000Z", { spent: 0.48, summary: "Applied 1 blocking finding and 1 suggestion. Checks passed. Pushed to pull request #12." }),
+    chainJob("job-20261205-rev012", "lantern", "review", "w-20261205-font01", "2026-12-05T11:01:00.000Z", { spent: 0.39, summary: "Round 2: passed. No findings, 3 of 3 criteria met." }),
+    chainJob("job-20261205-mrg011", "lantern", "merge", "w-20261205-font01", "2026-12-05T11:07:00.000Z", { summary: "Governing tier 2: a person decides. The change is in the review queue, and the pull request says so." }),
+  );
+
+  // Export: three rounds without a pass, so it came to the owner whatever its tier.
+  changes["w-20261205-expo01"] = { ...exportChange, account: itemBody("q-20261205-chg002"), next: "decision", itemId: "q-20261205-chg002", budgetUsd: 8, spentUsd: 5.87, updatedAt: "2026-12-05T12:32:00.000Z" };
+  jobs.push(
+    chainJob("job-20261205-opr021", "lantern", "open-pr", "w-20261205-expo01", "2026-12-05T11:31:00.000Z", { summary: "Pushed shipyard/w-20261205-expo01 and opened pull request #13: https://github.com/sample/lantern/pull/13" }),
+    chainJob("job-20261205-rev021", "lantern", "review", "w-20261205-expo01", "2026-12-05T11:32:00.000Z", { spent: 0.71, summary: "Round 1: changes requested. 2 blocking findings, 2 of 3 criteria not met." }),
+    chainJob("job-20261205-rvs021", "lantern", "revise", "w-20261205-expo01", "2026-12-05T11:45:00.000Z", { spent: 0.83, summary: "Applied 1 of 2 blocking findings; declined none. Checks passed. Pushed to pull request #13." }),
+    chainJob("job-20261205-rev022", "lantern", "review", "w-20261205-expo01", "2026-12-05T11:58:00.000Z", { spent: 0.6, summary: "Round 2: changes requested. 1 blocking finding, 1 of 3 criteria not met." }),
+    chainJob("job-20261205-rvs022", "lantern", "revise", "w-20261205-expo01", "2026-12-05T12:08:00.000Z", { spent: 1.18, summary: "Added a script to compare an export with its list. Checks passed. Pushed to pull request #13." }),
+    chainJob("job-20261205-rev023", "lantern", "review", "w-20261205-expo01", "2026-12-05T12:24:00.000Z", { spent: 0.63, summary: "Round 3: changes requested. 1 blocking finding, 1 suggestion, 1 of 3 criteria not met." }),
+    chainJob("job-20261205-mrg021", "lantern", "merge", "w-20261205-expo01", "2026-12-05T12:32:00.000Z", { summary: "3 review rounds ran and 1 blocking finding remains, so a person decides. Governing tier 3: only the owner, in the web app." }),
+  );
+
+  // Typo: tier 1, one passed round, merged without a person.
+  changes["w-20261204-typo01"] = { ...typoChange, account: itemBody("q-20261204-chg003"), next: null, itemId: "q-20261204-chg003", budgetUsd: 3, spentUsd: 0.61, updatedAt: "2026-12-04T15:20:01.000Z" };
+  jobs.push(
+    chainJob("job-20261204-opr031", "lantern", "open-pr", "w-20261204-typo01", "2026-12-04T15:20:05.000Z", { summary: "Pushed shipyard/w-20261204-typo01 and opened pull request #9: https://github.com/sample/lantern/pull/9" }),
+    chainJob("job-20261204-rev031", "lantern", "review", "w-20261204-typo01", "2026-12-04T15:20:10.000Z", { spent: 0.19, summary: "Round 1: passed. No findings, 1 of 1 criteria met." }),
+    chainJob("job-20261204-mrg031", "lantern", "merge", "w-20261204-typo01", "2026-12-04T15:20:40.000Z", { summary: "Governing tier 1, checks passed and the review passed: merged pull request #9 as e5f6071829. The local checkout was fast-forwarded." }),
+  );
+
+  // Dark mode: reviewed, then rejected by the owner. The record stays, with nothing next.
+  changes["w-20261204-dark01"] = { ...darkChange, account: itemBody("q-20261204-chg004"), next: null, itemId: "q-20261204-chg004", budgetUsd: 5, spentUsd: 2.4, updatedAt: "2026-12-04T17:00:00.000Z" };
+  jobs.push(
+    chainJob("job-20261204-opr041", "lantern", "open-pr", "w-20261204-dark01", "2026-12-04T16:30:10.000Z", { summary: "Opened pull request #10: https://github.com/sample/lantern/pull/10" }),
+    chainJob("job-20261204-rev041", "lantern", "review", "w-20261204-dark01", "2026-12-04T16:30:20.000Z", { spent: 0.48, summary: "Round 1: passed. 1 suggestion, 2 of 2 criteria met." }),
+    chainJob("job-20261204-mrg041", "lantern", "merge", "w-20261204-dark01", "2026-12-04T16:34:00.000Z", { summary: "Governing tier 2: a person decides. The change is in the review queue." }),
+  );
+
+  // Search: the chain stopped before the first revision because the budget ran out.
+  const SEARCH = "w-20261205-srch01";
+  work.push({
+    ...lanternWork(SEARCH, "Search within a book", "Readers want to find a phrase in the book they have open.", "in-review", { specItemId: "q-20261205-spec16", createdAt: "2026-12-05T09:30:00.000Z", updatedAt: "2026-12-05T13:20:00.000Z" }),
+    projectId: "skiff",
+  });
+  specs[SEARCH] = lanternSpec(SEARCH, "q-20261205-spec16", "## What changes\n\nA search box in the reader finds a phrase in the open book and jumps to each match.", ["A search box finds every match of a phrase in the open book.", "Next and previous move between matches.", "Searching is not case sensitive."], ["reader"], 2);
+  changes[SEARCH] = {
+    workItemId: SEARCH,
+    branch: `shipyard/${SEARCH}`,
+    baseCommit: LANTERN_COMMIT,
+    headCommit: "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f",
+    files: [
+      { path: "app/reader/search/SearchBox.tsx", status: "added", areaId: "reader", tier: 2 },
+      { path: "app/reader/search/findMatches.ts", status: "added", areaId: "reader", tier: 2 },
+      { path: "app/reader/ReaderView.tsx", status: "modified", areaId: "reader", tier: 2 },
+    ],
+    tier: 2,
+    checks: [
+      { command: "npm run typecheck", ok: true, exitCode: 0, durationMs: 6200, outputTail: "" },
+      { command: "npm test", ok: true, exitCode: 0, durationMs: 18400, outputTail: " Test Files  15 passed (15)\n      Tests  98 passed (98)\n" },
+    ],
+    outsideSpec: [],
+    pr: { repo: "sample/skiff", number: 2, url: "https://github.com/sample/skiff/pull/2" },
+    reviews: [
+      reviewRound(1, "job-20261205-rev051", "2026-12-05T13:19:00.000Z", "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f", "The search box finds matches and moves between them. It is case sensitive, which the spec rules out.", [
+        { severity: "blocking", title: "Searching is case sensitive", detail: "`findMatches` compares with `indexOf` on the raw text, so \"Whale\" does not find \"whale\". The third criterion is not met.", file: "app/reader/search/findMatches.ts", line: 11 },
+      ], [
+        { criterion: "A search box finds every match of a phrase in the open book.", met: true, evidence: "findMatches.ts and its tests." },
+        { criterion: "Next and previous move between matches.", met: true, evidence: "SearchBox.tsx, covered by a test." },
+        { criterion: "Searching is not case sensitive.", met: false, evidence: "See the blocking finding." },
+      ]),
+    ],
+    account: "## What I did\n\nAdded a search box to the reader that finds a phrase in the open book and moves between matches.\n\n## Acceptance criteria\n\n- **Met.** *A search box finds every match of a phrase in the open book.*\n- **Met.** *Next and previous move between matches.*\n- **Met.** *Searching is not case sensitive.*",
+    next: "revise",
+    held: "Only $0.04 of this change's $2.00 budget is left, which is less than the $0.10 a task needs. Start the task with more budget to carry on.",
+    budgetUsd: 2,
+    spentUsd: 1.96,
+    updatedAt: "2026-12-05T13:20:00.000Z",
+  };
+  diffs[SEARCH] = miniDiff("app/reader/search/findMatches.ts", "// (new file)", "export function findMatches(text: string, phrase: string): number[] { return []; }");
+  jobs.push(
+    chainJob("job-20261205-bld051", "skiff", "build", SEARCH, "2026-12-05T13:00:00.000Z", { by: OWNER, budget: 2, spent: 1.5, summary: "Built \"Search within a book\": 3 files changed, 2 checks passed, governing tier 2." }),
+    chainJob("job-20261205-opr051", "skiff", "open-pr", SEARCH, "2026-12-05T13:10:00.000Z", { summary: "Opened pull request #2: https://github.com/sample/skiff/pull/2" }),
+    chainJob("job-20261205-rev051", "skiff", "review", SEARCH, "2026-12-05T13:11:00.000Z", { budget: 0.5, spent: 0.46, summary: "Round 1: changes requested. 1 blocking finding, 1 of 3 criteria not met." }),
+  );
+
+  // Keyboard shortcut: built before the project had a GitHub address, so no pull request (local flow).
+  const KEYS = "w-20261203-keys01";
+  work.push(
+    lanternWork(KEYS, "Keyboard shortcut for the next chapter", "Let readers press a key to go to the next chapter.", "change-review", { specItemId: "q-20261203-spec17", changeItemId: "q-20261203-chg005", createdAt: "2026-12-03T09:00:00.000Z", updatedAt: "2026-12-03T11:00:00.000Z" }),
+  );
+  specs[KEYS] = lanternSpec(KEYS, "q-20261203-spec17", "## What changes\n\nPressing `n` in the reader opens the next chapter.", ["Pressing n opens the next chapter.", "Nothing happens on the last chapter."], ["reader"], 2);
+  const keysChange: ChangePayload = {
+    workItemId: KEYS,
+    branch: `shipyard/${KEYS}`,
+    baseCommit: "5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7",
+    headCommit: "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+    files: [{ path: "app/reader/keys.ts", status: "modified", areaId: "reader", tier: 2 }],
+    tier: 2,
+    checks: [{ command: "npm test", ok: true, exitCode: 0, durationMs: 17600, outputTail: " Test Files  14 passed (14)\n      Tests  94 passed (94)\n" }],
+    outsideSpec: [],
+    reviews: [
+      reviewRound(1, "job-20261203-rev061", "2026-12-03T10:55:00.000Z", "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70", "The key is bound and does nothing on the last chapter. Both criteria hold.", [], [
+        { criterion: "Pressing n opens the next chapter.", met: true, evidence: "keys.ts, covered by a test." },
+        { criterion: "Nothing happens on the last chapter.", met: true, evidence: "keys.ts returns early when there is no next chapter." },
+      ]),
+    ],
+  };
+  const keysAccount = "## What I did\n\nBound the `n` key in the reader to the next chapter.\n\n## Acceptance criteria\n\n- **Met.** *Pressing n opens the next chapter.*\n- **Met.** *Nothing happens on the last chapter.*";
+  queue.push({
+    id: "q-20261203-chg005",
+    projectId: "lantern",
+    kind: "change",
+    title: "Keyboard shortcut for the next chapter",
+    body: keysAccount,
+    anchor: { commit: keysChange.baseCommit, date: "2026-12-03T10:00:00.000Z" },
+    evidence: [],
+    payload: keysChange,
+    status: "pending",
+    tier: 2,
+    proposedBy: { kind: "system", id: "merge", via: "job", jobId: "job-20261203-mrg061" },
+    jobId: "job-20261203-mrg061",
+    createdAt: "2026-12-03T11:00:00.000Z",
+  });
+  changes[KEYS] = { ...keysChange, account: keysAccount, next: "decision", itemId: "q-20261203-chg005", budgetUsd: 3, spentUsd: 1.12, updatedAt: "2026-12-03T11:00:00.000Z" };
+  diffs["q-20261203-chg005"] = miniDiff("app/reader/keys.ts", "// no shortcut for the next chapter", "bind(\"n\", () => openNextChapter());");
+  jobs.push(
+    chainJob("job-20261203-bld061", "lantern", "build", KEYS, "2026-12-03T10:30:00.000Z", { by: OWNER, spent: 0.81, summary: "Built \"Keyboard shortcut for the next chapter\": 1 file changed, 1 check passed, governing tier 2." }),
+    chainJob("job-20261203-rev061", "lantern", "review", KEYS, "2026-12-03T10:50:00.000Z", { spent: 0.31, summary: "Round 1: passed. No findings, 2 of 2 criteria met." }),
+    chainJob("job-20261203-mrg061", "lantern", "merge", KEYS, "2026-12-03T11:00:00.000Z", { summary: "Governing tier 2: a person decides. The change is in the review queue. It has no pull request and will merge locally." }),
+  );
+
+  // Settings label: waited for the owner, who merged the pull request on GitHub instead of here.
+  const LABEL = "w-20261203-labl01";
+  work.push(
+    lanternWork(LABEL, "Rename the settings button to Reading settings", "People do not find the font options because the button just says Settings.", "done", { specItemId: "q-20261203-spec18", changeItemId: "q-20261203-chg006", mergeCommit: "708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3", createdAt: "2026-12-03T12:00:00.000Z", updatedAt: "2026-12-03T16:40:00.000Z" }),
+  );
+  specs[LABEL] = lanternSpec(LABEL, "q-20261203-spec18", "## What changes\n\nThe reader's settings button reads \"Reading settings\".", ["The button's label is Reading settings."], ["reader"], 2);
+  const labelChange: ChangePayload = {
+    workItemId: LABEL,
+    branch: `shipyard/${LABEL}`,
+    baseCommit: "5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7",
+    headCommit: "5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081",
+    files: [{ path: "app/reader/settings/index.tsx", status: "modified", areaId: "reader", tier: 2 }],
+    tier: 2,
+    checks: [{ command: "npm test", ok: true, exitCode: 0, durationMs: 17900, outputTail: " Test Files  14 passed (14)\n      Tests  94 passed (94)\n" }],
+    outsideSpec: [],
+    pr: lanternPr(11),
+    reviews: [
+      reviewRound(1, "job-20261203-rev071", "2026-12-03T13:10:00.000Z", "5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081", "The label changed and its test was updated.", [], [
+        { criterion: "The button's label is Reading settings.", met: true, evidence: "app/reader/settings/index.tsx line 8." },
+      ]),
+    ],
+  };
+  const labelAccount = "## What I did\n\nChanged the settings button's label to \"Reading settings\" and updated its test.\n\n## Acceptance criteria\n\n- **Met.** *The button's label is Reading settings.*";
+  const SYNC_ACTOR: Actor = { kind: "system", id: "intake", via: "job", jobId: "job-20261203-int071" };
+  queue.push({
+    id: "q-20261203-chg006",
+    projectId: "lantern",
+    kind: "change",
+    title: "Rename the settings button to Reading settings",
+    body: labelAccount,
+    anchor: { commit: labelChange.baseCommit, date: "2026-12-03T13:00:00.000Z" },
+    evidence: [],
+    payload: labelChange,
+    status: "accepted",
+    tier: 2,
+    proposedBy: { kind: "system", id: "merge", via: "job", jobId: "job-20261203-mrg071" },
+    jobId: "job-20261203-mrg071",
+    createdAt: "2026-12-03T13:15:00.000Z",
+    decision: { by: SYNC_ACTOR, at: "2026-12-03T16:40:00.000Z", edited: false, mode: "outside", note: "Pull request #11 was merged on GitHub." },
+  });
+  changes[LABEL] = { ...labelChange, account: labelAccount, next: null, itemId: "q-20261203-chg006", budgetUsd: 3, spentUsd: 0.93, updatedAt: "2026-12-03T16:40:00.000Z" };
+  diffs["q-20261203-chg006"] = miniDiff("app/reader/settings/index.tsx", "  <button>Settings</button>", "  <button>Reading settings</button>");
+  jobs.push(
+    chainJob("job-20261203-bld071", "lantern", "build", LABEL, "2026-12-03T12:40:00.000Z", { by: OWNER, spent: 0.66, summary: "Built the change: 1 file changed, 1 check passed, governing tier 2." }),
+    chainJob("job-20261203-opr071", "lantern", "open-pr", LABEL, "2026-12-03T13:00:00.000Z", { summary: "Opened pull request #11: https://github.com/sample/lantern/pull/11" }),
+    chainJob("job-20261203-rev071", "lantern", "review", LABEL, "2026-12-03T13:01:00.000Z", { spent: 0.27, summary: "Round 1: passed. No findings, 1 of 1 criteria met." }),
+    chainJob("job-20261203-mrg071", "lantern", "merge", LABEL, "2026-12-03T13:15:00.000Z", { summary: "Governing tier 2: a person decides. The change is in the review queue." }),
+    {
+      id: "job-20261203-int071",
+      projectId: "lantern",
+      type: "intake",
+      status: "succeeded",
+      budgetUsd: 0,
+      spentUsd: 0,
+      worker: "none",
+      startedBy: OWNER,
+      createdAt: "2026-12-03T16:40:00.000Z",
+      startedAt: "2026-12-03T16:40:00.000Z",
+      finishedAt: "2026-12-03T16:40:02.000Z",
+      summary: "No GitHub signal, so no issues were read. 1 pull request was merged on GitHub: #11 (Rename the settings button to Reading settings).",
+      itemIds: [],
+      log: [{ at: "2026-12-03T16:40:02.000Z", message: "Pull request #11 was merged on GitHub as 708192a3b4. Recorded the work item as done." }],
+    },
+  );
+
+  // Beacon: a change in the middle of its first review round, with the review job running.
+  const FEED = "w-20261206-feed01";
+  const BEACON_COMMIT = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c";
+  work.push({
+    id: FEED,
+    projectId: "beacon",
+    title: "Add an RSS feed of incidents",
+    intent: "People want to follow incidents in their feed reader.",
+    source: { type: "github-issue", repo: "sample/beacon", number: 7, url: "https://github.com/sample/beacon/issues/7", labels: ["enhancement"], author: "teammate-one" },
+    status: "in-review",
+    specItemId: "q-20261206-spec20",
+    createdAt: "2026-12-06T08:00:00.000Z",
+    createdBy: { kind: "system", id: "intake", via: "job" },
+    updatedAt: "2026-12-06T09:12:00.000Z",
+  });
+  specs[FEED] = {
+    workItemId: FEED,
+    body: "## What changes\n\nThe status page serves an RSS feed at `/feed.xml` with one entry per incident.",
+    acceptanceCriteria: ["/feed.xml is a valid RSS 2.0 document.", "Each incident appears once, newest first.", "The page links to the feed."],
+    areaIds: ["site"],
+    tier: 2,
+    openQuestions: [],
+    outOfScope: ["Atom"],
+    memoryRefs: [],
+    anchor: { commit: BEACON_COMMIT, date: "2026-12-06T08:20:00.000Z" },
+    acceptance: { by: OWNER, at: "2026-12-06T08:30:00.000Z", edited: false },
+    source: { itemId: "q-20261206-spec20" },
+  };
+  changes[FEED] = {
+    workItemId: FEED,
+    branch: `shipyard/${FEED}`,
+    baseCommit: BEACON_COMMIT,
+    headCommit: "6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192",
+    files: [
+      { path: "site/feed.ts", status: "added", areaId: "site", tier: 2 },
+      { path: "site/feed.test.ts", status: "added", areaId: "site", tier: 2 },
+      { path: "site/layout.html", status: "modified", areaId: "site", tier: 2 },
+    ],
+    tier: 2,
+    checks: [{ command: "npm test", ok: true, exitCode: 0, durationMs: 9100, outputTail: " Test Files  6 passed (6)\n      Tests  31 passed (31)\n" }],
+    outsideSpec: [],
+    pr: { repo: "sample/beacon", number: 3, url: "https://github.com/sample/beacon/pull/3" },
+    reviews: [],
+    account: "## What I did\n\nAdded `site/feed.ts`, which renders the incidents as RSS 2.0 at `/feed.xml`, and a link to it in the page head.\n\n## Acceptance criteria\n\n- **Met.** */feed.xml is a valid RSS 2.0 document.*\n- **Met.** *Each incident appears once, newest first.*\n- **Met.** *The page links to the feed.*",
+    next: "review",
+    budgetUsd: 5,
+    spentUsd: 1.31,
+    updatedAt: "2026-12-06T09:11:00.000Z",
+  };
+  diffs[FEED] = [
+    "diff --git a/site/feed.ts b/site/feed.ts",
+    "new file mode 100644",
+    "--- /dev/null",
+    "+++ b/site/feed.ts",
+    "@@ -0,0 +1,6 @@",
+    "+import { incidents } from \"./incidents\";",
+    "+",
+    "+export function feed(): string {",
+    "+  const items = incidents().map((i) => `<item><title>${i.title}</title></item>`);",
+    "+  return `<rss version=\"2.0\"><channel>${items.join(\"\")}</channel></rss>`;",
+    "+}",
+    miniDiff("site/layout.html", "<head>", "<head><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/feed.xml\">"),
+  ].join("\n");
+  jobs.push(
+    chainJob("job-20261206-bld081", "beacon", "build", FEED, "2026-12-06T09:00:00.000Z", { by: OWNER, budget: 5, spent: 1.31, summary: "Built \"Add an RSS feed of incidents\": 3 files changed, 1 check passed, governing tier 2." }),
+    chainJob("job-20261206-opr081", "beacon", "open-pr", FEED, "2026-12-06T09:11:00.000Z", { summary: "Opened pull request #3: https://github.com/sample/beacon/pull/3" }),
+    chainJob("job-20261206-rev081", "beacon", "review", FEED, "2026-12-06T09:12:00.000Z", { status: "running", budget: 3.69, spent: 0.22, log: ["Worker started with read-only access to the worktree.", "The reviewer is reading site/feed.ts."] }),
+  );
+
+  // The build jobs above were started by the owner; newest first, as the API lists them.
+  jobs.sort((x, y) => y.createdAt.localeCompare(x.createdAt));
+
+  activity.unshift(
+    { at: "2026-12-06T09:12:00.000Z", actor: PIPELINE, projectId: "beacon", action: "job.started", subject: "job-20261206-rev081", detail: "review for w-20261206-feed01", ref: { type: "job", id: "job-20261206-rev081" } },
+    { at: "2026-12-05T13:20:00.000Z", actor: PIPELINE, projectId: "skiff", action: "change.held", subject: SEARCH, detail: "Out of budget before revise: $0.04 of $2.00 left.", ref: { type: "work", id: SEARCH } },
+    { at: "2026-12-05T12:32:00.000Z", actor: { kind: "system", id: "merge", via: "job", jobId: "job-20261205-mrg021" }, projectId: "lantern", action: "item.proposed", subject: "q-20261205-chg002", detail: "Change: Export a reading list as a text file (escalated after 3 review rounds)", ref: { type: "item", id: "q-20261205-chg002" } },
+    { at: "2026-12-03T16:40:00.000Z", actor: SYNC_ACTOR, projectId: "lantern", action: "change.merged-outside", subject: LABEL, detail: "Pull request #11 was merged on GitHub as 708192a3b4.", ref: { type: "work", id: LABEL } },
+  );
+  activity.sort((x, y) => y.at.localeCompare(x.at));
+
+  return { projects, policies, queue, memory, jobs, activity, work, specs, issues, diffs, changes, dirtyCheckoutFor: ["q-20261205-chg002"] };
 }

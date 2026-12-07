@@ -9,7 +9,6 @@ import {
   type Actor,
   type ErrorCode,
   type MemoryKind,
-  type QueueItem,
   type ShipyardCore,
 } from "../core/types.js";
 import { handleMcpRequest } from "../mcp/server.js";
@@ -21,6 +20,7 @@ import {
   updateProjectSchema,
   workQuerySchema,
 } from "./schemas.js";
+import { countOpenWork, workItemView } from "./views.js";
 import { bearerToken, findAgent, isOwnerToken, type Tokens } from "./tokens.js";
 
 /**
@@ -69,36 +69,6 @@ async function jsonBody(c: Context): Promise<unknown> {
   } catch {
     throw new ShipyardError("invalid", "The request body is not valid JSON.");
   }
-}
-
-/** Work items that are still open: everything except done and dropped. */
-export async function countOpenWork(core: ShipyardCore, projectId: string): Promise<number> {
-  const items = await core.listWorkItems(projectId);
-  return items.filter((item) => item.status !== "done" && item.status !== "dropped").length;
-}
-
-/**
- * A work item with its accepted spec and the review items holding its latest
- * drafted spec and its latest built change. Used by the web API and the MCP layer.
- */
-export async function workItemView(core: ShipyardCore, projectId: string, workItemId: string) {
-  const { item, spec } = await core.getWorkItem(projectId, workItemId);
-  const linked = async (itemId: string | undefined): Promise<QueueItem | undefined> => {
-    if (itemId === undefined) return undefined;
-    try {
-      return await core.getQueueItem(projectId, itemId);
-    } catch (error) {
-      if (error instanceof ShipyardError && error.code === "not_found") return undefined;
-      throw error;
-    }
-  };
-  const [specItem, changeItem] = await Promise.all([linked(item.specItemId), linked(item.changeItemId)]);
-  return {
-    item,
-    ...(spec !== undefined ? { spec } : {}),
-    ...(specItem !== undefined ? { specItem } : {}),
-    ...(changeItem !== undefined ? { changeItem } : {}),
-  };
 }
 
 /** Drops keys whose value is undefined, so optional properties stay absent. */
@@ -281,6 +251,11 @@ export function createApp(options: AppOptions): Hono {
     return c.json(await workItemView(core, id, workItemId));
   });
 
+  api.get("/projects/:id/work/:workItemId/diff", async (c) => {
+    const { id, workItemId } = c.req.param();
+    return c.json(await core.getWorkChangeDiff(id, workItemId));
+  });
+
   api.post("/projects/:id/work/:workItemId/drop", async (c) => {
     const { id, workItemId } = c.req.param();
     const input = parse(dropWorkItemSchema, await jsonBody(c));
@@ -406,3 +381,5 @@ export function createApp(options: AppOptions): Hono {
 
   return app;
 }
+
+export { countOpenWork, workItemView };

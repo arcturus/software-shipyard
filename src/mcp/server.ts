@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import {
+  CHANGE_TASKS,
   JOB_TYPES,
   MEMORY_KINDS,
   REVIEW_KINDS,
@@ -12,6 +13,7 @@ import {
   type QueueItem,
   type ShipyardCore,
 } from "../core/types.js";
+import { workItemView } from "../server/views.js";
 import { jobParamsSchema, ownerSchema, personSchema, repoSchema, signalSchema } from "../server/schemas.js";
 import { matchArea } from "../core/paths.js";
 import type { AgentToken } from "../server/tokens.js";
@@ -149,7 +151,7 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
       "start_job",
       {
         description:
-          "Start a job on a project. It runs in the background; follow it with get_job. Its results arrive as review items in the queue. Types: relearn-map (propose code areas and a system map), relearn-policy (propose a tier for each confirmed area), intake (turn open GitHub issues into work items; free, no budget), shape (draft a spec for one work item; params: { workItemId }), build (implement a ready work item on its own branch, under the tiers; params: { workItemId }; the project must be in act mode). budgetUsd is a spending cap, required for every type except intake: the job stops when it is reached.",
+          "Start a job on a project. It runs in the background; follow it with get_job. Its results arrive as review items in the queue. Types: relearn-map (propose code areas and a system map), relearn-policy (propose a tier for each confirmed area), intake (turn open GitHub issues into work items; free, no budget), shape (draft a spec for one work item; params: { workItemId }), build (implement a ready work item on its own branch, under the tiers; params: { workItemId }; the project must be in act mode). A successful build starts a chain the shipyard runs by itself: open-pr, review, revise and review again until the review passes, then merge. With a GitHub repository this pushes a branch to GitHub, opens a pull request and comments on it; and a tier 1 change that passes its checks and the agent review is merged without a person. The four chain tasks (open-pr, review, revise, merge; params: { workItemId }) can also be started by hand, but only the one that is the change's next task: prefer run_change_task for that. budgetUsd is a spending cap, required for every type that uses an agent (not intake, open-pr or merge): the job stops when it is reached.",
         inputSchema: {
           projectId: projectIdField,
           type: z.enum(JOB_TYPES),
@@ -192,29 +194,13 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
       "get_work_item",
       {
         description:
-          "Get one work item: its intent and source, its accepted spec if it has one, and the review items holding its latest drafted spec (specItem) and its latest built change (changeItem).",
+          "Get one work item: its intent and source, its accepted spec if it has one, the review items holding its latest drafted spec (specItem) and its change (changeItem), and, once it is built, the state of its change (change): branch, files with their tiers, governing tier, checks, pull request, every agent review round with its findings, what happens next (next: a task to run, \"decision\" when it waits for a person, null when finished), why the chain stopped if it did (held), and the budget and spend. jobs lists the jobs that worked on it, oldest first.",
         inputSchema: { projectId: projectIdField, workItemId: z.string().min(1) },
       },
       ({ projectId, workItemId }) =>
         run(async () => {
           assertVisible(projectId);
-          const { item, spec } = await core.getWorkItem(projectId, workItemId);
-          const linked = async (itemId: string | undefined): Promise<QueueItem | undefined> => {
-            if (itemId === undefined) return undefined;
-            try {
-              return await core.getQueueItem(projectId, itemId);
-            } catch (error) {
-              if (error instanceof ShipyardError && error.code === "not_found") return undefined;
-              throw error;
-            }
-          };
-          const [specItem, changeItem] = await Promise.all([linked(item.specItemId), linked(item.changeItemId)]);
-          return {
-            item,
-            ...(spec !== undefined ? { spec } : {}),
-            ...(specItem !== undefined ? { specItem } : {}),
-            ...(changeItem !== undefined ? { changeItem } : {}),
-          };
+          return await workItemView(core, projectId, workItemId);
         }),
     );
 
@@ -272,7 +258,7 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
       "build_work_item",
       {
         description:
-          "Build a ready work item (a build job): an agent implements the accepted spec in a separate git worktree on its own branch. It can only write files there; it cannot run commands, use git or reach the network, and it cannot write to tier 0 areas. The shipyard commits its work, runs the project's checks and proposes the result as a change item in the review queue. The governing tier is the most restrictive among the paths touched: tier 1 merges at once, tier 2 waits for the owner (in the web app or by instructing an agent), tier 3 or a path in no area waits for the owner in the web app. The project must be in act mode, which only the owner can set. budgetUsd is a spending cap.",
+          "Build a ready work item (a build job): an agent implements the accepted spec in a separate git worktree on its own branch. It can only write files there; it cannot run commands, use git or reach the network, and it cannot write to tier 0 areas. The shipyard commits its work and runs the project's checks. Then it runs the rest by itself, one job per step: it pushes the branch to GitHub and opens a pull request (when the project has a GitHub repository), a second agent reviews the change against the spec, the findings are applied and reviewed again (up to 3 rounds), and the merge step decides by tier. Be clear with the owner about what this means: starting a build can push to GitHub and open a pull request, and a tier 1 change that passes its checks and the agent review is merged without a person. Tier 2 waits for the owner (in the web app or by instructing an agent); tier 3, a path in no area, or a change whose review did not pass waits for the owner. The project must be in act mode, which only the owner can set. budgetUsd is one spending cap for the whole change, from build to merge.",
         inputSchema: {
           projectId: projectIdField,
           workItemId: z.string().min(1),
@@ -287,16 +273,49 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
     );
 
     server.registerTool(
+      "run_change_task",
+      {
+        description:
+          "Start the next step of a built change by hand: open-pr (push the branch to GitHub and open a pull request), review (a second agent reviews the change, read-only), revise (an agent applies the review's blocking findings; this pushes to the pull request) or merge (merge the change if the policy allows it without a person, otherwise hand it to a person). The shipyard normally chains these itself; use this to resume a change that was held (out of budget, a failed step). Only the task that is the change's next one can be started: see change.next and change.held in get_work_item. These steps write to GitHub when the project has a GitHub repository, and merge can merge a tier 1 change that passed review without a person. review and revise use an agent and need budgetUsd, which is added to the change's budget.",
+        inputSchema: {
+          projectId: projectIdField,
+          workItemId: z.string().min(1),
+          task: z.enum(CHANGE_TASKS),
+          budgetUsd: z.number().positive().optional().describe("Spending cap in US dollars. Needed for review and revise."),
+        },
+      },
+      ({ projectId, workItemId, task, budgetUsd }) =>
+        run(async () => {
+          assertVisible(projectId);
+          return {
+            job: await core.startJob(
+              { projectId, type: task, ...(budgetUsd !== undefined ? { budgetUsd } : {}), params: { workItemId } },
+              actor,
+            ),
+          };
+        }),
+    );
+
+    server.registerTool(
       "get_change_diff",
       {
         description:
-          "Get the unified diff of a change item (what a build changed, base to head). truncated is true when the diff was cut for size; available is false when the branch and its commits are gone, for example after a rejection. Read it before deciding a change the owner asked you to decide.",
-        inputSchema: { projectId: projectIdField, itemId: z.string().min(1) },
+          "Get the unified diff of a change (what was built, base to head). Give workItemId, which works as soon as the change is built, or itemId, the change's review item once it waits for a person: exactly one of the two. truncated is true when the diff was cut for size; available is false when the branch and its commits are gone, for example after a rejection. Read it before deciding a change the owner asked you to decide.",
+        inputSchema: {
+          projectId: projectIdField,
+          itemId: z.string().min(1).optional().describe("The change's review item."),
+          workItemId: z.string().min(1).optional().describe("The work item the change was built for."),
+        },
       },
-      ({ projectId, itemId }) =>
+      ({ projectId, itemId, workItemId }) =>
         run(async () => {
           assertVisible(projectId);
-          return await core.getChangeDiff(projectId, itemId);
+          if ((itemId === undefined) === (workItemId === undefined)) {
+            throw new ShipyardError("invalid", "Give exactly one of itemId and workItemId.");
+          }
+          return itemId !== undefined
+            ? await core.getChangeDiff(projectId, itemId)
+            : await core.getWorkChangeDiff(projectId, workItemId!);
         }),
     );
 
@@ -367,7 +386,7 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
       "decide_queue_item",
       {
         description:
-          "Accept or reject a review item. Only call this when the owner has told you to decide this specific item; never decide on your own judgement. The decision is recorded as made by this agent on the owner's instruction. Policy items (areas, tier changes) and specs can only be decided by the owner in the web app, and the shipyard will refuse them here. Accepting a change item merges it into the default branch of the project's local checkout (nothing is pushed), so read its diff with get_change_diff first; only tier 2 changes can be decided here, and a change cannot be edited, only accepted or rejected.",
+          "Accept or reject a review item. Only call this when the owner has told you to decide this specific item; never decide on your own judgement. The decision is recorded as made by this agent on the owner's instruction. Policy items (areas, tier changes) and specs can only be decided by the owner in the web app, and the shipyard will refuse them here. Accepting a change item merges it: when it has a pull request, the pull request is merged on GitHub and the local checkout is brought up to date; otherwise it is merged into the default branch of the project's local checkout. Rejecting it closes the pull request and discards the branch. Read the diff with get_change_diff and the review rounds in the item first; only tier 2 changes can be decided here, and a change cannot be edited, only accepted or rejected.",
         inputSchema: {
           projectId: projectIdField,
           itemId: z.string().min(1),

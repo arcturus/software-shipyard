@@ -4,6 +4,9 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { createClaudeWorker, readOnlyGate, writeGate } from "../src/worker/claude.js";
 import { createFakeWorker, FAKE_RELEARN_MAP_OUTPUT } from "../src/worker/fake.js";
+import { reviewInstructions, reviewJsonSchema, reviewOutputSchema } from "../src/jobs/review.js";
+import { reviseJsonSchema, reviseOutputSchema } from "../src/jobs/revise.js";
+import { reviewPassed, type ReviewRound } from "../src/core/types.js";
 import { createShellRunner } from "../src/jobs/runner.js";
 import type { WorkerTask } from "../src/core/types.js";
 
@@ -189,6 +192,82 @@ describe("write gate", () => {
     for (const tool of ["Write", "Edit"]) {
       expect((await readOnly(tool, { file_path: path.join(root, "src/a.ts"), content: "x" }, {} as never))?.behavior).toBe("deny");
     }
+  });
+});
+
+describe("fake worker, review and revise", () => {
+  const criteria = ["A negative budget is refused.", "The existing tests pass."];
+  const earlier = (n: number): ReviewRound[] =>
+    Array.from({ length: n }, (_unused, index) => ({
+      round: index + 1,
+      jobId: "j",
+      at: "2026-12-06T00:00:00.000Z",
+      headCommit: "abc",
+      passed: false,
+      summary: "s",
+      findings: [],
+      criteria: [],
+    }));
+  const reviewTask = (rounds: number) =>
+    task({
+      outputSchema: reviewJsonSchema,
+      instructions: reviewInstructions({
+        project: { id: "demo", name: "Demo", owner: { name: "O" }, people: [], repo: {}, signals: [], mode: { storage: "overlay", access: "act" }, entry: "relearn", createdAt: "", createdBy: { kind: "human", id: "owner", via: "web" } },
+        item: { id: "w-1", projectId: "demo", title: "T", intent: "", source: { type: "manual" }, status: "in-review", createdAt: "", createdBy: { kind: "human", id: "owner", via: "web" }, updatedAt: "" },
+        spec: { workItemId: "w-1", body: "Spec.", acceptanceCriteria: criteria, areaIds: [], tier: 2, openQuestions: [], outOfScope: [], memoryRefs: [], anchor: { date: "2026-12-05" }, acceptance: { by: { kind: "human", id: "owner", via: "web" }, at: "", edited: false }, source: { itemId: "q" } },
+        areas: [],
+        files: [],
+        outsideSpec: [],
+        checks: [],
+        diff: { diff: "+x\n", truncated: false, available: true },
+        cited: [],
+        decisions: [],
+        earlier: earlier(rounds),
+        baseCommit: "base",
+      }),
+    });
+  const withMode = async <T>(value: string | undefined, fn: () => Promise<T>): Promise<T> => {
+    const before = process.env["SHIPYARD_FAKE_REVIEW"];
+    if (value === undefined) delete process.env["SHIPYARD_FAKE_REVIEW"];
+    else process.env["SHIPYARD_FAKE_REVIEW"] = value;
+    try {
+      return await fn();
+    } finally {
+      if (before === undefined) delete process.env["SHIPYARD_FAKE_REVIEW"];
+      else process.env["SHIPYARD_FAKE_REVIEW"] = before;
+    }
+  };
+  const review = async (mode: string | undefined, rounds: number) => {
+    const result = await withMode(mode, () => createFakeWorker().run(reviewTask(rounds)));
+    return reviewOutputSchema.parse(result.output);
+  };
+
+  it("passes by default, copying the criteria from the instructions", async () => {
+    for (const mode of [undefined, "pass", "nonsense"]) {
+      const output = await review(mode, 0);
+      expect(output.criteria.map((entry) => entry.criterion)).toEqual(criteria);
+      expect(reviewPassed(output)).toBe(true);
+    }
+  });
+
+  it("fails only the first round in fail-once mode, and every round in fail mode", async () => {
+    expect(reviewPassed(await review("fail-once", 0))).toBe(false);
+    expect((await review("fail-once", 0)).findings[0]).toMatchObject({ severity: "blocking" });
+    expect(reviewPassed(await review("fail-once", 1))).toBe(true);
+    expect(reviewPassed(await review("fail", 0))).toBe(false);
+    expect(reviewPassed(await review("fail", 2))).toBe(false);
+  });
+
+  it("answers a revise task by writing to the same file as a build, with answers", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "shipyard-fakerevise-"));
+    const result = await createFakeWorker().run(task({ cwd: dir, access: "write", outputSchema: reviseJsonSchema }));
+    const output = reviseOutputSchema.parse(result.output);
+    expect(output.answers).toHaveLength(1);
+    expect(existsSync(path.join(dir, "docs/fake-change.md"))).toBe(true);
+    await expect(
+      createFakeWorker().run(task({ cwd: dir, access: "write", outputSchema: reviseJsonSchema, writeGuard: () => "tier 0" })),
+    ).rejects.toThrow(/refused/);
+    rmSync(dir, { recursive: true, force: true });
   });
 });
 

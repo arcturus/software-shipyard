@@ -438,3 +438,13 @@ build -> open-pr -> review -> (revise -> review)* -> merge
 - **Edit project**: next to the access switch, say that in act mode with a GitHub repository the shipyard pushes branches, opens pull requests, comments on them and, for tier 1 changes that pass review, merges them.
 - **Activity**: label `change.merged-outside`, `change.closed-outside`, `change.held`, and mark `pipeline` as the actor when the chain started a job.
 - Work status `in-review` is labelled "In review" everywhere statuses are shown.
+
+### Added while building the pipeline
+
+- A review passes only if it also covers every acceptance criterion of the spec; a criterion the reviewer skipped counts as not met, and any severity other than `suggestion` counts as blocking.
+- Before merging a pull request the core fetches the branch and refuses if its tip is not the reviewed commit.
+- The host only pushes branches named `shipyard/...`.
+- Rejecting is refused (`conflict`) if the pull request cannot be closed, so a rejected change is never left mergeable on GitHub. Dropping a work item logs a failed close and carries on.
+- No draft pull requests.
+- Extra activity actions: `change.built`, `change.revised`, `change.pr-opened`, `change.reviewed`.
+- A tier 1 change without a passed review of its current commit is held at tier 2.

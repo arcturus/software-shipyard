@@ -13,7 +13,13 @@ const ACTION_LABEL: Record<string, string> = {
   "work.dropped": "Dropped a work item",
   "change.merged": "Merged a change an agent built",
   "change.rejected": "Rejected a change an agent built",
-  "change.held": "Could not merge a change automatically; it waits for the owner",
+  "change.built": "An agent built a change",
+  "change.revised": "An agent revised a change after review",
+  "change.pr-opened": "Opened a pull request",
+  "change.reviewed": "An agent reviewed a change",
+  "change.held": "A change's chain stopped; it waits for the owner",
+  "change.merged-outside": "A change's pull request was merged on GitHub, outside the shipyard",
+  "change.closed-outside": "A change's pull request was closed on GitHub, outside the shipyard",
   "policy.tier-proposed": "Proposed a tier for a code area",
   "item.proposed": "Proposed an item",
   "item.accepted": "Accepted an item",
@@ -32,8 +38,11 @@ const ACTION_LABEL: Record<string, string> = {
   "memory.retired": "Retired a memory entry",
 };
 
-/** Changes to how much agents may do; shown highlighted so they are not missed. */
-const ATTENTION = new Set(["policy.tightened", "policy.loosened"]);
+/**
+ * Shown highlighted so they are not missed: changes to how much agents may do, and a
+ * merge that happened on GitHub without passing through the shipyard's tier rules.
+ */
+const ATTENTION = new Set(["policy.tightened", "policy.loosened", "change.merged-outside"]);
 
 /** Where an activity line's subject lives in the app, if it can be linked. */
 function refLink(a: Activity): string | undefined {
@@ -83,7 +92,7 @@ export function ActivityPage() {
     <div className="page">
       <PageHeader
         title="Activity"
-        lead="Every action is recorded with who did it: you in the web app, an agent through MCP, or a job."
+        lead="Every action is recorded with who did it: you in the web app, an agent through MCP, a job, or the pipeline, which starts the next task of a change on its own."
         actions={
           <button type="button" className="button" onClick={() => void activity.reload()}>
             Refresh

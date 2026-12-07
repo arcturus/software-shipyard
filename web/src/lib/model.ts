@@ -1,5 +1,6 @@
 import type {
   Actor,
+  ChangeTask,
   JobStatus,
   JobType,
   KnowledgeKind,
@@ -78,7 +79,7 @@ export const TIER_NAME: Record<Tier, string> = {
 /** What a tier means for work on code. */
 export const TIER_CODE_HELP: Record<Tier, string> = {
   0: "Agents read and record only.",
-  1: "The agent acts alone: its change merges once the checks pass, and you are told afterwards.",
+  1: "The agent acts alone: its change merges once the checks pass and a second agent's review passes, and you are told afterwards.",
   2: "The agent proposes a change; you approve it, here or by instructing an agent.",
   3: "Human-led: the agent assists, and only you can accept its change, here in the web app.",
 };
@@ -94,7 +95,7 @@ export const TIER_REVIEW_HELP: Record<Tier, string> = {
 /** What a tier means for a change an agent built: who accepts it, and so who merges it. */
 export const TIER_CHANGE_HELP: Record<Tier, string> = {
   0: "Agents may not write here. A change touching this cannot be accepted.",
-  1: "Merged at once, without waiting for a person; you are told.",
+  1: "Merged without waiting for a person, once the checks and a second agent's review have passed; you are told.",
   2: "You accept it, here or by instructing an agent.",
   3: "Only you can accept it, here in the web app.",
 };
@@ -108,13 +109,53 @@ export const STATUS_LABEL: Record<QueueStatus, string> = {
 export const JOB_TYPE_LABEL: Record<JobType, string> = {
   "relearn-map": "Relearn: map pass",
   "relearn-policy": "Relearn: policy pass",
-  intake: "Check for new issues",
+  intake: "Check GitHub",
   shape: "Shape: draft a spec",
   build: "Build: implement a work item",
+  "open-pr": "Open a pull request",
+  review: "Review: a second agent reads the change",
+  revise: "Revise: apply the review's findings",
+  merge: "Merge, or hand the change to a person",
 };
 
 /** Jobs that call no agent and so cost nothing. */
-export const FREE_JOB_TYPES: readonly JobType[] = ["intake"];
+export const FREE_JOB_TYPES: readonly JobType[] = ["intake", "open-pr", "merge"];
+
+/** The steps a built change goes through after the build, in order. Each is a job of the same name. */
+export const CHANGE_TASKS = ["open-pr", "review", "revise", "merge"] as const satisfies readonly ChangeTask[];
+const _allTasks: Missing<ChangeTask, (typeof CHANGE_TASKS)[number]> extends never ? true : false = true;
+void _allTasks;
+
+/** Short names for the steps of a change, as shown in the pipeline. */
+export const CHANGE_TASK_LABEL: Record<ChangeTask | "build", string> = {
+  build: "Build",
+  "open-pr": "Open pull request",
+  review: "Review",
+  revise: "Revise",
+  merge: "Merge",
+};
+
+export const CHANGE_TASK_HELP: Record<ChangeTask | "build", string> = {
+  build: "An agent implements the spec in its own worktree; the shipyard runs the checks.",
+  "open-pr": "The shipyard pushes the branch and opens a pull request. No agent, no cost.",
+  review: "A second agent reads the change against the spec. It cannot write, and it does not see the builder's account.",
+  revise: "The building side applies the review's blocking findings; the checks run again.",
+  merge: "The shipyard merges the change if the policy allows it without a person; otherwise it hands it to you. No agent, no cost.",
+};
+
+export function isChangeTask(value: unknown): value is ChangeTask {
+  return (CHANGE_TASKS as readonly unknown[]).includes(value);
+}
+
+/** Review rounds before an unresolved change goes to a person. Mirrors the contract's MAX_REVIEW_ROUNDS. */
+export const MAX_REVIEW_ROUNDS = 3;
+
+/** `owner/repo` when a remote address is a GitHub repository, as the core reads it. */
+export function githubRepoOf(remote: string | undefined): string | undefined {
+  if (!remote) return undefined;
+  const match = /^(?:https:\/\/github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(remote.trim());
+  return match?.[1];
+}
 
 export const WORK_STATUS_LABEL: Record<WorkStatus, string> = {
   new: "New",
@@ -122,6 +163,7 @@ export const WORK_STATUS_LABEL: Record<WorkStatus, string> = {
   "spec-review": "Spec review",
   ready: "Ready to build",
   building: "Building",
+  "in-review": "In review",
   "change-review": "Change review",
   done: "Done",
   dropped: "Dropped",
@@ -134,6 +176,7 @@ export const WORK_PATH: readonly WorkStatus[] = [
   "spec-review",
   "ready",
   "building",
+  "in-review",
   "change-review",
   "done",
 ];
@@ -144,8 +187,10 @@ export const WORK_STATUS_HELP: Record<WorkStatus, string> = {
   "spec-review": "A drafted spec is waiting for your review.",
   ready: "You accepted the spec. The work is authorised and ready to build.",
   building: "An agent is implementing the accepted spec on its own branch.",
-  "change-review": "A built change is waiting in the review queue. Accepting it merges it.",
-  done: "The change was merged into the default branch of the local checkout.",
+  "in-review":
+    "The change is built and is going through its pull request, a second agent's review and any revisions.",
+  "change-review": "A built change is waiting in the review queue for a person. Accepting it merges it.",
+  done: "The change was merged into the default branch.",
   dropped: "This work was dropped and will not be done.",
 };
 
@@ -178,6 +223,7 @@ export const ACCEPTANCE_LABEL: Record<NonNullable<QueueItem["decision"]>["mode"]
   "human-web": "Reviewed by a person",
   "agent-on-instruction": "Accepted by an agent on instruction",
   auto: "Not reviewed by a person",
+  outside: "Decided on GitHub, outside the shipyard",
 };
 
 export function isMemoryKind(kind: string): kind is MemoryKind {
@@ -191,11 +237,14 @@ export function actorLabel(actor: Actor): string {
     case "agent":
       return `Agent ${actor.id}`;
     case "system":
+      if (actor.id === "pipeline") return "Pipeline";
       return actor.jobId ? `System (job ${actor.jobId})` : `System (${actor.id})`;
   }
 }
 
 export function actorVia(actor: Actor): string {
+  // The chain itself: it starts the next task of a change when the one before succeeds.
+  if (actor.kind === "system" && actor.id === "pipeline") return "the chain, automatically";
   return actor.via === "web" ? "web app" : actor.via === "mcp" ? "MCP" : "job";
 }
 
@@ -216,7 +265,7 @@ export function acceptEffect(kind: ReviewKind): string {
     case "spec":
       return "Accepting authorises this work: the spec is recorded and the work item becomes ready to build. Rejecting sends the work item back to new, and your note guides the next draft.";
     case "change":
-      return "Accepting merges this change into the default branch of the project's local checkout. Nothing is pushed. Rejecting discards the branch and sends the work item back to ready; your note is given to the next build.";
+      return "Accepting merges this change: its pull request on GitHub when it has one, otherwise the branch in the project's local checkout. Rejecting discards the branch, closes the pull request and sends the work item back to ready; your note is given to the next build.";
     default:
       return "";
   }

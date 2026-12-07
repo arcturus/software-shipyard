@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import type { Project, Signal, UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
 import { ErrorNote, Field, Loading, PageHeader } from "../components/ui";
-import { DEFAULT_EXCLUDE_LABELS, GITHUB_REPO_PATTERN } from "../lib/model";
+import { DEFAULT_EXCLUDE_LABELS, GITHUB_REPO_PATTERN, githubRepoOf } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 import { ACCESS_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
@@ -106,6 +106,8 @@ function EditForm({ project }: { project: Project }) {
   const ownerChanged = ownerName.trim() !== project.owner.name;
   const turningOnAct = project.mode.access === "observe" && access === "act";
   const needsConfirm = turningOnAct && !confirmAct;
+  // The repository the shipyard would open pull requests in, read from the address as it is typed now.
+  const githubRepo = githubRepoOf(repoRemote);
   const valid = !nameError && !ownerError && !pathError && signalsValid && !needsConfirm && !buildError;
 
   function setSignal(i: number, patch: Partial<SignalRow>) {
@@ -258,7 +260,8 @@ function EditForm({ project }: { project: Project }) {
           <legend>Signals</legend>
           <p className="field-hint">
             Where work and problems come from. Open issues in a GitHub repository become work items when you check
-            for new issues. The shipyard only reads from GitHub; it never writes there.
+            GitHub. Picking up issues only reads from GitHub. Pull requests are a separate matter: see "What agents
+            may do" below.
           </p>
           {signals.map((signal, i) => (
             <div className="signal-row" key={i}>
@@ -366,6 +369,24 @@ function EditForm({ project }: { project: Project }) {
               </label>
             ))}
           </div>
+          <p className={access === "act" && githubRepo ? "note note-info" : "field-hint"}>
+            {githubRepo ? (
+              <>
+                <strong>Acting also means writing to GitHub.</strong> This project's repository is{" "}
+                <code>{githubRepo}</code>. In act mode the shipyard pushes a branch for each change it builds, opens a
+                pull request, comments on it with each agent review and revision and, for tier 1 changes that pass
+                review, merges it. For tier 2 and 3 it merges only when the change is accepted. In observe mode it
+                writes nothing there.
+              </>
+            ) : (
+              <>
+                This project's remote address is not a GitHub repository, so the shipyard opens no pull requests for
+                it: in act mode changes are reviewed here and merge into the local checkout, and nothing is pushed.
+                With a GitHub address (<code>https://github.com/owner/repo</code>) it would push branches, open pull
+                requests, comment on them and, for tier 1 changes that pass review, merge them.
+              </>
+            )}
+          </p>
           {turningOnAct ? (
             <div className="note note-warn" role="alert">
               <p>
@@ -375,14 +396,18 @@ function EditForm({ project }: { project: Project }) {
                 Until now the project was observe-only, so the tiers had no effect. Once it is acting, they do:
               </p>
               <ul>
-                <li>Tier 1 areas: an agent's change merges at once when the checks pass, and you are told afterwards.</li>
+                <li>
+                  Tier 1 areas: an agent's change merges without waiting for you, once the checks pass and a second
+                  agent's review passes. You are told afterwards.
+                </li>
                 <li>Tier 2 areas: an agent builds a change; you accept it, here or by instructing an agent.</li>
                 <li>Tier 3 areas, and paths in no area: an agent builds a change; only you can accept it, here.</li>
                 <li>Tier 0 areas stay read-only.</li>
               </ul>
               <p>
                 An agent always works on its own branch in a separate worktree, never in your checkout's working
-                tree, and a change is only built for a work item whose spec you accepted.
+                tree, and a change is only built for a work item whose spec you accepted. Every change is reviewed by
+                a second agent; one that does not pass after three rounds comes to you whatever its tier.
               </p>
               <p>
                 Check the tiers in effect on the <Link to={`/projects/${project.id}`}>project page</Link> first. You

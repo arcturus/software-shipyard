@@ -157,6 +157,40 @@ describe("intake handler", () => {
     expect(workItems).toEqual([]);
   });
 
+  it("asks the core about pull requests merged or closed on GitHub, and reports them", async () => {
+    const quiet = stubContext(createFakeWorker(), { type: "intake", project: { signals: [github("acme/app")] } });
+    const first = await createIntakeHandler({ issues: source({}) }).run(quiet.ctx);
+    expect(quiet.calls).toEqual(["syncPullRequests"]);
+    expect(first.summary).not.toMatch(/Pull requests/);
+
+    const found = stubContext(createFakeWorker(), {
+      type: "intake",
+      project: { signals: [github("acme/app")] },
+      synced: { merged: ["w-1", "w-2"], closed: ["w-3"] },
+    });
+    const second = await createIntakeHandler({ issues: source({ "acme/app": [issue(1)] }) }).run(found.ctx);
+    expect(second.summary).toContain("1 work item created");
+    expect(second.summary).toContain("Pull requests: 2 merged on GitHub and 1 closed there without merging were recorded.");
+    expect(found.logs.join("\n")).toMatch(/pull request of w-3 was closed/);
+
+    // Also without a GitHub signal: pull requests come from the repository, not from the signals.
+    const noSignal = stubContext(createFakeWorker(), { type: "intake", synced: { merged: ["w-9"], closed: [] } });
+    const third = await createIntakeHandler({ issues: source({}) }).run(noSignal.ctx);
+    expect(third.summary).toMatch(/no GitHub signal.*1 merged on GitHub/s);
+  });
+
+  it("still reads the issues when the pull requests cannot be checked", async () => {
+    const stub = stubContext(createFakeWorker(), {
+      type: "intake",
+      project: { signals: [github("acme/app")] },
+      synced: new ShipyardError("conflict", "GitHub: could not read pull request #7."),
+    });
+    const { summary } = await createIntakeHandler({ issues: source({ "acme/app": [issue(1)] }) }).run(stub.ctx);
+    expect(stub.workItems).toHaveLength(1);
+    expect(summary).toContain("pull requests could not be checked");
+    expect(stub.logs.join("\n")).toContain("could not read pull request #7");
+  });
+
   it("refuses a signal that is not a repository name, and fails when GitHub cannot be read", async () => {
     const bad = stubContext(createFakeWorker(), { type: "intake", project: { signals: [github("not a repo; rm -rf")] } });
     await expect(createIntakeHandler({ issues: source({}) }).run(bad.ctx)).rejects.toMatchObject({ code: "invalid" });

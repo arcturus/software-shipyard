@@ -8,7 +8,8 @@ function issueKey(repo: string, number: number): string {
 
 /**
  * Turns open issues from the project's GitHub signals into work items.
- * It uses no worker and costs nothing, and it never writes to GitHub.
+ * It also asks the core to notice pull requests that were merged or closed on GitHub itself.
+ * It uses no worker and costs nothing, and it writes nothing to GitHub.
  */
 export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
   return {
@@ -17,9 +18,25 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
     needsCheckout: false,
 
     async run(ctx: JobContext): Promise<{ summary: string }> {
+      // Pull requests the shipyard opened: were any merged or closed on GitHub, outside the shipyard?
+      let pullRequests = "";
+      try {
+        const synced = await ctx.syncPullRequests();
+        for (const id of synced.merged) ctx.log(`The pull request of ${id} was merged on GitHub; recorded as done.`);
+        for (const id of synced.closed) ctx.log(`The pull request of ${id} was closed on GitHub without merging; the work item is ready again.`);
+        if (synced.merged.length || synced.closed.length) {
+          pullRequests = ` Pull requests: ${synced.merged.length} merged on GitHub and ${synced.closed.length} closed there without merging were recorded.`;
+        }
+      } catch (error) {
+        // Reading pull requests must not stop the issues from being read.
+        const text = error instanceof Error ? error.message : String(error);
+        ctx.log(`Could not check the project's pull requests: ${text}`);
+        pullRequests = " The project's pull requests could not be checked; see the log.";
+      }
+
       const signals = ctx.project.signals.filter((signal) => signal.kind === "github");
       if (signals.length === 0) {
-        const summary = `"${ctx.project.name}" has no GitHub signal, so there were no issues to check. Add one by editing the project.`;
+        const summary = `"${ctx.project.name}" has no GitHub signal, so there were no issues to check. Add one by editing the project.${pullRequests}`;
         ctx.log(summary);
         return { summary };
       }
@@ -97,7 +114,7 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
         `${plural(skippedForLabel, "issue")} left for people because of a label,`,
         `${alreadyKnown} already known.`,
         ...notes,
-      ].join(" ");
+      ].join(" ") + pullRequests;
       ctx.log(summary);
       return { summary };
     },

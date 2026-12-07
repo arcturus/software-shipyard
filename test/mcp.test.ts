@@ -3,7 +3,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { matchArea } from "../src/mcp/server.js";
 import { createApp } from "../src/server/app.js";
-import { MANAGER_TOKEN, OWNER_TOKEN, SCOPED_TOKEN, TOKENS, seedChange, seededCore, type StubCore } from "./server.stub.js";
+import { MANAGER_TOKEN, OWNER_TOKEN, SCOPED_TOKEN, TOKENS, seedChange, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
 
 /**
  * The MCP layer, exercised through a real MCP client from the SDK that talks
@@ -75,6 +75,7 @@ const MANAGEMENT_TOOLS = [
   "shape_work_item",
   "build_work_item",
   "get_change_diff",
+  "run_change_task",
 ];
 const MEMORY_TOOLS = ["list_memory", "read_memory", "search_memory", "get_area_tier", "propose"];
 
@@ -755,7 +756,7 @@ describe("build under tiers", () => {
     const { tools } = await (await connect(MANAGER_TOKEN)).listTools();
     const decide = tools.find((t) => t.name === "decide_queue_item")!;
     expect(decide.description).toMatch(/change item merges it/);
-    expect(decide.description).toMatch(/nothing is pushed/);
+    expect(decide.description).toMatch(/pull request is merged on GitHub/);
     const build = tools.find((t) => t.name === "build_work_item")!;
     expect(build.description).toMatch(/act mode/);
   });
@@ -833,5 +834,147 @@ describe("build under tiers", () => {
     const none = await callTool(client, "get_area_tier", { projectId: "mike", path: "README.md" });
     expect(none.data.area).toBeNull();
     expect(none.data.tierInEffect).toBeNull();
+  });
+});
+
+describe("the review pipeline", () => {
+  const limitedToken = "agent-limited-fedcba9876543210";
+  const withMikeOnlyManager = () => {
+    app = createApp({
+      core,
+      tokens: { ...TOKENS, agents: [...TOKENS.agents, { id: "mike-manager", token: limitedToken, manage: true, projects: ["mike"] }] },
+    });
+  };
+
+  it("offers run_change_task to managers only, and says what it can do", async () => {
+    const { tools } = await (await connect(MANAGER_TOKEN)).listTools();
+    const tool = tools.find((t) => t.name === "run_change_task")!;
+    expect(tool).toBeDefined();
+    expect(tool.description).toMatch(/GitHub/);
+    expect(tool.description).toMatch(/without a person/);
+    const scoped = await (await connect(SCOPED_TOKEN)).listTools();
+    expect(scoped.tools.some((t) => t.name === "run_change_task")).toBe(false);
+  });
+
+  it("says on build_work_item, start_job and decide_queue_item what reaches GitHub and what merges without a person", async () => {
+    const { tools } = await (await connect(MANAGER_TOKEN)).listTools();
+    const description = (name: string) => tools.find((t) => t.name === name)!.description!;
+    for (const name of ["build_work_item", "start_job"]) {
+      expect(description(name)).toMatch(/push/);
+      expect(description(name)).toMatch(/pull request/);
+      expect(description(name)).toMatch(/tier 1 change that passes its checks and the agent review is merged without a person/);
+    }
+    expect(description("decide_queue_item")).toMatch(/pull request is merged on GitHub/);
+    expect(description("decide_queue_item")).toMatch(/owner has told you/);
+  });
+
+  it("shows a work item's change, review rounds and jobs", async () => {
+    seedPipeline(core);
+    const client = await connect(MANAGER_TOKEN);
+    const got = await callTool(client, "get_work_item", { projectId: "shipyard", workItemId: "w-loop" });
+    expect(got.isError).toBe(false);
+    expect(got.data.item.status).toBe("in-review");
+    expect(got.data.change.next).toBe("revise");
+    expect(got.data.change.pr.number).toBe(7);
+    expect(got.data.change.reviews).toHaveLength(1);
+    expect(got.data.jobs.map((j: { id: string }) => j.id)).toEqual(["job-build-1", "job-review-1"]);
+  });
+
+  it("starts the next task as the agent, with the budget only when given", async () => {
+    seedPipeline(core, "review");
+    const client = await connect(MANAGER_TOKEN);
+    const started = await callTool(client, "run_change_task", { projectId: "shipyard", workItemId: "w-loop", task: "review", budgetUsd: 2 });
+    expect(started.isError).toBe(false);
+    expect(started.data.job.type).toBe("review");
+    expect(lastCall("startJob")!.args).toEqual([
+      { projectId: "shipyard", type: "review", budgetUsd: 2, params: { workItemId: "w-loop" } },
+      MANAGER,
+    ]);
+
+    core = seededCore();
+    app = createApp({ core, tokens: TOKENS });
+    seedPipeline(core, "merge");
+    const merge = await callTool(await connect(MANAGER_TOKEN), "run_change_task", { projectId: "shipyard", workItemId: "w-loop", task: "merge" });
+    expect(merge.isError).toBe(false);
+    expect(lastCall("startJob")!.args).toEqual([{ projectId: "shipyard", type: "merge", params: { workItemId: "w-loop" } }, MANAGER]);
+  });
+
+  it("returns the core's refusals from run_change_task, and refuses a task that is not one", async () => {
+    seedPipeline(core, "revise");
+    const client = await connect(MANAGER_TOKEN);
+    const wrong = await callTool(client, "run_change_task", { projectId: "shipyard", workItemId: "w-loop", task: "merge" });
+    expect(wrong.isError).toBe(true);
+    expect(wrong.data.error.code).toBe("conflict");
+    expect(wrong.data.error.message).toMatch(/revise/);
+
+    const noBudget = await callTool(client, "run_change_task", { projectId: "shipyard", workItemId: "w-loop", task: "revise" });
+    expect(noBudget.data.error.code).toBe("invalid");
+
+    const before = core.calls.length;
+    for (const args of [
+      { projectId: "shipyard", workItemId: "w-loop", task: "build" },
+      { projectId: "shipyard", workItemId: "w-loop", task: "revise", budgetUsd: 0 },
+    ]) {
+      const refused = await callTool(client, "run_change_task", args).catch((error: Error) => ({ isError: true, text: error.message }));
+      expect(refused.isError).toBe(true);
+    }
+    expect(core.calls.length).toBe(before);
+  });
+
+  it("accepts the chain task types on start_job", async () => {
+    seedPipeline(core, "open-pr");
+    const client = await connect(MANAGER_TOKEN);
+    const started = await callTool(client, "start_job", { projectId: "shipyard", type: "open-pr", params: { workItemId: "w-loop" } });
+    expect(started.isError).toBe(false);
+    expect(started.data.job.type).toBe("open-pr");
+  });
+
+  it("returns a change's diff by work item or by review item, and needs exactly one", async () => {
+    seedPipeline(core);
+    seedChange(core);
+    const client = await connect(MANAGER_TOKEN);
+    const byWork = await callTool(client, "get_change_diff", { projectId: "shipyard", workItemId: "w-loop" });
+    expect(byWork.data).toEqual({ diff: expect.stringContaining("+hello"), truncated: false, available: true });
+    expect(lastCall("getWorkChangeDiff")!.args).toEqual(["shipyard", "w-loop"]);
+
+    const byItem = await callTool(client, "get_change_diff", { projectId: "shipyard", itemId: "q-change" });
+    expect(byItem.data.available).toBe(true);
+
+    const before = core.calls.length;
+    const neither = await callTool(client, "get_change_diff", { projectId: "shipyard" });
+    expect(neither.isError).toBe(true);
+    expect(neither.data.error.code).toBe("invalid");
+    const both = await callTool(client, "get_change_diff", { projectId: "shipyard", itemId: "q-change", workItemId: "w-loop" });
+    expect(both.data.error.code).toBe("invalid");
+    expect(core.calls.length).toBe(before);
+  });
+
+  it("keeps hidden projects hidden on the pipeline tools, without calling the core", async () => {
+    seedPipeline(core, "review");
+    withMikeOnlyManager();
+    const client = await connect(limitedToken);
+    const before = core.calls.length;
+    for (const [name, args] of [
+      ["run_change_task", { projectId: "shipyard", workItemId: "w-loop", task: "review", budgetUsd: 2 }],
+      ["get_change_diff", { projectId: "shipyard", workItemId: "w-loop" }],
+      ["get_work_item", { projectId: "shipyard", workItemId: "w-loop" }],
+      ["start_job", { projectId: "shipyard", type: "merge", params: { workItemId: "w-loop" } }],
+    ] as const) {
+      const hidden = await callTool(client, name, args);
+      expect(hidden.isError, name).toBe(true);
+      expect(hidden.data.error.code, name).toBe("not_found");
+    }
+    expect(core.calls.length).toBe(before);
+  });
+
+  it("does not let a memory-only agent reach the pipeline tools", async () => {
+    seedPipeline(core, "review");
+    const client = await connect(SCOPED_TOKEN);
+    const before = core.calls.length;
+    const result = await callTool(client, "run_change_task", { projectId: "mike", workItemId: "w-loop", task: "review", budgetUsd: 2 }).catch(
+      (error: Error) => ({ isError: true, text: error.message }),
+    );
+    expect(result.isError).toBe(true);
+    expect(core.calls.length).toBe(before);
   });
 });

@@ -1,7 +1,16 @@
-import { useMemo } from "react";
-import type { ChangePayload, ChangedFile, CheckResult, CodeArea, Tier } from "../../../src/core/types";
+import { useMemo, type ReactNode } from "react";
+import type {
+  ChangePayload,
+  ChangedFile,
+  CheckResult,
+  CodeArea,
+  PullRequestRef,
+  ReviewFinding,
+  ReviewRound,
+  Tier,
+} from "../../../src/core/types";
 import { api } from "../api";
-import { TIER_CHANGE_HELP, shortCommit } from "../lib/model";
+import { MAX_REVIEW_ROUNDS, TIER_CHANGE_HELP, formatDateTime, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 import { ErrorNote, Loading, TierBadge } from "./ui";
 
@@ -16,6 +25,156 @@ export function isChangePayload(payload: unknown): payload is ChangePayload {
     Array.isArray(p.files) &&
     Array.isArray(p.checks) &&
     typeof p.tier === "number"
+  );
+}
+
+/** The review rounds of a change. Older items were stored before reviews existed, so the list may be missing. */
+export function reviewsOf(change: Pick<ChangePayload, "reviews">): ReviewRound[] {
+  return Array.isArray(change.reviews) ? change.reviews : [];
+}
+
+/** The pull request of a change, as a link that opens GitHub in a new tab. */
+export function PullRequestLink({ pr }: { pr: PullRequestRef }) {
+  return (
+    <a href={pr.url} target="_blank" rel="noreferrer noopener">
+      {pr.repo} #{pr.number}
+    </a>
+  );
+}
+
+/**
+ * What a reader must see before anything else about a change: that it came to
+ * a person for a reason other than its tier.
+ */
+export function ChangeAlerts({ change }: { change: Pick<ChangePayload, "escalated" | "reviews"> }) {
+  if (!change.escalated) return null;
+  const last = reviewsOf(change).at(-1);
+  const blocking = last ? last.findings.filter((f) => f.severity === "blocking").length : 0;
+  return (
+    <div className="note note-error" role="alert">
+      <p>
+        <strong>This change did not pass the agent review.</strong> {change.escalated}
+      </p>
+      <p>
+        It came to you for that reason, whatever its tier, and it will not merge on its own.{" "}
+        {blocking > 0
+          ? `Read the ${blocking === 1 ? "open blocking finding" : `${blocking} open blocking findings`} of the last review round below before deciding.`
+          : "Read the review rounds below before deciding."}
+      </p>
+    </div>
+  );
+}
+
+const SEVERITY_LABEL: Record<ReviewFinding["severity"], string> = { blocking: "Blocking", suggestion: "Suggestion" };
+
+function FindingRow({ finding }: { finding: ReviewFinding }) {
+  return (
+    <li className={`finding finding-${finding.severity}`}>
+      <div className="finding-head">
+        <span className={finding.severity === "blocking" ? "badge status status-rejected" : "badge kind"}>
+          {SEVERITY_LABEL[finding.severity]}
+        </span>
+        <strong>{finding.title}</strong>
+        {finding.file ? (
+          <code>
+            {finding.file}
+            {finding.line !== undefined ? `:${finding.line}` : ""}
+          </code>
+        ) : null}
+      </div>
+      <p className="preserve">{finding.detail}</p>
+    </li>
+  );
+}
+
+/** One review round: verdict, summary, findings (blocking first) and the reviewer's check of each criterion. */
+export function ReviewRoundView({ round, open, jobLink }: { round: ReviewRound; open: boolean; jobLink?: ReactNode }) {
+  const findings = [...round.findings].sort(
+    (x, y) => Number(y.severity === "blocking") - Number(x.severity === "blocking"),
+  );
+  const blocking = findings.filter((f) => f.severity === "blocking").length;
+  const unmet = round.criteria.filter((c) => !c.met).length;
+  return (
+    <details className={round.passed ? "review-round review-passed" : "review-round review-failed"} open={open}>
+      <summary>
+        <span className={round.passed ? "badge status status-accepted" : "badge status status-rejected"}>
+          {round.passed ? "Passed" : "Changes requested"}
+        </span>
+        <strong>Round {round.round}</strong>
+        <span className="muted">
+          {formatDateTime(round.at)} · reviewed commit <code title={round.headCommit}>{shortCommit(round.headCommit)}</code>
+          {round.passed
+            ? ""
+            : ` · ${blocking} blocking ${blocking === 1 ? "finding" : "findings"}${unmet > 0 ? `, ${unmet} ${unmet === 1 ? "criterion" : "criteria"} not met` : ""}`}
+        </span>
+      </summary>
+      <div className="review-body">
+        <p className="preserve">{round.summary}</p>
+        {jobLink ? <p className="muted">{jobLink}</p> : null}
+        <h4>Findings</h4>
+        {findings.length === 0 ? (
+          <p className="muted">The reviewer raised nothing.</p>
+        ) : (
+          <ul className="findings">
+            {findings.map((f, i) => (
+              <FindingRow key={i} finding={f} />
+            ))}
+          </ul>
+        )}
+        <h4>Acceptance criteria, as the reviewer checked them</h4>
+        {round.criteria.length === 0 ? (
+          <p className="muted">The reviewer reported on no criteria.</p>
+        ) : (
+          <ul className="review-criteria">
+            {round.criteria.map((c, i) => (
+              <li key={i}>
+                <span className={c.met ? "badge status status-accepted" : "badge status status-rejected"}>
+                  {c.met ? "Met" : "Not met"}
+                </span>
+                <span>
+                  {c.criterion}
+                  {c.evidence ? <span className="muted review-evidence"> {c.evidence}</span> : null}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </details>
+  );
+}
+
+/** Every agent review round of a change, newest open. */
+export function ReviewRounds({ change }: { change: Pick<ChangePayload, "reviews" | "headCommit" | "escalated"> }) {
+  const rounds = reviewsOf(change);
+  const last = rounds.at(-1);
+  return (
+    <section>
+      <h3>Agent review</h3>
+      {rounds.length === 0 ? (
+        <p className="muted">
+          No review round has finished yet. A second agent reads every change against its spec before it can merge or
+          come to you.
+        </p>
+      ) : (
+        <>
+          <p className="muted">
+            A second agent read the change against the accepted spec, without seeing the builder's account. It can only
+            read. The shipyard works out the verdict: a round passes only with no blocking finding and every criterion
+            met. After {MAX_REVIEW_ROUNDS} rounds without a pass, the change goes to a person.
+          </p>
+          {last && last.headCommit !== change.headCommit ? (
+            <p className="note note-warn">
+              The last round reviewed commit <code>{shortCommit(last.headCommit)}</code>, but the change is now at{" "}
+              <code>{shortCommit(change.headCommit)}</code>. What changed since has not been reviewed by an agent.
+            </p>
+          ) : null}
+          {rounds.map((round, i) => (
+            <ReviewRoundView key={round.round} round={round} open={i === rounds.length - 1} />
+          ))}
+        </>
+      )}
+    </section>
   );
 }
 
@@ -81,7 +240,13 @@ export function ChangeDetails({ change, areas }: { change: ChangePayload; areas:
         <p className="muted">
           {change.files.length} {change.files.length === 1 ? "file" : "files"} on branch <code>{change.branch}</code>,
           from <code title={change.baseCommit}>{shortCommit(change.baseCommit)}</code> to{" "}
-          <code title={change.headCommit}>{shortCommit(change.headCommit)}</code>. The shipyard worked out the areas
+          <code title={change.headCommit}>{shortCommit(change.headCommit)}</code>
+          {change.pr ? (
+            <>
+              , in pull request <PullRequestLink pr={change.pr} />
+            </>
+          ) : null}
+          . The shipyard worked out the areas
           and tiers from git and the policy; the agent cannot set them.
         </p>
         {change.files.length === 0 ? <p className="note note-warn">This change lists no files.</p> : null}
@@ -122,7 +287,9 @@ export function ChangeDetails({ change, areas }: { change: ChangePayload; areas:
           <span className="muted">
             the most restrictive tier among these files. {TIER_CHANGE_HELP[change.tier]}
             {change.tier === 2 && change.files.length > 0 && change.files.every((f) => f.tier === 1)
-              ? " Every file is in a tier 1 area, but a change only merges on its own when at least one check ran and all passed."
+              ? change.escalated
+                ? " Every file is in a tier 1 area, but the agent review did not pass, so the change is held for a person."
+                : " Every file is in a tier 1 area, but a change only merges on its own when at least one check ran and all passed."
               : ""}
           </span>
         </p>
@@ -152,6 +319,8 @@ export function ChangeDetails({ change, areas }: { change: ChangePayload; areas:
           </>
         )}
       </section>
+
+      <ReviewRounds change={change} />
     </div>
   );
 }
@@ -266,9 +435,29 @@ export function parseDiff(diff: string): DiffFile[] {
 /** Files longer than this start collapsed, so one generated file does not bury the rest. */
 const COLLAPSE_OVER_LINES = 400;
 
-/** The diff of a change item, loaded from the server and rendered file by file. */
-export function ChangeDiffView({ projectId, itemId }: { projectId: string; itemId: string }) {
-  const loaded = useAsync(() => api.getChangeDiff(projectId, itemId), [projectId, itemId]);
+/**
+ * The diff of a change, loaded from the server and rendered file by file. Give `itemId` for a
+ * review item, or `workItemId` for a change that has no review item yet. `version` reloads it
+ * when the change moves (pass the head commit).
+ */
+export function ChangeDiffView({
+  projectId,
+  itemId,
+  workItemId,
+  version,
+}: {
+  projectId: string;
+  itemId?: string;
+  workItemId?: string;
+  version?: string;
+}) {
+  const loaded = useAsync(
+    () =>
+      itemId !== undefined
+        ? api.getChangeDiff(projectId, itemId)
+        : api.getWorkChangeDiff(projectId, workItemId ?? ""),
+    [projectId, itemId, workItemId, version],
+  );
   const files = useMemo(() => (loaded.data ? parseDiff(loaded.data.diff) : []), [loaded.data]);
 
   if (loaded.error) return <ErrorNote error={loaded.error} onRetry={() => void loaded.reload()} />;
@@ -278,7 +467,7 @@ export function ChangeDiffView({ projectId, itemId }: { projectId: string; itemI
     return (
       <p className="note note-info">
         The diff is no longer available. The branch was removed and its commits can no longer be found, which is
-        normal after a change is rejected.
+        normal after a change is rejected or its pull request is closed.
       </p>
     );
   }

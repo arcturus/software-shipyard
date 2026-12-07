@@ -9,8 +9,10 @@ import { classifyPaths } from "./paths.js";
 import { Yard, trimEnd } from "./store.js";
 import {
   BudgetStop,
+  CHANGE_TASKS,
   DEFAULT_KNOWLEDGE_AREAS,
   JOB_TYPES,
+  MAX_REVIEW_ROUNDS,
   MEMORY_KINDS,
   WORK_STATUSES,
   OWNER_ONLY_KINDS,
@@ -20,11 +22,13 @@ import {
   ShipyardError,
   changeTier,
   isLoosening,
+  reviewPassed,
   type Activity,
   type Actor,
   type AreaPayload,
   type BudgetPayload,
   type BuildConfig,
+  type ChangeHost,
   type ChangePayload,
   type ChangedFile,
   type CheckResult,
@@ -48,7 +52,10 @@ import {
   type ProposeInput,
   type QueueItem,
   type QueueStatus,
+  type ReviewFinding,
+  type ReviewInput,
   type ReviewKind,
+  type ReviewRound,
   type ShipyardCore,
   type Signal,
   type SpecPayload,
@@ -56,6 +63,7 @@ import {
   type Tier,
   type TierPayload,
   type UpdateProjectInput,
+  type WorkChange,
   type WorkItem,
   type WorkSource,
   type WorkSpec,
@@ -69,6 +77,8 @@ export interface CoreOptions {
   yardPath: string;
   worker: Worker;
   handlers: JobHandler[];
+  /** Where pull requests live. Without one, changes have no pull request and merge locally. */
+  changeHost?: ChangeHost;
   /** For tests. */
   now?: () => Date;
 }
@@ -90,7 +100,11 @@ type StoredBudgetPayload = BudgetPayload & { params?: Record<string, unknown> };
 type CheckedJobInput = { projectId: string; type: JobType; budgetUsd: number; params?: Record<string, unknown> };
 
 /** Work item states in which the work is authorised or further along; no new spec may be proposed. */
-const SPEC_CLOSED: readonly WorkStatus[] = ["ready", "building", "change-review", "done"];
+const SPEC_CLOSED: readonly WorkStatus[] = ["ready", "building", "in-review", "change-review", "done"];
+/** The jobs a change goes through, build included. */
+const CHAIN_TYPES: readonly JobType[] = ["build", ...CHANGE_TASKS];
+/** With less than this left of a change's budget, no worker task is started. */
+const MIN_TASK_BUDGET = 0.1;
 const SIGNAL_KINDS: readonly string[] = ["jira", "sentry", "github", "other"];
 const MAX_BUILD_COMMANDS = 10;
 const MAX_DIFF_CHARS = 400_000;
@@ -115,12 +129,16 @@ export class Core implements ShipyardCore {
   private readonly handlers: Map<string, JobHandler>;
   private readonly now: () => Date;
   private readonly active = new Map<string, { job: Job; controller: AbortController }>();
+  private readonly changeHost: ChangeHost | undefined;
+  /** Build jobs that submitted a change in this process, so their cost and the chain go to that change. */
+  private readonly submitted = new Set<string>();
 
   constructor(options: CoreOptions) {
     this.yard = new Yard(options.yardPath);
     this.worker = options.worker;
     this.handlers = new Map(options.handlers.map((handler) => [handler.type, handler]));
     this.now = options.now ?? (() => new Date());
+    this.changeHost = options.changeHost;
   }
 
   async init(): Promise<void> {
@@ -153,6 +171,20 @@ export class Core implements ShipyardCore {
               await this.abandonBuild(job, { kind: "system", id: "shipyard", via: "job", jobId: job.id });
             } catch (error) {
               console.warn(`shipyard: could not clean up after build ${job.id}: ${errorText(error)}`);
+            }
+          }
+          if ((CHANGE_TASKS as readonly string[]).includes(job.type)) {
+            // The task did not finish: its cost counts, and it stays next so it can be started again.
+            try {
+              const workItemId = job.params?.workItemId;
+              const change = typeof workItemId === "string" ? this.changeOf(job.projectId, workItemId) : undefined;
+              if (change && change.next !== null) {
+                if (job.spentUsd > 0) change.spentUsd = Math.round((change.spentUsd + job.spentUsd) * 1e6) / 1e6;
+                change.held = `The ${job.type} task was interrupted by a restart. Next: ${change.next}.`;
+                this.saveChange(job.projectId, change);
+              }
+            } catch (error) {
+              console.warn(`shipyard: could not mark the change of job ${job.id} as held: ${errorText(error)}`);
             }
           }
         }
@@ -367,13 +399,8 @@ export class Core implements ShipyardCore {
       if (input.kind === "tier") payload = this.checkTierPayload(policy, payload);
       if (input.kind === "budget" && payload !== undefined) payload = checkBudgetPayload(payload);
       let work: WorkItem | undefined;
-      let change: { project: Project; work: WorkItem; payload: ChangePayload } | undefined;
       if (input.kind === "change") {
-        if (actor.kind !== "system") {
-          throw new ShipyardError("forbidden", "Only a build job can propose a change.");
-        }
-        change = await this.checkChangeProposal(projectId, policy, payload);
-        payload = change.payload;
+        throw new ShipyardError("forbidden", "A change item cannot be proposed: the shipyard creates it itself when a built change is ready for a decision.");
       }
       if (input.kind === "spec") {
         const spec = checkSpecPayload(payload);
@@ -400,42 +427,13 @@ export class Core implements ShipyardCore {
         evidence: [...(input.evidence ?? [])],
         ...(payload !== undefined ? { payload } : {}),
         status: "pending",
-        tier: change ? change.payload.tier : tierFor(policy, input.kind),
+        tier: tierFor(policy, input.kind),
         proposedBy: actor,
         ...(input.jobId ? { jobId: input.jobId } : {}),
         createdAt: at,
       };
       const ref = { type: "item" as const, id: item.id };
       this.record({ actor, projectId, action: "item.proposed", subject: item.id, ref, detail: `${item.kind}: ${item.title}` });
-
-      if (change) {
-        change.work.changeItemId = item.id;
-        if (item.tier === 1) {
-          // Tier 1: nobody has to accept it. Merge at once; if that cannot be done, leave it for the owner.
-          const system: Actor = clean({ kind: "system" as const, id: "policy", via: "job" as const, jobId: input.jobId });
-          const decision = { by: system, at, edited: false, mode: "auto" as const, note: "Accepted automatically: every path it touches is at tier 1 and the checks passed." };
-          try {
-            const merged = await this.acceptChange(change.project, policy, { ...item, status: "accepted", decision }, system, false);
-            await this.yard.commit(`item.accepted ${projectId}/${item.id} by ${describe(system)} (auto)`);
-            await this.removeWorkspace(change.project, change.work.id);
-            return merged;
-          } catch (error) {
-            if (!(error instanceof ShipyardError)) throw error;
-            this.record({
-              actor: system,
-              projectId,
-              action: "change.held",
-              subject: item.id,
-              ref,
-              detail: `Not merged automatically, left for review: ${error.message}`,
-            });
-          }
-        }
-        this.saveItem(item);
-        this.moveWork(change.work, "change-review", actor);
-        await this.yard.commit(`item.proposed ${projectId}/${item.id} by ${describe(actor)}`);
-        return item;
-      }
 
       if (item.tier === 1) {
         const system: Actor = clean({ kind: "system" as const, id: "policy", via: "job" as const, jobId: input.jobId });
@@ -510,6 +508,14 @@ export class Core implements ShipyardCore {
       const ref = { type: "item" as const, id: item.id };
 
       if (input.decision === "reject") {
+        if (item.kind === "change") {
+          // Close the pull request first: a rejected change must not stay mergeable on GitHub.
+          const workItemId = (item.payload as Partial<ChangePayload> | undefined)?.workItemId;
+          const change = typeof workItemId === "string" ? this.changeOf(projectId, workItemId) : undefined;
+          if (change && change.itemId === item.id) {
+            await this.closePr(change, `Rejected in the Software Shipyard by ${describe(actor)}${note ? `: ${note}` : "."}`);
+          }
+        }
         item.status = "rejected";
         item.decision = clean({ by: actor, at, note, edited: false, mode });
         this.saveItem(item);
@@ -529,16 +535,15 @@ export class Core implements ShipyardCore {
           throw new ShipyardError("invalid", "A change cannot be edited: accept what was built, or reject it.");
         }
         const project = this.loadProject(projectId);
-        const merged = await this.acceptChange(
-          project,
-          policy,
-          { ...item, status: "accepted", decision: clean({ by: actor, at, note, edited: false, mode }) },
-          actor,
-          true,
-        );
+        const workItemId = (item.payload as Partial<ChangePayload> | undefined)?.workItemId;
+        const change = typeof workItemId === "string" ? this.changeOf(projectId, workItemId) : undefined;
+        if (!change || change.itemId !== item.id || change.next !== "decision") {
+          throw new ShipyardError("conflict", "This change is no longer the one waiting for a decision. It can be rejected.");
+        }
+        const merged: QueueItem = { ...item, status: "accepted", decision: clean({ by: actor, at, note, edited: false, mode }) };
+        await this.mergeAndRecord(project, policy, merged, change, actor, "change-review");
         await this.yard.commit(`item.accepted ${projectId}/${merged.id} by ${describe(actor)}`);
-        const workItemId = (merged.payload as ChangePayload).workItemId;
-        await this.removeWorkspace(project, workItemId);
+        await this.removeWorkspace(project, change.workItemId);
         return merged;
       }
 
@@ -727,12 +732,12 @@ export class Core implements ShipyardCore {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
   }
 
-  async getWorkItem(projectId: string, workItemId: string): Promise<{ item: WorkItem; spec?: WorkSpec }> {
+  async getWorkItem(projectId: string, workItemId: string): Promise<{ item: WorkItem; spec?: WorkSpec; change?: WorkChange }> {
     this.loadProject(projectId);
     const item = this.loadWork(projectId, workItemId);
-    if (!this.yard.exists("projects", projectId, "work", workItemId, "spec.md")) return { item };
-    const { meta, body } = this.yard.readDoc<SpecMeta>("projects", projectId, "work", workItemId, "spec.md");
-    return { item, spec: { ...meta, body } };
+    const spec = this.specOf(projectId, workItemId);
+    const change = this.changeOf(projectId, workItemId);
+    return { item, ...(spec ? { spec } : {}), ...(change ? { change } : {}) };
   }
 
   async createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem> {
@@ -806,19 +811,20 @@ export class Core implements ShipyardCore {
           this.record({ actor, projectId, action: "item.rejected", subject: spec.id, ref: { type: "item", id: spec.id }, detail: `${spec.title}: work item dropped` });
         }
       }
-      // A build under way, or a built change waiting for review, goes with it.
-      if (item.status === "building") {
-        for (const running of this.active.values()) {
-          const job = running.job;
-          if (job.projectId !== projectId || job.type !== "build" || job.params?.workItemId !== item.id) continue;
-          if (TERMINAL.includes(job.status)) continue;
-          job.status = "cancelled";
-          job.finishedAt = this.iso();
-          job.log.push({ at: job.finishedAt, message: `Cancelled: the work item was dropped by ${describe(actor)}.` });
-          this.saveJob(job);
-          running.controller.abort();
-          this.record({ actor, projectId, action: "job.cancelled", subject: job.id, ref: { type: "job", id: job.id }, detail: "work item dropped" });
+      // A build under way, a change in review, or one waiting for a decision goes with it.
+      const live = this.changeOf(projectId, item.id);
+      const inFlight = item.status === "building" || item.status === "in-review" || item.status === "change-review";
+      if (inFlight) this.stopJobsOf(projectId, item.id, actor, `the work item was dropped by ${describe(actor)}`);
+      if (inFlight && live && live.next !== null) {
+        // The pull request goes too. If GitHub refuses, the drop still stands and the log says so.
+        try {
+          await this.closePr(live, `The work item was dropped in the Software Shipyard: ${reason}`);
+        } catch (error) {
+          this.record({ actor, projectId, action: "change.held", subject: item.id, ref: { type: "work", id: item.id }, detail: errorText(error) });
         }
+        live.next = null;
+        delete live.held;
+        this.saveChange(projectId, live);
       }
       if (item.changeItemId && this.yard.exists("projects", projectId, "queue", `${item.changeItemId}.md`)) {
         const change = this.readItem(projectId, item.changeItemId);
@@ -829,7 +835,7 @@ export class Core implements ShipyardCore {
           this.record({ actor, projectId, action: "item.rejected", subject: change.id, ref: { type: "item", id: change.id }, detail: `${change.title}: work item dropped` });
         }
       }
-      const hadWorkspace = item.status === "building" || item.status === "change-review";
+      const hadWorkspace = inFlight;
       const from = item.status;
       item.status = "dropped";
       item.dropReason = reason;
@@ -893,27 +899,6 @@ export class Core implements ShipyardCore {
 
 
   // ------------------------------------------------------------------ build
-
-  async getChangeDiff(projectId: string, itemId: string): Promise<{ diff: string; truncated: boolean; available: boolean }> {
-    const project = this.loadProject(projectId);
-    const item = this.loadItem(projectId, itemId);
-    const payload = item.payload as Partial<ChangePayload> | undefined;
-    if (item.kind !== "change" || !payload || !isCommit(payload.baseCommit) || !isCommit(payload.headCommit)) {
-      throw new ShipyardError("invalid", `Item ${itemId} is not a change.`);
-    }
-    const gone = { diff: "", truncated: false, available: false };
-    const repoPath = project.repo.path;
-    if (!repoPath || !isGitCheckout(repoPath)) return gone;
-    try {
-      await repoGit(repoPath, ["cat-file", "-e", `${payload.baseCommit}^{commit}`]);
-      await repoGit(repoPath, ["cat-file", "-e", `${payload.headCommit}^{commit}`]);
-      const diff = await repoGit(repoPath, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", payload.baseCommit, payload.headCommit]);
-      if (diff.length > MAX_DIFF_CHARS) return { diff: diff.slice(0, MAX_DIFF_CHARS), truncated: true, available: true };
-      return { diff, truncated: false, available: true };
-    } catch {
-      return gone;
-    }
-  }
 
   private worktreePath(projectId: string, workItemId: string): string {
     return this.yard.path(".state", "worktrees", projectId, workItemId);
@@ -1001,13 +986,17 @@ export class Core implements ShipyardCore {
 
   private async commitWorkspace(job: Job, workItemId: string, message: string): Promise<WorkspaceChange> {
     if (job.status !== "running") throw new ShipyardError("conflict", `Job ${job.id} is no longer running.`);
-    if (job.type !== "build" || job.params?.workItemId !== workItemId) {
+    if ((job.type !== "build" && job.type !== "revise") || job.params?.workItemId !== workItemId) {
       throw new ShipyardError("invalid", "A job can only commit the workspace of the work item it was started for.");
     }
     return this.yard.exclusive(async () => {
       const work = this.loadWork(job.projectId, workItemId);
       const record = this.buildRecord(job.projectId, workItemId);
-      if (work.status !== "building" || !record || !fs.existsSync(record.path)) {
+      const open =
+        job.type === "build"
+          ? work.status === "building"
+          : work.status === "in-review" && this.changeOf(job.projectId, workItemId)?.next === "revise";
+      if (!open || !record || !fs.existsSync(record.path)) {
         throw new ShipyardError("conflict", `Work item ${workItemId} has no open workspace.`);
       }
       const wt = record.path;
@@ -1029,121 +1018,10 @@ export class Core implements ShipyardCore {
     });
   }
 
-  /** Validates a `change` proposal and rebuilds everything a job must not decide: files, tier, outsideSpec. */
-  private async checkChangeProposal(
-    projectId: string,
-    policy: Policy,
-    payload: unknown,
-  ): Promise<{ project: Project; work: WorkItem; payload: ChangePayload }> {
-    const candidate = payload as Partial<ChangePayload> | undefined;
-    if (!candidate || typeof candidate !== "object" || typeof candidate.workItemId !== "string") {
-      throw new ShipyardError("invalid", "A change item needs a payload naming its work item.");
-    }
-    if (!this.workExists(projectId, candidate.workItemId)) {
-      throw new ShipyardError("invalid", `The change names a work item that does not exist: "${candidate.workItemId}".`);
-    }
-    const project = this.loadProject(projectId);
-    if (project.mode.access !== "act") {
-      throw new ShipyardError("forbidden", `Project ${projectId} is in observe mode; no change can be proposed.`);
-    }
-    const work = this.readWork(projectId, candidate.workItemId);
-    const record = this.buildRecord(projectId, work.id);
-    if (work.status !== "building" || !record || !fs.existsSync(record.path)) {
-      throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; a change can only be proposed while it is being built.`);
-    }
-    const checks = checkChecks(candidate.checks);
-    const headCommit = (await repoGit(record.path, ["rev-parse", "HEAD"])).trim();
-    const files = classifyPaths(policy, await changedPaths(record.path, record.baseCommit, headCommit));
-    if (files.length === 0) throw new ShipyardError("invalid", "The build changed nothing, so there is no change to propose.");
-    const blocked = files.filter((file) => file.tier === 0);
-    if (blocked.length > 0) {
-      throw new ShipyardError(
-        "forbidden",
-        `The change touches paths in tier 0 (observe only) areas: ${blocked.map((file) => file.path).join(", ")}.`,
-      );
-    }
-    let specAreas: string[] = [];
-    if (this.yard.exists("projects", projectId, "work", work.id, "spec.md")) {
-      specAreas = this.yard.readDoc<SpecMeta>("projects", projectId, "work", work.id, "spec.md").meta.areaIds ?? [];
-    }
-    const outsideSpec = [...new Set(files.map((file) => file.areaId ?? "(no area)"))].filter((id) => !specAreas.includes(id));
-    return {
-      project,
-      work,
-      payload: {
-        workItemId: work.id,
-        branch: record.branch,
-        baseCommit: record.baseCommit,
-        headCommit,
-        files,
-        tier: changeTier(files, checks),
-        checks,
-        outsideSpec,
-      },
-    };
-  }
-
-  /**
-   * Accepting a change merges it. Everything is checked before the merge, and if recording the
-   * result fails afterwards the merge is undone, so an item is never accepted without its merge
-   * and a merge never stands without its record. Call only while holding the yard's lock.
-   */
-  private async acceptChange(project: Project, policy: Policy, accepted: QueueItem, actor: Actor, inReview: boolean): Promise<QueueItem> {
-    const payload = accepted.payload as ChangePayload;
-    if (project.mode.access !== "act") {
-      throw new ShipyardError("forbidden", `Project ${project.id} is in observe mode; a change cannot be merged. It can be rejected.`);
-    }
-    const now = classifyPaths(policy, payload.files);
-    const blocked = now.filter((file) => file.tier === 0);
-    if (blocked.length > 0) {
-      throw new ShipyardError(
-        "forbidden",
-        `This change touches paths that are now tier 0 (observe only) and cannot be accepted: ${blocked.map((file) => file.path).join(", ")}. It can be rejected.`,
-      );
-    }
-    if (!this.workExists(project.id, payload.workItemId)) {
-      throw new ShipyardError("conflict", `The work item of this change no longer exists: "${payload.workItemId}".`);
-    }
-    const work = this.readWork(project.id, payload.workItemId);
-    const expected = inReview ? work.status === "change-review" && work.changeItemId === accepted.id : work.status === "building";
-    if (!expected) {
-      throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; this change is no longer the one under review.`);
-    }
-    const repoPath = project.repo.path;
-    if (!repoPath || !isGitCheckout(repoPath)) {
-      throw new ShipyardError("conflict", "The project's checkout is missing, so the change cannot be merged.");
-    }
-    const before = (await repoGit(repoPath, ["rev-parse", "HEAD"])).trim();
-    const mergeCommit = await this.mergeChange(project, repoPath, work, payload, actor);
-    try {
-      this.saveItem(accepted);
-      work.changeItemId = accepted.id;
-      work.mergeCommit = mergeCommit;
-      this.moveWork(work, "done", actor);
-      const ref = { type: "item" as const, id: accepted.id };
-      const auto = accepted.decision?.mode === "auto";
-      this.record({ actor, projectId: project.id, action: "item.accepted", subject: accepted.id, ref, detail: auto ? `auto: ${accepted.title}` : accepted.title });
-      this.record({
-        actor,
-        projectId: project.id,
-        action: "change.merged",
-        subject: work.id,
-        ref: { type: "work", id: work.id },
-        detail: `${payload.branch} merged as ${mergeCommit.slice(0, 12)} (${payload.files.length} file(s), tier ${accepted.tier})`,
-      });
-    } catch (error) {
-      await repoGit(repoPath, ["reset", "-q", "--hard", before]).catch(() => undefined);
-      throw error;
-    }
-    return accepted;
-  }
-
   /** Merges a build's branch into the default branch of the project's checkout. Leaves the checkout as it was on any failure. */
   private async mergeChange(project: Project, repoPath: string, work: WorkItem, payload: ChangePayload, actor: Actor): Promise<string> {
     // With no default branch set, the target is the branch the build started from, not whatever is checked out now.
-    const target = project.repo.defaultBranch?.trim()
-      ? await this.defaultBranch(project, repoPath)
-      : (this.buildRecord(project.id, work.id)?.from ?? (await this.defaultBranch(project, repoPath)));
+    const target = await this.mergeTarget(project, repoPath, work.id);
     let tip: string;
     try {
       tip = (await repoGit(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${payload.branch}^{commit}`])).trim();
@@ -1201,6 +1079,12 @@ export class Core implements ShipyardCore {
       ref: { type: "work", id: work.id },
       detail: note ? `${item.title}: ${note}` : item.title,
     });
+    const change = this.changeOf(item.projectId, work.id);
+    if (change && change.itemId === item.id) {
+      change.next = null;
+      delete change.held;
+      this.saveChange(item.projectId, change);
+    }
     if (work.status === "change-review" && work.changeItemId === item.id) this.moveWork(work, "ready", actor);
   }
 
@@ -1242,6 +1126,712 @@ export class Core implements ShipyardCore {
       this.moveWork(work, "ready", actor);
       await this.yard.commit(`work.status ${job.projectId}/${work.id} ready (build ended without a change)`);
     }
+  }
+
+  // --------------------------------------------------------- review pipeline
+
+  /** The stored state of a work item's change, if it was ever built. */
+  private changeOf(projectId: string, workItemId: string): WorkChange | undefined {
+    if (typeof workItemId !== "string" || !SAFE_ID.test(workItemId)) return undefined;
+    if (!this.yard.exists("projects", projectId, "work", workItemId, "change.yaml")) return undefined;
+    const change = this.yard.readYaml<WorkChange>("projects", projectId, "work", workItemId, "change.yaml");
+    change.files ??= [];
+    change.checks ??= [];
+    change.outsideSpec ??= [];
+    change.reviews ??= [];
+    if (change.next === undefined) change.next = null;
+    return change;
+  }
+
+  private requireChange(projectId: string, workItemId: string): WorkChange {
+    const change = this.changeOf(projectId, workItemId);
+    if (!change) throw new ShipyardError("not_found", `Work item ${String(workItemId)} has no built change.`);
+    return change;
+  }
+
+  private saveChange(projectId: string, change: WorkChange): void {
+    change.updatedAt = this.iso();
+    this.yard.writeYaml(clean({ ...change }), "projects", projectId, "work", change.workItemId, "change.yaml");
+  }
+
+  /** Throws unless this running job was started for this work item and is of one of the given types. */
+  private assertJobFor(job: Job, workItemId: string, types: readonly JobType[], what: string): void {
+    if (job.status !== "running") throw new ShipyardError("conflict", `Job ${job.id} is no longer running.`);
+    if (!types.includes(job.type) || job.params?.workItemId !== workItemId) {
+      throw new ShipyardError("invalid", `Only a ${types.join(" or ")} job started for this work item can ${what}.`);
+    }
+  }
+
+  private specOf(projectId: string, workItemId: string): WorkSpec | undefined {
+    if (!this.yard.exists("projects", projectId, "work", workItemId, "spec.md")) return undefined;
+    const { meta, body } = this.yard.readDoc<SpecMeta>("projects", projectId, "work", workItemId, "spec.md");
+    return { ...meta, body };
+  }
+
+  private outsideSpec(projectId: string, workItemId: string, files: ChangedFile[]): string[] {
+    const specAreas = this.specOf(projectId, workItemId)?.areaIds ?? [];
+    return [...new Set(files.map((file) => file.areaId ?? "(no area)"))].filter((id) => !specAreas.includes(id));
+  }
+
+  /** The project's GitHub repository as `owner/repo`, when there is a host to talk to and the remote is on GitHub. */
+  private hostRepo(project: Project): string | undefined {
+    return this.changeHost ? githubRepo(project.repo.remote) : undefined;
+  }
+
+  /** The branch a change is merged into: the default branch, or the branch its build started from when none is set. */
+  private async mergeTarget(project: Project, repoPath: string, workItemId: string): Promise<string> {
+    if (project.repo.defaultBranch?.trim()) return this.defaultBranch(project, repoPath);
+    return this.buildRecord(project.id, workItemId)?.from ?? (await this.defaultBranch(project, repoPath));
+  }
+
+  /** Posts on the pull request. A comment that cannot be posted never stops the work. */
+  private async commentOnPr(change: WorkChange, body: string): Promise<void> {
+    if (!change.pr || !this.changeHost) return;
+    try {
+      await this.changeHost.comment(change.pr, body);
+    } catch (error) {
+      console.warn(`shipyard: could not comment on ${change.pr.url}: ${errorText(error)}`);
+    }
+  }
+
+  /** For build and revise: records what was built. Files, tier and outsideSpec are computed here, never taken from the job. */
+  private async submitChange(
+    job: Job,
+    workItemId: string,
+    input: { account: string; checks: CheckResult[] },
+    actor: Actor,
+  ): Promise<WorkChange> {
+    this.assertJobFor(job, workItemId, ["build", "revise"], "submit its change");
+    if (!input || typeof input !== "object" || typeof input.account !== "string") {
+      throw new ShipyardError("invalid", "A change needs the builder's account of what it did.");
+    }
+    const checks = checkChecks(input.checks);
+    return this.yard.exclusive(async () => {
+      const project = this.loadProject(job.projectId);
+      if (project.mode.access !== "act") {
+        throw new ShipyardError("forbidden", `Project ${project.id} is in observe mode; no change can be submitted.`);
+      }
+      const work = this.loadWork(project.id, workItemId);
+      const record = this.buildRecord(project.id, workItemId);
+      const existing = this.changeOf(project.id, workItemId);
+      const first = job.type === "build";
+      const stateOk = first ? work.status === "building" : work.status === "in-review" && existing?.next === "revise";
+      if (!stateOk || !record || !fs.existsSync(record.path)) {
+        throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; a ${job.type} job cannot submit a change for it now.`);
+      }
+      const policy = this.loadPolicy(project.id);
+      const headCommit = (await repoGit(record.path, ["rev-parse", "HEAD"])).trim();
+      const files = classifyPaths(policy, await changedPaths(record.path, record.baseCommit, headCommit));
+      if (files.length === 0) throw new ShipyardError("invalid", "Nothing differs from the base, so there is no change to submit.");
+      const blocked = files.filter((file) => file.tier === 0);
+      if (blocked.length > 0) {
+        throw new ShipyardError(
+          "forbidden",
+          `The change touches paths in tier 0 (observe only) areas: ${blocked.map((file) => file.path).join(", ")}.`,
+        );
+      }
+      const outsideSpec = this.outsideSpec(project.id, work.id, files);
+      const tier = changeTier(files, checks);
+      const account = trimEnd(input.account);
+      const ref = { type: "work" as const, id: work.id };
+      let change: WorkChange;
+      if (first || !existing) {
+        change = {
+          workItemId: work.id,
+          branch: record.branch,
+          baseCommit: record.baseCommit,
+          headCommit,
+          files,
+          tier,
+          checks,
+          outsideSpec,
+          reviews: [],
+          account,
+          next: this.hostRepo(project) ? "open-pr" : "review",
+          budgetUsd: job.budgetUsd,
+          spentUsd: 0,
+          updatedAt: this.iso(),
+        };
+        this.saveChange(project.id, change);
+        this.submitted.add(job.id);
+        this.moveWork(work, "in-review", actor);
+        this.record({ actor, projectId: project.id, action: "change.built", subject: work.id, ref, detail: `${files.length} file(s) on ${record.branch}, tier ${tier}` });
+      } else {
+        const moved = existing.headCommit !== headCommit;
+        if (existing.pr && this.changeHost && moved) {
+          await this.changeHost.pushBranch(existing.pr.repo, project.repo.path!, existing.branch);
+        }
+        change = { ...existing, headCommit, files, tier, checks, outsideSpec, account, next: "review" };
+        delete change.held;
+        this.saveChange(project.id, change);
+        this.record({ actor, projectId: project.id, action: "change.revised", subject: work.id, ref, detail: `${files.length} file(s), now at ${headCommit.slice(0, 12)}, tier ${tier}` });
+        await this.commentOnPr(
+          change,
+          moved
+            ? `**Revised** after review round ${existing.reviews.length}. Now at \`${headCommit.slice(0, 12)}\`.\n\n${account}`
+            : `**No revision** after review round ${existing.reviews.length}: the builder changed nothing.\n\n${account}`,
+        );
+      }
+      await this.yard.commit(`change.${first ? "built" : "revised"} ${project.id}/${work.id} by ${describe(actor)}`);
+      return change;
+    });
+  }
+
+  /** For review and revise: the workspace of a change that is already built. */
+  private async getWorkspace(job: Job, workItemId: string, options: { reset?: boolean } = {}): Promise<Workspace> {
+    this.assertJobFor(job, workItemId, ["review", "revise"], "use its workspace");
+    return this.yard.exclusive(async () => {
+      const record = this.buildRecord(job.projectId, workItemId);
+      const change = this.changeOf(job.projectId, workItemId);
+      if (!record || !change || change.next !== job.type || !fs.existsSync(record.path)) {
+        throw new ShipyardError("conflict", `Work item ${workItemId} has no workspace for a ${job.type} job now.`);
+      }
+      if (options.reset) {
+        if (job.type !== "revise") throw new ShipyardError("invalid", "Only a revise job may reset the workspace.");
+        // Uncommitted leftovers of a failed attempt go; ignored files (installed dependencies) stay.
+        await repoGit(record.path, ["reset", "-q", "--hard", "HEAD"]);
+        await repoGit(record.path, ["clean", "-fdq"]);
+      }
+      return { path: record.path, branch: record.branch, baseCommit: record.baseCommit };
+    });
+  }
+
+  private async diffBetween(project: Project, base: unknown, head: unknown): Promise<{ diff: string; truncated: boolean; available: boolean }> {
+    const gone = { diff: "", truncated: false, available: false };
+    const repoPath = project.repo.path;
+    if (!isCommit(base) || !isCommit(head) || !repoPath || !isGitCheckout(repoPath)) return gone;
+    try {
+      await repoGit(repoPath, ["cat-file", "-e", `${base}^{commit}`]);
+      await repoGit(repoPath, ["cat-file", "-e", `${head}^{commit}`]);
+      const diff = await repoGit(repoPath, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", base, head]);
+      if (diff.length > MAX_DIFF_CHARS) return { diff: diff.slice(0, MAX_DIFF_CHARS), truncated: true, available: true };
+      return { diff, truncated: false, available: true };
+    } catch {
+      return gone;
+    }
+  }
+
+  async getChangeDiff(projectId: string, itemId: string): Promise<{ diff: string; truncated: boolean; available: boolean }> {
+    const project = this.loadProject(projectId);
+    const item = this.loadItem(projectId, itemId);
+    const payload = item.payload as Partial<ChangePayload> | undefined;
+    if (item.kind !== "change" || !payload || !isCommit(payload.baseCommit) || !isCommit(payload.headCommit)) {
+      throw new ShipyardError("invalid", `Item ${itemId} is not a change.`);
+    }
+    return this.diffBetween(project, payload.baseCommit, payload.headCommit);
+  }
+
+  async getWorkChangeDiff(projectId: string, workItemId: string): Promise<{ diff: string; truncated: boolean; available: boolean }> {
+    const project = this.loadProject(projectId);
+    this.loadWork(projectId, workItemId);
+    const change = this.requireChange(projectId, workItemId);
+    return this.diffBetween(project, change.baseCommit, change.headCommit);
+  }
+
+  /** For open-pr: pushes the branch and opens the pull request. */
+  private async openPullRequest(job: Job, workItemId: string, actor: Actor): Promise<WorkChange> {
+    this.assertJobFor(job, workItemId, ["open-pr"], "open its pull request");
+    return this.yard.exclusive(async () => {
+      const project = this.loadProject(job.projectId);
+      const work = this.loadWork(project.id, workItemId);
+      const change = this.requireChange(project.id, workItemId);
+      if (work.status !== "in-review" || change.next !== "open-pr") {
+        throw new ShipyardError("conflict", `Work item ${work.id} is not waiting for a pull request to be opened.`);
+      }
+      if (project.mode.access !== "act") {
+        throw new ShipyardError("forbidden", `Project ${project.id} is in observe mode; nothing is pushed.`);
+      }
+      const host = this.changeHost;
+      const repo = this.hostRepo(project);
+      const repoPath = project.repo.path;
+      if (!host || !repo || !repoPath || !isGitCheckout(repoPath)) {
+        // Nothing to open: the change goes on without a pull request and will merge locally.
+        change.next = "review";
+        delete change.held;
+        this.saveChange(project.id, change);
+        await this.yard.commit(`change.pr-skipped ${project.id}/${work.id}`);
+        return change;
+      }
+      const target = await this.mergeTarget(project, repoPath, work.id);
+      const remoteTip = await host.fetchBranch(repo, repoPath, target);
+      const onRemote = await repoGit(repoPath, ["merge-base", "--is-ancestor", change.baseCommit, remoteTip]).then(
+        () => true,
+        () => false,
+      );
+      if (!onRemote) {
+        throw new ShipyardError(
+          "conflict",
+          `The local branch "${target}" has commits that are not on GitHub (${repo}), so a pull request would include them. Push "${target}" first, then start the open-pr task again.`,
+        );
+      }
+      await host.pushBranch(repo, repoPath, change.branch);
+      const spec = this.specOf(project.id, work.id);
+      change.pr = await host.openPullRequest(repo, {
+        head: change.branch,
+        base: target,
+        title: work.title,
+        body: pullRequestBody(work, spec, change, repo),
+      });
+      change.next = "review";
+      delete change.held;
+      this.saveChange(project.id, change);
+      this.record({ actor, projectId: project.id, action: "change.pr-opened", subject: work.id, ref: { type: "work", id: work.id }, detail: change.pr.url });
+      await this.yard.commit(`change.pr-opened ${project.id}/${work.id} by ${describe(actor)}`);
+      return change;
+    });
+  }
+
+  /** For review: records the round and decides what comes next. The reviewer never decides whether it passed. */
+  private async recordReview(job: Job, workItemId: string, review: ReviewInput, actor: Actor): Promise<WorkChange> {
+    this.assertJobFor(job, workItemId, ["review"], "record its review");
+    const checked = checkReview(review);
+    return this.yard.exclusive(async () => {
+      const project = this.loadProject(job.projectId);
+      const work = this.loadWork(project.id, workItemId);
+      const change = this.requireChange(project.id, workItemId);
+      if (work.status !== "in-review" || change.next !== "review") {
+        throw new ShipyardError("conflict", `Work item ${work.id} is not waiting for a review.`);
+      }
+      // A review that skipped some of the spec's acceptance criteria has not verified the change.
+      const wanted = this.specOf(project.id, work.id)?.acceptanceCriteria?.length ?? 0;
+      const passed = reviewPassed(checked) && checked.criteria.length >= wanted;
+      const round: ReviewRound = {
+        round: change.reviews.length + 1,
+        jobId: job.id,
+        at: this.iso(),
+        headCommit: change.headCommit,
+        passed,
+        summary: checked.summary,
+        findings: checked.findings,
+        criteria: checked.criteria,
+      };
+      change.reviews.push(round);
+      const blocking = round.findings.filter((finding) => finding.severity === "blocking").length;
+      if (passed) {
+        change.next = "merge";
+      } else if (change.reviews.length < MAX_REVIEW_ROUNDS) {
+        change.next = "revise";
+      } else {
+        change.next = "merge";
+        change.escalated = `The agent review did not pass after ${change.reviews.length} rounds; ${blocking} blocking finding(s) remain. A person has to decide.`;
+      }
+      delete change.held;
+      this.saveChange(project.id, change);
+      this.record({
+        actor,
+        projectId: project.id,
+        action: "change.reviewed",
+        subject: work.id,
+        ref: { type: "work", id: work.id },
+        detail: `round ${round.round}: ${passed ? "passed" : `not passed, ${blocking} blocking finding(s)`}`,
+      });
+      await this.commentOnPr(change, reviewComment(round, wanted, change.escalated));
+      await this.yard.commit(`change.reviewed ${project.id}/${work.id} round ${round.round}`);
+      return change;
+    });
+  }
+
+  private newChangeItem(work: WorkItem, change: WorkChange, tier: Tier, actor: Actor, jobId: string | undefined): QueueItem {
+    const at = this.iso();
+    return {
+      id: this.newId("q", (id) => this.yard.exists("projects", work.projectId, "queue", `${id}.md`)),
+      projectId: work.projectId,
+      kind: "change",
+      title: work.title,
+      body: change.account,
+      anchor: { commit: change.headCommit, date: at.slice(0, 10) },
+      evidence: [],
+      payload: changePayload(change),
+      status: "pending",
+      tier,
+      proposedBy: actor,
+      ...(jobId ? { jobId } : {}),
+      createdAt: at,
+    };
+  }
+
+  /** For merge: merges when the policy allows it without a person, otherwise hands the change to a person. */
+  private async finalizeChange(job: Job, workItemId: string, actor: Actor): Promise<{ merged: boolean; change: WorkChange }> {
+    this.assertJobFor(job, workItemId, ["merge"], "finalize its change");
+    return this.yard.exclusive(async () => {
+      const project = this.loadProject(job.projectId);
+      const work = this.loadWork(project.id, workItemId);
+      const change = this.requireChange(project.id, workItemId);
+      if (work.status !== "in-review" || change.next !== "merge") {
+        throw new ShipyardError("conflict", `Work item ${work.id} is not waiting to be merged.`);
+      }
+      const policy = this.loadPolicy(project.id);
+      const now = classifyPaths(policy, change.files.map((file) => ({ path: file.path, status: file.status })));
+      const blockedNow = now.some((file) => file.tier === 0);
+      const current = changeTier(now, change.checks);
+      let tier: Tier = RESTRICTIVENESS[current] > RESTRICTIVENESS[change.tier] ? current : change.tier;
+      const last = change.reviews[change.reviews.length - 1];
+      const reviewed = last !== undefined && last.passed === true && last.headCommit === change.headCommit;
+      // Without a passed review of exactly this commit, or once escalated, a person decides.
+      if (tier === 1 && (change.escalated !== undefined || !reviewed)) tier = 2;
+      if (blockedNow) tier = 3;
+      change.files = now;
+      change.tier = tier;
+      change.outsideSpec = this.outsideSpec(project.id, work.id, now);
+      const item = this.newChangeItem(work, change, tier, actor, job.id);
+      const ref = { type: "item" as const, id: item.id };
+
+      if (tier === 1 && project.mode.access === "act") {
+        const system: Actor = { kind: "system", id: "policy", via: "job", jobId: job.id };
+        const decision = {
+          by: system,
+          at: this.iso(),
+          edited: false,
+          mode: "auto" as const,
+          note: "Merged automatically: every path it touches is at tier 1, the checks passed and the agent review passed.",
+        };
+        try {
+          this.record({ actor, projectId: project.id, action: "item.proposed", subject: item.id, ref, detail: `change: ${item.title}` });
+          await this.mergeAndRecord(project, policy, { ...item, status: "accepted", decision }, change, system, "in-review");
+          await this.yard.commit(`item.accepted ${project.id}/${item.id} by ${describe(system)} (auto)`);
+          await this.removeWorkspace(project, work.id);
+          return { merged: true, change };
+        } catch (error) {
+          if (!(error instanceof ShipyardError)) throw error;
+          change.held = `Not merged automatically: ${error.message}`;
+          this.record({ actor: system, projectId: project.id, action: "change.held", subject: work.id, ref: { type: "work", id: work.id }, detail: change.held });
+        }
+      } else {
+        this.record({ actor, projectId: project.id, action: "item.proposed", subject: item.id, ref, detail: `change: ${item.title}` });
+      }
+
+      change.itemId = item.id;
+      change.next = "decision";
+      item.payload = changePayload(change);
+      this.saveItem(item);
+      this.saveChange(project.id, change);
+      work.changeItemId = item.id;
+      this.moveWork(work, "change-review", actor);
+      await this.commentOnPr(
+        change,
+        [
+          `**Ready for a person.** ${whoAccepts(blockedNow ? 0 : tier)}`,
+          ...(change.escalated ? ["", change.escalated] : []),
+          ...(change.held ? ["", change.held] : []),
+          "",
+          "The decision is taken in the Software Shipyard's review queue, which merges this pull request when the change is accepted.",
+        ].join("\n"),
+      );
+      await this.yard.commit(`item.proposed ${project.id}/${item.id} by ${describe(actor)}`);
+      return { merged: false, change };
+    });
+  }
+
+  /**
+   * Merges an accepted change and writes every record of it. Everything is checked before the
+   * merge. A local merge is undone if recording fails; a merge on GitHub cannot be undone, but
+   * then the item stays pending and the next attempt finds the pull request merged and records
+   * it. Call only while holding the yard's lock. Mutates `change`.
+   */
+  private async mergeAndRecord(
+    project: Project,
+    policy: Policy,
+    accepted: QueueItem,
+    change: WorkChange,
+    actor: Actor,
+    expected: "in-review" | "change-review",
+  ): Promise<void> {
+    if (project.mode.access !== "act") {
+      throw new ShipyardError("forbidden", `Project ${project.id} is in observe mode; a change cannot be merged. It can be rejected.`);
+    }
+    const blocked = classifyPaths(policy, change.files).filter((file) => file.tier === 0);
+    if (blocked.length > 0) {
+      throw new ShipyardError(
+        "forbidden",
+        `This change touches paths that are now tier 0 (observe only) and cannot be accepted: ${blocked.map((file) => file.path).join(", ")}. It can be rejected.`,
+      );
+    }
+    if (!this.workExists(project.id, change.workItemId)) {
+      throw new ShipyardError("conflict", `The work item of this change no longer exists: "${change.workItemId}".`);
+    }
+    const work = this.readWork(project.id, change.workItemId);
+    const inPlace = expected === "change-review" ? work.status === "change-review" && work.changeItemId === accepted.id : work.status === "in-review";
+    if (!inPlace) {
+      throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; this change is no longer the one under review.`);
+    }
+    const repoPath = project.repo.path;
+    if (!repoPath || !isGitCheckout(repoPath)) {
+      throw new ShipyardError("conflict", "The project's checkout is missing, so the change cannot be merged.");
+    }
+
+    let mergeCommit: string;
+    let where: string;
+    let undo: (() => Promise<void>) | undefined;
+    const host = this.changeHost;
+    if (change.pr && host) {
+      const pr = change.pr;
+      const target = await this.mergeTarget(project, repoPath, work.id);
+      const state = await host.getState(pr);
+      if (state.state === "closed") {
+        throw new ShipyardError("conflict", `The pull request ${pr.url} was closed on GitHub without merging. Reject this change, or reopen the pull request and accept again.`);
+      }
+      if (state.state === "merged") {
+        mergeCommit = state.mergeCommit ?? change.headCommit;
+      } else {
+        // What merges must be exactly what was reviewed.
+        const tip = await host.fetchBranch(pr.repo, repoPath, change.branch);
+        if (tip !== change.headCommit) {
+          throw new ShipyardError(
+            "conflict",
+            `The branch of ${pr.url} changed on GitHub after it was reviewed (now ${tip.slice(0, 12)}, reviewed ${change.headCommit.slice(0, 12)}). Reject this change and build the work item again.`,
+          );
+        }
+        mergeCommit = (
+          await host.merge(pr, {
+            title: `Merge ${change.branch}: ${work.title}`,
+            body: `Work item ${work.id}. Accepted by ${describe(actor)}${accepted.decision?.mode === "auto" ? " (automatically; no person reviewed it)" : ""}.`,
+          })
+        ).mergeCommit;
+      }
+      const note = await this.updateCheckout(pr.repo, repoPath, target);
+      where = `${pr.url} merged as ${mergeCommit.slice(0, 12)}${note ? `; ${note}` : ""}`;
+    } else {
+      const before = (await repoGit(repoPath, ["rev-parse", "HEAD"])).trim();
+      mergeCommit = await this.mergeChange(project, repoPath, work, change, actor);
+      undo = async () => {
+        await repoGit(repoPath, ["reset", "-q", "--hard", before]).catch(() => undefined);
+      };
+      where = `${change.branch} merged as ${mergeCommit.slice(0, 12)}`;
+    }
+
+    try {
+      accepted.payload = changePayload(change);
+      this.saveItem(accepted);
+      work.changeItemId = accepted.id;
+      work.mergeCommit = mergeCommit;
+      this.moveWork(work, "done", actor);
+      change.itemId = accepted.id;
+      change.next = null;
+      delete change.held;
+      this.saveChange(project.id, change);
+      const mode = accepted.decision?.mode;
+      this.record({
+        actor,
+        projectId: project.id,
+        action: "item.accepted",
+        subject: accepted.id,
+        ref: { type: "item", id: accepted.id },
+        detail: mode === "auto" ? `auto: ${accepted.title}` : accepted.title,
+      });
+      this.record({
+        actor,
+        projectId: project.id,
+        action: mode === "outside" ? "change.merged-outside" : "change.merged",
+        subject: work.id,
+        ref: { type: "work", id: work.id },
+        detail: `${where} (${change.files.length} file(s), tier ${accepted.tier})`,
+      });
+    } catch (error) {
+      await undo?.();
+      throw error;
+    }
+  }
+
+  /** After a merge on GitHub: fast-forwards the local default branch when that is safe. Returns why not, if not. */
+  private async updateCheckout(repo: string, repoPath: string, target: string): Promise<string | undefined> {
+    const host = this.changeHost;
+    if (!host) return undefined;
+    try {
+      const tip = await host.fetchBranch(repo, repoPath, target);
+      let current = "";
+      try {
+        current = (await repoGit(repoPath, ["symbolic-ref", "--short", "HEAD"])).trim();
+      } catch {
+        // detached HEAD
+      }
+      if (current !== target) return `the local checkout is on ${current ? `"${current}"` : "no branch"}, so its "${target}" was not updated`;
+      const dirty = await repoGit(repoPath, ["status", "--porcelain", "--untracked-files=no"]);
+      if (dirty.trim() !== "") return `the local checkout has uncommitted changes, so it was not updated`;
+      await repoGit(repoPath, [...BUILD_GIT, "merge", "--ff-only", "-q", "--no-verify", tip]);
+      return undefined;
+    } catch (error) {
+      return `the local checkout could not be updated (${firstLine(errorText(error))})`;
+    }
+  }
+
+  /**
+   * Closes the pull request of a change that will not be merged. Throws `conflict` when it
+   * turns out to be merged already, or when GitHub refuses and it is still open.
+   */
+  private async closePr(change: WorkChange, comment: string): Promise<void> {
+    const host = this.changeHost;
+    if (!change.pr || !host) return;
+    try {
+      await host.close(change.pr, comment);
+    } catch (error) {
+      let state: "open" | "merged" | "closed" | undefined;
+      try {
+        state = (await host.getState(change.pr)).state;
+      } catch {
+        // keep the first error
+      }
+      if (state === "closed") return;
+      if (state === "merged") {
+        throw new ShipyardError("conflict", `The pull request ${change.pr.url} was already merged on GitHub. Use "Check GitHub" so the shipyard records it.`);
+      }
+      throw new ShipyardError("conflict", `The pull request ${change.pr.url} could not be closed: ${errorText(error)}`);
+    }
+  }
+
+  /** For intake: records pull requests that were merged or closed on GitHub, outside the shipyard. */
+  private async syncPullRequests(job: Job): Promise<{ merged: string[]; closed: string[] }> {
+    const result = { merged: [] as string[], closed: [] as string[] };
+    const host = this.changeHost;
+    if (!host) return result;
+    const projectId = job.projectId;
+    const system: Actor = { kind: "system", id: "github", via: "job", jobId: job.id };
+    for (const candidate of this.allWork(projectId)) {
+      await this.yard.exclusive(async () => {
+        if (!this.workExists(projectId, candidate.id)) return;
+        const work = this.readWork(projectId, candidate.id);
+        const change = this.changeOf(projectId, work.id);
+        if (!change || !change.pr || change.next === null) return;
+        if (work.status !== "in-review" && work.status !== "change-review") return;
+        let state: { state: "open" | "merged" | "closed"; mergeCommit?: string };
+        try {
+          state = await host.getState(change.pr);
+        } catch (error) {
+          job.log.push({ at: this.iso(), message: `Could not read ${change.pr.url}: ${errorText(error)}` });
+          return;
+        }
+        if (state.state === "open") return;
+        const project = this.loadProject(projectId);
+        this.stopJobsOf(projectId, work.id, system, "its pull request was decided on GitHub", job.id);
+        const at = this.iso();
+        const pending =
+          change.itemId && this.yard.exists("projects", projectId, "queue", `${change.itemId}.md`)
+            ? this.readItem(projectId, change.itemId)
+            : undefined;
+        const ref = { type: "work" as const, id: work.id };
+
+        if (state.state === "merged") {
+          const item = pending && pending.status === "pending" ? pending : this.newChangeItem(work, change, change.tier, system, job.id);
+          const mergeCommit = state.mergeCommit ?? change.headCommit;
+          item.status = "accepted";
+          item.decision = { by: system, at, edited: false, mode: "outside", note: `The pull request was merged on GitHub, not through the shipyard.` };
+          change.itemId = item.id;
+          change.next = null;
+          delete change.held;
+          item.payload = changePayload(change);
+          this.saveItem(item);
+          this.saveChange(projectId, change);
+          work.changeItemId = item.id;
+          work.mergeCommit = mergeCommit;
+          this.moveWork(work, "done", system);
+          const repoPath = project.repo.path;
+          let note: string | undefined;
+          if (repoPath && isGitCheckout(repoPath)) {
+            note = await this.updateCheckout(change.pr.repo, repoPath, await this.mergeTarget(project, repoPath, work.id).catch(() => "main"));
+          }
+          this.record({ actor: system, projectId, action: "item.accepted", subject: item.id, ref: { type: "item", id: item.id }, detail: `outside: ${item.title}` });
+          this.record({
+            actor: system,
+            projectId,
+            action: "change.merged-outside",
+            subject: work.id,
+            ref,
+            detail: `${change.pr.url} was merged on GitHub as ${mergeCommit.slice(0, 12)}${note ? `; ${note}` : ""}`,
+          });
+          await this.yard.commit(`change.merged-outside ${projectId}/${work.id}`);
+          await this.removeWorkspace(project, work.id);
+          result.merged.push(work.id);
+          return;
+        }
+
+        if (pending && pending.status === "pending") {
+          pending.status = "rejected";
+          pending.decision = { by: system, at, edited: false, mode: "outside", note: "The pull request was closed on GitHub without merging." };
+          this.saveItem(pending);
+          this.record({ actor: system, projectId, action: "item.rejected", subject: pending.id, ref: { type: "item", id: pending.id }, detail: `outside: ${pending.title}` });
+        }
+        change.next = null;
+        delete change.held;
+        this.saveChange(projectId, change);
+        this.record({ actor: system, projectId, action: "change.closed-outside", subject: work.id, ref, detail: `${change.pr.url} was closed on GitHub without merging` });
+        this.moveWork(work, "ready", system);
+        await this.yard.commit(`change.closed-outside ${projectId}/${work.id}`);
+        await this.removeWorkspace(project, work.id);
+        result.closed.push(work.id);
+      });
+    }
+    return result;
+  }
+
+  /** Cancels the running jobs of one work item. Call only while holding the yard's lock. */
+  private stopJobsOf(projectId: string, workItemId: string, actor: Actor, why: string, exceptJobId?: string): void {
+    for (const running of this.active.values()) {
+      const job = running.job;
+      if (job.id === exceptJobId || job.projectId !== projectId || job.params?.workItemId !== workItemId) continue;
+      if (!CHAIN_TYPES.includes(job.type) || TERMINAL.includes(job.status)) continue;
+      job.status = "cancelled";
+      job.finishedAt = this.iso();
+      job.log.push({ at: job.finishedAt, message: `Cancelled: ${why}.` });
+      this.saveJob(job);
+      running.controller.abort();
+      this.record({ actor, projectId, action: "job.cancelled", subject: job.id, ref: { type: "job", id: job.id }, detail: why });
+    }
+  }
+
+  /**
+   * After a job of the chain ended: adds its cost to the change, and either starts the next
+   * task or says why the chain stopped. Runs while the ended job still holds the project's
+   * slot, so nothing else can slip in between two tasks.
+   */
+  private async afterChainJob(job: Job, project: Project): Promise<void> {
+    const workItemId = job.params?.workItemId;
+    if (typeof workItemId !== "string") return;
+    let start: { job: Job; project: Project; handler: JobHandler } | undefined;
+    await this.yard.exclusive(async () => {
+      if (!this.workExists(project.id, workItemId)) return;
+      const change = this.changeOf(project.id, workItemId);
+      // A build that never submitted has no change of its own; an older record is not its business.
+      const own = job.type === "build" ? this.submitted.delete(job.id) : true;
+      if (!change || !own) return;
+      if (job.spentUsd > 0) change.spentUsd = Math.round((change.spentUsd + job.spentUsd) * 1e6) / 1e6;
+      const ref = { type: "work" as const, id: workItemId };
+      const pipeline: Actor = { kind: "system", id: "pipeline", via: "job", jobId: job.id };
+      const hold = (reason: string): void => {
+        change.held = reason;
+        this.record({ actor: pipeline, projectId: project.id, action: "change.held", subject: workItemId, ref, detail: reason });
+      };
+
+      if (change.next !== null && change.next !== "decision") {
+        const next = change.next;
+        if (job.status !== "succeeded") {
+          const how = job.status === "cancelled" ? "was cancelled" : job.status === "stopped-budget" ? "reached its budget" : "failed";
+          hold(`The ${job.type} task ${how}${job.error ? `: ${job.error}` : "."} Next: ${next}.`);
+        } else {
+          const handler = this.handlers.get(next);
+          const current = this.loadProject(project.id);
+          const remaining = Math.max(0, Math.round((change.budgetUsd - change.spentUsd) * 1e6) / 1e6);
+          if (!handler) {
+            hold(`No handler is installed for the ${next} task.`);
+          } else if (handler.usesWorker !== false && remaining < MIN_TASK_BUDGET) {
+            hold(`Out of budget: $${change.spentUsd.toFixed(2)} of $${change.budgetUsd.toFixed(2)} spent. Start the ${next} task with a new budget to continue.`);
+          } else {
+            try {
+              delete change.held;
+              this.saveChange(project.id, change);
+              const checked = this.checkJobInput(
+                clean({ projectId: project.id, type: next, budgetUsd: handler.usesWorker !== false ? remaining : undefined, params: { workItemId } }),
+              );
+              const created = await this.createJob(current, checked.input, pipeline, { after: job.id, manual: false });
+              start = { job: created, project: current, handler };
+            } catch (error) {
+              hold(`The ${next} task could not be started: ${errorText(error)}`);
+            }
+          }
+        }
+      }
+      this.saveChange(project.id, change);
+      await this.yard.commit(`change.chain ${project.id}/${workItemId} after ${job.type}`);
+    });
+    if (start) this.schedule(start.job, start.project, start.handler);
   }
 
   // ------------------------------------------------------------------- jobs
@@ -1293,21 +1883,56 @@ export class Core implements ShipyardCore {
       }
       this.assertBuildable(project, workItemId);
     }
+    if ((CHANGE_TASKS as readonly string[]).includes(input.type)) {
+      const workItemId = input.params?.workItemId;
+      if (typeof workItemId !== "string" || !this.workExists(project.id, workItemId)) {
+        throw new ShipyardError("invalid", `A ${input.type} job needs params.workItemId naming a work item of this project.`);
+      }
+      if (project.mode.access !== "act") {
+        throw new ShipyardError(
+          "forbidden",
+          `Project ${project.id} is in observe mode, so its changes do not move. The owner can switch its access to "act" under Edit project in the web app.`,
+        );
+      }
+      const change = this.changeOf(project.id, workItemId);
+      if (!change) throw new ShipyardError("conflict", `Work item ${workItemId} has no built change; build it first.`);
+      if (change.next !== input.type) {
+        const next =
+          change.next === null ? "nothing: the change is finished" : change.next === "decision" ? "a person's decision in the review queue" : `the ${change.next} task`;
+        throw new ShipyardError("conflict", `The ${input.type} task cannot run now for work item ${workItemId}. What comes next is ${next}.`);
+      }
+    }
     return { project, handler, input: clean({ projectId: project.id, type: input.type, budgetUsd, params: input.params }) };
   }
 
   /** One job per project. A cancelled job keeps the slot until its handler has actually returned. */
-  private assertProjectFree(projectId: string): void {
+  private assertProjectFree(projectId: string, exceptJobId?: string): void {
     for (const running of this.active.values()) {
-      if (running.job.projectId !== projectId) continue;
+      if (running.job.projectId !== projectId || running.job.id === exceptJobId) continue;
       const state = running.job.status === "cancelled" ? "was cancelled and is still stopping" : "is running";
       throw new ShipyardError("conflict", `Project ${projectId} already has a job that ${state} (${running.job.id}).`);
     }
   }
 
   /** Stores a queued job and takes the project's slot. Call only while holding the yard's lock. */
-  private async createJob(project: Project, input: CheckedJobInput, actor: Actor): Promise<Job> {
-    this.assertProjectFree(project.id);
+  private async createJob(
+    project: Project,
+    input: CheckedJobInput,
+    actor: Actor,
+    options: { after?: string; manual?: boolean } = {},
+  ): Promise<Job> {
+    // A chained task takes over the slot of the job that just ended (`after`).
+    this.assertProjectFree(project.id, options.after);
+    if (options.manual !== false && (CHANGE_TASKS as readonly string[]).includes(input.type)) {
+      // Started by hand: this is how a held or failed step is resumed. Its budget is added to the change's.
+      const workItemId = input.params?.workItemId;
+      const change = typeof workItemId === "string" ? this.changeOf(project.id, workItemId) : undefined;
+      if (change) {
+        if (input.budgetUsd > 0) change.budgetUsd = Math.round((change.budgetUsd + input.budgetUsd) * 1e6) / 1e6;
+        delete change.held;
+        this.saveChange(project.id, change);
+      }
+    }
     const created: Job = {
       id: this.newId("job", (id) => this.yard.exists(".state", "jobs", `${id}.json`)),
       projectId: project.id,
@@ -1470,6 +2095,21 @@ export class Core implements ShipyardCore {
         setProposedTier: (areaId, tier, evidence) => this.setProposedTier(project.id, areaId, tier, evidence, actor),
         openWorkspace: (workItemId) => this.openWorkspace(job, workItemId, actor),
         commitWorkspace: (workItemId, message) => this.commitWorkspace(job, workItemId, message),
+        getWorkspace: (workItemId, options) => this.getWorkspace(job, workItemId, options),
+        submitChange: (workItemId, input) => this.submitChange(job, workItemId, input, actor),
+        getChange: async (workItemId) => this.requireChange(project.id, workItemId),
+        getChangeDiff: (workItemId) => this.getWorkChangeDiff(project.id, workItemId),
+        openPullRequest: (workItemId) => this.openPullRequest(job, workItemId, actor),
+        recordReview: (workItemId, review) => this.recordReview(job, workItemId, review, actor),
+        finalizeChange: async (workItemId) => {
+          const result = await this.finalizeChange(job, workItemId, actor);
+          if (result.change.itemId && !job.itemIds.includes(result.change.itemId)) {
+            job.itemIds.push(result.change.itemId);
+            this.saveJob(job);
+          }
+          return result;
+        },
+        syncPullRequests: () => this.syncPullRequests(job),
         signal: controller.signal,
       };
 
@@ -1515,6 +2155,13 @@ export class Core implements ShipyardCore {
         }
       }
       await this.finishJob(job, outcome.status, outcome);
+      if (CHAIN_TYPES.includes(job.type)) {
+        try {
+          await this.afterChainJob(job, project);
+        } catch (chainError) {
+          console.warn(`shipyard: could not continue the chain after job ${job.id}: ${errorText(chainError)}`);
+        }
+      }
     } catch (error) {
       // The bookkeeping itself failed (a damaged policy file, a full disk). Still end the job.
       console.warn(`shipyard: job ${job.id} could not be completed cleanly: ${errorText(error)}`);
@@ -1784,7 +2431,8 @@ export class Core implements ShipyardCore {
         ...(item.areaId ? { areaId: item.areaId } : {}),
         anchor: item.anchor,
         evidence: item.evidence,
-        acceptance: { by: decision.by, at: decision.at, mode: decision.mode, edited: decision.edited },
+        // `outside` only ever applies to changes, never to memory.
+        acceptance: { by: decision.by, at: decision.at, mode: decision.mode === "outside" ? "human-web" : decision.mode, edited: decision.edited },
         source: clean({ itemId: item.id, jobId: item.jobId, proposedBy: item.proposedBy }),
         createdAt: decision.at,
         updatedAt: decision.at,
@@ -1970,6 +2618,126 @@ function currentChangeTier(policy: Policy, item: QueueItem): Tier {
   );
   if (files.some((file) => file.tier === 0)) return 0;
   return changeTier(files, Array.isArray(payload.checks) ? payload.checks : []);
+}
+
+/** The part of a change that goes on its review item. */
+function changePayload(change: WorkChange): ChangePayload {
+  return clean({
+    workItemId: change.workItemId,
+    branch: change.branch,
+    baseCommit: change.baseCommit,
+    headCommit: change.headCommit,
+    files: change.files,
+    tier: change.tier,
+    checks: change.checks,
+    outsideSpec: change.outsideSpec,
+    pr: change.pr,
+    reviews: change.reviews,
+    escalated: change.escalated,
+  });
+}
+
+/** `owner/repo` for a GitHub remote, or undefined for anything else. */
+function githubRepo(remote: string | undefined): string | undefined {
+  if (typeof remote !== "string") return undefined;
+  const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(remote.trim());
+  if (!match) return undefined;
+  const repo = `${match[1]}/${match[2]}`;
+  return match[1] === "." || match[1] === ".." || match[2] === "." || match[2] === ".." ? undefined : repo;
+}
+
+function whoAccepts(tier: Tier): string {
+  if (tier === 0) return "It touches an observe-only (tier 0) path: it cannot be accepted, only rejected.";
+  if (tier === 1) return "Tier 1: it merges without a person once the agent review passes.";
+  if (tier === 2) return "Tier 2: the owner accepts it, in the shipyard's web app or by instructing an agent.";
+  return "Tier 3: only the owner can accept it, in the shipyard's web app.";
+}
+
+/** One line of text taken from a model or an issue, safe to put in a markdown list. */
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function pullRequestBody(work: WorkItem, spec: WorkSpec | undefined, change: WorkChange, repo: string): string {
+  const lines: string[] = [];
+  lines.push(`Opened by the Software Shipyard for work item \`${work.id}\`.`);
+  if (work.source.type === "github-issue" && work.source.repo.toLowerCase() === repo.toLowerCase()) {
+    lines.push("", `Refs #${work.source.number}`);
+  }
+  lines.push("", "## Acceptance criteria", "");
+  const criteria = spec?.acceptanceCriteria ?? [];
+  lines.push(...(criteria.length > 0 ? criteria.map((criterion) => `- ${oneLine(criterion)}`) : ["None recorded."]));
+  lines.push("", "## Files, by area", "");
+  const areas = new Map<string, ChangedFile[]>();
+  for (const file of change.files) {
+    const key = file.areaId ?? "(no area)";
+    areas.set(key, [...(areas.get(key) ?? []), file]);
+  }
+  for (const [areaId, files] of areas) {
+    lines.push(`**${areaId}** (tier ${files[0]!.tier})`, "", ...files.map((file) => `- \`${file.path}\` (${file.status})`), "");
+  }
+  lines.push(`**Governing tier: ${change.tier}.** ${whoAccepts(change.tier)}`);
+  if (change.outsideSpec.length > 0) lines.push("", `Touches areas the spec did not name: ${change.outsideSpec.join(", ")}.`);
+  lines.push("", "## Checks", "");
+  lines.push(
+    ...(change.checks.length > 0
+      ? change.checks.map((check) => `- ${check.ok ? "passed" : "FAILED"}: \`${oneLine(check.command)}\``)
+      : ["No checks are configured for this project."]),
+  );
+  lines.push("", "## The builder's account", "", change.account || "(none)");
+  lines.push("", "An agent review follows as comments. No person has read this change yet.");
+  return lines.join("\n");
+}
+
+function reviewComment(round: ReviewRound, wantedCriteria: number, escalated: string | undefined): string {
+  const lines: string[] = [];
+  lines.push(`## Agent review, round ${round.round}: ${round.passed ? "passed" : "changes needed"}`, "", `Reviewed \`${round.headCommit.slice(0, 12)}\`.`, "", round.summary || "(no summary)");
+  const ordered = [...round.findings].sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "blocking" ? -1 : 1));
+  if (ordered.length > 0) {
+    lines.push("", "### Findings", "");
+    for (const finding of ordered) {
+      const where = finding.file ? ` (\`${finding.file}${finding.line !== undefined ? `:${finding.line}` : ""}\`)` : "";
+      lines.push(`- **${finding.severity}**: ${oneLine(finding.title)}${where}`, `  ${oneLine(finding.detail)}`);
+    }
+  }
+  if (round.criteria.length > 0) {
+    lines.push("", "### Acceptance criteria", "");
+    for (const entry of round.criteria) lines.push(`- ${entry.met ? "met" : "NOT met"}: ${oneLine(entry.criterion)}`, `  ${oneLine(entry.evidence)}`);
+  }
+  if (round.criteria.length < wantedCriteria) {
+    lines.push("", `The review covered ${round.criteria.length} of the spec's ${wantedCriteria} acceptance criteria, so it cannot pass.`);
+  }
+  if (escalated) lines.push("", `**${escalated}**`);
+  lines.push("", "_Written by a reviewing agent of the Software Shipyard, not by a person._");
+  return lines.join("\n");
+}
+
+/** Validates what a reviewing agent returned. Anything unclear counts against passing. */
+function checkReview(review: unknown): ReviewInput {
+  const candidate = review as Partial<ReviewInput> | null;
+  if (!candidate || typeof candidate !== "object" || !Array.isArray(candidate.findings) || !Array.isArray(candidate.criteria)) {
+    throw new ShipyardError("invalid", "A review needs a summary, a list of findings and a list of criteria.");
+  }
+  const findings: ReviewFinding[] = candidate.findings.map((entry: Partial<ReviewFinding>) => {
+    if (!entry || typeof entry !== "object" || !isText(entry.title)) {
+      throw new ShipyardError("invalid", "Each review finding needs a title.");
+    }
+    return clean({
+      // Only an explicit "suggestion" is optional; anything else blocks.
+      severity: entry.severity === "suggestion" ? ("suggestion" as const) : ("blocking" as const),
+      title: entry.title.trim(),
+      detail: typeof entry.detail === "string" ? entry.detail.trim() : "",
+      file: isText(entry.file) ? entry.file.trim() : undefined,
+      line: typeof entry.line === "number" && Number.isInteger(entry.line) && entry.line > 0 ? entry.line : undefined,
+    });
+  });
+  const criteria = candidate.criteria.map((entry: Partial<ReviewInput["criteria"][number]>) => {
+    if (!entry || typeof entry !== "object" || !isText(entry.criterion)) {
+      throw new ShipyardError("invalid", "Each reviewed criterion needs its text.");
+    }
+    return { criterion: entry.criterion.trim(), met: entry.met === true, evidence: typeof entry.evidence === "string" ? entry.evidence.trim() : "" };
+  });
+  return { summary: typeof candidate.summary === "string" ? candidate.summary.trim() : "", findings, criteria };
 }
 
 function checkBuild(build: unknown): BuildConfig {

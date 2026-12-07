@@ -26,7 +26,7 @@ import {
   StatusBadge,
   TierBadge,
 } from "../components/ui";
-import { ChangeDetails, ChangeDiffView, isChangePayload } from "../components/change";
+import { ChangeAlerts, ChangeDetails, ChangeDiffView, PullRequestLink, isChangePayload } from "../components/change";
 import { SpecDetails, WorkSourceText, WorkStatusBadge, isSpecPayload } from "../components/work";
 import {
   ACCEPTANCE_LABEL,
@@ -435,6 +435,16 @@ function ItemReviewLoaded({
         {pending && remaining > 0 ? <span className="muted item-remaining">{remaining} pending in this view</span> : null}
       </div>
 
+      {change ? <ChangeAlerts change={change} /> : null}
+      {change?.pr ? (
+        <p className="pipeline-pr">
+          <a className="button" href={change.pr.url} target="_blank" rel="noreferrer noopener">
+            Pull request {change.pr.repo} #{change.pr.number} ↗
+          </a>{" "}
+          <span className="muted">The same change on GitHub, with the agent review posted as comments.</span>
+        </p>
+      ) : null}
+
       {editing ? (
         <label className="field">
           <span className="field-label">Title</span>
@@ -517,7 +527,7 @@ function ItemReviewLoaded({
           )}
           {isChange && specWorkId ? (
             <p className="muted">
-              The accepted spec and its acceptance criteria are on the{" "}
+              The accepted spec, its acceptance criteria and every task this change went through are on the{" "}
               <Link to={`/projects/${item.projectId}/work/${specWorkId}`}>work item's page</Link>.
             </p>
           ) : null}
@@ -709,7 +719,8 @@ function ItemReviewLoaded({
             {isChange ? (
               <p className="muted">
                 Written by the agent that built the change. It says what it did and how it believes each acceptance
-                criterion is met; the files, tiers, checks and diff below come from the shipyard.
+                criterion is met. The reviewing agent did not see it; the files, tiers, checks, agent review and diff
+                below come from the shipyard.
               </p>
             ) : null}
             <div className="body-box">
@@ -801,20 +812,45 @@ function ItemReviewLoaded({
                 </div>
               ) : change ? (
                 <div className="note merge-note">
-                  <p>
-                    <strong>
-                      Accepting merges this change into {checkout?.defaultBranch ? <code>{checkout.defaultBranch}</code> : "the default branch"}{" "}
-                      of the local checkout{checkout?.path ? <> at <code>{checkout.path}</code></> : null}.
-                    </strong>
-                  </p>
-                  <p>
-                    It does not push: publishing the merge stays with you. The checkout must be on its default branch
-                    with no uncommitted changes, or the merge is refused and this item stays pending.
-                  </p>
-                  <p>
-                    Rejecting discards the branch and sends the work item back to ready. Your note is given to the next
-                    build.
-                  </p>
+                  {change.pr ? (
+                    <>
+                      <p>
+                        <strong>
+                          Accepting merges pull request <PullRequestLink pr={change.pr} /> on GitHub into{" "}
+                          {checkout?.defaultBranch ? <code>{checkout.defaultBranch}</code> : "the default branch"}, with
+                          a merge commit, and deletes its branch there.
+                        </strong>
+                      </p>
+                      <p>
+                        The shipyard then brings the local checkout{checkout?.path ? <> at <code>{checkout.path}</code></> : null}{" "}
+                        up to date, if it is on its default branch with no uncommitted changes. If it cannot, it says
+                        why and the merge on GitHub stands. If GitHub refuses the merge, for example because of a
+                        conflict, nothing is merged and this item stays pending.
+                      </p>
+                      <p>
+                        Rejecting closes the pull request with your note, deletes the branch and sends the work item
+                        back to ready. Your note and the last review's findings are given to the next build.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p>
+                        <strong>
+                          Accepting merges this change into {checkout?.defaultBranch ? <code>{checkout.defaultBranch}</code> : "the default branch"}{" "}
+                          of the local checkout{checkout?.path ? <> at <code>{checkout.path}</code></> : null}.
+                        </strong>
+                      </p>
+                      <p>
+                        This change has no pull request, so nothing is pushed: publishing the merge stays with you. The
+                        checkout must be on its default branch with no uncommitted changes, or the merge is refused and
+                        this item stays pending.
+                      </p>
+                      <p>
+                        Rejecting discards the branch and sends the work item back to ready. Your note and the last
+                        review's findings are given to the next build.
+                      </p>
+                    </>
+                  )}
                   {blockedFiles.length > 0 ? (
                     <p>
                       <strong>
