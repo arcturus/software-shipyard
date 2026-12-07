@@ -255,6 +255,85 @@ export interface ChangePayload {
   checks: CheckResult[];
   /** Areas the change touches that the accepted spec did not name. "(no area)" stands for unmapped paths. */
   outsideSpec: string[];
+  /** The pull request, when the project has a GitHub remote. */
+  pr?: PullRequestRef;
+  /** Every agent review round so far, oldest first. */
+  reviews: ReviewRound[];
+  /** Set when the change came to a person for a reason other than its tier. */
+  escalated?: string;
+}
+
+export interface PullRequestRef {
+  /** `owner/repo`. */
+  repo: string;
+  number: number;
+  url: string;
+}
+
+export interface ReviewFinding {
+  /** blocking: must be fixed before the review can pass. suggestion: optional. */
+  severity: "blocking" | "suggestion";
+  title: string;
+  detail: string;
+  file?: string;
+  line?: number;
+}
+
+/** One pass of the reviewing agent over a change. */
+export interface ReviewRound {
+  round: number;
+  jobId: string;
+  at: string;
+  /** The commit that was reviewed. */
+  headCommit: string;
+  /** Computed by the core with `reviewPassed`; the reviewer cannot set it. */
+  passed: boolean;
+  summary: string;
+  findings: ReviewFinding[];
+  /** The reviewer's own check of each acceptance criterion of the spec. */
+  criteria: { criterion: string; met: boolean; evidence: string }[];
+}
+
+/** What the reviewing agent returns. */
+export interface ReviewInput {
+  summary: string;
+  findings: ReviewFinding[];
+  criteria: { criterion: string; met: boolean; evidence: string }[];
+}
+
+/** A review passes only with no blocking finding and every criterion met. */
+export function reviewPassed(review: ReviewInput): boolean {
+  return review.findings.every((f) => f.severity !== "blocking") && review.criteria.every((c) => c.met);
+}
+
+/** Review rounds before an unresolved change goes to a person. */
+export const MAX_REVIEW_ROUNDS = 3;
+
+/** The steps a built change goes through. Each is a job of the same name. */
+export const CHANGE_TASKS = ["open-pr", "review", "revise", "merge"] as const;
+export type ChangeTask = (typeof CHANGE_TASKS)[number];
+
+/**
+ * The state of a work item's change from the end of the build to the merge.
+ * Stored in the yard beside the work item. `files`, `tier` and `outsideSpec` are
+ * always computed by the core.
+ */
+export interface WorkChange extends ChangePayload {
+  /** The building agent's account of what it did, in markdown. Replaced after each revision. */
+  account: string;
+  /**
+   * What happens next: a task (a job to run), "decision" (waiting for a person, see `itemId`),
+   * or null when the change is finished (merged or discarded).
+   */
+  next: ChangeTask | "decision" | null;
+  /** The review item, once the change is waiting for a person or was merged automatically. */
+  itemId?: string;
+  /** One budget for the whole change, from build to merge. */
+  budgetUsd: number;
+  spentUsd: number;
+  /** Why the chain stopped before `next` ran, if it did (out of budget, a failed task). */
+  held?: string;
+  updatedAt: string;
 }
 
 /**
@@ -303,8 +382,11 @@ export interface QueueItem {
     note?: string;
     /** True if the owner changed the body or payload before accepting. */
     edited: boolean;
-    /** auto: accepted by a tier 1 rule without a human reading it. */
-    mode: "human-web" | "agent-on-instruction" | "auto";
+    /**
+     * auto: accepted by a tier 1 rule without a human reading it.
+     * outside: a change whose pull request was merged or closed on GitHub, not through the shipyard.
+     */
+    mode: "human-web" | "agent-on-instruction" | "auto" | "outside";
   };
 }
 
@@ -361,8 +443,23 @@ export interface MemoryEntry {
  * shape: draft a spec for one work item; params: { workItemId } (worker, needs a checkout).
  * build: implement a ready work item on its own branch; params: { workItemId } (worker, needs a
  *   git checkout and `act` access).
+ * open-pr: push the branch and open a pull request (no worker).
+ * review: a second agent reviews the change, read-only (worker).
+ * revise: the building agent applies the review's findings (worker).
+ * merge: merge the change if the policy allows, otherwise hand it to a person (no worker).
+ *   The last four take params: { workItemId } and run only when they are the change's `next` task.
  */
-export const JOB_TYPES = ["relearn-map", "relearn-policy", "intake", "shape", "build"] as const;
+export const JOB_TYPES = [
+  "relearn-map",
+  "relearn-policy",
+  "intake",
+  "shape",
+  "build",
+  "open-pr",
+  "review",
+  "revise",
+  "merge",
+] as const;
 export type JobType = (typeof JOB_TYPES)[number];
 
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "stopped-budget" | "cancelled";
@@ -401,7 +498,9 @@ export interface StartJobInput {
 
 /**
  * A piece of work on a project, from intent to merged change.
- * new -> shaping -> spec-review -> ready -> building -> change-review -> done; or dropped.
+ * new -> shaping -> spec-review -> ready -> building -> in-review -> change-review -> done; or dropped.
+ * in-review: built, and going through pull request, agent review and revisions.
+ * change-review: waiting for a person to accept or reject the change.
  * A failed or rejected build returns the item to `ready`.
  */
 export const WORK_STATUSES = [
@@ -410,6 +509,7 @@ export const WORK_STATUSES = [
   "spec-review",
   "ready",
   "building",
+  "in-review",
   "change-review",
   "done",
   "dropped",
@@ -569,6 +669,27 @@ export interface JobContext {
    * change since `baseCommit` against the policy. `files` is empty when nothing differs from the base.
    */
   commitWorkspace(workItemId: string, message: string): Promise<WorkspaceChange>;
+  /**
+   * The workspace of a change that is already built, for the review and revise jobs.
+   * With `reset`, uncommitted leftovers of an earlier failed attempt are discarded first.
+   */
+  getWorkspace(workItemId: string, options?: { reset?: boolean }): Promise<Workspace>;
+  /**
+   * For build and revise, after the last commit and the checks. Records the change (files and
+   * tier computed by the core; refused when a file is at tier 0 or nothing changed), pushes to
+   * the pull request if there is one, and sets what comes next.
+   */
+  submitChange(workItemId: string, input: { account: string; checks: CheckResult[] }): Promise<WorkChange>;
+  getChange(workItemId: string): Promise<WorkChange>;
+  getChangeDiff(workItemId: string): Promise<{ diff: string; truncated: boolean; available: boolean }>;
+  /** For open-pr: pushes the branch and opens the pull request. */
+  openPullRequest(workItemId: string): Promise<WorkChange>;
+  /** For review: records the round, posts it on the pull request, and sets what comes next. */
+  recordReview(workItemId: string, review: ReviewInput): Promise<WorkChange>;
+  /** For merge: merges if the policy allows it without a person, otherwise creates the review item. */
+  finalizeChange(workItemId: string): Promise<{ merged: boolean; change: WorkChange }>;
+  /** For intake: notices pull requests merged or closed on GitHub and records them. Returns what it found. */
+  syncPullRequests(): Promise<{ merged: string[]; closed: string[] }>;
   /** Records what the system suggests for a code area. It has no effect on the tier in effect. */
   setProposedTier(areaId: string, tier: Tier, evidence: string[]): Promise<void>;
   signal: AbortSignal;
@@ -588,6 +709,25 @@ export interface WorkspaceChange {
   blocked: ChangedFile[];
   /** Paths the agent created that git ignores. They would escape review, so a build with any must fail. */
   ignored: string[];
+}
+
+/**
+ * Where pull requests live. The only part of the shipyard that writes outside the machine.
+ * `repo` is always `owner/repo`. Every method throws ShipyardError("conflict") with a message
+ * a person can act on when the host refuses.
+ */
+export interface ChangeHost {
+  /** Fetches a branch of the remote into the checkout without touching its working tree; returns its tip. */
+  fetchBranch(repo: string, checkoutPath: string, branch: string): Promise<string>;
+  /** Pushes a local branch, replacing a remote branch of the same name. */
+  pushBranch(repo: string, checkoutPath: string, branch: string): Promise<void>;
+  openPullRequest(repo: string, input: { head: string; base: string; title: string; body: string }): Promise<PullRequestRef>;
+  comment(pr: PullRequestRef, body: string): Promise<void>;
+  getState(pr: PullRequestRef): Promise<{ state: "open" | "merged" | "closed"; mergeCommit?: string }>;
+  /** Merges with a merge commit and deletes the remote branch. */
+  merge(pr: PullRequestRef, input: { title: string; body: string }): Promise<{ mergeCommit: string }>;
+  /** Closes without merging, with a comment, and deletes the remote branch. */
+  close(pr: PullRequestRef, comment: string): Promise<void>;
 }
 
 export interface JobHandler {
@@ -658,7 +798,7 @@ export interface ShipyardCore {
 
   /** Newest first. */
   listWorkItems(projectId: string, filter?: { status?: WorkStatus }): Promise<WorkItem[]>;
-  getWorkItem(projectId: string, workItemId: string): Promise<{ item: WorkItem; spec?: WorkSpec }>;
+  getWorkItem(projectId: string, workItemId: string): Promise<{ item: WorkItem; spec?: WorkSpec; change?: WorkChange }>;
   /** A human in the web app or an agent through MCP. */
   createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem>;
   /** Owner in the web app only. Not allowed once the item is done. */
@@ -669,6 +809,11 @@ export interface ShipyardCore {
    * gone and its commits can no longer be found (for example after a rejection).
    */
   getChangeDiff(projectId: string, itemId: string): Promise<{ diff: string; truncated: boolean; available: boolean }>;
+  /** The same, by work item: available as soon as the change is built, before any review item exists. */
+  getWorkChangeDiff(
+    projectId: string,
+    workItemId: string,
+  ): Promise<{ diff: string; truncated: boolean; available: boolean }>;
 
   startJob(input: StartJobInput, actor: Actor): Promise<Job>;
   getJob(jobId: string): Promise<Job>;
