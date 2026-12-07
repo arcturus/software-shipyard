@@ -43,6 +43,9 @@ export function parseDoc<M>(text: string, file: string): Doc<M> {
 
 export class Yard {
   private chain: Promise<unknown> = Promise.resolve();
+  private pushTimer: NodeJS.Timeout | undefined;
+  private pushing = false;
+  private pushAgain = false;
 
   constructor(public readonly root: string) {}
 
@@ -79,10 +82,42 @@ export class Yard {
     try {
       await this.git(["add", "-A", "--", "."]);
       await this.git([...GIT_IDENTITY, "commit", "-q", "-m", commitMessage]);
+      this.schedulePush();
     } catch (error) {
       const text = message(error);
       if (!/nothing to commit/i.test(text)) {
         console.warn(`shipyard: git commit failed (${commitMessage}): ${text}`);
+      }
+    }
+  }
+
+  /**
+   * Backs the yard up to its `origin` remote, if it has one. Runs in the background shortly after a
+   * commit, so a burst of commits makes one push and a slow or failing network never blocks an action.
+   */
+  private schedulePush(): void {
+    if (process.env.SHIPYARD_YARD_PUSH === "off") return;
+    if (this.pushTimer) clearTimeout(this.pushTimer);
+    this.pushTimer = setTimeout(() => void this.push(), 2000);
+    this.pushTimer.unref();
+  }
+
+  private async push(): Promise<void> {
+    if (this.pushing) {
+      this.pushAgain = true;
+      return;
+    }
+    this.pushing = true;
+    try {
+      const remotes = await this.git(["remote"]);
+      if (remotes.split("\n").includes("origin")) await this.git(["push", "-q", "origin", "HEAD"]);
+    } catch (error) {
+      console.warn(`shipyard: could not push the yard to origin: ${message(error)}`);
+    } finally {
+      this.pushing = false;
+      if (this.pushAgain) {
+        this.pushAgain = false;
+        this.schedulePush();
       }
     }
   }

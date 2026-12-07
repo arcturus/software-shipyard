@@ -27,7 +27,9 @@ On start it prints:
 | Variable | Default | Meaning |
 |---|---|---|
 | `SHIPYARD_YARD` | `~/playground/shipyard-yard` | Where the private yard lives |
-| `SHIPYARD_PORT` | `4780` | Port; the server listens on 127.0.0.1 only |
+| `SHIPYARD_PORT` | `4780` | Port |
+| `SHIPYARD_HOST` | `127.0.0.1` | Address to listen on. `0.0.0.0` makes it reachable from the network, over plain HTTP with only the tokens as protection |
+| `SHIPYARD_YARD_PUSH` | on | If the yard has an `origin` remote, it is pushed after each commit as a backup. `off` disables this |
 | `SHIPYARD_WORKER` | `claude` | `claude`, or `fake` to try it without spending anything |
 | `SHIPYARD_MODEL` | the Claude Code default | Model the worker uses |
 

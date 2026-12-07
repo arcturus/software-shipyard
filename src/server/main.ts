@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { networkInterfaces } from "node:os";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +11,16 @@ import { createFakeWorker } from "../worker/fake.js";
 import { createApp } from "./app.js";
 import { loadOrCreateTokens } from "./tokens.js";
 
-const HOST = "127.0.0.1";
+const HOST = process.env.SHIPYARD_HOST?.trim() || "127.0.0.1";
+
+/** The address to print in links: a wildcard bind is not something a browser can open. */
+function linkHost(): string {
+  if (HOST !== "0.0.0.0" && HOST !== "::") return HOST.includes(":") ? `[${HOST}]` : HOST;
+  for (const addrs of Object.values(networkInterfaces())) {
+    for (const a of addrs ?? []) if (a.family === "IPv4" && !a.internal) return a.address;
+  }
+  return "127.0.0.1";
+}
 
 function expandHome(p: string): string {
   if (p === "~") return os.homedir();
@@ -49,10 +59,11 @@ async function main(): Promise<void> {
   const app = createApp({ core, tokens, ...(hasWeb ? { webDist } : {}) });
 
   const server = serve({ fetch: app.fetch, port: config.port, hostname: HOST }, (info) => {
-    const base = `http://${HOST}:${info.port}`;
+    const base = `http://${linkHost()}:${info.port}`;
     const lines = [
       "",
       "Shipyard is running.",
+      `  Listen:  ${HOST}:${info.port}${HOST === "127.0.0.1" ? "" : " (reachable from the network, over plain HTTP)"}`,
       `  Yard:    ${config.yardPath}`,
       `  Worker:  ${worker.name}`,
       "",
