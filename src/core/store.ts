@@ -109,6 +109,7 @@ export class Yard {
     }
     this.pushing = true;
     try {
+      if (!fs.existsSync(this.root)) return; // the yard was removed (tests)
       const remotes = await this.git(["remote"]);
       if (remotes.split("\n").includes("origin")) await this.git(["push", "-q", "origin", "HEAD"]);
     } catch (error) {

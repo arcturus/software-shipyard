@@ -22,20 +22,20 @@ export function WorkSourceText({ source }: { source: WorkItem["source"] }) {
 }
 
 /**
- * The work item's position on the path new -> shaping -> spec review -> ready.
- * A dropped item shows the path greyed out with a note.
+ * The work item's position on the path from new to done. A dropped item shows
+ * the path greyed out with a note.
  */
 export function WorkPath({ status }: { status: WorkStatus }) {
   const index = WORK_PATH.indexOf(status);
-  // States after "ready" are not in use yet; show them as past the end of the path.
-  const position = index >= 0 ? index : status === "dropped" ? -1 : WORK_PATH.length;
+  const position = status === "dropped" ? -1 : index;
   return (
     <div className="work-path-wrap">
       <ol className={status === "dropped" ? "work-path dropped" : "work-path"} aria-label="Progress">
         {WORK_PATH.map((step, i) => {
-          const state = position === i ? "current" : position > i ? "done" : "todo";
+          // "Done" is the end of the path, so reaching it completes it rather than making it the current step.
+          const state = position === i && step !== "done" ? "current" : position >= i ? "done" : "todo";
           return (
-            <li key={step} className={state} aria-current={state === "current" ? "step" : undefined}>
+            <li key={step} className={state} aria-current={position === i ? "step" : undefined}>
               <span className="work-path-dot" aria-hidden="true">
                 {state === "done" ? "✓" : i + 1}
               </span>
@@ -44,10 +44,7 @@ export function WorkPath({ status }: { status: WorkStatus }) {
           );
         })}
       </ol>
-      <p className="muted work-path-help">
-        {index < 0 && status !== "dropped" ? `${WORK_STATUS_LABEL[status]}: ` : ""}
-        {WORK_STATUS_HELP[status]}
-      </p>
+      <p className="muted work-path-help">{WORK_STATUS_HELP[status]}</p>
     </div>
   );
 }

@@ -1,3 +1,7 @@
+import { mkdtempSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import nodePath from "node:path";
+import { classifyPaths } from "../src/core/paths.js";
 import {
   DEFAULT_KNOWLEDGE_AREAS,
   ShipyardError,
@@ -15,6 +19,8 @@ import {
   type Tier,
   type Worker,
   type WorkItem,
+  type WorkSpec,
+  type WorkspaceChange,
 } from "../src/core/types.js";
 
 /** Not a test file: an in-memory JobContext for the job handler tests. */
@@ -69,6 +75,21 @@ export interface StubOptions {
   budget?: number;
   /** Makes createWorkItem fail for these issue numbers, as the core does for a duplicate. */
   conflictOn?: number[];
+  /** Accepted specs by work item id, returned by getWorkItem. */
+  specs?: Record<string, WorkSpec>;
+  /** Makes openWorkspace fail, as the core does outside act mode. */
+  openWorkspaceError?: Error;
+  /** Changes what commitWorkspace returns; `n` counts the calls from 1. */
+  onCommit?: (change: WorkspaceChange, n: number) => WorkspaceChange;
+}
+
+/** Every file under `dir`, relative, with forward slashes. `.git` is left out. */
+function filesUnder(dir: string, prefix = ""): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    if (entry.name === ".git") return [];
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    return entry.isDirectory() ? filesUnder(nodePath.join(dir, entry.name), rel) : [rel];
+  });
 }
 
 export function stubContext(worker: Worker, options: StubOptions = {}) {
@@ -112,6 +133,8 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
   const workItems: WorkItem[] = [...(options.workItems ?? [])];
   const statusMoves: string[] = [];
   const proposedTiers: { areaId: string; tier: Tier; evidence: string[] }[] = [];
+  const commits: string[] = [];
+  let workspacePath: string | undefined;
 
   const find = (id: string) => {
     const item = workItems.find((candidate) => candidate.id === id);
@@ -145,7 +168,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
         (item) => (!filter?.status || item.status === filter.status) && (!filter?.kind || item.kind === filter.kind),
       ),
     listWorkItems: async (filter) => workItems.filter((item) => !filter?.status || item.status === filter.status),
-    getWorkItem: async (id) => ({ item: find(id) }),
+    getWorkItem: async (id) => ({ item: find(id), ...(options.specs?.[id] ? { spec: options.specs[id] } : {}) }),
     createWorkItem: async (input: CreateWorkItemInput) => {
       const source = input.source ?? { type: "manual" };
       if (source.type === "github-issue" && options.conflictOn?.includes(source.number)) {
@@ -164,7 +187,31 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
     setProposedTier: async (areaId, tier, evidence) => {
       proposedTiers.push({ areaId, tier, evidence });
     },
+    // A plain temp folder stands in for the worktree; every file in it counts as added.
+    openWorkspace: async (id) => {
+      if (options.openWorkspaceError) throw options.openWorkspaceError;
+      const item = find(id);
+      statusMoves.push(`${item.status}->building`);
+      item.status = "building";
+      workspacePath = mkdtempSync(nodePath.join(tmpdir(), "shipyard-ws-"));
+      return { path: workspacePath, branch: `shipyard/${id}`, baseCommit: "base000000000000" };
+    },
+    commitWorkspace: async (_id, message) => {
+      if (!workspacePath) throw new Error("commitWorkspace before openWorkspace");
+      commits.push(message);
+      const files = classifyPaths(
+        policy,
+        filesUnder(workspacePath).map((path) => ({ path, status: "added" as const })),
+      );
+      const change: WorkspaceChange = {
+        headCommit: `head${commits.length}`,
+        files,
+        blocked: files.filter((file) => file.tier === 0),
+        ignored: [],
+      };
+      return options.onCommit ? options.onCommit(change, commits.length) : change;
+    },
     signal: new AbortController().signal,
   };
-  return { ctx, proposed, logs, job, project, policy, workItems, statusMoves, proposedTiers };
+  return { ctx, proposed, logs, job, project, policy, workItems, statusMoves, proposedTiers, commits, workspace: () => workspacePath };
 }

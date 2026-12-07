@@ -42,6 +42,8 @@ export interface StubCore extends ShipyardCore {
   activity: Activity[];
   work: WorkItem[];
   specs: Map<string, WorkSpec>;
+  /** Diffs of change items, by `<projectId>/<itemId>`. A change item with none has lost its commits. */
+  diffs: Map<string, string>;
 }
 
 const SYSTEM: Actor = { kind: "system", id: "seed", via: "job" };
@@ -134,6 +136,7 @@ export function createStubCore(): StubCore {
   const activity: Activity[] = [];
   const work: WorkItem[] = [];
   const specs = new Map<string, WorkSpec>();
+  const diffs = new Map<string, string>();
 
   const record = (method: string, ...args: unknown[]) => calls.push({ method, args });
 
@@ -177,6 +180,7 @@ export function createStubCore(): StubCore {
     activity,
     work,
     specs,
+    diffs,
 
     async listProjects() {
       record("listProjects");
@@ -196,6 +200,12 @@ export function createStubCore(): StubCore {
         owner: input.owner,
         entry: input.entry,
         createdBy: actor,
+      };
+      // Like the core: `build` is ignored, and only the owner may start a project in act mode.
+      const byOwner = actor.kind === "human" && actor.via === "web";
+      project.mode = {
+        storage: input.mode?.storage ?? "overlay",
+        access: byOwner ? (input.mode?.access ?? "observe") : "observe",
       };
       projects.set(project.id, project);
       policies.set(project.id, {
@@ -365,6 +375,14 @@ export function createStubCore(): StubCore {
       return item;
     },
 
+    async getChangeDiff(projectId, itemId) {
+      record("getChangeDiff", projectId, itemId);
+      const item = needItem(projectId, itemId);
+      if (item.kind !== "change") throw new ShipyardError("invalid", "Only a change item has a diff.");
+      const diff = diffs.get(`${projectId}/${itemId}`);
+      return diff === undefined ? { diff: "", truncated: false, available: false } : { diff, truncated: false, available: true };
+    },
+
     async startJob(input: StartJobInput, actor: Actor) {
       record("startJob", input, actor);
       needProject(input.projectId);
@@ -380,6 +398,16 @@ export function createStubCore(): StubCore {
         if (typeof workItemId !== "string") throw new ShipyardError("invalid", "shape needs params.workItemId.");
         if (needWork(input.projectId, workItemId).status !== "new") {
           throw new ShipyardError("conflict", "Only a new work item can be shaped.");
+        }
+      }
+      if (input.type === "build") {
+        const workItemId = input.params?.workItemId;
+        if (typeof workItemId !== "string") throw new ShipyardError("invalid", "build needs params.workItemId.");
+        if (needWork(input.projectId, workItemId).status !== "ready") {
+          throw new ShipyardError("conflict", "Only a ready work item can be built.");
+        }
+        if (needProject(input.projectId).mode.access !== "act") {
+          throw new ShipyardError("forbidden", "The project is in observe mode. The owner can switch it to act in Edit project.");
         }
       }
       const job: Job = {
@@ -504,4 +532,27 @@ export function seededCore(): StubCore {
     { at: NOW, actor: owner, action: "yard.created" },
   );
   return core;
+}
+
+/** Adds a built change under review to the shipyard project: work item `w-built`, review item `q-change` (tier 2). */
+export function seedChange(core: StubCore, tier: Tier = 2): QueueItem {
+  const item: QueueItem = {
+    ...makeItem("shipyard", "q-change", "change", tier),
+    title: "Say hello",
+    body: "Added a greeting.",
+    payload: {
+      workItemId: "w-built",
+      branch: "shipyard/w-built",
+      baseCommit: "aaa111",
+      headCommit: "bbb222",
+      files: [{ path: "docs/hello.md", status: "added", areaId: "docs", tier }],
+      tier,
+      checks: [{ command: "npm test", ok: true, exitCode: 0, durationMs: 1200, outputTail: "ok" }],
+      outsideSpec: [],
+    },
+  };
+  core.items.push(item);
+  core.work.push({ ...makeWorkItem("shipyard", "w-built", "change-review"), changeItemId: "q-change" });
+  core.diffs.set("shipyard/q-change", "diff --git a/docs/hello.md b/docs/hello.md\n+hello\n");
+  return item;
 }

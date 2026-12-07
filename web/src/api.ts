@@ -126,6 +126,14 @@ export interface WorkDetail {
   spec?: WorkSpec;
   /** The review item holding the latest drafted spec, if it exists. */
   specItem?: QueueItem;
+  /** The review item holding the latest built change, if it exists. */
+  changeItem?: QueueItem;
+}
+/** The unified diff of a change item. `available` is false once its commits are gone. */
+export interface ChangeDiff {
+  diff: string;
+  truncated: boolean;
+  available: boolean;
 }
 export type JobItemSummary = Pick<QueueItem, "id" | "title" | "kind" | "status">;
 
@@ -166,6 +174,8 @@ export const api = {
       "GET",
       `/api/projects/${enc(projectId)}/queue/${enc(itemId)}`,
     ),
+  getChangeDiff: (projectId: string, itemId: string) =>
+    request<ChangeDiff>("GET", `/api/projects/${enc(projectId)}/queue/${enc(itemId)}/diff`),
   decide: (projectId: string, itemId: string, input: DecideInput) =>
     request<{ item: QueueItem }>(
       "POST",

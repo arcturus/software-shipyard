@@ -107,6 +107,12 @@ function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memo
       throw new Error("not used by the map pass");
     },
     setProposedTier: async () => {},
+    openWorkspace: async () => {
+      throw new Error("not used by the map pass");
+    },
+    commitWorkspace: async () => {
+      throw new Error("not used by the map pass");
+    },
     signal: new AbortController().signal,
   };
   return { ctx, proposed, logs, job };

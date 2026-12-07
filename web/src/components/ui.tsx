@@ -6,6 +6,7 @@ import {
   JOB_STATUS_LABEL,
   KIND_LABEL,
   STATUS_LABEL,
+  TIER_CHANGE_HELP,
   TIER_CODE_HELP,
   TIER_NAME,
   TIER_REVIEW_HELP,
@@ -41,8 +42,9 @@ export function Markdown({ text }: { text: string }) {
   );
 }
 
-export function TierBadge({ tier, context = "code" }: { tier: Tier; context?: "code" | "review" }) {
-  const help = context === "code" ? TIER_CODE_HELP[tier] : TIER_REVIEW_HELP[tier];
+export function TierBadge({ tier, context = "code" }: { tier: Tier; context?: "code" | "review" | "change" }) {
+  const help =
+    context === "code" ? TIER_CODE_HELP[tier] : context === "change" ? TIER_CHANGE_HELP[tier] : TIER_REVIEW_HELP[tier];
   return (
     <span className={`badge tier tier-${tier}`} title={help}>
       Tier {tier} · {TIER_NAME[tier]}

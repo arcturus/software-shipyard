@@ -1,3 +1,5 @@
+import { appendFileSync, mkdirSync } from "node:fs";
+import path from "node:path";
 import type { Worker, WorkerResult, WorkerTask } from "../core/types.js";
 
 /** A small, plausible relearn-map output. Used by tests and by SHIPYARD_WORKER=fake. */
@@ -59,11 +61,50 @@ export function fakeShapeOutput(instructions: string) {
   };
 }
 
+/** Where the fake worker writes during a build, relative to the worktree. */
+export function fakeBuildPath(): string {
+  return process.env["SHIPYARD_FAKE_BUILD_PATH"]?.trim() || "docs/fake-change.md";
+}
+
+/**
+ * The fake worker's build: one small file inside `cwd`, at `SHIPYARD_FAKE_BUILD_PATH`
+ * (default `docs/fake-change.md`). It obeys the same limits as a real write: inside
+ * the working directory, not git data, and not refused by `writeGuard`. It throws when refused.
+ */
+export function fakeBuild(task: WorkerTask) {
+  const target = fakeBuildPath();
+  const resolved = path.resolve(task.cwd, target);
+  const rel = path.relative(task.cwd, resolved);
+  if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Fake worker: "${target}" is outside the working directory.`);
+  }
+  const relPosix = rel.split(path.sep).join("/");
+  if (relPosix.split("/").some((segment) => segment.toLowerCase() === ".git")) {
+    throw new Error(`Fake worker: "${target}" is git data and cannot be written.`);
+  }
+  const refusal = task.writeGuard?.(relPosix);
+  if (refusal) throw new Error(`Fake worker: the write was refused. ${refusal}`);
+  mkdirSync(path.dirname(resolved), { recursive: true });
+  appendFileSync(resolved, `Placeholder change from the fake worker, written ${new Date().toISOString()}. No model wrote this.\n`);
+  return {
+    summary: `Placeholder from the fake worker: it added a line to \`${relPosix}\` and did not implement the spec. No model read the spec or the code.`,
+    criteria: [
+      {
+        criterion: "The work described in the spec is done.",
+        met: false,
+        how: "The fake worker does not implement anything. Run the job with the real worker.",
+      },
+    ],
+    notes: ["This change came from the fake worker and should be rejected unless you are testing the shipyard itself."],
+  };
+}
+
 /** Picks the canned output that fits the task, by the shape of the output it asks for. */
 export function fakeOutputFor(task: WorkerTask): unknown {
   const properties = (task.outputSchema.properties ?? {}) as Record<string, unknown>;
   if ("assessments" in properties) return fakeRelearnPolicyOutput(task.instructions);
   if ("acceptanceCriteria" in properties) return fakeShapeOutput(task.instructions);
+  if ("criteria" in properties && task.access === "write") return fakeBuild(task);
   return structuredClone(FAKE_RELEARN_MAP_OUTPUT);
 }
 
@@ -80,18 +121,14 @@ export function createFakeWorker(
     async run(task: WorkerTask): Promise<WorkerResult> {
       if (task.signal?.aborted) throw new Error("The worker was cancelled.");
       task.onProgress?.("Fake worker: answering without a model");
-      const defaults: WorkerResult = {
-        output: fakeOutputFor(task),
-        costUsd: 0.01,
-        stoppedForBudget: false,
-      };
-      if (!respond) return defaults;
-      const partial = await respond(task);
+      const partial = respond ? await respond(task) : {};
       // A budget stop carries no output unless the responder gives one.
       if (partial.stoppedForBudget && !("output" in partial)) {
-        return { costUsd: partial.costUsd ?? defaults.costUsd, stoppedForBudget: true };
+        return { costUsd: partial.costUsd ?? 0.01, stoppedForBudget: true };
       }
-      return { ...defaults, ...partial };
+      // The canned output is made only when needed: for a build it writes a file.
+      const output = "output" in partial ? partial.output : fakeOutputFor(task);
+      return { costUsd: 0.01, stoppedForBudget: false, ...partial, output };
     },
   };
 }

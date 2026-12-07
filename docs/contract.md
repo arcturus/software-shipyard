@@ -350,3 +350,15 @@ Management tools: `build_work_item` `{ projectId, workItemId, budgetUsd }` (star
 - **Queue, `change` items**: the agent's account; the files with status, area and tier, grouped by area; the governing tier and what it means for who can accept; the check results (command, passed or failed, output on demand); a clear warning for anything in `outsideSpec`; and the diff, rendered readably (file headers, added and removed lines coloured), loaded from the diff endpoint. No edit controls. The accept button says it merges into the default branch of the local checkout and does not push. Show a `conflict` error from accepting in full, since it tells the owner what to fix.
 - **Edit project**: build commands (setup and checks, one per line), with a plain warning that they run on this machine with the owner's rights, on code an agent wrote, before anyone reviews it.
 - **Activity**: label `change.merged` and `change.rejected`.
+
+### Added while building
+
+- A rename counts as two files: the new path (`renamed`) and the old path (`deleted`), so moving a file out of a tier 0 area is a write to that area.
+- When `repo.defaultBranch` is unset, a change merges into the branch its build started from, not whatever is checked out at accept time.
+- Accepting is also refused (`forbidden`) if the project is back in observe mode, and (`conflict`) if the branch no longer ends at the proposed `headCommit`.
+- The shipyard's commits and merges run with git hooks disabled, so a hook an agent edited cannot run.
+- Build state lives in `.state/builds/<projectId>/<workItemId>.json` and is removed with the worktree.
+- A tier 1 change that cannot be merged automatically logs `change.held` and stays pending.
+- During a build the write guard also refuses paths git ignores (such as `node_modules` after setup), so an agent cannot change what the checks run without it showing in the diff.
+- All checks run even after one fails, so the agent sees every failure in one round. Running out of budget before a repair round ends the job as stopped for budget.
+- Over MCP, `create_project` takes only `mode.storage`.

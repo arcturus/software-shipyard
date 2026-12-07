@@ -26,12 +26,14 @@ import {
   StatusBadge,
   TierBadge,
 } from "../components/ui";
+import { ChangeDetails, ChangeDiffView, isChangePayload } from "../components/change";
 import { SpecDetails, WorkSourceText, WorkStatusBadge, isSpecPayload } from "../components/work";
 import {
   ACCEPTANCE_LABEL,
   JOB_TYPE_LABEL,
   KIND_LABEL,
   REVIEW_KINDS,
+  TIER_CHANGE_HELP,
   TIER_CODE_HELP,
   TIER_NAME,
   TIER_REVIEW_HELP,
@@ -321,9 +323,11 @@ function ItemReviewLoaded({
   const tierChange = item.kind === "tier" && isTierPayload(item.payload) ? item.payload : undefined;
   const budget = item.kind === "budget" && isBudgetPayload(item.payload) ? item.payload : undefined;
   const spec = item.kind === "spec" && isSpecPayload(item.payload) ? item.payload : undefined;
+  const isChange = item.kind === "change";
+  const change = isChange && isChangePayload(item.payload) ? item.payload : undefined;
 
-  // A spec and a code tier change are read against the project's policy: area names, paths, tiers.
-  const needsPolicy = !!spec || (!!tierChange && tierChange.target.type === "code");
+  // A spec, a change and a code tier change are read against the project's policy: area names, paths, tiers.
+  const needsPolicy = !!spec || isChange || (!!tierChange && tierChange.target.type === "code");
   const projectDetail = useAsync(
     async () => (needsPolicy ? await api.getProject(item.projectId) : undefined),
     [item.projectId, needsPolicy],
@@ -334,7 +338,8 @@ function ItemReviewLoaded({
     tierChange && tierChange.target.type === "code"
       ? codeAreas?.find((a) => tierChange.target.type === "code" && a.id === tierChange.target.areaId)
       : undefined;
-  const specWorkId = spec?.workItemId;
+  const specWorkId = spec?.workItemId ?? change?.workItemId;
+  const checkout = projectDetail.data?.project.repo;
   const workItem = useAsync(
     async () => (specWorkId ? (await api.getWorkItem(item.projectId, specWorkId)).item : undefined),
     [item.projectId, specWorkId],
@@ -350,9 +355,13 @@ function ItemReviewLoaded({
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState<"accept" | "reject" | undefined>(undefined);
   const [error, setError] = useState<Error | undefined>(undefined);
+  const [decideFailed, setDecideFailed] = useState<DecideInput["decision"] | undefined>(undefined);
 
   const pending = item.status === "pending";
   const canDecide = pending && permission.allowed;
+  // What was built is accepted or rejected as it is; a change cannot be edited here.
+  const canEdit = canDecide && !isChange;
+  const blockedFiles = change ? change.files.filter((f) => f.tier === 0) : [];
 
   const editedPaths = areaPaths
     .split("\n")
@@ -410,6 +419,7 @@ function ItemReviewLoaded({
       onStale();
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
+      setDecideFailed(decision);
       setBusy(undefined);
       // Someone else (an agent on instruction) may have decided it meanwhile.
       onStale();
@@ -421,7 +431,7 @@ function ItemReviewLoaded({
       <div className="item-badges">
         <KindBadge kind={item.kind} />
         <StatusBadge status={item.status} />
-        <TierBadge tier={item.tier} context="review" />
+        <TierBadge tier={item.tier} context={isChange ? "change" : "review"} />
         {pending && remaining > 0 ? <span className="muted item-remaining">{remaining} pending in this view</span> : null}
       </div>
 
@@ -471,14 +481,14 @@ function ItemReviewLoaded({
         ) : null}
       </dl>
 
-      {item.kind === "spec" ? (
+      {item.kind === "spec" || isChange ? (
         <section className="panel">
-          <h3>Work item this spec is for</h3>
-          {spec ? (
+          <h3>{isChange ? "Work item this change is for" : "Work item this spec is for"}</h3>
+          {specWorkId ? (
             <>
               <p>
-                <Link to={`/projects/${item.projectId}/work/${spec.workItemId}`}>
-                  <strong>{workItem.data?.title ?? spec.workItemId}</strong>
+                <Link to={`/projects/${item.projectId}/work/${specWorkId}`}>
+                  <strong>{workItem.data?.title ?? specWorkId}</strong>
                 </Link>{" "}
                 {workItem.data ? <WorkStatusBadge status={workItem.data.status} /> : null}
               </p>
@@ -500,9 +510,17 @@ function ItemReviewLoaded({
             </>
           ) : (
             <p className="note note-warn">
-              This item does not say which work item it is for, so accepting it cannot mark anything ready.
+              {isChange
+                ? "This item does not carry the details of a change (branch, commits, files), so there is nothing here to check or merge."
+                : "This item does not say which work item it is for, so accepting it cannot mark anything ready."}
             </p>
           )}
+          {isChange && specWorkId ? (
+            <p className="muted">
+              The accepted spec and its acceptance criteria are on the{" "}
+              <Link to={`/projects/${item.projectId}/work/${specWorkId}`}>work item's page</Link>.
+            </p>
+          ) : null}
         </section>
       ) : null}
 
@@ -650,11 +668,13 @@ function ItemReviewLoaded({
           <h3>
             {item.kind === "spec"
               ? "Spec"
-              : item.kind === "area" || item.kind === "tier" || item.kind === "budget"
+              : isChange
+                ? "The agent's account"
+                : item.kind === "area" || item.kind === "tier" || item.kind === "budget"
                 ? "Reasoning"
                 : "Content"}
           </h3>
-          {canDecide ? (
+          {canEdit ? (
             editing ? (
               <button type="button" className="link-button" onClick={discardEdits}>
                 Discard edits
@@ -685,11 +705,29 @@ function ItemReviewLoaded({
             </div>
           </div>
         ) : (
-          <div className="body-box">
-            <Markdown text={item.body} />
-          </div>
+          <>
+            {isChange ? (
+              <p className="muted">
+                Written by the agent that built the change. It says what it did and how it believes each acceptance
+                criterion is met; the files, tiers, checks and diff below come from the shipyard.
+              </p>
+            ) : null}
+            <div className="body-box">
+              <Markdown text={item.body} />
+            </div>
+          </>
         )}
       </section>
+
+      {change ? (
+        <>
+          <ChangeDetails change={change} areas={codeAreas} />
+          <section>
+            <h3>Diff</h3>
+            <ChangeDiffView projectId={item.projectId} itemId={item.id} />
+          </section>
+        </>
+      ) : null}
 
       {spec ? (
         <section>
@@ -725,6 +763,7 @@ function ItemReviewLoaded({
         </section>
       ) : null}
 
+      {isChange && item.evidence.length === 0 ? null : (
       <section>
         <h3>Evidence</h3>
         {item.evidence.length > 0 ? (
@@ -737,12 +776,13 @@ function ItemReviewLoaded({
           <p className="note note-warn">No evidence was given for this item. Check it against the source before accepting.</p>
         )}
       </section>
+      )}
 
       {pending ? (
         <section className="decision">
           <h3>Your decision</h3>
           <p className="muted">
-            Tier {item.tier} ({TIER_NAME[item.tier]}): {TIER_REVIEW_HELP[item.tier]}
+            Tier {item.tier} ({TIER_NAME[item.tier]}): {isChange ? TIER_CHANGE_HELP[item.tier] : TIER_REVIEW_HELP[item.tier]}
           </p>
           {canDecide ? (
             <>
@@ -759,9 +799,34 @@ function ItemReviewLoaded({
                     <p>There are no acceptance criteria left, so there would be nothing to check the work against.</p>
                   ) : null}
                 </div>
+              ) : change ? (
+                <div className="note merge-note">
+                  <p>
+                    <strong>
+                      Accepting merges this change into {checkout?.defaultBranch ? <code>{checkout.defaultBranch}</code> : "the default branch"}{" "}
+                      of the local checkout{checkout?.path ? <> at <code>{checkout.path}</code></> : null}.
+                    </strong>
+                  </p>
+                  <p>
+                    It does not push: publishing the merge stays with you. The checkout must be on its default branch
+                    with no uncommitted changes, or the merge is refused and this item stays pending.
+                  </p>
+                  <p>
+                    Rejecting discards the branch and sends the work item back to ready. Your note is given to the next
+                    build.
+                  </p>
+                  {blockedFiles.length > 0 ? (
+                    <p>
+                      <strong>
+                        This change touches {blockedFiles.length === 1 ? "a path" : "paths"} in a tier 0 area, where
+                        agents may not write. It cannot be accepted by anyone; it can only be rejected.
+                      </strong>
+                    </p>
+                  ) : null}
+                </div>
               ) : (
                 <p>
-                  {(item.kind === "budget" && !budget) || (item.kind === "spec" && !spec)
+                  {(item.kind === "budget" && !budget) || (item.kind === "spec" && !spec) || isChange
                     ? "Accepting records your decision. Nothing else changes."
                     : acceptEffect(item.kind)}
                 </p>
@@ -776,17 +841,33 @@ function ItemReviewLoaded({
                   placeholder="Why you accepted or rejected this. Kept with the item."
                 />
               </label>
-              {error ? <ErrorNote error={error} /> : null}
+              {error ? (
+                isChange ? (
+                  <div className="note note-error preserve" role="alert">
+                    <p>
+                      <strong>{decideFailed === "accept" ? "The change was not merged." : "The decision was not recorded."}</strong>{" "}
+                      This item is still pending.
+                    </p>
+                    <p>{error.message}</p>
+                  </div>
+                ) : (
+                  <ErrorNote error={error} />
+                )
+              ) : null}
               <div className="decision-buttons">
                 <button
                   type="button"
                   className="button primary"
-                  disabled={busy !== undefined || invalid}
+                  disabled={busy !== undefined || invalid || blockedFiles.length > 0}
                   onClick={() => void decide("accept")}
                 >
                   {busy === "accept"
-                    ? "Accepting…"
-                    : item.kind === "spec" && spec
+                    ? change
+                      ? "Merging…"
+                      : "Accepting…"
+                    : change
+                      ? "Accept and merge"
+                      : item.kind === "spec" && spec
                       ? changed
                         ? "Accept with edits and authorise the work"
                         : "Accept and authorise the work"
@@ -800,7 +881,7 @@ function ItemReviewLoaded({
                   disabled={busy !== undefined}
                   onClick={() => void decide("reject")}
                 >
-                  {busy === "reject" ? "Rejecting…" : "Reject"}
+                  {busy === "reject" ? "Rejecting…" : change ? "Reject and discard the branch" : "Reject"}
                 </button>
                 {invalid ? <span className="field-error">A title{area ? ", a name and at least one path are" : " is"} needed.</span> : null}
               </div>

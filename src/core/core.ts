@@ -2,8 +2,10 @@
  * The core: every rule of the shipyard. The web API and the MCP layer call
  * this and hold no logic of their own.
  */
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { classifyPaths } from "./paths.js";
 import { Yard, trimEnd } from "./store.js";
 import {
   BudgetStop,
@@ -16,11 +18,16 @@ import {
   RESTRICTIVENESS,
   REVIEW_KINDS,
   ShipyardError,
+  changeTier,
   isLoosening,
   type Activity,
   type Actor,
   type AreaPayload,
   type BudgetPayload,
+  type BuildConfig,
+  type ChangePayload,
+  type ChangedFile,
+  type CheckResult,
   type CodeArea,
   type CreateProjectInput,
   type CreateWorkItemInput,
@@ -54,6 +61,8 @@ import {
   type WorkSpec,
   type WorkStatus,
   type Worker,
+  type Workspace,
+  type WorkspaceChange,
 } from "./types.js";
 
 export interface CoreOptions {
@@ -83,6 +92,22 @@ type CheckedJobInput = { projectId: string; type: JobType; budgetUsd: number; pa
 /** Work item states in which the work is authorised or further along; no new spec may be proposed. */
 const SPEC_CLOSED: readonly WorkStatus[] = ["ready", "building", "change-review", "done"];
 const SIGNAL_KINDS: readonly string[] = ["jira", "sentry", "github", "other"];
+const MAX_BUILD_COMMANDS = 10;
+const MAX_DIFF_CHARS = 400_000;
+/** Commits the shipyard makes in a project's repository carry this identity and run no hooks. */
+const BUILD_GIT = [
+  "-c",
+  "user.name=Shipyard",
+  "-c",
+  "user.email=shipyard@localhost",
+  "-c",
+  "commit.gpgsign=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+];
+/** What the core remembers about a build's workspace while it exists. */
+/** `from` is the branch the build started from: the change is merged back into that one. */
+type BuildRecord = { branch: string; baseCommit: string; path: string; from?: string };
 
 export class Core implements ShipyardCore {
   private readonly yard: Yard;
@@ -123,6 +148,13 @@ export class Core implements ShipyardCore {
             ref: { type: "job", id: job.id },
             detail: "interrupted by restart",
           });
+          if (job.type === "build") {
+            try {
+              await this.abandonBuild(job, { kind: "system", id: "shipyard", via: "job", jobId: job.id });
+            } catch (error) {
+              console.warn(`shipyard: could not clean up after build ${job.id}: ${errorText(error)}`);
+            }
+          }
         }
         await this.yard.commit(`job.failed ${interrupted.length} interrupted by restart`);
       });
@@ -160,7 +192,12 @@ export class Core implements ShipyardCore {
     const repo = checkRepo(input.repo);
     const signals = checkSignals(input.signals ?? []);
     const people = checkPeople(input.people ?? []);
-    const mode = checkMode({ storage: input.mode?.storage ?? "overlay", access: input.mode?.access ?? "observe" });
+    // Only the owner, in the web app, can let agents write to a project. `build` is never taken here.
+    const isOwnerOnWeb = actor.kind === "human" && actor.via === "web";
+    const mode = checkMode({
+      storage: input.mode?.storage ?? "overlay",
+      access: isOwnerOnWeb ? (input.mode?.access ?? "observe") : "observe",
+    });
 
     return this.yard.exclusive(async () => {
       if (this.yard.exists("projects", input.id)) {
@@ -222,6 +259,7 @@ export class Core implements ShipyardCore {
     if (input.people !== undefined) next.people = checkPeople(input.people);
     if (input.repo !== undefined) next.repo = checkRepo(input.repo);
     if (input.signals !== undefined) next.signals = checkSignals(input.signals);
+    if (input.build !== undefined) next.build = checkBuild(input.build);
 
     return this.yard.exclusive(async () => {
       const project = this.loadProject(projectId);
@@ -239,6 +277,7 @@ export class Core implements ShipyardCore {
       if (next.people !== undefined) set("people", next.people);
       if (next.repo !== undefined) set("repo", next.repo);
       if (next.signals !== undefined) set("signals", next.signals);
+      if (next.build !== undefined) set("build", next.build);
       if (input.mode !== undefined) {
         if (!input.mode || typeof input.mode !== "object") throw new ShipyardError("invalid", "The mode must be an object.");
         set("mode", checkMode({ ...project.mode, ...clean({ storage: input.mode.storage, access: input.mode.access }) }));
@@ -328,6 +367,14 @@ export class Core implements ShipyardCore {
       if (input.kind === "tier") payload = this.checkTierPayload(policy, payload);
       if (input.kind === "budget" && payload !== undefined) payload = checkBudgetPayload(payload);
       let work: WorkItem | undefined;
+      let change: { project: Project; work: WorkItem; payload: ChangePayload } | undefined;
+      if (input.kind === "change") {
+        if (actor.kind !== "system") {
+          throw new ShipyardError("forbidden", "Only a build job can propose a change.");
+        }
+        change = await this.checkChangeProposal(projectId, policy, payload);
+        payload = change.payload;
+      }
       if (input.kind === "spec") {
         const spec = checkSpecPayload(payload);
         payload = spec;
@@ -353,13 +400,42 @@ export class Core implements ShipyardCore {
         evidence: [...(input.evidence ?? [])],
         ...(payload !== undefined ? { payload } : {}),
         status: "pending",
-        tier: tierFor(policy, input.kind),
+        tier: change ? change.payload.tier : tierFor(policy, input.kind),
         proposedBy: actor,
         ...(input.jobId ? { jobId: input.jobId } : {}),
         createdAt: at,
       };
       const ref = { type: "item" as const, id: item.id };
       this.record({ actor, projectId, action: "item.proposed", subject: item.id, ref, detail: `${item.kind}: ${item.title}` });
+
+      if (change) {
+        change.work.changeItemId = item.id;
+        if (item.tier === 1) {
+          // Tier 1: nobody has to accept it. Merge at once; if that cannot be done, leave it for the owner.
+          const system: Actor = clean({ kind: "system" as const, id: "policy", via: "job" as const, jobId: input.jobId });
+          const decision = { by: system, at, edited: false, mode: "auto" as const, note: "Accepted automatically: every path it touches is at tier 1 and the checks passed." };
+          try {
+            const merged = await this.acceptChange(change.project, policy, { ...item, status: "accepted", decision }, system, false);
+            await this.yard.commit(`item.accepted ${projectId}/${item.id} by ${describe(system)} (auto)`);
+            await this.removeWorkspace(change.project, change.work.id);
+            return merged;
+          } catch (error) {
+            if (!(error instanceof ShipyardError)) throw error;
+            this.record({
+              actor: system,
+              projectId,
+              action: "change.held",
+              subject: item.id,
+              ref,
+              detail: `Not merged automatically, left for review: ${error.message}`,
+            });
+          }
+        }
+        this.saveItem(item);
+        this.moveWork(change.work, "change-review", actor);
+        await this.yard.commit(`item.proposed ${projectId}/${item.id} by ${describe(actor)}`);
+        return item;
+      }
 
       if (item.tier === 1) {
         const system: Actor = clean({ kind: "system" as const, id: "policy", via: "job" as const, jobId: input.jobId });
@@ -439,8 +515,31 @@ export class Core implements ShipyardCore {
         this.saveItem(item);
         this.record({ actor, projectId, action: "item.rejected", subject: item.id, ref, detail: item.title });
         if (item.kind === "spec") this.reopenWorkAfterRejectedSpec(item, actor);
+        if (item.kind === "change") this.reopenWorkAfterRejectedChange(item, actor, note);
         await this.yard.commit(`item.rejected ${projectId}/${item.id} by ${describe(actor)}`);
+        if (item.kind === "change") {
+          const workItemId = (item.payload as Partial<ChangePayload> | undefined)?.workItemId;
+          if (typeof workItemId === "string") await this.removeWorkspace(this.loadProject(projectId), workItemId);
+        }
         return item;
+      }
+
+      if (item.kind === "change") {
+        if (input.editedTitle !== undefined || input.editedBody !== undefined || input.editedPayload !== undefined) {
+          throw new ShipyardError("invalid", "A change cannot be edited: accept what was built, or reject it.");
+        }
+        const project = this.loadProject(projectId);
+        const merged = await this.acceptChange(
+          project,
+          policy,
+          { ...item, status: "accepted", decision: clean({ by: actor, at, note, edited: false, mode }) },
+          actor,
+          true,
+        );
+        await this.yard.commit(`item.accepted ${projectId}/${merged.id} by ${describe(actor)}`);
+        const workItemId = (merged.payload as ChangePayload).workItemId;
+        await this.removeWorkspace(project, workItemId);
+        return merged;
       }
 
       const title = isText(input.editedTitle) ? input.editedTitle.trim() : item.title;
@@ -707,6 +806,30 @@ export class Core implements ShipyardCore {
           this.record({ actor, projectId, action: "item.rejected", subject: spec.id, ref: { type: "item", id: spec.id }, detail: `${spec.title}: work item dropped` });
         }
       }
+      // A build under way, or a built change waiting for review, goes with it.
+      if (item.status === "building") {
+        for (const running of this.active.values()) {
+          const job = running.job;
+          if (job.projectId !== projectId || job.type !== "build" || job.params?.workItemId !== item.id) continue;
+          if (TERMINAL.includes(job.status)) continue;
+          job.status = "cancelled";
+          job.finishedAt = this.iso();
+          job.log.push({ at: job.finishedAt, message: `Cancelled: the work item was dropped by ${describe(actor)}.` });
+          this.saveJob(job);
+          running.controller.abort();
+          this.record({ actor, projectId, action: "job.cancelled", subject: job.id, ref: { type: "job", id: job.id }, detail: "work item dropped" });
+        }
+      }
+      if (item.changeItemId && this.yard.exists("projects", projectId, "queue", `${item.changeItemId}.md`)) {
+        const change = this.readItem(projectId, item.changeItemId);
+        if (change.status === "pending") {
+          change.status = "rejected";
+          change.decision = { by: actor, at: this.iso(), note: "work item dropped", edited: false, mode: "human-web" };
+          this.saveItem(change);
+          this.record({ actor, projectId, action: "item.rejected", subject: change.id, ref: { type: "item", id: change.id }, detail: `${change.title}: work item dropped` });
+        }
+      }
+      const hadWorkspace = item.status === "building" || item.status === "change-review";
       const from = item.status;
       item.status = "dropped";
       item.dropReason = reason;
@@ -721,6 +844,7 @@ export class Core implements ShipyardCore {
         detail: `${from} -> dropped: ${reason}`,
       });
       await this.yard.commit(`work.dropped ${projectId}/${item.id} by ${describe(actor)}`);
+      if (hadWorkspace) await this.removeWorkspace(this.loadProject(projectId), item.id);
       return item;
     });
   }
@@ -767,6 +891,359 @@ export class Core implements ShipyardCore {
     });
   }
 
+
+  // ------------------------------------------------------------------ build
+
+  async getChangeDiff(projectId: string, itemId: string): Promise<{ diff: string; truncated: boolean; available: boolean }> {
+    const project = this.loadProject(projectId);
+    const item = this.loadItem(projectId, itemId);
+    const payload = item.payload as Partial<ChangePayload> | undefined;
+    if (item.kind !== "change" || !payload || !isCommit(payload.baseCommit) || !isCommit(payload.headCommit)) {
+      throw new ShipyardError("invalid", `Item ${itemId} is not a change.`);
+    }
+    const gone = { diff: "", truncated: false, available: false };
+    const repoPath = project.repo.path;
+    if (!repoPath || !isGitCheckout(repoPath)) return gone;
+    try {
+      await repoGit(repoPath, ["cat-file", "-e", `${payload.baseCommit}^{commit}`]);
+      await repoGit(repoPath, ["cat-file", "-e", `${payload.headCommit}^{commit}`]);
+      const diff = await repoGit(repoPath, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", payload.baseCommit, payload.headCommit]);
+      if (diff.length > MAX_DIFF_CHARS) return { diff: diff.slice(0, MAX_DIFF_CHARS), truncated: true, available: true };
+      return { diff, truncated: false, available: true };
+    } catch {
+      return gone;
+    }
+  }
+
+  private worktreePath(projectId: string, workItemId: string): string {
+    return this.yard.path(".state", "worktrees", projectId, workItemId);
+  }
+
+  private buildRecord(projectId: string, workItemId: string): BuildRecord | undefined {
+    if (!this.yard.exists(".state", "builds", projectId, `${workItemId}.json`)) return undefined;
+    try {
+      return this.yard.readJson<BuildRecord>(".state", "builds", projectId, `${workItemId}.json`);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Throws unless an agent may build this work item now: act mode, a git checkout, and a ready item with a spec. */
+  private assertBuildable(project: Project, workItemId: string): string {
+    if (project.mode.access !== "act") {
+      throw new ShipyardError(
+        "forbidden",
+        `Project ${project.id} is in observe mode, so agents may not write to it. The owner can switch its access to "act" under Edit project in the web app.`,
+      );
+    }
+    const repoPath = project.repo.path;
+    if (!repoPath || !path.isAbsolute(repoPath) || !isGitCheckout(repoPath)) {
+      throw new ShipyardError("invalid", "A build needs the project's repo.path to be a local git repository.");
+    }
+    const work = this.loadWork(project.id, workItemId);
+    if (work.status !== "ready") {
+      throw new ShipyardError("conflict", `Work item ${workItemId} is ${work.status}; only a ready work item can be built.`);
+    }
+    if (!this.yard.exists("projects", project.id, "work", workItemId, "spec.md")) {
+      throw new ShipyardError("conflict", `Work item ${workItemId} has no accepted spec.`);
+    }
+    return repoPath;
+  }
+
+  /** The branch a build starts from and a change is merged into. */
+  private async defaultBranch(project: Project, repoPath: string): Promise<string> {
+    let name = project.repo.defaultBranch?.trim();
+    if (!name) {
+      try {
+        name = (await repoGit(repoPath, ["symbolic-ref", "--short", "HEAD"])).trim();
+      } catch {
+        throw new ShipyardError("invalid", "The checkout is not on a branch; set the project's default branch.");
+      }
+    }
+    if (!/^[A-Za-z0-9._/-]+$/.test(name) || name.startsWith("-")) {
+      throw new ShipyardError("invalid", `"${name}" is not a usable branch name.`);
+    }
+    return name;
+  }
+
+  private async openWorkspace(job: Job, workItemId: string, actor: Actor): Promise<Workspace> {
+    if (job.status !== "running") throw new ShipyardError("conflict", `Job ${job.id} is no longer running.`);
+    if (job.type !== "build" || job.params?.workItemId !== workItemId) {
+      throw new ShipyardError("invalid", "A job can only open the workspace of the work item it was started for.");
+    }
+    return this.yard.exclusive(async () => {
+      const project = this.loadProject(job.projectId);
+      const repoPath = this.assertBuildable(project, workItemId);
+      const work = this.readWork(project.id, workItemId);
+      const from = await this.defaultBranch(project, repoPath);
+      let baseCommit: string;
+      try {
+        baseCommit = (await repoGit(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${from}^{commit}`])).trim();
+      } catch {
+        throw new ShipyardError("invalid", `The checkout has no branch "${from}" to build from.`);
+      }
+      await this.removeWorkspace(project, workItemId);
+      const workspace: Workspace = { path: this.worktreePath(project.id, workItemId), branch: `shipyard/${workItemId}`, baseCommit };
+      fs.mkdirSync(path.dirname(workspace.path), { recursive: true });
+      try {
+        await repoGit(repoPath, ["worktree", "add", "-q", "-b", workspace.branch, workspace.path, baseCommit]);
+      } catch (error) {
+        await this.removeWorkspace(project, workItemId);
+        throw new ShipyardError("invalid", `Could not create the build's worktree: ${errorText(error)}`);
+      }
+      const record: BuildRecord = { branch: workspace.branch, baseCommit, path: workspace.path, from };
+      this.yard.writeJson(record, ".state", "builds", project.id, `${workItemId}.json`);
+      this.moveWork(work, "building", actor);
+      await this.yard.commit(`work.status ${project.id}/${work.id} building by ${describe(actor)}`);
+      return workspace;
+    });
+  }
+
+  private async commitWorkspace(job: Job, workItemId: string, message: string): Promise<WorkspaceChange> {
+    if (job.status !== "running") throw new ShipyardError("conflict", `Job ${job.id} is no longer running.`);
+    if (job.type !== "build" || job.params?.workItemId !== workItemId) {
+      throw new ShipyardError("invalid", "A job can only commit the workspace of the work item it was started for.");
+    }
+    return this.yard.exclusive(async () => {
+      const work = this.loadWork(job.projectId, workItemId);
+      const record = this.buildRecord(job.projectId, workItemId);
+      if (work.status !== "building" || !record || !fs.existsSync(record.path)) {
+        throw new ShipyardError("conflict", `Work item ${workItemId} has no open workspace.`);
+      }
+      const wt = record.path;
+      // Before staging: anything git ignores here would never be seen in review.
+      const status = await repoGit(wt, ["status", "--porcelain=v1", "-z", "--ignored", "--untracked-files=all"]);
+      const ignored = status
+        .split("\0")
+        .filter((entry) => entry.startsWith("!! "))
+        .map((entry) => entry.slice(3).replace(/\/$/, ""));
+      await repoGit(wt, ["add", "-A", "--", "."]);
+      const staged = await repoGit(wt, ["diff", "--cached", "--name-only", "-z"]);
+      if (staged !== "") {
+        const text = isText(message) ? message.trim() : `Build ${workItemId}`;
+        await repoGit(wt, [...BUILD_GIT, "commit", "-q", "--no-verify", "-m", text]);
+      }
+      const headCommit = (await repoGit(wt, ["rev-parse", "HEAD"])).trim();
+      const files = classifyPaths(this.loadPolicy(job.projectId), await changedPaths(wt, record.baseCommit, headCommit));
+      return { headCommit, files, blocked: files.filter((file) => file.tier === 0), ignored };
+    });
+  }
+
+  /** Validates a `change` proposal and rebuilds everything a job must not decide: files, tier, outsideSpec. */
+  private async checkChangeProposal(
+    projectId: string,
+    policy: Policy,
+    payload: unknown,
+  ): Promise<{ project: Project; work: WorkItem; payload: ChangePayload }> {
+    const candidate = payload as Partial<ChangePayload> | undefined;
+    if (!candidate || typeof candidate !== "object" || typeof candidate.workItemId !== "string") {
+      throw new ShipyardError("invalid", "A change item needs a payload naming its work item.");
+    }
+    if (!this.workExists(projectId, candidate.workItemId)) {
+      throw new ShipyardError("invalid", `The change names a work item that does not exist: "${candidate.workItemId}".`);
+    }
+    const project = this.loadProject(projectId);
+    if (project.mode.access !== "act") {
+      throw new ShipyardError("forbidden", `Project ${projectId} is in observe mode; no change can be proposed.`);
+    }
+    const work = this.readWork(projectId, candidate.workItemId);
+    const record = this.buildRecord(projectId, work.id);
+    if (work.status !== "building" || !record || !fs.existsSync(record.path)) {
+      throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; a change can only be proposed while it is being built.`);
+    }
+    const checks = checkChecks(candidate.checks);
+    const headCommit = (await repoGit(record.path, ["rev-parse", "HEAD"])).trim();
+    const files = classifyPaths(policy, await changedPaths(record.path, record.baseCommit, headCommit));
+    if (files.length === 0) throw new ShipyardError("invalid", "The build changed nothing, so there is no change to propose.");
+    const blocked = files.filter((file) => file.tier === 0);
+    if (blocked.length > 0) {
+      throw new ShipyardError(
+        "forbidden",
+        `The change touches paths in tier 0 (observe only) areas: ${blocked.map((file) => file.path).join(", ")}.`,
+      );
+    }
+    let specAreas: string[] = [];
+    if (this.yard.exists("projects", projectId, "work", work.id, "spec.md")) {
+      specAreas = this.yard.readDoc<SpecMeta>("projects", projectId, "work", work.id, "spec.md").meta.areaIds ?? [];
+    }
+    const outsideSpec = [...new Set(files.map((file) => file.areaId ?? "(no area)"))].filter((id) => !specAreas.includes(id));
+    return {
+      project,
+      work,
+      payload: {
+        workItemId: work.id,
+        branch: record.branch,
+        baseCommit: record.baseCommit,
+        headCommit,
+        files,
+        tier: changeTier(files, checks),
+        checks,
+        outsideSpec,
+      },
+    };
+  }
+
+  /**
+   * Accepting a change merges it. Everything is checked before the merge, and if recording the
+   * result fails afterwards the merge is undone, so an item is never accepted without its merge
+   * and a merge never stands without its record. Call only while holding the yard's lock.
+   */
+  private async acceptChange(project: Project, policy: Policy, accepted: QueueItem, actor: Actor, inReview: boolean): Promise<QueueItem> {
+    const payload = accepted.payload as ChangePayload;
+    if (project.mode.access !== "act") {
+      throw new ShipyardError("forbidden", `Project ${project.id} is in observe mode; a change cannot be merged. It can be rejected.`);
+    }
+    const now = classifyPaths(policy, payload.files);
+    const blocked = now.filter((file) => file.tier === 0);
+    if (blocked.length > 0) {
+      throw new ShipyardError(
+        "forbidden",
+        `This change touches paths that are now tier 0 (observe only) and cannot be accepted: ${blocked.map((file) => file.path).join(", ")}. It can be rejected.`,
+      );
+    }
+    if (!this.workExists(project.id, payload.workItemId)) {
+      throw new ShipyardError("conflict", `The work item of this change no longer exists: "${payload.workItemId}".`);
+    }
+    const work = this.readWork(project.id, payload.workItemId);
+    const expected = inReview ? work.status === "change-review" && work.changeItemId === accepted.id : work.status === "building";
+    if (!expected) {
+      throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; this change is no longer the one under review.`);
+    }
+    const repoPath = project.repo.path;
+    if (!repoPath || !isGitCheckout(repoPath)) {
+      throw new ShipyardError("conflict", "The project's checkout is missing, so the change cannot be merged.");
+    }
+    const before = (await repoGit(repoPath, ["rev-parse", "HEAD"])).trim();
+    const mergeCommit = await this.mergeChange(project, repoPath, work, payload, actor);
+    try {
+      this.saveItem(accepted);
+      work.changeItemId = accepted.id;
+      work.mergeCommit = mergeCommit;
+      this.moveWork(work, "done", actor);
+      const ref = { type: "item" as const, id: accepted.id };
+      const auto = accepted.decision?.mode === "auto";
+      this.record({ actor, projectId: project.id, action: "item.accepted", subject: accepted.id, ref, detail: auto ? `auto: ${accepted.title}` : accepted.title });
+      this.record({
+        actor,
+        projectId: project.id,
+        action: "change.merged",
+        subject: work.id,
+        ref: { type: "work", id: work.id },
+        detail: `${payload.branch} merged as ${mergeCommit.slice(0, 12)} (${payload.files.length} file(s), tier ${accepted.tier})`,
+      });
+    } catch (error) {
+      await repoGit(repoPath, ["reset", "-q", "--hard", before]).catch(() => undefined);
+      throw error;
+    }
+    return accepted;
+  }
+
+  /** Merges a build's branch into the default branch of the project's checkout. Leaves the checkout as it was on any failure. */
+  private async mergeChange(project: Project, repoPath: string, work: WorkItem, payload: ChangePayload, actor: Actor): Promise<string> {
+    // With no default branch set, the target is the branch the build started from, not whatever is checked out now.
+    const target = project.repo.defaultBranch?.trim()
+      ? await this.defaultBranch(project, repoPath)
+      : (this.buildRecord(project.id, work.id)?.from ?? (await this.defaultBranch(project, repoPath)));
+    let tip: string;
+    try {
+      tip = (await repoGit(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${payload.branch}^{commit}`])).trim();
+    } catch {
+      throw new ShipyardError("conflict", `The branch ${payload.branch} no longer exists. Reject this change and build the work item again.`);
+    }
+    if (tip !== payload.headCommit) {
+      throw new ShipyardError("conflict", `The branch ${payload.branch} changed after this change was proposed. Reject it and build the work item again.`);
+    }
+    let current = "";
+    try {
+      current = (await repoGit(repoPath, ["symbolic-ref", "--short", "HEAD"])).trim();
+    } catch {
+      // detached HEAD
+    }
+    if (current !== target) {
+      throw new ShipyardError(
+        "conflict",
+        `The checkout at ${repoPath} is on ${current ? `branch "${current}"` : "no branch"}, not "${target}". Switch it to "${target}" and accept again.`,
+      );
+    }
+    const dirty = await repoGit(repoPath, ["status", "--porcelain", "--untracked-files=no"]);
+    if (dirty.trim() !== "") {
+      throw new ShipyardError(
+        "conflict",
+        `The checkout at ${repoPath} has uncommitted changes to tracked files. Commit or stash them and accept again.`,
+      );
+    }
+    const before = (await repoGit(repoPath, ["rev-parse", "HEAD"])).trim();
+    const message = `Merge ${payload.branch}: ${work.title}\n\nWork item ${work.id}. Accepted by ${describe(actor)}.`;
+    try {
+      await repoGit(repoPath, [...BUILD_GIT, "merge", "--no-ff", "--no-verify", "-q", "-m", message, payload.branch]);
+    } catch (error) {
+      await repoGit(repoPath, ["merge", "--abort"]).catch(() => undefined);
+      const head = await repoGit(repoPath, ["rev-parse", "HEAD"]).then((out) => out.trim(), () => "");
+      if (head !== "" && head !== before) await repoGit(repoPath, ["reset", "-q", "--hard", before]).catch(() => undefined);
+      throw new ShipyardError(
+        "conflict",
+        `The change could not be merged into "${target}" (${firstLine(errorText(error))}). The checkout was left as it was. Reject this change and build the work item again, or resolve it by hand.`,
+      );
+    }
+    return (await repoGit(repoPath, ["rev-parse", "HEAD"])).trim();
+  }
+
+  /** A rejected change sends its work item back to `ready`, so it can be built again. */
+  private reopenWorkAfterRejectedChange(item: QueueItem, actor: Actor, note: string | undefined): void {
+    const workItemId = (item.payload as Partial<ChangePayload> | undefined)?.workItemId;
+    if (typeof workItemId !== "string" || !this.workExists(item.projectId, workItemId)) return;
+    const work = this.readWork(item.projectId, workItemId);
+    this.record({
+      actor,
+      projectId: item.projectId,
+      action: "change.rejected",
+      subject: work.id,
+      ref: { type: "work", id: work.id },
+      detail: note ? `${item.title}: ${note}` : item.title,
+    });
+    if (work.status === "change-review" && work.changeItemId === item.id) this.moveWork(work, "ready", actor);
+  }
+
+  /** Removes a build's worktree and branch. Best effort: it never throws. */
+  private async removeWorkspace(project: Project, workItemId: string): Promise<void> {
+    if (!SAFE_ID.test(workItemId)) return;
+    const wt = this.worktreePath(project.id, workItemId);
+    const repoPath = project.repo.path;
+    const hasRepo = Boolean(repoPath && isGitCheckout(repoPath));
+    if (hasRepo) await repoGit(repoPath!, ["worktree", "remove", "--force", wt]).catch(() => undefined);
+    try {
+      fs.rmSync(wt, { recursive: true, force: true });
+    } catch {
+      // Nothing more to do; the next build removes it again.
+    }
+    if (hasRepo) {
+      await repoGit(repoPath!, ["worktree", "prune"]).catch(() => undefined);
+      await repoGit(repoPath!, ["branch", "-q", "-D", `shipyard/${workItemId}`]).catch(() => undefined);
+    }
+    try {
+      this.yard.remove(".state", "builds", project.id, `${workItemId}.json`);
+    } catch {
+      // as above
+    }
+  }
+
+  /**
+   * After a build job ended: if its work item is still `building` no change was proposed, so the
+   * workspace goes and the item returns to `ready`. Call only while holding the yard's lock.
+   */
+  private async abandonBuild(job: Job, actor: Actor): Promise<void> {
+    const workItemId = job.params?.workItemId;
+    if (typeof workItemId !== "string" || !this.workExists(job.projectId, workItemId)) return;
+    const work = this.readWork(job.projectId, workItemId);
+    if (work.status !== "building" && work.status !== "dropped") return;
+    if (!this.yard.exists("projects", job.projectId, "project.yaml")) return;
+    await this.removeWorkspace(this.loadProject(job.projectId), workItemId);
+    if (work.status === "building") {
+      this.moveWork(work, "ready", actor);
+      await this.yard.commit(`work.status ${job.projectId}/${work.id} ready (build ended without a change)`);
+    }
+  }
+
   // ------------------------------------------------------------------- jobs
 
   async startJob(input: StartJobInput, actor: Actor): Promise<Job> {
@@ -808,6 +1285,13 @@ export class Core implements ShipyardCore {
       if (work.status !== "new") {
         throw new ShipyardError("conflict", `Work item ${workItemId} is ${work.status}; only a new work item can be shaped.`);
       }
+    }
+    if (input.type === "build") {
+      const workItemId = input.params?.workItemId;
+      if (typeof workItemId !== "string" || !this.workExists(project.id, workItemId)) {
+        throw new ShipyardError("invalid", "A build job needs params.workItemId naming a work item of this project.");
+      }
+      this.assertBuildable(project, workItemId);
     }
     return { project, handler, input: clean({ projectId: project.id, type: input.type, budgetUsd, params: input.params }) };
   }
@@ -984,6 +1468,8 @@ export class Core implements ShipyardCore {
         createWorkItem: (input) => this.createWorkItem(project.id, input, actor),
         setWorkStatus: (workItemId, status) => this.setWorkStatus(project.id, workItemId, status, actor),
         setProposedTier: (areaId, tier, evidence) => this.setProposedTier(project.id, areaId, tier, evidence, actor),
+        openWorkspace: (workItemId) => this.openWorkspace(job, workItemId, actor),
+        commitWorkspace: (workItemId, message) => this.commitWorkspace(job, workItemId, message),
         signal: controller.signal,
       };
 
@@ -1018,6 +1504,14 @@ export class Core implements ShipyardCore {
           job.itemIds.push(item.id);
         } catch (proposeError) {
           job.log.push({ at: this.iso(), message: `Could not add the budget item: ${errorText(proposeError)}` });
+        }
+      }
+      if (job.type === "build") {
+        // A build that ended without a change leaves nothing behind and frees its work item.
+        try {
+          await this.yard.exclusive(() => this.abandonBuild(job, actor));
+        } catch (cleanupError) {
+          job.log.push({ at: this.iso(), message: `Could not clean up the build's workspace: ${errorText(cleanupError)}` });
         }
       }
       await this.finishJob(job, outcome.status, outcome);
@@ -1186,6 +1680,8 @@ export class Core implements ShipyardCore {
       projectId: item.projectId,
       source: item.source,
       specItemId: item.specItemId,
+      changeItemId: item.changeItemId,
+      mergeCommit: item.mergeCommit,
       dropReason: item.dropReason,
       createdAt: item.createdAt,
       createdBy: item.createdBy,
@@ -1227,7 +1723,7 @@ export class Core implements ShipyardCore {
 
   /** The tier that governs a decision now: the stricter of the item's tier and the policy's current one. */
   private governingTier(policy: Policy, item: QueueItem): Tier {
-    const current = tierFor(policy, item.kind);
+    const current = item.kind === "change" ? currentChangeTier(policy, item) : tierFor(policy, item.kind);
     return RESTRICTIVENESS[current] > RESTRICTIVENESS[item.tier] ? current : item.tier;
   }
 
@@ -1238,8 +1734,15 @@ export class Core implements ShipyardCore {
     if (actor.kind === "system") {
       return { allowed: false, reason: "The system never decides review items; only the tier 1 rule accepts automatically." };
     }
-    const tier = this.governingTier(policy, item);
+    let tier = this.governingTier(policy, item);
     const isOwnerOnWeb = actor.kind === "human" && actor.via === "web";
+    if (tier === 0 && item.kind === "change") {
+      // It now touches an observe-only path: nobody can accept it. The owner can still reject it.
+      if (isOwnerOnWeb) {
+        return { allowed: true, reason: "This change now touches a tier 0 (observe only) path. It cannot be accepted; the owner can reject it." };
+      }
+      tier = 3;
+    }
     if (isOwnerOnWeb) return { allowed: true, reason: `Tier ${tier}: the owner decides in the web app.` };
     if (tier === 2 || tier === 1) {
       if (actor.kind === "agent" && actor.via === "mcp") {
@@ -1251,7 +1754,9 @@ export class Core implements ShipyardCore {
       ? "it changes the policy"
       : item.kind === "spec"
         ? "accepting a spec authorises the work"
-        : `${item.kind} items are at tier ${tier}`;
+        : item.kind === "change"
+          ? `it touches paths governed by tier ${tier}`
+          : `${item.kind} items are at tier ${tier}`;
     return { allowed: false, reason: `Only the owner can decide this, in the web app: ${why}.` };
   }
 
@@ -1401,6 +1906,105 @@ function tierFor(policy: Policy, kind: ReviewKind): Tier {
     policy.knowledgeAreas.find((candidate) => candidate.kind === kind) ??
     DEFAULT_KNOWLEDGE_AREAS.find((candidate) => candidate.kind === kind);
   return area ? area.tierInEffect : 3;
+}
+
+/** Runs git in a project's checkout or a build's worktree. Arguments are never passed through a shell. */
+function repoGit(cwd: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile("git", ["-C", cwd, ...args], { maxBuffer: 256 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } }, (error, stdout, stderr) => {
+      if (error) reject(new Error(`${stderr || stdout || error.message}`.trim()));
+      else resolve(stdout);
+    });
+  });
+}
+
+function isGitCheckout(repoPath: string): boolean {
+  return fs.existsSync(repoPath) && fs.existsSync(path.join(repoPath, ".git"));
+}
+
+function isCommit(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{7,64}$/.test(value);
+}
+
+function firstLine(text: string): string {
+  return text.split("\n").find((line) => line.trim() !== "")?.trim() ?? text;
+}
+
+/**
+ * The paths that differ between two commits. A rename is listed under its new path, and its old
+ * path is also listed as deleted: moving a file out of an area changes that area too.
+ */
+async function changedPaths(cwd: string, base: string, head: string): Promise<{ path: string; status: ChangedFile["status"] }[]> {
+  const out = await repoGit(cwd, ["diff", "--name-status", "-M", "-z", "--no-ext-diff", base, head]);
+  const tokens = out.split("\0");
+  const result: { path: string; status: ChangedFile["status"] }[] = [];
+  for (let i = 0; i < tokens.length; ) {
+    const code = tokens[i]!;
+    if (code === "") break;
+    if (code.startsWith("R") || code.startsWith("C")) {
+      const from = tokens[i + 1]!;
+      const to = tokens[i + 2]!;
+      if (code.startsWith("R")) {
+        result.push({ path: to, status: "renamed" });
+        result.push({ path: from, status: "deleted" });
+      } else {
+        result.push({ path: to, status: "added" });
+      }
+      i += 3;
+    } else {
+      const file = tokens[i + 1]!;
+      result.push({ path: file, status: code.startsWith("A") ? "added" : code.startsWith("D") ? "deleted" : "modified" });
+      i += 2;
+    }
+  }
+  return result;
+}
+
+/** The tier that governs a stored change under the policy as it is now. 0 when it touches an observe-only path. */
+function currentChangeTier(policy: Policy, item: QueueItem): Tier {
+  const payload = item.payload as Partial<ChangePayload> | undefined;
+  if (!payload || !Array.isArray(payload.files) || payload.files.length === 0) return 3;
+  const files = classifyPaths(
+    policy,
+    payload.files.map((file) => ({ path: String(file.path), status: file.status })),
+  );
+  if (files.some((file) => file.tier === 0)) return 0;
+  return changeTier(files, Array.isArray(payload.checks) ? payload.checks : []);
+}
+
+function checkBuild(build: unknown): BuildConfig {
+  const candidate = build as Partial<BuildConfig> | null;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new ShipyardError("invalid", "The build settings must have setup and checks command lists.");
+  }
+  const commands = (value: unknown, what: string): string[] => {
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || !value.every(isText)) {
+      throw new ShipyardError("invalid", `Each ${what} command must be non-empty text.`);
+    }
+    if (value.length > MAX_BUILD_COMMANDS) {
+      throw new ShipyardError("invalid", `At most ${MAX_BUILD_COMMANDS} ${what} commands are allowed.`);
+    }
+    return value.map((command: string) => command.trim());
+  };
+  return { setup: commands(candidate.setup, "setup"), checks: commands(candidate.checks, "check") };
+}
+
+function checkChecks(checks: unknown): CheckResult[] {
+  if (checks === undefined) return [];
+  if (!Array.isArray(checks)) throw new ShipyardError("invalid", "A change's checks must be a list.");
+  return checks.map((entry: Partial<CheckResult>) => {
+    if (!entry || typeof entry !== "object" || typeof entry.command !== "string" || typeof entry.ok !== "boolean") {
+      throw new ShipyardError("invalid", "Each check needs a command and whether it passed.");
+    }
+    return {
+      command: entry.command,
+      ok: entry.ok,
+      exitCode: typeof entry.exitCode === "number" ? entry.exitCode : null,
+      durationMs: typeof entry.durationMs === "number" && entry.durationMs >= 0 ? entry.durationMs : 0,
+      outputTail: typeof entry.outputTail === "string" ? entry.outputTail.slice(-4000) : "",
+    };
+  });
 }
 
 function checkAreaPayload(payload: unknown): AreaPayload {

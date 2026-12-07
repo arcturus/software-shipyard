@@ -3,7 +3,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { matchArea } from "../src/mcp/server.js";
 import { createApp } from "../src/server/app.js";
-import { MANAGER_TOKEN, OWNER_TOKEN, SCOPED_TOKEN, TOKENS, seededCore, type StubCore } from "./server.stub.js";
+import { MANAGER_TOKEN, OWNER_TOKEN, SCOPED_TOKEN, TOKENS, seedChange, seededCore, type StubCore } from "./server.stub.js";
 
 /**
  * The MCP layer, exercised through a real MCP client from the SDK that talks
@@ -73,6 +73,8 @@ const MANAGEMENT_TOOLS = [
   "create_work_item",
   "check_issues",
   "shape_work_item",
+  "build_work_item",
+  "get_change_diff",
 ];
 const MEMORY_TOOLS = ["list_memory", "read_memory", "search_memory", "get_area_tier", "propose"];
 
@@ -625,5 +627,211 @@ describe("policy pass, work items and Shape", () => {
       signals: [{ kind: "github", ref: "acme/fresh", excludeLabels: ["human-needed"] }],
     });
     expect(good.isError).toBe(false);
+  });
+});
+
+describe("build under tiers", () => {
+  const limitedToken = "agent-limited-0123456789abcdef";
+  const withLimitedManager = () => {
+    app = createApp({
+      core,
+      tokens: { ...TOKENS, agents: [...TOKENS.agents, { id: "ship-manager", token: limitedToken, manage: true, projects: ["shipyard"] }] },
+    });
+  };
+
+  it("builds a work item by starting a build job with its id and a budget, as the agent", async () => {
+    core.projects.get("shipyard")!.mode.access = "act";
+    const client = await connect(MANAGER_TOKEN);
+    const started = await callTool(client, "build_work_item", { projectId: "shipyard", workItemId: "w-ship", budgetUsd: 4 });
+    expect(started.isError).toBe(false);
+    expect(started.data.job.type).toBe("build");
+    expect(lastCall("startJob")!.args).toEqual([
+      { projectId: "shipyard", type: "build", budgetUsd: 4, params: { workItemId: "w-ship" } },
+      MANAGER,
+    ]);
+  });
+
+  it("leaves the build rules to the core and returns its refusals", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const observe = await callTool(client, "build_work_item", { projectId: "shipyard", workItemId: "w-ship", budgetUsd: 4 });
+    expect(observe.isError).toBe(true);
+    expect(observe.data.error.code).toBe("forbidden");
+    expect(observe.data.error.message).toMatch(/observe/);
+
+    core.projects.get("mike")!.mode.access = "act";
+    const notReady = await callTool(client, "build_work_item", { projectId: "mike", workItemId: "w-issue", budgetUsd: 4 });
+    expect(notReady.data.error.code).toBe("conflict");
+
+    const before = core.calls.length;
+    await expect(
+      callTool(client, "build_work_item", { projectId: "shipyard", workItemId: "w-ship", budgetUsd: 0 }).then((r) => {
+        if (r.isError) throw new Error(r.text);
+      }),
+    ).rejects.toThrow();
+    expect(core.calls.length).toBe(before);
+  });
+
+  it("accepts the build type on start_job", async () => {
+    core.projects.get("shipyard")!.mode.access = "act";
+    const client = await connect(MANAGER_TOKEN);
+    const started = await callTool(client, "start_job", {
+      projectId: "shipyard",
+      type: "build",
+      budgetUsd: 2,
+      params: { workItemId: "w-ship" },
+    });
+    expect(started.isError).toBe(false);
+    expect(started.data.job.params).toEqual({ workItemId: "w-ship" });
+  });
+
+  it("returns a change's diff, and says when it is gone", async () => {
+    seedChange(core);
+    const client = await connect(MANAGER_TOKEN);
+    const diff = await callTool(client, "get_change_diff", { projectId: "shipyard", itemId: "q-change" });
+    expect(diff.isError).toBe(false);
+    expect(diff.data).toEqual({ diff: expect.stringContaining("+hello"), truncated: false, available: true });
+    expect(lastCall("getChangeDiff")!.args).toEqual(["shipyard", "q-change"]);
+
+    core.diffs.clear();
+    const gone = await callTool(client, "get_change_diff", { projectId: "shipyard", itemId: "q-change" });
+    expect(gone.data).toEqual({ diff: "", truncated: false, available: false });
+
+    const missing = await callTool(client, "get_change_diff", { projectId: "shipyard", itemId: "q-nope" });
+    expect(missing.isError).toBe(true);
+    expect(missing.data.error.code).toBe("not_found");
+  });
+
+  it("shows a work item's built change", async () => {
+    seedChange(core);
+    const client = await connect(MANAGER_TOKEN);
+    const got = await callTool(client, "get_work_item", { projectId: "shipyard", workItemId: "w-built" });
+    expect(got.data.item.status).toBe("change-review");
+    expect(got.data.changeItem.id).toBe("q-change");
+    expect(got.data.specItem).toBeUndefined();
+  });
+
+  it("lists a change with whether this agent may decide it, and decides a tier 2 change as the agent", async () => {
+    seedChange(core, 2);
+    const client = await connect(MANAGER_TOKEN);
+    const listed = await callTool(client, "list_queue", { projectId: "shipyard", kind: "change" });
+    expect(listed.data.items).toHaveLength(1);
+    expect(listed.data.items[0].canDecide).toBe(true);
+
+    const decided = await callTool(client, "decide_queue_item", {
+      projectId: "shipyard",
+      itemId: "q-change",
+      decision: "accept",
+      note: "The owner said to merge it.",
+    });
+    expect(decided.isError).toBe(false);
+    expect(lastCall("decideQueueItem")!.args).toEqual([
+      "shipyard",
+      "q-change",
+      { decision: "accept", note: "The owner said to merge it." },
+      MANAGER,
+    ]);
+  });
+
+  it("cannot edit a change when deciding, and leaves a tier 3 change to the core's rule", async () => {
+    seedChange(core, 3);
+    const client = await connect(MANAGER_TOKEN);
+    const got = await callTool(client, "get_queue_item", { projectId: "shipyard", itemId: "q-change" });
+    expect(got.data.permission.allowed).toBe(false);
+
+    const decided = await callTool(client, "decide_queue_item", {
+      projectId: "shipyard",
+      itemId: "q-change",
+      decision: "accept",
+      editedBody: "Something else",
+      editedPayload: { tier: 1 },
+    });
+    // Extra arguments are not part of the tool; the core never sees them.
+    const passed = lastCall("decideQueueItem");
+    if (passed) expect(passed.args[2]).toEqual({ decision: "accept" });
+    else expect(decided.isError).toBe(true);
+  });
+
+  it("tells the agent that accepting a change merges it", async () => {
+    const { tools } = await (await connect(MANAGER_TOKEN)).listTools();
+    const decide = tools.find((t) => t.name === "decide_queue_item")!;
+    expect(decide.description).toMatch(/change item merges it/);
+    expect(decide.description).toMatch(/nothing is pushed/);
+    const build = tools.find((t) => t.name === "build_work_item")!;
+    expect(build.description).toMatch(/act mode/);
+  });
+
+  it("keeps the build tools inside a limited manager's projects, without touching the core", async () => {
+    seedChange(core);
+    core.projects.get("mike")!.mode.access = "act";
+    core.items.push({ ...core.items.find((i) => i.id === "q-change")!, projectId: "mike", id: "q-mike-change" });
+    core.diffs.set("mike/q-mike-change", "secret diff");
+    withLimitedManager();
+    const client = await connect(limitedToken);
+    const before = core.calls.length;
+    const attempts: [string, Record<string, unknown>][] = [
+      ["build_work_item", { projectId: "mike", workItemId: "w-issue", budgetUsd: 1 }],
+      ["get_change_diff", { projectId: "mike", itemId: "q-mike-change" }],
+      ["start_job", { projectId: "mike", type: "build", budgetUsd: 1, params: { workItemId: "w-issue" } }],
+      ["get_change_diff", { projectId: "nope", itemId: "q-change" }],
+    ];
+    for (const [name, args] of attempts) {
+      const result = await callTool(client, name, args);
+      expect(result.isError, name).toBe(true);
+      expect(result.data.error.code, name).toBe("not_found");
+      expect(result.text, name).not.toContain("secret diff");
+    }
+    expect(core.calls.length).toBe(before);
+    const own = await callTool(client, "get_change_diff", { projectId: "shipyard", itemId: "q-change" });
+    expect(own.data.available).toBe(true);
+  });
+
+  it("gives an agent without management rights neither build tool", async () => {
+    seedChange(core);
+    const client = await connect(SCOPED_TOKEN);
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    expect(names).not.toContain("build_work_item");
+    expect(names).not.toContain("get_change_diff");
+    const before = core.calls.length;
+    for (const [name, args] of [
+      ["build_work_item", { projectId: "mike", workItemId: "w-issue", budgetUsd: 1 }],
+      ["get_change_diff", { projectId: "mike", itemId: "q-change" }],
+    ] as [string, Record<string, unknown>][]) {
+      const result = await callTool(client, name, args).catch((error: Error) => ({ isError: true, text: error.message }));
+      expect(result.isError, name).toBe(true);
+    }
+    expect(core.calls.length).toBe(before);
+  });
+
+  it("never lets an agent create a project in act mode", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const { tools } = await client.listTools();
+    const schema = JSON.stringify(tools.find((t) => t.name === "create_project")!.inputSchema);
+    expect(schema).not.toContain('"act"');
+    expect(schema).not.toContain("checks");
+
+    const before = core.calls.filter((c) => c.method === "createProject").length;
+    const base = { id: "acting", name: "Acting", owner: { name: "Me" }, entry: "shape" };
+    for (const extra of [{ mode: { access: "act" } }, { mode: { storage: "overlay", access: "observe" } }]) {
+      const refused = await callTool(client, "create_project", { ...base, ...extra }).catch((error: Error) => ({
+        isError: true,
+        text: error.message,
+      }));
+      expect(refused.isError, JSON.stringify(extra)).toBe(true);
+    }
+    expect(core.calls.filter((c) => c.method === "createProject").length).toBe(before);
+
+    const created = await callTool(client, "create_project", { ...base, mode: { storage: "in-repo" } });
+    expect(created.isError).toBe(false);
+    expect(created.data.project.mode).toEqual({ storage: "in-repo", access: "observe" });
+  });
+
+  it("still finds a path's area and tier through the core's path rules", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const found = await callTool(client, "get_area_tier", { projectId: "mike", path: "backend/src/Billing/Invoice.ts" });
+    expect(found.data.area.id).toBe("billing");
+    expect(found.data.tierInEffect).toBe(3);
+    const none = await callTool(client, "get_area_tier", { projectId: "mike", path: "README.md" });
+    expect(none.data.area).toBeNull();
+    expect(none.data.tierInEffect).toBeNull();
   });
 });

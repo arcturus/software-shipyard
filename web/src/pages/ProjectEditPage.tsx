@@ -18,6 +18,16 @@ const SIGNAL_LABEL: Record<Signal["kind"], string> = {
   other: "Other",
 };
 
+const MAX_COMMANDS = 10;
+
+/** One command per line; empty lines are dropped. */
+function parseCommands(text: string): string[] {
+  return text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+}
+
 function parseLabels(text: string): string[] {
   return text
     .split(",")
@@ -68,6 +78,8 @@ function EditForm({ project }: { project: Project }) {
   const [storage, setStorage] = useState(project.mode.storage);
   const [access, setAccess] = useState(project.mode.access);
   const [confirmAct, setConfirmAct] = useState(false);
+  const [buildSetup, setBuildSetup] = useState((project.build?.setup ?? []).join("\n"));
+  const [buildChecks, setBuildChecks] = useState((project.build?.checks ?? []).join("\n"));
   const [submitted, setSubmitted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
@@ -81,11 +93,20 @@ function EditForm({ project }: { project: Project }) {
       ? "Write the repository as owner/repo."
       : undefined;
   const signalsValid = signals.every((s) => !signalError(s));
+  const setupCommands = parseCommands(buildSetup);
+  const checkCommands = parseCommands(buildChecks);
+  const buildError =
+    setupCommands.length > MAX_COMMANDS || checkCommands.length > MAX_COMMANDS
+      ? `At most ${MAX_COMMANDS} setup commands and ${MAX_COMMANDS} check commands.`
+      : undefined;
+  const buildChanged =
+    setupCommands.join("\n") !== (project.build?.setup ?? []).join("\n") ||
+    checkCommands.join("\n") !== (project.build?.checks ?? []).join("\n");
 
   const ownerChanged = ownerName.trim() !== project.owner.name;
   const turningOnAct = project.mode.access === "observe" && access === "act";
   const needsConfirm = turningOnAct && !confirmAct;
-  const valid = !nameError && !ownerError && !pathError && signalsValid && !needsConfirm;
+  const valid = !nameError && !ownerError && !pathError && signalsValid && !needsConfirm && !buildError;
 
   function setSignal(i: number, patch: Partial<SignalRow>) {
     setSignals(signals.map((s, j) => (j === i ? { ...s, ...patch } : s)));
@@ -117,6 +138,8 @@ function EditForm({ project }: { project: Project }) {
         }),
       mode: { storage, access },
     };
+    // Sent only when changed, so saving other fields never rewrites the commands.
+    if (buildChanged) input.build = { setup: setupCommands, checks: checkCommands };
     setBusy(true);
     setError(undefined);
     try {
@@ -352,11 +375,15 @@ function EditForm({ project }: { project: Project }) {
                 Until now the project was observe-only, so the tiers had no effect. Once it is acting, they do:
               </p>
               <ul>
-                <li>Tier 1 areas: an agent changes the code alone and you are told afterwards.</li>
-                <li>Tier 2 areas: an agent proposes a change and a person approves it.</li>
-                <li>Tier 3 areas: a person leads and the agent only assists.</li>
+                <li>Tier 1 areas: an agent's change merges at once when the checks pass, and you are told afterwards.</li>
+                <li>Tier 2 areas: an agent builds a change; you accept it, here or by instructing an agent.</li>
+                <li>Tier 3 areas, and paths in no area: an agent builds a change; only you can accept it, here.</li>
                 <li>Tier 0 areas stay read-only.</li>
               </ul>
+              <p>
+                An agent always works on its own branch in a separate worktree, never in your checkout's working
+                tree, and a change is only built for a work item whose spec you accepted.
+              </p>
               <p>
                 Check the tiers in effect on the <Link to={`/projects/${project.id}`}>project page</Link> first. You
                 can switch back to observe at any time.
@@ -371,6 +398,54 @@ function EditForm({ project }: { project: Project }) {
                 </span>
               ) : null}
             </div>
+          ) : null}
+        </fieldset>
+
+        <fieldset className="build-commands">
+          <legend>Build commands</legend>
+          <p className="field-hint">
+            What the shipyard runs after an agent has built a change, in that build's own worktree. Setup runs once
+            (for example <code>npm ci</code>); then every check must pass for the change to be proposed (for example{" "}
+            <code>npm run typecheck</code> and <code>npm test</code>).
+          </p>
+          <div className="note note-warn">
+            <p>
+              <strong>These commands run on this machine with your rights, on code an agent wrote, before anyone has reviewed it.</strong>
+            </p>
+            <p>
+              A test run executes whatever the agent put in the code and the tests. The agent itself has no shell, but
+              these commands give its code one. Only list commands you would be willing to run on an unread change,
+              and keep secrets out of the environment the shipyard runs in. Only you can set these, and only here.
+            </p>
+          </div>
+          <Field label="Setup commands (optional)" hint="One per line. A failing setup command fails the build.">
+            <textarea
+              rows={Math.max(2, setupCommands.length + 1)}
+              value={buildSetup}
+              onChange={(e) => setBuildSetup(e.target.value)}
+              placeholder="npm ci"
+              spellCheck={false}
+            />
+          </Field>
+          <Field
+            label="Check commands (optional)"
+            hint={
+              checkCommands.length === 0
+                ? "One per line. With no checks, nothing tests a change before it reaches you, and no change can merge on its own, whatever its tier."
+                : "One per line. Each must exit with 0. A change that only touches tier 1 areas merges on its own when all of these pass."
+            }
+            error={buildError}
+          >
+            <textarea
+              rows={Math.max(2, checkCommands.length + 1)}
+              value={buildChecks}
+              onChange={(e) => setBuildChecks(e.target.value)}
+              placeholder={"npm run typecheck\nnpm test"}
+              spellCheck={false}
+            />
+          </Field>
+          {buildChanged ? (
+            <p className="note note-info">You have changed the build commands. They take effect from the next build.</p>
           ) : null}
         </fieldset>
 

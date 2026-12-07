@@ -17,6 +17,8 @@ import type {
   Actor,
   AreaPayload,
   BudgetPayload,
+  ChangePayload,
+  ChangedFile,
   CreateProjectInput,
   DecideInput,
   ErrorCode,
@@ -111,7 +113,12 @@ function createApi(state: MockState) {
       ? { allowed: false, reason: `this item is already ${i.status}.` }
       : { allowed: true, reason: i.tier === 3 ? "Tier 3: the owner decides in the web app." : "Tier 2: the owner may decide." };
 
-  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape"];
+  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape", "build"];
+
+  /** Removes a build's pretend worktree and branch: its diff can no longer be shown. */
+  const discardBranch = (changeItemId: string | undefined) => {
+    if (changeItemId) delete state.diffs[changeItemId];
+  };
 
   function startJob(projectId: string, type: JobType, budgetUsd: number | undefined, params?: Record<string, unknown>): Job {
     const p = project(projectId);
@@ -126,6 +133,15 @@ function createApi(state: MockState) {
       const id = params?.workItemId;
       if (typeof id !== "string") throw new HttpError(400, "invalid", "shape needs params.workItemId.");
       if (workItem(projectId, id).status !== "new") throw new HttpError(409, "conflict", "Only a new work item can be shaped.");
+    }
+    if (type === "build") {
+      const id = params?.workItemId;
+      if (typeof id !== "string") throw new HttpError(400, "invalid", "build needs params.workItemId.");
+      const w = workItem(projectId, id);
+      if (w.status !== "ready" || !state.specs[w.id]) throw new HttpError(409, "conflict", "Only a work item that is ready, with an accepted spec, can be built.");
+      if (p.mode.access !== "act") {
+        throw new HttpError(403, "forbidden", "This project is observe-only, so agents may not write to it. Edit the project and switch its access to act to allow building.");
+      }
     }
     const created: Job = {
       id: `job-mock-${rand()}`,
@@ -145,6 +161,7 @@ function createApi(state: MockState) {
     log({ actor: OWNER, projectId, action: "job.started", subject: created.id, ref: { type: "job", id: created.id } });
     if (type === "intake") simulateIntake(created);
     else if (type === "shape") simulateShape(created);
+    else if (type === "build") simulateBuild(created);
     else if (type === "relearn-policy") simulatePolicy(created);
     else simulateJob(created);
     return created;
@@ -244,6 +261,130 @@ function createApi(state: MockState) {
       setWorkStatus(w, "spec-review", actor);
       finish(j, "Drafted a spec with 2 acceptance criteria touching 1 area.");
     });
+  }
+
+  function fail(j: Job, error: string) {
+    j.status = "failed";
+    j.finishedAt = now();
+    j.error = error;
+    j.log.push({ at: now(), message: error });
+    log({ actor: { kind: "system", id: j.type, via: "job", jobId: j.id }, projectId: j.projectId, action: "job.failed", subject: j.id, ref: { type: "job", id: j.id } });
+  }
+
+  /**
+   * A pretend build: one failed check, a second round, then a change item. The files land in the
+   * first area the spec names, so the governing tier follows the policy as it is now.
+   */
+  function simulateBuild(j: Job) {
+    const actor: Actor = { kind: "system", id: "build", via: "job", jobId: j.id };
+    const w = workItem(j.projectId, j.params!.workItemId as string);
+    const p = project(j.projectId);
+    const branch = `shipyard/${w.id}`;
+    setWorkStatus(w, "building", actor);
+    const say = (message: string) => j.log.push({ at: now(), message });
+    later(j, 500, () => ((j.status = "running"), (j.startedAt = now()), say(`Created a worktree on branch ${branch}.`), say("Worker started with write access to the worktree only.")));
+    later(j, 2000, () => ((j.spentUsd = 0.9), say("Worker finished. Committed 2 files.")));
+    later(j, 3000, () => say(`Setup: ${(p.build?.setup ?? []).join(", ") || "no setup commands"}.`));
+    later(j, 4000, () => {
+      const first = p.build?.checks[0];
+      if (first) say(`Check failed: ${first} (exit code 2). Round 2: gave the failing output back to the agent.`);
+      else say("No check commands are configured.");
+    });
+    later(j, 5500, () => ((j.spentUsd = 1.6), say("Worker finished. Committed 1 more file.")));
+    later(j, 7000, () => {
+      const pol = state.policies[j.projectId]!;
+      const spec = state.specs[w.id]!;
+      const area = pol.codeAreas.find((a) => spec.areaIds.includes(a.id)) ?? pol.codeAreas[0];
+      const dir = area ? area.paths[0]!.replace(/\/?\*\*.*$/, "") : "misc";
+      const tier = area ? area.tierInEffect : 3;
+      const files: ChangedFile[] = [
+        { path: `${dir}/${slug(w.title)}.ts`, status: "added", areaId: area?.id ?? null, tier },
+        { path: `${dir}/index.ts`, status: "modified", areaId: area?.id ?? null, tier },
+      ];
+      if (tier === 0) {
+        setWorkStatus(w, "ready", actor);
+        fail(j, `The change touches ${files[0]!.path}, which is in the tier 0 area "${area!.id}" (observe only). The branch was removed.`);
+        return;
+      }
+      const checks = (p.build?.checks ?? []).map((command) => ({ command, ok: true, exitCode: 0, durationMs: 4200, outputTail: `> ${command}\n\nAll good (mock).\n` }));
+      const governing = tier === 1 && checks.length === 0 ? 2 : tier;
+      const payload: ChangePayload = {
+        workItemId: w.id,
+        branch,
+        baseCommit: "9f3c2ab71d0e4c55a1b2c3d4e5f60718293a4b5c",
+        headCommit: "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+        files,
+        tier: governing,
+        checks,
+        outsideSpec: [],
+      };
+      const rejected = state.queue.find((i) => i.projectId === j.projectId && i.id === w.changeItemId && i.status === "rejected");
+      const change: QueueItem = {
+        id: `q-mock-${rand()}`,
+        projectId: j.projectId,
+        kind: "change",
+        title: w.title,
+        body: [
+          "## What I did",
+          "",
+          `Implemented “${w.title}” in ${files.length} files.`,
+          "",
+          "## Acceptance criteria",
+          "",
+          ...spec.acceptanceCriteria.map((c) => `- **Met.** *${c}* Covered by the new code (mock).`),
+          "",
+          "## Notes",
+          "",
+          "- The first check run failed; I fixed it and the second run passed.",
+          ...(rejected?.decision?.note ? [`- The earlier change was rejected with the note “${rejected.decision.note}”; this build takes it into account.`] : []),
+        ].join("\n"),
+        anchor: { commit: payload.baseCommit, date: now() },
+        evidence: [],
+        payload,
+        status: "pending",
+        tier: governing,
+        proposedBy: actor,
+        jobId: j.id,
+        createdAt: now(),
+      };
+      state.queue.unshift(change);
+      state.diffs[change.id] = [
+        `diff --git a/${files[0]!.path} b/${files[0]!.path}`,
+        "new file mode 100644",
+        "--- /dev/null",
+        `+++ b/${files[0]!.path}`,
+        "@@ -0,0 +1,3 @@",
+        `+// ${w.title}`,
+        "+export function run(): void {",
+        "+}",
+        `diff --git a/${files[1]!.path} b/${files[1]!.path}`,
+        `--- a/${files[1]!.path}`,
+        `+++ b/${files[1]!.path}`,
+        "@@ -1,2 +1,3 @@",
+        " export * from \"./existing\";",
+        `+export * from "./${slug(w.title)}";`,
+        " // end",
+        "",
+      ].join("\n");
+      j.itemIds.push(change.id);
+      j.spentUsd = 1.74;
+      w.changeItemId = change.id;
+      setWorkStatus(w, "change-review", actor);
+      say(`Checks passed. Proposed the change. Governing tier ${governing}.`);
+      if (governing === 1) {
+        // Tier 1: accepted, and so merged, without waiting.
+        merge(change, w, { kind: "system", id: "auto-accept", via: "job" }, "auto");
+      }
+      finish(j, governing === 1 ? "Built the change; it touched only tier 1 areas and the checks passed, so it was merged." : "Built the change and proposed it for review.");
+    });
+  }
+
+  function merge(i: QueueItem, w: WorkItem, by: Actor, mode: NonNullable<QueueItem["decision"]>["mode"]) {
+    w.mergeCommit = "f60718293a4b5c6d7e8f90123456789ab0c1d2e3";
+    setWorkStatus(w, "done", by);
+    i.status = "accepted";
+    i.decision = { by, at: now(), edited: false, mode };
+    log({ actor: by, projectId: i.projectId, action: "change.merged", subject: w.id, detail: w.title, ref: { type: "work", id: w.id } });
   }
 
   function simulatePolicy(j: Job) {
@@ -348,6 +489,39 @@ function createApi(state: MockState) {
     if (i.status !== "pending") throw new HttpError(409, "conflict", `This item is already ${i.status}.`);
     if (input.decision !== "accept" && input.decision !== "reject") {
       throw new HttpError(400, "invalid", "decision must be accept or reject.");
+    }
+    if (i.kind === "change") {
+      const p = i.payload as ChangePayload;
+      const w = workItem(i.projectId, p.workItemId);
+      if (input.editedTitle !== undefined || input.editedBody !== undefined || input.editedPayload !== undefined) {
+        throw new HttpError(400, "invalid", "A change cannot be edited. Accept what was built or reject it.");
+      }
+      if (input.decision === "accept") {
+        const pol = state.policies[i.projectId]!;
+        const blocked = p.files.find((f) => pol.codeAreas.find((a) => a.id === f.areaId)?.tierInEffect === 0);
+        if (blocked) throw new HttpError(403, "forbidden", `This change touches ${blocked.path}, which is now in a tier 0 area (observe only). It cannot be accepted; reject it instead.`);
+        const dirty = state.dirtyCheckoutFor.indexOf(i.id);
+        if (dirty >= 0) {
+          // The pretend checkout is clean on the next try.
+          state.dirtyCheckoutFor.splice(dirty, 1);
+          const pr = project(i.projectId);
+          throw new HttpError(
+            409,
+            "conflict",
+            `The checkout at ${pr.repo.path} has uncommitted changes to tracked files:\n  M app/reader/ReaderView.tsx\n  M package.json\nCommit or stash them, make sure the checkout is on ${pr.repo.defaultBranch ?? "its default branch"}, then accept again. Nothing was merged.`,
+          );
+        }
+        merge(i, w, OWNER, "human-web");
+        if (input.note) i.decision!.note = input.note;
+      } else {
+        discardBranch(i.id);
+        setWorkStatus(w, "ready", OWNER);
+        i.status = "rejected";
+        i.decision = { by: OWNER, at: now(), edited: false, mode: "human-web" };
+        if (input.note) i.decision.note = input.note;
+        log({ actor: OWNER, projectId: i.projectId, action: "change.rejected", subject: w.id, detail: w.title, ref: { type: "work", id: w.id } });
+      }
+      return i;
     }
     const edited =
       input.decision === "accept" &&
@@ -491,7 +665,13 @@ function createApi(state: MockState) {
       if (input.owner !== undefined && !input.owner.name?.trim()) throw new HttpError(400, "invalid", "Every project needs an owner.");
       if (input.repo?.path && !input.repo.path.startsWith("/")) throw new HttpError(400, "invalid", "The checkout path must be absolute.");
       const changed: string[] = [];
-      for (const key of ["name", "description", "owner", "people", "repo", "signals"] as const) {
+      if (input.build !== undefined) {
+        const lists = [input.build.setup, input.build.checks];
+        if (!lists.every((l) => Array.isArray(l) && l.length <= 10 && l.every((c) => typeof c === "string" && c.trim() !== ""))) {
+          throw new HttpError(400, "invalid", "Build commands must be non-empty strings, at most 10 of each.");
+        }
+      }
+      for (const key of ["name", "description", "owner", "people", "repo", "signals", "build"] as const) {
         if (input[key] !== undefined && JSON.stringify(input[key]) !== JSON.stringify(p[key] ?? "")) {
           (p as unknown as Record<string, unknown>)[key] = input[key];
           changed.push(key);
@@ -536,7 +716,8 @@ function createApi(state: MockState) {
         const w = workItem(b, d);
         if (!e && method === "GET") {
           const specItem = w.specItemId ? state.queue.find((i) => i.projectId === b && i.id === w.specItemId) : undefined;
-          return [200, { item: w, spec: state.specs[w.id], specItem }];
+          const changeItem = w.changeItemId ? state.queue.find((i) => i.projectId === b && i.id === w.changeItemId) : undefined;
+          return [200, { item: w, spec: state.specs[w.id], specItem, changeItem }];
         }
         if (e === "drop" && method === "POST") {
           const reason = ((body ?? {}) as { reason?: string }).reason?.trim();
@@ -547,6 +728,20 @@ function createApi(state: MockState) {
           if (pendingSpec) {
             pendingSpec.status = "rejected";
             pendingSpec.decision = { by: OWNER, at: now(), edited: false, mode: "human-web", note: "work item dropped" };
+          }
+          const runningBuild = state.jobs.find(
+            (j) => j.projectId === b && j.type === "build" && j.params?.workItemId === w.id && (j.status === "queued" || j.status === "running"),
+          );
+          if (runningBuild) {
+            runningBuild.status = "cancelled";
+            runningBuild.finishedAt = now();
+            runningBuild.log.push({ at: now(), message: "Cancelled: the work item was dropped." });
+          }
+          const pendingChange = state.queue.find((i) => i.projectId === b && i.id === w.changeItemId && i.status === "pending");
+          if (pendingChange) {
+            pendingChange.status = "rejected";
+            pendingChange.decision = { by: OWNER, at: now(), edited: false, mode: "human-web", note: "work item dropped" };
+            discardBranch(pendingChange.id);
           }
           w.status = "dropped";
           w.dropReason = reason;
@@ -570,6 +765,11 @@ function createApi(state: MockState) {
     if (a === "projects" && b && c === "queue" && d) {
       const i = item(b, d);
       if (method === "GET" && !e) return [200, { item: i, permission: permission(i) }];
+      if (method === "GET" && e === "diff") {
+        if (i.kind !== "change") throw new HttpError(400, "invalid", "Only a change item has a diff.");
+        const diff = state.diffs[i.id];
+        return [200, diff === undefined ? { diff: "", truncated: false, available: false } : { diff, truncated: false, available: true }];
+      }
       if (method === "POST" && e === "decision") return [200, { item: decide(i, body as DecideInput) }];
     }
 
@@ -646,6 +846,11 @@ function createApi(state: MockState) {
         j.status = "cancelled";
         j.finishedAt = now();
         j.log.push({ at: now(), message: "Cancelled by the owner." });
+        if (j.type === "build") {
+          // A build that ends without a change: the branch is removed and the work item is ready again.
+          const w = state.work.find((x) => x.projectId === j.projectId && x.id === j.params?.workItemId);
+          if (w && w.status === "building") setWorkStatus(w, "ready", OWNER);
+        }
         log({ actor: OWNER, projectId: j.projectId, action: "job.cancelled", subject: j.id, ref: { type: "job", id: j.id } });
         return [200, { job: j }];
       }

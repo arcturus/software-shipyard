@@ -12,7 +12,7 @@ import {
   type QueueItem,
   type ShipyardCore,
 } from "../core/types.js";
-import { jobParamsSchema, modeSchema, ownerSchema, personSchema, repoSchema, signalSchema } from "../server/schemas.js";
+import { jobParamsSchema, ownerSchema, personSchema, repoSchema, signalSchema } from "../server/schemas.js";
 import { matchArea } from "../core/paths.js";
 import type { AgentToken } from "../server/tokens.js";
 
@@ -127,7 +127,12 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
             .describe(
               'Where work and problems come from. For kind "github", ref is "owner/repo" and excludeLabels lists labels whose issues are left for people (default: human-needed).',
             ),
-          mode: modeSchema.optional(),
+          mode: z
+            .strictObject({ storage: z.enum(["overlay", "in-repo"]).optional() })
+            .optional()
+            .describe(
+              "Only the storage mode can be chosen here. A project created by an agent always starts with observe access; only the owner, in the web app, can switch it to act.",
+            ),
           entry: z.enum(["shape", "relearn"]),
         },
       },
@@ -144,12 +149,12 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
       "start_job",
       {
         description:
-          "Start a job on a project. It runs in the background; follow it with get_job. Its results arrive as review items in the queue. Types: relearn-map (propose code areas and a system map), relearn-policy (propose a tier for each confirmed area), intake (turn open GitHub issues into work items; free, no budget), shape (draft a spec for one work item; params: { workItemId }). budgetUsd is a spending cap, required for every type except intake: the job stops when it is reached.",
+          "Start a job on a project. It runs in the background; follow it with get_job. Its results arrive as review items in the queue. Types: relearn-map (propose code areas and a system map), relearn-policy (propose a tier for each confirmed area), intake (turn open GitHub issues into work items; free, no budget), shape (draft a spec for one work item; params: { workItemId }), build (implement a ready work item on its own branch, under the tiers; params: { workItemId }; the project must be in act mode). budgetUsd is a spending cap, required for every type except intake: the job stops when it is reached.",
         inputSchema: {
           projectId: projectIdField,
           type: z.enum(JOB_TYPES),
           budgetUsd: z.number().nonnegative().optional().describe("Spending cap in US dollars."),
-          params: jobParamsSchema.optional().describe("Job-specific input, e.g. { workItemId } for shape."),
+          params: jobParamsSchema.optional().describe("Job-specific input, e.g. { workItemId } for shape and build."),
         },
       },
       ({ projectId, type, budgetUsd, params }) =>
@@ -187,22 +192,29 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
       "get_work_item",
       {
         description:
-          "Get one work item: its intent and source, its accepted spec if it has one, and the review item holding its latest drafted spec.",
+          "Get one work item: its intent and source, its accepted spec if it has one, and the review items holding its latest drafted spec (specItem) and its latest built change (changeItem).",
         inputSchema: { projectId: projectIdField, workItemId: z.string().min(1) },
       },
       ({ projectId, workItemId }) =>
         run(async () => {
           assertVisible(projectId);
           const { item, spec } = await core.getWorkItem(projectId, workItemId);
-          let specItem: QueueItem | undefined;
-          if (item.specItemId !== undefined) {
+          const linked = async (itemId: string | undefined): Promise<QueueItem | undefined> => {
+            if (itemId === undefined) return undefined;
             try {
-              specItem = await core.getQueueItem(projectId, item.specItemId);
+              return await core.getQueueItem(projectId, itemId);
             } catch (error) {
-              if (!(error instanceof ShipyardError && error.code === "not_found")) throw error;
+              if (error instanceof ShipyardError && error.code === "not_found") return undefined;
+              throw error;
             }
-          }
-          return { item, ...(spec !== undefined ? { spec } : {}), ...(specItem !== undefined ? { specItem } : {}) };
+          };
+          const [specItem, changeItem] = await Promise.all([linked(item.specItemId), linked(item.changeItemId)]);
+          return {
+            item,
+            ...(spec !== undefined ? { spec } : {}),
+            ...(specItem !== undefined ? { specItem } : {}),
+            ...(changeItem !== undefined ? { changeItem } : {}),
+          };
         }),
     );
 
@@ -253,6 +265,38 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
         run(async () => {
           assertVisible(projectId);
           return { job: await core.startJob({ projectId, type: "shape", budgetUsd, params: { workItemId } }, actor) };
+        }),
+    );
+
+    server.registerTool(
+      "build_work_item",
+      {
+        description:
+          "Build a ready work item (a build job): an agent implements the accepted spec in a separate git worktree on its own branch. It can only write files there; it cannot run commands, use git or reach the network, and it cannot write to tier 0 areas. The shipyard commits its work, runs the project's checks and proposes the result as a change item in the review queue. The governing tier is the most restrictive among the paths touched: tier 1 merges at once, tier 2 waits for the owner (in the web app or by instructing an agent), tier 3 or a path in no area waits for the owner in the web app. The project must be in act mode, which only the owner can set. budgetUsd is a spending cap.",
+        inputSchema: {
+          projectId: projectIdField,
+          workItemId: z.string().min(1),
+          budgetUsd: z.number().positive().describe("Spending cap in US dollars."),
+        },
+      },
+      ({ projectId, workItemId, budgetUsd }) =>
+        run(async () => {
+          assertVisible(projectId);
+          return { job: await core.startJob({ projectId, type: "build", budgetUsd, params: { workItemId } }, actor) };
+        }),
+    );
+
+    server.registerTool(
+      "get_change_diff",
+      {
+        description:
+          "Get the unified diff of a change item (what a build changed, base to head). truncated is true when the diff was cut for size; available is false when the branch and its commits are gone, for example after a rejection. Read it before deciding a change the owner asked you to decide.",
+        inputSchema: { projectId: projectIdField, itemId: z.string().min(1) },
+      },
+      ({ projectId, itemId }) =>
+        run(async () => {
+          assertVisible(projectId);
+          return await core.getChangeDiff(projectId, itemId);
         }),
     );
 
@@ -323,7 +367,7 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
       "decide_queue_item",
       {
         description:
-          "Accept or reject a review item. Only call this when the owner has told you to decide this specific item; never decide on your own judgement. The decision is recorded as made by this agent on the owner's instruction. Policy items (areas, tier changes) and specs can only be decided by the owner in the web app, and the shipyard will refuse them here.",
+          "Accept or reject a review item. Only call this when the owner has told you to decide this specific item; never decide on your own judgement. The decision is recorded as made by this agent on the owner's instruction. Policy items (areas, tier changes) and specs can only be decided by the owner in the web app, and the shipyard will refuse them here. Accepting a change item merges it into the default branch of the project's local checkout (nothing is pushed), so read its diff with get_change_diff first; only tier 2 changes can be decided here, and a change cannot be edited, only accepted or rejected.",
         inputSchema: {
           projectId: projectIdField,
           itemId: z.string().min(1),

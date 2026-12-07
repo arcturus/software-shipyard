@@ -27,6 +27,7 @@ export const REVIEW_KINDS = [
   "drift",
   "budget",
   "spec",
+  "change",
 ] as const satisfies readonly ReviewKind[];
 
 type Missing<All, Listed> = Exclude<All, Listed>;
@@ -47,6 +48,7 @@ export const KIND_LABEL: Record<ReviewKind, string> = {
   drift: "Drift finding",
   budget: "Budget",
   spec: "Spec",
+  change: "Change",
 };
 
 export const KIND_PLURAL: Record<MemoryKind, string> = {
@@ -76,9 +78,9 @@ export const TIER_NAME: Record<Tier, string> = {
 /** What a tier means for work on code. */
 export const TIER_CODE_HELP: Record<Tier, string> = {
   0: "Agents read and record only.",
-  1: "The agent acts; you are told afterwards.",
-  2: "The agent proposes; a human approves.",
-  3: "A human leads; the agent only assists.",
+  1: "The agent acts alone: its change merges once the checks pass, and you are told afterwards.",
+  2: "The agent proposes a change; you approve it, here or by instructing an agent.",
+  3: "Human-led: the agent assists, and only you can accept its change, here in the web app.",
 };
 
 /** What a tier means for a review item. */
@@ -87,6 +89,14 @@ export const TIER_REVIEW_HELP: Record<Tier, string> = {
   1: "Accepted automatically; you are told and can revert.",
   2: "You decide, here or by instructing an agent.",
   3: "Only you, here in the web app.",
+};
+
+/** What a tier means for a change an agent built: who accepts it, and so who merges it. */
+export const TIER_CHANGE_HELP: Record<Tier, string> = {
+  0: "Agents may not write here. A change touching this cannot be accepted.",
+  1: "Merged at once, without waiting for a person; you are told.",
+  2: "You accept it, here or by instructing an agent.",
+  3: "Only you can accept it, here in the web app.",
 };
 
 export const STATUS_LABEL: Record<QueueStatus, string> = {
@@ -100,6 +110,7 @@ export const JOB_TYPE_LABEL: Record<JobType, string> = {
   "relearn-policy": "Relearn: policy pass",
   intake: "Check for new issues",
   shape: "Shape: draft a spec",
+  build: "Build: implement a work item",
 };
 
 /** Jobs that call no agent and so cost nothing. */
@@ -116,17 +127,25 @@ export const WORK_STATUS_LABEL: Record<WorkStatus, string> = {
   dropped: "Dropped",
 };
 
-/** The path a work item follows. Only the steps up to "ready" are in use so far. */
-export const WORK_PATH: readonly WorkStatus[] = ["new", "shaping", "spec-review", "ready"];
+/** The path a work item follows, from intent to merged change. */
+export const WORK_PATH: readonly WorkStatus[] = [
+  "new",
+  "shaping",
+  "spec-review",
+  "ready",
+  "building",
+  "change-review",
+  "done",
+];
 
 export const WORK_STATUS_HELP: Record<WorkStatus, string> = {
   new: "Nobody has shaped it yet. Start Shape to have an agent draft a spec.",
   shaping: "An agent is reading the memory and the code to draft a spec.",
   "spec-review": "A drafted spec is waiting for your review.",
   ready: "You accepted the spec. The work is authorised and ready to build.",
-  building: "An agent is implementing the accepted spec.",
-  "change-review": "A change is waiting for your review.",
-  done: "The change was merged.",
+  building: "An agent is implementing the accepted spec on its own branch.",
+  "change-review": "A built change is waiting in the review queue. Accepting it merges it.",
+  done: "The change was merged into the default branch of the local checkout.",
   dropped: "This work was dropped and will not be done.",
 };
 
@@ -196,6 +215,8 @@ export function acceptEffect(kind: ReviewKind): string {
       return "Accepting starts a new run of the job with the budget shown above. Rejecting leaves the job stopped.";
     case "spec":
       return "Accepting authorises this work: the spec is recorded and the work item becomes ready to build. Rejecting sends the work item back to new, and your note guides the next draft.";
+    case "change":
+      return "Accepting merges this change into the default branch of the project's local checkout. Nothing is pushed. Rejecting discards the branch and sends the work item back to ready; your note is given to the next build.";
     default:
       return "";
   }

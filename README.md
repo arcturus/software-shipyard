@@ -42,9 +42,17 @@ On start it prints:
 - Shape: an agent drafts a spec for a work item, with acceptance criteria, the areas it touches and their tiers, open questions and the memory it relied on. Only the owner can accept a spec.
 - The review queue: accept, edit or reject each proposal. Accepted items become memory files, policy changes or specs in the yard, one git commit per action.
 - The autonomy rules for knowledge: tier 3 items can only be decided in the web app, tier 2 items also by an agent on instruction, tightening is automatic and loosening needs the owner.
+- Build: with the project in act mode, an agent implements a ready work item on its own branch, in a separate git worktree. It can only read and write files there: no shell, no git, no network. The shipyard commits its work, runs the project's check commands, and checks every changed path against the policy. The result is a change to review, with the diff. Accepting it merges it into the local checkout; nothing is pushed.
+- The tiers for code: tier 0 paths cannot be written; a tier 1 change merges at once if its checks passed; tier 2 needs the owner, in the web app or through an agent on instruction; tier 3, and any path in no area, needs the owner in the web app.
 - A spending cap on every job that uses an agent.
+- A backup of the yard: if it has an `origin` remote, it is pushed after each commit.
 
-Not built yet: agents building a work item under the tiers, learning after a merge, depth passes, the drift report, and live signals.
+Not built yet: learning after a merge, depth passes, the drift report, live signals and a scheduler.
+
+Known limits:
+
+- The check commands run code an agent wrote, on this machine and with your rights, before you have reviewed it. Only the owner can set them.
+- An agent running as the same operating-system user can read the owner's token.
 
 ## Develop
 

@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/server/app.js";
 import { loadOrCreateTokens, tokensPath } from "../src/server/tokens.js";
-import { MANAGER_TOKEN, OWNER_TOKEN, TOKENS, seededCore, type StubCore } from "./server.stub.js";
+import { MANAGER_TOKEN, OWNER_TOKEN, TOKENS, seedChange, seededCore, type StubCore } from "./server.stub.js";
 
 const OWNER = { kind: "human", id: "owner", via: "web" };
 
@@ -545,6 +545,138 @@ describe("policy pass, work items and Shape", () => {
     expect((await call("PATCH", "/api/projects/mike", { name: "X" }, MANAGER_TOKEN)).status).toBe(401);
     expect((await call("POST", "/api/projects/mike/work", { title: "T", intent: "I" }, MANAGER_TOKEN)).status).toBe(401);
     expect((await call("POST", "/api/projects/mike/work/w-issue/drop", { reason: "r" }, MANAGER_TOKEN)).status).toBe(401);
+    expect(core.calls).toHaveLength(0);
+  });
+});
+
+describe("build under tiers", () => {
+  it("returns the diff of a change item", async () => {
+    seedChange(core);
+    const res = await call("GET", "/api/projects/shipyard/queue/q-change/diff");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toEqual({ diff: expect.stringContaining("+hello"), truncated: false, available: true });
+    expect(lastCall("getChangeDiff")!.args).toEqual(["shipyard", "q-change"]);
+  });
+
+  it("says when a change's commits are gone, and maps the core's errors on the diff route", async () => {
+    seedChange(core);
+    core.diffs.clear();
+    expect(await (await call("GET", "/api/projects/shipyard/queue/q-change/diff")).json()).toEqual({
+      diff: "",
+      truncated: false,
+      available: false,
+    });
+    expect((await call("GET", "/api/projects/shipyard/queue/q-nope/diff")).status).toBe(404);
+    expect((await call("GET", "/api/projects/nope/queue/q-change/diff")).status).toBe(404);
+    expect((await call("GET", "/api/projects/shipyard/queue/q-ship/diff")).status).toBe(400);
+  });
+
+  it("still serves the item itself beside its diff route", async () => {
+    seedChange(core);
+    const body = await (await call("GET", "/api/projects/shipyard/queue/q-change")).json();
+    expect(body.item.kind).toBe("change");
+    expect(body.item.payload.files[0].path).toBe("docs/hello.md");
+    expect(body.permission.allowed).toBe(true);
+  });
+
+  it("lists change items through the queue's kind filter", async () => {
+    seedChange(core);
+    const body = await (await call("GET", "/api/queue?kind=change")).json();
+    expect(body.items.map((i: { id: string }) => i.id)).toEqual(["q-change"]);
+  });
+
+  it("passes build commands through on a project update, as the owner", async () => {
+    const build = { setup: ["npm ci"], checks: ["npm run typecheck", "npm test"] };
+    const res = await call("PATCH", "/api/projects/shipyard", { build, mode: { access: "act" } });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.project.build).toEqual(build);
+    expect(body.project.mode.access).toBe("act");
+    expect(lastCall("updateProject")!.args).toEqual(["shipyard", { build, mode: { access: "act" } }, OWNER]);
+  });
+
+  it("checks the shape of build commands before calling the core", async () => {
+    const bad: unknown[] = [
+      { build: { setup: ["npm ci"] } },
+      { build: { checks: ["npm test"] } },
+      { build: { setup: [], checks: [""] } },
+      { build: { setup: [], checks: ["   "] } },
+      { build: { setup: "npm ci", checks: [] } },
+      { build: { setup: [], checks: [], shell: "bash" } },
+      { build: { setup: [], checks: Array.from({ length: 11 }, (_, i) => `echo ${i}`) } },
+    ];
+    for (const body of bad) {
+      const res = await call("PATCH", "/api/projects/shipyard", body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+    }
+    expect(lastCall("updateProject")).toBeUndefined();
+    expect((await call("PATCH", "/api/projects/shipyard", { build: { setup: [], checks: [] } })).status).toBe(200);
+  });
+
+  it("starts a build job with the work item's id, and maps the core's refusals", async () => {
+    const url = "/api/projects/shipyard/jobs";
+    const body = { type: "build", budgetUsd: 3, params: { workItemId: "w-ship" } };
+    const observe = await call("POST", url, body);
+    expect(observe.status).toBe(403);
+    expect((await observe.json()).error.message).toMatch(/observe/);
+
+    core.projects.get("shipyard")!.mode.access = "act";
+    expect((await call("POST", url, { type: "build", params: { workItemId: "w-ship" } })).status).toBe(400);
+    expect((await call("POST", url, { type: "build", budgetUsd: 3 })).status).toBe(400);
+    const started = await call("POST", url, body);
+    expect(started.status).toBe(202);
+    expect((await started.json()).job.type).toBe("build");
+    expect(lastCall("startJob")!.args).toEqual([{ projectId: "shipyard", ...body }, OWNER]);
+
+    core.projects.get("mike")!.mode.access = "act";
+    const notReady = await call("POST", "/api/projects/mike/jobs", { type: "build", budgetUsd: 3, params: { workItemId: "w-issue" } });
+    expect(notReady.status).toBe(409);
+  });
+
+  it("returns a work item with the review item holding its built change", async () => {
+    seedChange(core);
+    const body = await (await call("GET", "/api/projects/shipyard/work/w-built")).json();
+    expect(body.item.status).toBe("change-review");
+    expect(body.changeItem.id).toBe("q-change");
+    expect(body.changeItem.payload.branch).toBe("shipyard/w-built");
+    expect(body.specItem).toBeUndefined();
+
+    core.work.find((w) => w.id === "w-built")!.changeItemId = "q-missing";
+    const gone = await call("GET", "/api/projects/shipyard/work/w-built");
+    expect(gone.status).toBe(200);
+    expect((await gone.json()).changeItem).toBeUndefined();
+
+    expect((await (await call("GET", "/api/projects/mike/work/w-issue")).json()).changeItem).toBeUndefined();
+  });
+
+  it("decides a change as the owner and passes a conflict from the merge through in full", async () => {
+    seedChange(core, 3);
+    const url = "/api/projects/shipyard/queue/q-change/decision";
+    const accepted = await call("POST", url, { decision: "accept" });
+    expect(accepted.status).toBe(200);
+    expect(lastCall("decideQueueItem")!.args).toEqual(["shipyard", "q-change", { decision: "accept" }, OWNER]);
+
+    const message = "The checkout has uncommitted changes to tracked files. Commit or stash them, then accept again.";
+    core.decideQueueItem = async () => {
+      throw new (await import("../src/core/types.js")).ShipyardError("conflict", message);
+    };
+    const refused = await call("POST", url, { decision: "accept" });
+    expect(refused.status).toBe(409);
+    expect((await refused.json()).error).toEqual({ code: "conflict", message });
+  });
+
+  it("never lets an agent token read a diff, set build commands or start a build", async () => {
+    seedChange(core);
+    expect((await call("GET", "/api/projects/shipyard/queue/q-change/diff", undefined, MANAGER_TOKEN)).status).toBe(401);
+    expect(
+      (await call("PATCH", "/api/projects/shipyard", { build: { setup: [], checks: ["true"] } }, MANAGER_TOKEN)).status,
+    ).toBe(401);
+    expect(
+      (await call("POST", "/api/projects/shipyard/jobs", { type: "build", budgetUsd: 1, params: { workItemId: "w-ship" } }, MANAGER_TOKEN))
+        .status,
+    ).toBe(401);
+    expect((await call("GET", "/api/projects/shipyard/queue/q-change/diff", undefined, null)).status).toBe(401);
     expect(core.calls).toHaveLength(0);
   });
 });

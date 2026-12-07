@@ -77,18 +77,28 @@ export async function countOpenWork(core: ShipyardCore, projectId: string): Prom
   return items.filter((item) => item.status !== "done" && item.status !== "dropped").length;
 }
 
-/** A work item with its accepted spec and the review item holding its latest drafted spec. */
+/**
+ * A work item with its accepted spec and the review items holding its latest
+ * drafted spec and its latest built change. Used by the web API and the MCP layer.
+ */
 export async function workItemView(core: ShipyardCore, projectId: string, workItemId: string) {
   const { item, spec } = await core.getWorkItem(projectId, workItemId);
-  let specItem: QueueItem | undefined;
-  if (item.specItemId !== undefined) {
+  const linked = async (itemId: string | undefined): Promise<QueueItem | undefined> => {
+    if (itemId === undefined) return undefined;
     try {
-      specItem = await core.getQueueItem(projectId, item.specItemId);
+      return await core.getQueueItem(projectId, itemId);
     } catch (error) {
-      if (!(error instanceof ShipyardError && error.code === "not_found")) throw error;
+      if (error instanceof ShipyardError && error.code === "not_found") return undefined;
+      throw error;
     }
-  }
-  return { item, ...(spec !== undefined ? { spec } : {}), ...(specItem !== undefined ? { specItem } : {}) };
+  };
+  const [specItem, changeItem] = await Promise.all([linked(item.specItemId), linked(item.changeItemId)]);
+  return {
+    item,
+    ...(spec !== undefined ? { spec } : {}),
+    ...(specItem !== undefined ? { specItem } : {}),
+    ...(changeItem !== undefined ? { changeItem } : {}),
+  };
 }
 
 /** Drops keys whose value is undefined, so optional properties stay absent. */
@@ -287,6 +297,11 @@ export function createApp(options: AppOptions): Hono {
     const item = await core.getQueueItem(id, itemId);
     const permission = await core.canDecide(id, itemId, OWNER);
     return c.json({ item, permission });
+  });
+
+  api.get("/projects/:id/queue/:itemId/diff", async (c) => {
+    const { id, itemId } = c.req.param();
+    return c.json(await core.getChangeDiff(id, itemId));
   });
 
   api.post("/projects/:id/queue/:itemId/decision", async (c) => {

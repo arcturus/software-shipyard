@@ -43,6 +43,10 @@ export const modeSchema = z.object({
   access: z.enum(["observe", "act"]).optional(),
 });
 
+/** Form only. The core holds the rules (who may set them); see `BuildConfig`. */
+const buildCommandsSchema = z.array(z.string().trim().min(1)).max(10);
+export const buildSchema = z.strictObject({ setup: buildCommandsSchema, checks: buildCommandsSchema });
+
 export const createProjectSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -65,6 +69,7 @@ export const updateProjectSchema = z
     repo: repoSchema.optional(),
     signals: z.array(signalSchema).optional(),
     mode: modeSchema.optional(),
+    build: buildSchema.optional(),
   })
   .refine((value) => Object.values(value).some((v) => v !== undefined), "give at least one field to change");
 

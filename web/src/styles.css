@@ -1163,3 +1163,207 @@ details summary {
   margin: 0.2rem 0 0.5rem;
   padding-left: 1.2rem;
 }
+
+/* ------------------------------------------------------------ changes */
+
+.work-path li + li::before {
+  width: 1.2rem;
+  margin: 0 0.4rem;
+}
+
+.change-details h3 {
+  margin-top: 1.4rem;
+}
+.change-area {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  margin: 0.6rem 0;
+}
+.change-area-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+.change-outside {
+  margin-left: 0.5rem;
+}
+.change-area-note {
+  margin: 0.4rem 0.75rem 0;
+}
+.change-files {
+  list-style: none;
+  margin: 0;
+  padding: 0.4rem 0.75rem;
+}
+.change-files li {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  padding: 0.15rem 0;
+}
+.change-files code {
+  overflow-wrap: anywhere;
+}
+.file-status {
+  flex: none;
+  width: 5rem;
+  font-size: 0.8rem;
+  font-weight: 650;
+  color: var(--muted);
+}
+.file-added {
+  color: var(--ok);
+}
+.file-deleted {
+  color: var(--danger);
+}
+.change-governing {
+  margin-top: 0.8rem;
+}
+
+.checks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.check {
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  margin: 0.4rem 0;
+  padding: 0.4rem 0.75rem;
+}
+.check-ok {
+  border-left-color: var(--ok);
+}
+.check-failed {
+  border-left-color: var(--danger);
+}
+.check summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+.check-output {
+  margin: 0.5rem 0 0.2rem;
+  padding: 0.6rem;
+  max-height: 22rem;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff-file {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  margin: 0.6rem 0;
+}
+.diff-file > summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  padding: 0.45rem 0.75rem;
+}
+.diff-file[open] > summary {
+  border-bottom: 1px solid var(--border);
+}
+.diff-file > summary code {
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+.diff-counts {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 0.85rem;
+}
+.diff-added-count {
+  color: var(--ok);
+  font-weight: 650;
+}
+.diff-removed-count {
+  color: var(--danger);
+  font-weight: 650;
+}
+.diff-empty {
+  margin: 0.5rem 0.75rem;
+}
+.diff-scroll {
+  overflow-x: auto;
+}
+.diff-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+.diff-table td {
+  padding: 0 0.5rem;
+  border: 0;
+  vertical-align: top;
+}
+.diff-no {
+  width: 1%;
+  min-width: 2.5rem;
+  text-align: right;
+  color: var(--muted);
+  user-select: none;
+  white-space: nowrap;
+}
+.diff-sign {
+  width: 1%;
+  user-select: none;
+  font-weight: 650;
+}
+.diff-text {
+  white-space: pre;
+}
+.diff-add {
+  background: var(--ok-soft);
+}
+.diff-add .diff-sign {
+  color: var(--ok);
+}
+.diff-del {
+  background: var(--danger-soft);
+}
+.diff-del .diff-sign {
+  color: var(--danger);
+}
+.diff-hunk td,
+.diff-meta td {
+  background: var(--accent-soft);
+  color: var(--muted);
+  padding: 0.15rem 0.75rem;
+}
+.diff-meta td {
+  background: transparent;
+  font-style: italic;
+}
+
+.note.merge-note {
+  border-left-color: var(--accent);
+}
+.note-error.preserve p {
+  white-space: pre-wrap;
+}
+.build-commands textarea {
+  font-family: var(--mono);
+}

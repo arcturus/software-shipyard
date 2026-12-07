@@ -44,7 +44,7 @@ export async function anchorFor(repoPath: string): Promise<Anchor> {
 }
 
 /**
- * Runs one read-only worker task for a job and returns its validated output.
+ * Runs one worker task for a job (read-only unless `access` says otherwise) and returns its validated output.
  * It records the cost on the job in every case, including a failed run, and
  * turns a budget stop into `BudgetStop`.
  */
@@ -58,6 +58,9 @@ export async function runWorkerTask<T>(
     maxTurns: number;
     /** What the worker was asked for, for messages: "a spec", "tier assessments". */
     what: string;
+    /** Default read-only. "write" is for a build, with `cwd` a build worktree. */
+    access?: "read-only" | "write";
+    writeGuard?: (relativePath: string) => string | undefined;
   },
 ): Promise<{ output: T; result: WorkerResult }> {
   if (ctx.remainingBudgetUsd() <= 0) throw new BudgetStop();
@@ -67,7 +70,8 @@ export async function runWorkerTask<T>(
     result = await ctx.worker.run({
       instructions: options.instructions,
       cwd: options.cwd,
-      access: "read-only",
+      access: options.access ?? "read-only",
+      ...(options.writeGuard ? { writeGuard: options.writeGuard } : {}),
       outputSchema: options.jsonSchema,
       budgetUsd: ctx.remainingBudgetUsd(),
       maxTurns: options.maxTurns,

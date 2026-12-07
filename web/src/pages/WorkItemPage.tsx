@@ -3,16 +3,16 @@ import { Link, useParams } from "react-router-dom";
 import type { Job, Project, WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api, type WorkDetail } from "../api";
-import { ActorText, AnchorText, ErrorNote, Loading, Markdown, PageHeader } from "../components/ui";
+import { ActorText, AnchorText, ErrorNote, Loading, Markdown, PageHeader, TierBadge } from "../components/ui";
 import { SpecDetails, WorkPath, WorkSourceText, WorkStatusBadge } from "../components/work";
-import { formatDateTime, isJobActive } from "../lib/model";
+import { formatDateTime, formatUsd, isJobActive, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
 export function WorkItemPage() {
   const { projectId = "", workItemId = "" } = useParams();
   const work = useAsync(() => api.getWorkItem(projectId, workItemId), [projectId, workItemId], {
     pollMs: 2500,
-    shouldPoll: (d) => d.item.status === "shaping",
+    shouldPoll: (d) => d.item.status === "shaping" || d.item.status === "building",
   });
   const detail = useAsync(() => api.getProject(projectId), [projectId]);
   const status = work.data?.item.status;
@@ -42,11 +42,13 @@ export function WorkItemPage() {
     );
   }
 
-  const { item, spec, specItem } = work.data;
+  const { item, spec, specItem, changeItem } = work.data;
   const project = detail.data?.project;
   const areas = detail.data?.policy.codeAreas;
   const activeJob = (jobs.data ?? []).find((j) => isJobActive(j.status));
   const shapeJob = (jobs.data ?? []).find((j) => j.type === "shape" && j.params?.workItemId === item.id);
+  // The API lists jobs newest first, so this is the latest build of this work item.
+  const buildJob = (jobs.data ?? []).find((j) => j.type === "build" && j.params?.workItemId === item.id);
   const closed = item.status === "done" || item.status === "dropped";
 
   return (
@@ -158,6 +160,108 @@ export function WorkItemPage() {
           ) : (
             <p className="note note-warn">The review item for this spec could not be found.</p>
           )}
+        </section>
+      ) : null}
+
+      {item.status === "ready" ? (
+        <NextStepBuild
+          item={item}
+          project={project}
+          activeJob={activeJob}
+          lastChange={changeItem}
+          lastBuildJob={buildJob}
+          onStarted={() => {
+            void work.reload();
+            void jobs.reload();
+          }}
+        />
+      ) : null}
+
+      {item.status === "building" ? (
+        <section className="panel">
+          <h3>Building</h3>
+          <p>
+            An agent is implementing the accepted spec in its own worktree, on a branch named{" "}
+            <code>shipyard/{item.id}</code>. It can only create and edit files there: it cannot run commands, use git
+            or reach the network. When it finishes, the shipyard commits its work and runs the project's checks.
+          </p>
+          <p>
+            Your checkout's working tree is not touched. The result will wait in the review queue as a change, unless
+            every file it touches is in a tier 1 area and the checks pass, in which case it merges at once.
+          </p>
+          {buildJob ? (
+            <p>
+              <Link className="button" to={`/jobs/${buildJob.id}`}>
+                Follow the job
+              </Link>{" "}
+              <span className="muted">
+                {isJobActive(buildJob.status)
+                  ? `${formatUsd(buildJob.spentUsd)} of ${formatUsd(buildJob.budgetUsd)} spent so far`
+                  : ""}
+              </span>
+            </p>
+          ) : null}
+        </section>
+      ) : null}
+
+      {item.status === "change-review" ? (
+        <section className="panel">
+          <h3>A built change is waiting for review</h3>
+          <p>
+            Read it in the review queue: the agent's account, the files with their areas and tiers, the check results
+            and the diff. Accepting it merges it into the default branch of the local checkout. Rejecting it discards
+            the branch and sends this item back to ready.
+          </p>
+          {changeItem ? (
+            <p>
+              Governing tier: <TierBadge tier={changeItem.tier} context="change" />
+            </p>
+          ) : null}
+          {item.changeItemId ? (
+            <p>
+              <Link className="button primary" to={`/queue/${projectId}/${item.changeItemId}`}>
+                Review the change
+              </Link>
+            </p>
+          ) : (
+            <p className="note note-warn">The review item for this change could not be found.</p>
+          )}
+        </section>
+      ) : null}
+
+      {item.status === "done" ? (
+        <section className="panel">
+          <h3>Done</h3>
+          <p>
+            The change was merged into the default branch of the local checkout
+            {item.mergeCommit ? (
+              <>
+                {" "}
+                as commit <code title={item.mergeCommit}>{shortCommit(item.mergeCommit)}</code>
+              </>
+            ) : null}
+            . The shipyard does not push; publishing the merge is up to you.
+          </p>
+          {changeItem?.decision ? (
+            <p className="muted">
+              {changeItem.decision.mode === "auto" ? (
+                <>
+                  <span className="badge unreviewed">Not reviewed by a person</span> Merged automatically because every
+                  file was in a tier 1 area and the checks passed
+                </>
+              ) : (
+                <>
+                  Accepted by <ActorText actor={changeItem.decision.by} />
+                </>
+              )}{" "}
+              on {formatDateTime(changeItem.decision.at)}.
+            </p>
+          ) : null}
+          {item.changeItemId ? (
+            <p>
+              <Link to={`/queue/${projectId}/${item.changeItemId}?status=all`}>See the change that was merged</Link>
+            </p>
+          ) : null}
         </section>
       ) : null}
 
@@ -320,6 +424,138 @@ function NextStepNew({
   );
 }
 
+function NextStepBuild({
+  item,
+  project,
+  activeJob,
+  lastChange,
+  lastBuildJob,
+  onStarted,
+}: {
+  item: WorkItem;
+  project: Project | undefined;
+  activeJob: Job | undefined;
+  lastChange: WorkDetail["changeItem"];
+  lastBuildJob: Job | undefined;
+  onStarted: () => void;
+}) {
+  const [budget, setBudget] = useState("5");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+
+  const amount = Number(budget);
+  const valid = budget.trim() !== "" && Number.isFinite(amount) && amount > 0;
+  const checks = project?.build?.checks ?? [];
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!valid) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api.startJob(item.projectId, { type: "build", budgetUsd: amount, params: { workItemId: item.id } });
+      onStarted();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="panel">
+      <h3>Next step: Build</h3>
+      {lastChange && lastChange.status === "rejected" ? (
+        <div className="note note-warn">
+          <p>
+            The last built change was rejected
+            {lastChange.decision?.note ? (
+              <>
+                : <em>{lastChange.decision.note}</em>
+              </>
+            ) : (
+              "."
+            )}
+          </p>
+          <p>
+            <Link to={`/queue/${item.projectId}/${lastChange.id}?status=all`}>See that change</Link>. A new build
+            starts from a fresh branch and is given the rejection note.
+          </p>
+        </div>
+      ) : null}
+      {lastBuildJob && (lastBuildJob.status === "failed" || lastBuildJob.status === "cancelled") ? (
+        <p className="note note-error">
+          The last build {lastBuildJob.status === "failed" ? "failed" : "was cancelled"}, and its branch was removed.{" "}
+          <Link to={`/jobs/${lastBuildJob.id}`}>See what happened</Link>.
+        </p>
+      ) : null}
+      <p>
+        Build asks an agent to implement the accepted spec on its own branch, in a separate worktree. The agent can
+        only create and edit files there. The shipyard then runs the project's checks, compares every changed path
+        with the autonomy policy, and puts the change in the review queue. Nothing reaches the default branch until
+        the change is accepted, except a change that only touches tier 1 areas and passes its checks.
+      </p>
+      {!project ? null : project.mode.access !== "act" ? (
+        <p className="note note-info">
+          <strong>This project is observe-only, so nothing can be built.</strong> Agents write nothing to it, whatever
+          the tiers say. To allow building, <Link to={`/projects/${project.id}/edit`}>edit the project</Link> and
+          switch what agents may do to acting.
+        </p>
+      ) : !project.repo.path ? (
+        <p className="note note-info">
+          Build needs a local git checkout, and this project has no checkout path set.{" "}
+          <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to add one.
+        </p>
+      ) : activeJob ? (
+        <p className="note note-info">
+          Another job is running for this project. <Link to={`/jobs/${activeJob.id}`}>Follow it</Link>. Only one
+          job runs per project at a time.
+        </p>
+      ) : (
+        <>
+          {checks.length === 0 ? (
+            <p className="note note-warn">
+              This project has no check commands, so nothing will test the change before it reaches you, and no change
+              can merge on its own. <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to add them.
+            </p>
+          ) : (
+            <p className="muted">
+              Checks that will run: {checks.map((c, i) => (
+                <span key={i}>
+                  {i > 0 ? ", " : ""}
+                  <code>{c}</code>
+                </span>
+              ))}
+              .
+            </p>
+          )}
+          <form className="start-job plain" onSubmit={submit}>
+            <label className="field">
+              <span className="field-label">Budget (US dollars)</span>
+              <input
+                type="number"
+                min="0.5"
+                step="0.5"
+                inputMode="decimal"
+                value={budget}
+                onChange={(e) => setBudget(e.target.value)}
+              />
+              <span className="field-hint">
+                The build stops when it reaches this amount, its branch is removed and you are asked whether to try
+                again.
+              </span>
+            </label>
+            <button type="submit" className="button primary" disabled={busy || !valid}>
+              {busy ? "Starting…" : "Build this work item"}
+            </button>
+            {!valid ? <span className="field-error">Enter an amount above zero.</span> : null}
+            {error ? <ErrorNote error={error} /> : null}
+          </form>
+        </>
+      )}
+    </section>
+  );
+}
+
 function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }) {
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState("");
@@ -358,6 +594,8 @@ function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }
         <p>
           Dropping means this work will not be done. The item is kept with your reason
           {item.status === "spec-review" ? ", and the spec waiting for review is rejected" : ""}
+          {item.status === "building" ? ", the running build is cancelled and its branch is removed" : ""}
+          {item.status === "change-review" ? ", and the change waiting for review is rejected and its branch removed" : ""}
           {item.source.type === "github-issue" ? ". The GitHub issue is not changed, and it will not be picked up again" : ""}.
         </p>
         <label className="field">
