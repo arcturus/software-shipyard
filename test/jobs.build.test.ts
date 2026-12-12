@@ -341,6 +341,39 @@ describe("build handler", () => {
     expect(refused.job.spentUsd).toBe(0);
   });
 
+  it("lets the fake worker delete a file through the guard, and fails when the deletion is refused", async () => {
+    const withDelete = async <T>(value: string, fn: () => Promise<T>): Promise<T> => {
+      const before = process.env["SHIPYARD_FAKE_DELETE_PATH"];
+      process.env["SHIPYARD_FAKE_DELETE_PATH"] = value;
+      try {
+        return await fn();
+      } finally {
+        if (before === undefined) delete process.env["SHIPYARD_FAKE_DELETE_PATH"];
+        else process.env["SHIPYARD_FAKE_DELETE_PATH"] = before;
+      }
+    };
+    // The responder stands in for a file the branch already has; the fake build then deletes it.
+    const seeding = (rel: string) =>
+      createFakeWorker((task) => {
+        mkdirSync(path.dirname(path.join(task.cwd, rel)), { recursive: true });
+        writeFileSync(path.join(task.cwd, rel), "old\n");
+        return {};
+      });
+
+    const stub = setup(seeding("src/api/old.ts"));
+    await withDelete("src/api/old.ts", () => handler(fakeRunner().runner).run(stub.ctx));
+    expect(existsSync(path.join(stub.workspace()!, "src/api/old.ts"))).toBe(false);
+    expect(stub.change()!.files.map((file) => file.path)).not.toContain("src/api/old.ts");
+    expect(stub.submitted).toHaveLength(1);
+
+    const refused = setup(seeding("src/core/rules.ts"));
+    await expect(withDelete("src/core/rules.ts", () => handler(fakeRunner().runner).run(refused.ctx))).rejects.toThrow(
+      /deletion was refused.*tier 0/,
+    );
+    expect(existsSync(path.join(refused.workspace()!, "src/core/rules.ts"))).toBe(true);
+    expect(refused.submitted).toEqual([]);
+  });
+
   it("stops when the job is cancelled between commands", async () => {
     const controller = new AbortController();
     const stub = setup(writingWorker([{ files: { "src/api/a.ts": "x" } }]));

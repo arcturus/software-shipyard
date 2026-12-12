@@ -1,9 +1,11 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { createClaudeWorker, readOnlyGate, writeGate } from "../src/worker/claude.js";
+import { DELETE_TOOL, claudeOptions, createClaudeWorker, describeToolUse, readOnlyGate, writeGate } from "../src/worker/claude.js";
 import { createFakeWorker, FAKE_RELEARN_MAP_OUTPUT } from "../src/worker/fake.js";
+import { deleteFile } from "../src/worker/paths.js";
 import { reviewInstructions, reviewJsonSchema, reviewOutputSchema } from "../src/jobs/review.js";
 import { reviseJsonSchema, reviseOutputSchema } from "../src/jobs/revise.js";
 import { reviewPassed, type ReviewRound } from "../src/core/types.js";
@@ -214,6 +216,105 @@ describe("write gate", () => {
   });
 });
 
+describe("delete tool", () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-delete-")));
+  const outside = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-delete-out-")));
+  for (const dir of ["src/dir", "closed", ".git", "ignored"]) mkdirSync(path.join(root, dir), { recursive: true });
+  for (const file of ["src/a.ts", "src/b.ts", "src/c.ts", "closed/x.ts", ".git/config", "ignored/x.log"]) {
+    writeFileSync(path.join(root, file), "x\n");
+  }
+  writeFileSync(path.join(outside, "target.txt"), "outside\n");
+  symlinkSync(path.join(outside, "target.txt"), path.join(root, "src", "link-out.ts"));
+  symlinkSync(path.join(outside, "missing.txt"), path.join(root, "src", "link-dangling.ts"));
+  symlinkSync(path.join(root, "src", "b.ts"), path.join(root, "src", "link-in.ts"));
+  const guard = (rel: string) =>
+    rel.startsWith("closed/") ? "closed is a tier 0 area" : rel.startsWith("ignored/") ? `"${rel}" is ignored by git` : undefined;
+  const gate = writeGate(root, guard);
+  const gateSays = async (tool: string, input: Record<string, unknown>) =>
+    (await gate(tool, input, { signal: new AbortController().signal } as never)) as { behavior: string; message?: string };
+  const present = (file: string) => {
+    try {
+      lstatSync(path.isAbsolute(file) ? file : path.join(root, file));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it("deletes a file inside the working directory, by relative or absolute path", async () => {
+    expect((await gateSays(DELETE_TOOL, { file_path: "src/a.ts" })).behavior).toBe("allow");
+    expect(deleteFile(root, "src/a.ts", guard, DELETE_TOOL)).toEqual({ deleted: true, message: "Deleted src/a.ts." });
+    expect(present("src/a.ts")).toBe(false);
+    expect(deleteFile(root, path.join(root, "src/c.ts"), guard).deleted).toBe(true);
+    expect(present("src/c.ts")).toBe(false);
+  });
+
+  it("refuses what a write is refused, with the same message, and deletes nothing", async () => {
+    for (const file_path of ["closed/x.ts", ".git/config", "ignored/x.log", path.join(outside, "target.txt"), "../x.txt", "", root]) {
+      const write = await gateSays("Write", { file_path, content: "x" });
+      const asked = await gateSays(DELETE_TOOL, { file_path });
+      expect(write.behavior).toBe("deny");
+      expect(asked.behavior).toBe("deny");
+      const result = deleteFile(root, file_path, guard, DELETE_TOOL);
+      expect(result.deleted).toBe(false);
+      expect(result.message).toBe(write.message!.replace("Write needs", `${DELETE_TOOL} needs`));
+      expect(asked.message).toBe(result.message);
+    }
+    for (const file of ["closed/x.ts", ".git/config", "ignored/x.log", path.join(outside, "target.txt")]) expect(present(file)).toBe(true);
+  });
+
+  it("refuses a link that points outside, removes a link that points inside, and keeps what it points to", () => {
+    expect(deleteFile(root, "src/link-out.ts", guard)).toEqual({
+      deleted: false,
+      message: "Only files inside the working directory can be written.",
+    });
+    expect(deleteFile(root, "src/link-dangling.ts", guard).message).toMatch(/symbolic link that points outside the working directory/);
+    expect(present("src/link-out.ts")).toBe(true);
+    expect(present("src/link-dangling.ts")).toBe(true);
+    expect(present(path.join(outside, "target.txt"))).toBe(true);
+
+    expect(deleteFile(root, "src/link-in.ts", guard).deleted).toBe(true);
+    expect(present("src/link-in.ts")).toBe(false);
+    expect(present("src/b.ts")).toBe(true);
+  });
+
+  it("refuses a directory and a missing path, saying which", () => {
+    expect(deleteFile(root, "src/dir", guard).message).toMatch(/src\/dir is a directory/);
+    expect(deleteFile(root, "src", guard).message).toMatch(/is a directory/);
+    expect(present("src/dir")).toBe(true);
+    expect(deleteFile(root, "src/nope.ts", guard)).toEqual({ deleted: false, message: "src/nope.ts does not exist, so there is nothing to delete." });
+  });
+
+  it("takes only file_path, and is denied to a read-only task", async () => {
+    expect((await gateSays(DELETE_TOOL, { file_path: "src/b.ts", recursive: true })).behavior).toBe("deny");
+    const readOnly = readOnlyGate(root);
+    expect((await readOnly(DELETE_TOOL, { file_path: "src/b.ts" }, {} as never))?.behavior).toBe("deny");
+    expect(present("src/b.ts")).toBe(true);
+  });
+
+  it("is offered to a write task only, and the prompt and the log name it", () => {
+    const readOnly = claudeOptions(task({ cwd: root }), root, new AbortController());
+    expect(readOnly.mcpServers).toEqual({});
+    expect(readOnly.tools).not.toContain(DELETE_TOOL);
+    expect(readOnly.allowedTools ?? []).not.toContain(DELETE_TOOL);
+    expect(JSON.stringify(readOnly.systemPrompt)).not.toContain("delete");
+    expect(readOnly.strictMcpConfig).toBe(true);
+
+    const writing = claudeOptions(task({ cwd: root, access: "write" }), root, new AbortController());
+    expect(Object.keys(writing.mcpServers ?? {})).toEqual(["shipyard"]);
+    expect(writing.allowedTools ?? []).not.toContain(DELETE_TOOL);
+    expect(writing.disallowedTools).toContain("Bash");
+    expect(writing.permissionMode).toBe("default");
+    expect(writing.settingSources).toEqual([]);
+    expect(String(writing.systemPrompt)).toContain(DELETE_TOOL);
+    expect(String(writing.systemPrompt)).toContain("delete any file you created by mistake");
+
+    expect(DELETE_TOOL).toBe("mcp__shipyard__delete_file");
+    expect(describeToolUse(root, DELETE_TOOL, { file_path: path.join(root, "src/b.ts") })).toBe("Deleting src/b.ts");
+    expect(describeToolUse(root, DELETE_TOOL, { file_path: "docs/x.md" })).toBe("Deleting docs/x.md");
+  });
+});
+
 describe("fake worker, review and revise", () => {
   const criteria = ["A negative budget is refused.", "The existing tests pass."];
   const earlier = (n: number): ReviewRound[] =>
@@ -334,6 +435,69 @@ describe("fake worker, build", () => {
     await expect(withPath("../escape.md", () => createFakeWorker().run(buildTask(dir)))).rejects.toThrow(/outside/);
     await expect(withPath(".git/config", () => createFakeWorker().run(buildTask(dir)))).rejects.toThrow(/git data/);
     expect(readdirSync(dir)).toEqual([]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const withDeletePath = async <T>(value: string | undefined, fn: () => Promise<T>): Promise<T> => {
+    const before = process.env["SHIPYARD_FAKE_DELETE_PATH"];
+    if (value === undefined) delete process.env["SHIPYARD_FAKE_DELETE_PATH"];
+    else process.env["SHIPYARD_FAKE_DELETE_PATH"] = value;
+    try {
+      return await fn();
+    } finally {
+      if (before === undefined) delete process.env["SHIPYARD_FAKE_DELETE_PATH"];
+      else process.env["SHIPYARD_FAKE_DELETE_PATH"] = before;
+    }
+  };
+  const git = (cwd: string, args: string[]) =>
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", ...args], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+      .toString()
+      .trim();
+
+  it("deletes a tracked file when SHIPYARD_FAKE_DELETE_PATH is set, and the commit no longer has it", async () => {
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fakedelete-")));
+    git(dir, ["init", "-q", "-b", "main"]);
+    mkdirSync(path.join(dir, "test"));
+    writeFileSync(path.join(dir, "test", "server.test.ts.append"), "");
+    writeFileSync(path.join(dir, "README.md"), "# Demo\n");
+    git(dir, ["add", "-A"]);
+    git(dir, ["commit", "-q", "-m", "first"]);
+
+    const asked: string[] = [];
+    const result = await withPath(undefined, () =>
+      withDeletePath("test/server.test.ts.append", () =>
+        createFakeWorker().run(buildTask(dir, { writeGuard: (rel) => void asked.push(rel) as undefined })),
+      ),
+    );
+    expect(asked).toContain("test/server.test.ts.append");
+    expect((result.output as { summary: string }).summary).toContain("deleted `test/server.test.ts.append`");
+    expect(existsSync(path.join(dir, "test", "server.test.ts.append"))).toBe(false);
+
+    // As the shipyard does after a build: add everything and commit.
+    git(dir, ["add", "-A"]);
+    git(dir, ["commit", "-q", "-m", "build"]);
+    const tracked = git(dir, ["ls-tree", "-r", "--name-only", "HEAD"]).split("\n");
+    expect(tracked).not.toContain("test/server.test.ts.append");
+    expect(tracked).toContain("docs/fake-change.md");
+    expect(git(dir, ["diff", "--name-status", "HEAD~1", "HEAD"])).toContain("D\ttest/server.test.ts.append");
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("throws, and deletes nothing, when the deletion is refused", async () => {
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fakedelete-")));
+    mkdirSync(path.join(dir, "src"));
+    writeFileSync(path.join(dir, "src", "keep.ts"), "x\n");
+    await expect(
+      withDeletePath("src/keep.ts", () => createFakeWorker().run(buildTask(dir, { writeGuard: () => "tier 0" }))),
+    ).rejects.toThrow(/deletion was refused.*tier 0/);
+    await expect(withDeletePath("src", () => createFakeWorker().run(buildTask(dir)))).rejects.toThrow(/is a directory/);
+    await expect(withDeletePath("src/missing.ts", () => createFakeWorker().run(buildTask(dir)))).rejects.toThrow(/does not exist/);
+    await expect(withDeletePath("../x.ts", () => createFakeWorker().run(buildTask(dir)))).rejects.toThrow(/inside the working directory/);
+    expect(readdirSync(dir)).toEqual(["src"]);
+    expect(readdirSync(path.join(dir, "src"))).toEqual(["keep.ts"]);
     rmSync(dir, { recursive: true, force: true });
   });
 
