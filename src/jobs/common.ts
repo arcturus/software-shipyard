@@ -61,10 +61,13 @@ export async function runWorkerTask<T>(
     /** Default read-only. "write" is for a build, with `cwd` a build worktree. */
     access?: "read-only" | "write";
     writeGuard?: (relativePath: string) => string | undefined;
+    /** Set for a repair round after failing checks: it is named in the transcript's task marker. */
+    repairRound?: number;
   },
 ): Promise<{ output: T; result: WorkerResult }> {
   if (ctx.remainingBudgetUsd() <= 0) throw new BudgetStop();
 
+  ctx.transcript.startTask(transcriptTaskName(options.what, options.repairRound));
   let result: WorkerResult;
   try {
     result = await ctx.worker.run({
@@ -76,6 +79,7 @@ export async function runWorkerTask<T>(
       budgetUsd: ctx.remainingBudgetUsd(),
       maxTurns: options.maxTurns,
       onProgress: (message) => ctx.log(message),
+      onMessage: (message) => ctx.transcript.append(message),
       signal: ctx.signal,
     });
   } catch (error) {
@@ -96,6 +100,11 @@ export async function runWorkerTask<T>(
     throw new Error(`The worker's output did not match the expected format for ${options.what} (${describeIssues(parsed.error)}).`);
   }
   return { output: parsed.data, result };
+}
+
+/** The name of an agent task in the transcript's marker line: what it was asked for, and the repair round if any. */
+export function transcriptTaskName(what: string, repairRound?: number): string {
+  return repairRound ? `${what} (repair round ${repairRound})` : what;
 }
 
 export function plural(count: number, one: string, many = `${one}s`): string {

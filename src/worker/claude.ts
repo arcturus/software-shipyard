@@ -231,6 +231,13 @@ export function createClaudeWorker(options: { model?: string } = {}): Worker {
       let costUsd = 0;
       try {
         for await (const message of query({ prompt: task.instructions, options: sdkOptions })) {
+          if (task.onMessage) {
+            try {
+              task.onMessage(message);
+            } catch {
+              // The transcript is a record of the run; failing to keep it never stops the run.
+            }
+          }
           if (message.type === "assistant" && task.onProgress) {
             for (const block of message.message.content) {
               if (block.type === "tool_use") task.onProgress(describeToolUse(root, block.name, block.input));

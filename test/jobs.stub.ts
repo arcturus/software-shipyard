@@ -203,6 +203,8 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
     log: (message) => {
       logs.push(message);
     },
+    // The handler tests do not look at the transcript; the core's tests cover it.
+    transcript: { startTask: () => {}, append: () => {} },
     propose: async (input) => {
       proposed.push(input);
       return { id: `q-${proposed.length}`, projectId: "demo", status: "pending", ...input } as unknown as QueueItem;

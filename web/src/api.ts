@@ -5,6 +5,7 @@ import type {
   DecideInput,
   ErrorCode,
   Job,
+  JobTranscript,
   JobType,
   MemoryEntry,
   MemoryKind,
@@ -234,6 +235,11 @@ export const api = {
     })),
   cancelJob: (jobId: string) =>
     request<{ job: Job }>("POST", `/api/jobs/${enc(jobId)}/cancel`).then((r) => r.job),
+  /** One page of the job's agent transcript, or why there is none. */
+  getJobTranscript: (jobId: string, page: { offset?: number; limit?: number } = {}) =>
+    request<{ transcript: JobTranscript }>("GET", `/api/jobs/${enc(jobId)}/transcript${query(page)}`).then(
+      (r) => r.transcript,
+    ),
 
   listActivity: (filter: { projectId?: string; limit?: number } = {}) =>
     request<{ activity: Activity[] }>("GET", `/api/activity${query(filter)}`).then((r) => r.activity),

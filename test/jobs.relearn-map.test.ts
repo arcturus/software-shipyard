@@ -74,6 +74,7 @@ function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memo
   };
   const proposed: ProposeInput[] = [];
   const logs: string[] = [];
+  const transcript: unknown[] = [];
   const ctx: JobContext = {
     job,
     project,
@@ -85,6 +86,10 @@ function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memo
       job.spentUsd += usd;
     },
     log: (message) => logs.push(message),
+    transcript: {
+      startTask: (name) => transcript.push({ task: name }),
+      append: (message) => transcript.push(message),
+    },
     propose: async (input) => {
       proposed.push(input);
       return { id: `q-${proposed.length}`, projectId: "demo", status: "pending", ...input } as unknown as QueueItem;
@@ -137,7 +142,7 @@ function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memo
     syncPullRequests: async () => ({ merged: [], closed: [] }),
     signal: new AbortController().signal,
   };
-  return { ctx, proposed, logs, job };
+  return { ctx, proposed, logs, job, transcript };
 }
 
 describe("relearn-map handler", () => {
@@ -189,6 +194,18 @@ describe("relearn-map handler", () => {
     expect(areas[0]?.evidence).toEqual(["src/api/server.ts"]);
     expect(job.spentUsd).toBeCloseTo(0.01);
     expect(summary).toContain("Mapped 2 areas");
+  });
+
+  it("marks its task in the transcript and passes every worker message to it", async () => {
+    const { ctx, transcript } = stubContext(createFakeWorker());
+    await relearnMapHandler.run(ctx);
+    expect(transcript[0]).toEqual({ task: "a map" });
+    expect(transcript.slice(1).map((message) => (message as { type: string }).type)).toEqual([
+      "assistant",
+      "assistant",
+      "user",
+      "result",
+    ]);
   });
 
   it("normalises ids and drops repeated areas", async () => {

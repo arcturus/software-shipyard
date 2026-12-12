@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, type JobItemSummary } from "../api";
+import { TranscriptSection } from "../components/transcript";
 import { ActorText, ErrorNote, JobStatusBadge, Loading, PageHeader, StatusBadge } from "../components/ui";
 import { FREE_JOB_TYPES, JOB_TYPE_LABEL, KIND_LABEL, formatDateTime, formatUsd, isJobActive } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
@@ -194,6 +195,10 @@ export function JobPage() {
             ))}
           </ol>
         )}
+      </section>
+
+      <section>
+        <TranscriptSection jobId={j.id} />
       </section>
     </div>
   );

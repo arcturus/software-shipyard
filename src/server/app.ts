@@ -3,6 +3,7 @@ import path from "node:path";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
+  MAX_TRANSCRIPT_PAGE,
   MEMORY_KINDS,
   REVIEW_KINDS,
   ShipyardError,
@@ -112,6 +113,11 @@ const memoryQuerySchema = z.object({
 const activityQuerySchema = z.object({
   projectId: z.string().min(1).optional(),
   limit: z.coerce.number().int().positive().max(1000).optional(),
+});
+
+const transcriptQuerySchema = z.object({
+  offset: z.coerce.number().int().min(0).optional(),
+  limit: z.coerce.number().int().positive().max(MAX_TRANSCRIPT_PAGE).optional(),
 });
 
 /** Query values, with empty strings (`?status=`) treated as absent. */
@@ -359,6 +365,12 @@ export function createApp(options: AppOptions): Hono {
       return item ? [{ id: item.id, title: item.title, kind: item.kind, status: item.status }] : [];
     });
     return c.json({ job, items });
+  });
+
+  // Owner only, like the rest of /api: a transcript holds file contents of the project's repository.
+  api.get("/jobs/:jobId/transcript", async (c) => {
+    const page = parse(transcriptQuerySchema, query(c, "offset", "limit"));
+    return c.json({ transcript: await core.getJobTranscript(c.req.param("jobId"), compact(page)) });
   });
 
   api.post("/jobs/:jobId/cancel", async (c) => c.json({ job: await core.cancelJob(c.req.param("jobId"), OWNER) }));

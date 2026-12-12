@@ -18,6 +18,7 @@ import {
   type ShipyardCore,
   type StartJobInput,
   type Tier,
+  type TranscriptLine,
   type UpdateProjectInput,
   type WorkChange,
   type WorkItem,
@@ -49,6 +50,8 @@ export interface StubCore extends ShipyardCore {
   changes: Map<string, WorkChange>;
   /** Diffs by work item, `<projectId>/<workItemId>`. */
   workDiffs: Map<string, string>;
+  /** Transcript lines by job id. A job with none and `hasTranscript` lost it to retention. */
+  transcripts: Map<string, TranscriptLine[]>;
 }
 
 const SYSTEM: Actor = { kind: "system", id: "seed", via: "job" };
@@ -144,6 +147,7 @@ export function createStubCore(): StubCore {
   const diffs = new Map<string, string>();
   const changes = new Map<string, WorkChange>();
   const workDiffs = new Map<string, string>();
+  const transcripts = new Map<string, TranscriptLine[]>();
 
   const record = (method: string, ...args: unknown[]) => calls.push({ method, args });
 
@@ -190,6 +194,7 @@ export function createStubCore(): StubCore {
     diffs,
     changes,
     workDiffs,
+    transcripts,
 
     async listProjects() {
       record("listProjects");
@@ -480,6 +485,16 @@ export function createStubCore(): StubCore {
       if (!job) throw new ShipyardError("not_found", `Job "${jobId}" not found.`);
       job.status = "cancelled";
       return job;
+    },
+    async getJobTranscript(jobId, options) {
+      record("getJobTranscript", jobId, options);
+      const job = jobs.find((j) => j.id === jobId);
+      if (!job) throw new ShipyardError("not_found", `Job "${jobId}" not found.`);
+      const lines = transcripts.get(jobId);
+      if (!lines) return { available: false, reason: job.hasTranscript ? "removed" : "not-recorded" };
+      const offset = options?.offset ?? 0;
+      const limit = options?.limit ?? 200;
+      return { available: true, total: lines.length, offset, messages: lines.slice(offset, offset + limit) };
     },
 
     async listActivity(filter) {

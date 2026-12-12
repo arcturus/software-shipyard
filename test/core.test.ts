@@ -3,6 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { runWorkerTask } from "../src/jobs/common.js";
+import { relearnMapHandler } from "../src/jobs/relearn-map.js";
+import { createFakeWorker } from "../src/worker/fake.js";
 import {
   BudgetStop,
   ShipyardError,
@@ -446,6 +450,179 @@ describe("records", () => {
     expect(activity[0]?.action).toBe("policy.tightened");
     expect(activity.at(-1)).toMatchObject({ action: "project.created", actor: owner });
     expect(await core.listActivity({ projectId: "mike", limit: 2 })).toHaveLength(2);
+  });
+});
+
+describe("transcripts", () => {
+  type Line = { kind: string; task?: string; message?: { type: string; subtype?: string; message?: { content: { type: string }[] } } };
+
+  const transcriptPath = (jobId: string) => path.join(yardPath, ".state/jobs", `${jobId}.transcript.jsonl`);
+  const readTranscript = (jobId: string): Line[] =>
+    fs
+      .readFileSync(transcriptPath(jobId), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Line);
+  /** "task:<name>" for a marker, "<type>:<first block type or subtype>" for a message. */
+  const shape = (line: Line) =>
+    line.kind === "task" ? `task:${line.task}` : `${line.message!.type}:${line.message!.message?.content[0]?.type ?? line.message!.subtype}`;
+  const textMessage = (text: string) => ({ type: "assistant", message: { content: [{ type: "text", text }] } });
+
+  /** The real map pass for relearn-map; the test's `run` for relearn-policy. */
+  async function reopen(worker: Worker): Promise<void> {
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker, handlers: [relearnMapHandler, policyHandler, intakeHandler] });
+    await makeProject();
+  }
+
+  const twoTasks = async (ctx: JobContext) => {
+    const task = { cwd: repoPath, schema: z.unknown(), jsonSchema: {}, maxTurns: 5 };
+    await runWorkerTask(ctx, { ...task, instructions: "first", what: "an answer" });
+    await runWorkerTask(ctx, { ...task, instructions: "second", what: "an answer", repairRound: 1 });
+    return { summary: "two tasks" };
+  };
+
+  it("keeps the fake worker's messages after a task marker, and never commits them", async () => {
+    await reopen(createFakeWorker());
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    expect(job.status).toBe("succeeded");
+    expect(job.hasTranscript).toBe(true);
+    expect(readTranscript(job.id).map(shape)).toEqual([
+      "task:a map",
+      "assistant:text",
+      "assistant:tool_use",
+      "user:tool_result",
+      "result:success",
+    ]);
+
+    const page = await core.getJobTranscript(job.id, { offset: 1, limit: 2 });
+    expect(page).toMatchObject({ available: true, total: 5, offset: 1 });
+    expect(page.available && page.messages.map((line) => shape(line as unknown as Line))).toEqual(["assistant:text", "assistant:tool_use"]);
+    const capped = await core.getJobTranscript(job.id, { limit: 100_000 });
+    expect(capped.available && capped.messages).toHaveLength(5);
+
+    // Transcripts hold repository contents: the yard's .gitignore must keep them out of every commit.
+    expect(fs.readFileSync(path.join(yardPath, ".gitignore"), "utf8").split("\n")).toContain(".state/");
+    expect(execFileSync("git", ["ls-files"], { cwd: yardPath }).toString()).not.toContain("transcript");
+    const history = execFileSync("git", ["log", "--all", "--name-only", "--format="], { cwd: yardPath }).toString();
+    expect(history).toContain("activity.jsonl");
+    expect(history).not.toContain(".transcript.jsonl");
+  });
+
+  it("keeps what a worker sent before it failed", async () => {
+    const worker: Worker = {
+      name: "failing",
+      async run(task) {
+        task.onMessage?.(textMessage("Looking around"));
+        task.onMessage?.({ type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_path: "a" } }] } });
+        throw new WorkerError("The worker stopped (error_max_turns)", 0.3);
+      },
+    };
+    await reopen(worker);
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    expect(job).toMatchObject({ status: "failed", spentUsd: 0.3, hasTranscript: true });
+    expect(readTranscript(job.id).map(shape)).toEqual(["task:a map", "assistant:text", "assistant:tool_use"]);
+  });
+
+  it("keeps what a worker sent before the job was cancelled", async () => {
+    const worker: Worker = {
+      name: "slow",
+      run: (task) =>
+        new Promise((_resolve, reject) => {
+          task.onMessage?.(textMessage("Starting"));
+          task.signal?.addEventListener("abort", () => reject(new WorkerError("The worker was cancelled.", 0)));
+        }),
+    };
+    await reopen(worker);
+    const started = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+    for (let i = 0; i < 200 && !fs.existsSync(transcriptPath(started.id)); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    await core.cancelJob(started.id, owner);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect((await core.getJob(started.id)).status).toBe("cancelled");
+    expect(readTranscript(started.id).map(shape)).toEqual(["task:a map", "assistant:text"]);
+  });
+
+  it("writes every agent task of a job to one file, each after its own marker", async () => {
+    await reopen(createFakeWorker());
+    run = twoTasks;
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-policy", budgetUsd: 1 }, owner)).id);
+    expect(job.status).toBe("succeeded");
+    const messages = ["assistant:text", "assistant:tool_use", "user:tool_result", "result:success"];
+    expect(readTranscript(job.id).map(shape)).toEqual([
+      "task:an answer",
+      ...messages,
+      "task:an answer (repair round 1)",
+      ...messages,
+    ]);
+  });
+
+  it("a transcript that cannot be written is a warning in the log, not a failure", async () => {
+    await reopen(createFakeWorker());
+    run = async (ctx) => {
+      // A folder where the file should be makes every append fail.
+      fs.mkdirSync(transcriptPath(ctx.job.id), { recursive: true });
+      return twoTasks(ctx);
+    };
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-policy", budgetUsd: 1 }, owner)).id);
+    expect(job).toMatchObject({ status: "succeeded", summary: "two tasks" });
+    expect(job.hasTranscript).toBeUndefined();
+    const warnings = job.log.filter((entry) => entry.message.startsWith("Warning: could not write the transcript"));
+    expect(warnings).toHaveLength(1);
+    // The folder still sits at the path: reading answers "unavailable" rather than throwing.
+    expect(await core.getJobTranscript(job.id)).toEqual({ available: false, reason: "not-recorded" });
+  });
+
+  it("says when a job has no transcript, and refuses an unknown job", async () => {
+    await makeProject();
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    expect(job.hasTranscript).toBeUndefined();
+    expect(await core.getJobTranscript(job.id)).toEqual({ available: false, reason: "not-recorded" });
+    await expectCode(core.getJobTranscript("job-00000000-zzzzzz"), "not_found");
+    await expectCode(core.getJobTranscript("../tokens"), "not_found");
+  });
+
+  it("keeps the transcripts of the 50 newest jobs that have one, and leaves the job records alone", async () => {
+    await reopen(createFakeWorker());
+    const jobsDir = path.join(yardPath, ".state/jobs");
+    const old = (i: number): Job => ({
+      id: `job-20260101-old${String(i).padStart(3, "0")}`,
+      projectId: "mike",
+      type: "relearn-map",
+      status: "succeeded",
+      budgetUsd: 1,
+      spentUsd: 0.1,
+      worker: "fake",
+      startedBy: owner,
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+      finishedAt: new Date(Date.UTC(2026, 0, 1, 0, 1, i)).toISOString(),
+      summary: `old ${i}`,
+      itemIds: [],
+      log: [{ at: "2026-01-01T00:00:00.000Z", message: "kept" }],
+      hasTranscript: true,
+    });
+    for (let i = 0; i < 51; i++) {
+      fs.writeFileSync(path.join(jobsDir, `${old(i).id}.json`), JSON.stringify(old(i)));
+      fs.writeFileSync(transcriptPath(old(i).id), `${JSON.stringify({ at: "", kind: "task", task: "old" })}\n`);
+    }
+    // Another project's transcripts do not count towards this one's limit.
+    const other = { ...old(0), id: "job-20250101-other0", projectId: "elsewhere", createdAt: "2025-01-01T00:00:00.000Z" };
+    fs.writeFileSync(path.join(jobsDir, `${other.id}.json`), JSON.stringify(other));
+    fs.writeFileSync(transcriptPath(other.id), "{}\n");
+
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    for (let i = 0; i < 200 && fs.existsSync(transcriptPath(old(1).id)); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+
+    const left = fs.readdirSync(jobsDir).filter((file) => file.endsWith(".transcript.jsonl"));
+    expect(left).toHaveLength(51); // 50 of this project, 1 of the other
+    expect(fs.existsSync(transcriptPath(job.id))).toBe(true);
+    expect(fs.existsSync(transcriptPath(old(0).id))).toBe(false);
+    expect(fs.existsSync(transcriptPath(old(1).id))).toBe(false);
+    expect(fs.existsSync(transcriptPath(old(2).id))).toBe(true);
+    expect(fs.existsSync(transcriptPath(other.id))).toBe(true);
+
+    expect(await core.getJob(old(0).id)).toEqual(old(0));
+    expect(await core.getJobTranscript(old(0).id)).toEqual({ available: false, reason: "removed" });
+    expect((await core.getJobTranscript(old(2).id)).available).toBe(true);
   });
 });
 

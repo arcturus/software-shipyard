@@ -168,9 +168,42 @@ export function fakeOutputFor(task: WorkerTask): unknown {
 }
 
 /**
+ * The messages the fake worker sends before it answers, shaped like the SDK's: assistant text,
+ * one tool call and its result. The result message follows once the answer is known.
+ */
+export function fakeTranscriptMessages(): unknown[] {
+  return [
+    {
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "Fake worker: no model is reading this task." }] },
+    },
+    {
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "tool_use", id: "fake-tool-1", name: "Glob", input: { pattern: "*" } }] },
+    },
+    {
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "fake-tool-1", content: "Fake worker: no files were listed." }],
+      },
+    },
+  ];
+}
+
+function send(task: WorkerTask, message: unknown): void {
+  try {
+    task.onMessage?.(message);
+  } catch {
+    // As in the real worker: the transcript never stops the run.
+  }
+}
+
+/**
  * A worker that answers without calling a model. `respond` may return any part
  * of a result; the rest defaults to the canned output for the job (chosen by the
- * output schema), a cost of 0.01 and no budget stop.
+ * output schema), a cost of 0.01 and no budget stop. It sends a short fixed
+ * transcript to `onMessage`: text, a tool call, a tool result, then the result.
  */
 export function createFakeWorker(
   respond?: (task: WorkerTask) => Partial<WorkerResult> | Promise<Partial<WorkerResult>>,
@@ -180,14 +213,25 @@ export function createFakeWorker(
     async run(task: WorkerTask): Promise<WorkerResult> {
       if (task.signal?.aborted) throw new Error("The worker was cancelled.");
       task.onProgress?.("Fake worker: answering without a model");
+      for (const message of fakeTranscriptMessages()) send(task, message);
       const partial = respond ? await respond(task) : {};
       // A budget stop carries no output unless the responder gives one.
       if (partial.stoppedForBudget && !("output" in partial)) {
-        return { costUsd: partial.costUsd ?? 0.01, stoppedForBudget: true };
+        const costUsd = partial.costUsd ?? 0.01;
+        send(task, { type: "result", subtype: "error_max_budget_usd", is_error: true, total_cost_usd: costUsd });
+        return { costUsd, stoppedForBudget: true };
       }
       // The canned output is made only when needed: for a build it writes a file.
       const output = "output" in partial ? partial.output : fakeOutputFor(task);
-      return { costUsd: 0.01, stoppedForBudget: false, ...partial, output };
+      const result: WorkerResult = { costUsd: 0.01, stoppedForBudget: false, ...partial, output };
+      send(task, {
+        type: "result",
+        subtype: result.stoppedForBudget ? "error_max_budget_usd" : "success",
+        is_error: result.stoppedForBudget,
+        total_cost_usd: result.costUsd,
+        structured_output: output,
+      });
+      return result;
     },
   };
 }

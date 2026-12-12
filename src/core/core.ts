@@ -12,9 +12,12 @@ import {
   BudgetStop,
   CHANGE_TASKS,
   DEFAULT_KNOWLEDGE_AREAS,
+  DEFAULT_TRANSCRIPT_PAGE,
   JOB_TYPES,
   MAX_CONCURRENCY,
   MAX_REVIEW_ROUNDS,
+  MAX_TRANSCRIPT_PAGE,
+  TRANSCRIPT_KEEP,
   MEMORY_KINDS,
   MIN_CONCURRENCY,
   MIN_SCHEDULE_MINUTES,
@@ -49,6 +52,7 @@ import {
   type JobContext,
   type JobHandler,
   type JobStatus,
+  type JobTranscript,
   type JobType,
   type KnowledgeArea,
   type KnowledgeKind,
@@ -74,6 +78,7 @@ import {
   type StartJobInput,
   type Tier,
   type TierPayload,
+  type TranscriptLine,
   type UpdateProjectInput,
   type WorkChange,
   type WorkItem,
@@ -2690,6 +2695,36 @@ export class Core implements ShipyardCore {
     return jobs.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
   }
 
+  async getJobTranscript(jobId: string, options: { offset?: number; limit?: number } = {}): Promise<JobTranscript> {
+    const job = await this.getJob(jobId); // checks the id, so the file name is safe
+    const file = transcriptFile(job.id);
+    if (!this.yard.exists(...file)) {
+      // The flag is set on the first write and never cleared: a flagged job without a file lost it to retention.
+      return { available: false, reason: job.hasTranscript ? "removed" : "not-recorded" };
+    }
+    const offset = Number.isFinite(options.offset) && options.offset! > 0 ? Math.floor(options.offset!) : 0;
+    const limit =
+      Number.isFinite(options.limit) && options.limit! > 0
+        ? Math.min(Math.floor(options.limit!), MAX_TRANSCRIPT_PAGE)
+        : DEFAULT_TRANSCRIPT_PAGE;
+    let lines: string[];
+    try {
+      lines = this.yard.readLines(...file);
+    } catch {
+      // Something unreadable sits at the path (for example a directory): answer "unavailable", not a server error.
+      return { available: false, reason: job.hasTranscript ? "removed" : "not-recorded" };
+    }
+    const messages: TranscriptLine[] = [];
+    for (const line of lines.slice(offset, offset + limit)) {
+      try {
+        messages.push(JSON.parse(line) as TranscriptLine);
+      } catch {
+        // A damaged line (for example the last one, cut by a crash) must not hide the rest.
+      }
+    }
+    return { available: true, total: lines.length, offset, messages };
+  }
+
   async cancelJob(jobId: string, actor: Actor): Promise<Job> {
     const existing = await this.getJob(jobId);
     return this.yard.exclusive(async () => {
@@ -2744,6 +2779,27 @@ export class Core implements ShipyardCore {
       this.saveJob(job);
 
       const actor: Actor = { kind: "system", id: job.type, via: "job", jobId: job.id };
+      // The transcript is kept under `.state/`, which the yard's .gitignore leaves out of every commit.
+      let transcriptWarned = false;
+      const writeTranscript = (line: TranscriptLine) => {
+        try {
+          this.yard.appendLine(JSON.stringify(line), ...transcriptFile(job.id));
+          if (!job.hasTranscript) {
+            job.hasTranscript = true;
+            this.saveJob(job);
+          }
+        } catch (error) {
+          // A transcript is never worth failing the job for. One warning is enough for the whole run.
+          if (transcriptWarned) return;
+          transcriptWarned = true;
+          try {
+            job.log.push({ at: this.iso(), message: `Warning: could not write the transcript: ${errorText(error)}` });
+            this.saveJob(job);
+          } catch {
+            // Saving the job is retried when it ends.
+          }
+        }
+      };
       const ctx: JobContext = {
         job,
         project,
@@ -2761,6 +2817,10 @@ export class Core implements ShipyardCore {
         log: (text: string) => {
           job.log.push({ at: this.iso(), message: text });
           this.saveJob(job);
+        },
+        transcript: {
+          startTask: (name: string) => writeTranscript({ at: this.iso(), kind: "task", task: String(name) }),
+          append: (message: unknown) => writeTranscript({ at: this.iso(), kind: "message", message }),
         },
         propose: async (input: ProposeInput) => {
           if (job.status !== "running") throw new ShipyardError("conflict", `Job ${job.id} is no longer running.`);
@@ -2860,8 +2920,44 @@ export class Core implements ShipyardCore {
         console.warn(`shipyard: could not save job ${job.id}: ${errorText(error)}`);
       }
       this.active.delete(job.id);
+      this.pruneTranscripts(job.projectId);
       // The slot is free. A chained task started above already holds it again and keeps priority.
       void this.startPending(job.projectId);
+    }
+  }
+
+  /**
+   * Keeps the transcripts of the project's `TRANSCRIPT_KEEP` newest jobs that have one (by
+   * `createdAt`) and deletes the other transcript files. Job records, logs and results are not
+   * touched. Never throws: a failed deletion is a warning.
+   */
+  private pruneTranscripts(projectId: string): void {
+    try {
+      const flagged: Job[] = [];
+      for (const file of this.yard.list(".state", "jobs")) {
+        if (!file.endsWith(".json")) continue;
+        const id = file.slice(0, -5);
+        let job: Job;
+        try {
+          job = this.active.get(id)?.job ?? this.yard.readJson<Job>(".state", "jobs", file);
+        } catch {
+          continue; // a damaged record is left alone
+        }
+        if (job.projectId === projectId && job.hasTranscript) flagged.push(job);
+      }
+      flagged.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+      for (const job of flagged.slice(TRANSCRIPT_KEEP)) {
+        if (this.active.has(job.id)) continue; // never delete what a running job is writing
+        const file = transcriptFile(job.id);
+        if (!this.yard.exists(...file)) continue;
+        try {
+          this.yard.remove(...file);
+        } catch (error) {
+          console.warn(`shipyard: could not delete the transcript of job ${job.id}: ${errorText(error)}`);
+        }
+      }
+    } catch (error) {
+      console.warn(`shipyard: could not apply the transcript limit for project ${projectId}: ${errorText(error)}`);
     }
   }
 
@@ -3793,4 +3889,9 @@ function isBudgetStop(error: unknown): boolean {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The yard-relative parts of a job's transcript file. Under `.state/`, so never committed. */
+function transcriptFile(jobId: string): string[] {
+  return [".state", "jobs", `${jobId}.transcript.jsonl`];
 }

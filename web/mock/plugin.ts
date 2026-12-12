@@ -23,6 +23,7 @@ import type {
   DecideInput,
   ErrorCode,
   Job,
+  JobTranscript,
   JobType,
   MemoryEntry,
   MemoryKind,
@@ -34,11 +35,33 @@ import type {
   SpecPayload,
   Tier,
   TierPayload,
+  TranscriptLine,
   UpdateProjectInput,
   WorkChange,
   WorkItem,
 } from "../../src/core/types";
 import { seed, type MockState } from "./fixtures.ts";
+
+/**
+ * A made-up transcript for a job that used a worker and has started: the shape the fake worker
+ * writes, plus a long tool result to show the "show all" control. Jobs that ran no agent have none.
+ */
+function mockTranscript(j: Job, offset: number, limit: number): JobTranscript {
+  if (j.budgetUsd <= 0 || j.status === "queued") return { available: false, reason: "not-recorded" };
+  const at = j.startedAt ?? j.createdAt;
+  const listing = Array.from({ length: 30 }, (_, i) => `src/module-${i + 1}.ts`).join("\n");
+  const lines: TranscriptLine[] = [
+    { at, kind: "task", task: `${j.type} (mock)` },
+    { at, kind: "message", message: { type: "assistant", message: { content: [{ type: "text", text: "Mock: I will look at the layout first." }] } } },
+    { at, kind: "message", message: { type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Glob", input: { pattern: "src/**/*.ts" } }] } } },
+    { at, kind: "message", message: { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: listing }] } } },
+    { at, kind: "message", message: { type: "assistant", message: { content: [{ type: "text", text: "Mock: that is enough to answer." }] } } },
+  ];
+  if (j.status !== "running") {
+    lines.push({ at, kind: "message", message: { type: "result", subtype: j.status === "succeeded" ? "success" : "error_during_execution", total_cost_usd: j.spentUsd } });
+  }
+  return { available: true, total: lines.length, offset, messages: lines.slice(offset, offset + limit) };
+}
 
 export const MOCK_TOKEN = "mock-token";
 const OWNER: Actor = { kind: "human", id: "owner", via: "web" };
@@ -1119,6 +1142,11 @@ function createApi(state: MockState) {
           return i ? [{ id: i.id, title: i.title, kind: i.kind, status: i.status }] : [];
         });
         return [200, { job: j, items }];
+      }
+      if (method === "GET" && c === "transcript") {
+        const offset = Math.max(0, Number(q.get("offset") ?? 0) || 0);
+        const limit = Math.min(500, Math.max(1, Number(q.get("limit") ?? 200) || 200));
+        return [200, { transcript: mockTranscript(j, offset, limit) }];
       }
       if (method === "POST" && c === "cancel") {
         if (j.status !== "queued" && j.status !== "running") throw new HttpError(409, "conflict", "This job is not running.");
