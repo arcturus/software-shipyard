@@ -237,46 +237,7 @@ export function ProjectPage() {
         <h3>Jobs</h3>
         {jobs.error ? <ErrorNote error={jobs.error} onRetry={() => void jobs.reload()} /> : null}
         {jobs.data && jobs.data.length === 0 ? <p className="muted">No jobs have run for this project.</p> : null}
-        {jobs.data && jobs.data.length > 0 ? (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Job</th>
-                  <th>Status</th>
-                  <th>Spent</th>
-                  <th>Proposed</th>
-                  <th>Started</th>
-                </tr>
-              </thead>
-              <tbody>
-                {jobs.data.map((job) => (
-                  <tr key={job.id}>
-                    <td>
-                      <Link to={`/jobs/${job.id}`}>{JOB_TYPE_LABEL[job.type] ?? job.type}</Link>
-                    </td>
-                    <td>
-                      <JobStatusBadge status={job.status} />
-                    </td>
-                    <td>
-                      {FREE_JOB_TYPES.includes(job.type) ? (
-                        <span className="muted">No cost</span>
-                      ) : (
-                        <>
-                          {formatUsd(job.spentUsd)} of {formatUsd(job.budgetUsd)}
-                        </>
-                      )}
-                    </td>
-                    <td>
-                      {job.itemIds.length} {job.itemIds.length === 1 ? "item" : "items"}
-                    </td>
-                    <td>{formatDateTime(job.startedAt ?? job.createdAt)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : null}
+        {jobs.data && jobs.data.length > 0 ? <JobsTable key={project.id} jobs={jobs.data} /> : null}
       </section>
 
       <section className="section">
@@ -318,6 +279,88 @@ export function ProjectPage() {
         ) : null}
       </section>
     </div>
+  );
+}
+
+const JOBS_PAGE_SIZE = 5;
+
+/**
+ * The project's jobs, five at a time. The list comes newest first, so the first page holds the most
+ * recent jobs. The parent gives it `key={project.id}`, so another project starts on its first page.
+ */
+function JobsTable({ jobs }: { jobs: Job[] }) {
+  const [page, setPage] = useState(0);
+  const lastPage = Math.max(0, Math.ceil(jobs.length / JOBS_PAGE_SIZE) - 1);
+  // If the list shrank under the page shown, stay on the last page that still exists.
+  const current = Math.min(page, lastPage);
+  const start = current * JOBS_PAGE_SIZE;
+  const shown = jobs.slice(start, start + JOBS_PAGE_SIZE);
+  return (
+    <>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Job</th>
+              <th>Status</th>
+              <th>Spent</th>
+              <th>Proposed</th>
+              <th>Started</th>
+            </tr>
+          </thead>
+          <tbody>
+            {shown.map((job) => (
+              <tr key={job.id}>
+                <td>
+                  <Link to={`/jobs/${job.id}`}>{JOB_TYPE_LABEL[job.type] ?? job.type}</Link>
+                </td>
+                <td>
+                  <JobStatusBadge status={job.status} />
+                </td>
+                <td>
+                  {FREE_JOB_TYPES.includes(job.type) ? (
+                    <span className="muted">No cost</span>
+                  ) : (
+                    <>
+                      {formatUsd(job.spentUsd)} of {formatUsd(job.budgetUsd)}
+                    </>
+                  )}
+                </td>
+                <td>
+                  {job.itemIds.length} {job.itemIds.length === 1 ? "item" : "items"}
+                </td>
+                <td>{formatDateTime(job.startedAt ?? job.createdAt)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {jobs.length > JOBS_PAGE_SIZE ? (
+        <div className="pager">
+          <span className="muted">
+            Showing {start + 1}–{start + shown.length} of {jobs.length}
+          </span>
+          <div className="pager-buttons">
+            <button
+              type="button"
+              className="button"
+              onClick={() => setPage(Math.max(0, current - 1))}
+              disabled={current === 0}
+            >
+              Newer
+            </button>
+            <button
+              type="button"
+              className="button"
+              onClick={() => setPage(Math.min(lastPage, current + 1))}
+              disabled={current >= lastPage}
+            >
+              Older
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </>
   );
 }
 
