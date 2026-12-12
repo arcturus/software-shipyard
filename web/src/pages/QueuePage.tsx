@@ -125,6 +125,12 @@ export function QueuePage() {
     window.dispatchEvent(new Event(PENDING_CHANGED_EVENT));
     const verb = decided.status === "accepted" ? "Accepted" : "Rejected";
     setFlash(`${verb}: ${decided.title}`);
+    // A decision that started a job goes to that job.
+    const startedJobId = decided.decision?.startedJobId;
+    if (startedJobId) {
+      navigate(`/jobs/${startedJobId}`);
+      return;
+    }
     // Next pending item after the one just decided, in the order shown.
     const list = items ?? [];
     const index = list.findIndex((i) => i.id === decided.id && i.projectId === decided.projectId);

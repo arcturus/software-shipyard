@@ -730,6 +730,7 @@ function createApi(state: MockState) {
     const edited =
       input.decision === "accept" &&
       (input.editedTitle !== undefined || input.editedBody !== undefined || input.editedPayload !== undefined);
+    let started: Job | undefined;
     if (input.decision === "accept") {
       if (input.editedTitle !== undefined) i.title = input.editedTitle;
       if (input.editedBody !== undefined) i.body = input.editedBody;
@@ -781,7 +782,7 @@ function createApi(state: MockState) {
       } else if (i.kind === "budget") {
         const p = i.payload as BudgetPayload | undefined;
         // Checked before the status changes, so a refused start leaves the item pending.
-        if (p && typeof p.budgetUsd === "number") startJob(i.projectId, p.type, p.budgetUsd);
+        if (p && typeof p.budgetUsd === "number") started = startJob(i.projectId, p.type, p.budgetUsd);
       } else if (i.kind === "spec") {
         const p = i.payload as SpecPayload;
         const w = workItem(i.projectId, p.workItemId);
@@ -802,6 +803,7 @@ function createApi(state: MockState) {
     i.status = input.decision === "accept" ? "accepted" : "rejected";
     i.decision = { by: OWNER, at: now(), edited, mode: "human-web" };
     if (input.note) i.decision.note = input.note;
+    if (started) i.decision.startedJobId = started.id;
     log({ actor: OWNER, projectId: i.projectId, action: `item.${i.status}`, subject: i.id, detail: i.title, ref: { type: "item", id: i.id } });
     return i;
   }

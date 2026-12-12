@@ -492,6 +492,8 @@ export interface QueueItem {
      * outside: a change whose pull request was merged or closed on GitHub, not through the shipyard.
      */
     mode: "human-web" | "agent-on-instruction" | "auto" | "outside";
+    /** The job this decision started at once, if any: a budget restart or an automatic build. */
+    startedJobId?: string;
   };
 }
 
