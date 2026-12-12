@@ -1059,7 +1059,7 @@ describe("the chain with a pull request", () => {
     expect(branches()).toBe("");
   });
 
-  it("a github issue in the same repository is referenced, not closed", async () => {
+  it("a github issue in the same repository is closed by the pull request", async () => {
     const gh = await withHost();
     const work = await core.createWorkItem(
       "ship",
@@ -1073,8 +1073,32 @@ describe("the chain with a pull request", () => {
     );
     await core.decideQueueItem("ship", spec.id, { decision: "accept" }, owner);
     await build(work.id, { "src/hello.ts": "x\n" });
-    expect(gh.prs.get(1)!.body).toContain("Refs #7");
-    expect(gh.prs.get(1)!.body).not.toMatch(/closes|fixes/i);
+    expect(gh.prs.get(1)!.body).toContain("Closes #7");
+    expect(gh.prs.get(1)!.body).not.toContain("Refs #7");
+  });
+
+  it("a github issue in another repository gets no closing or reference line", async () => {
+    const gh = await withHost();
+    const work = await core.createWorkItem(
+      "ship",
+      { title: "From an issue", intent: "x", source: { type: "github-issue", repo: "acme/other", number: 7, url: "https://github.com/acme/other/issues/7", labels: [] } },
+      agent,
+    );
+    const spec = await core.propose(
+      "ship",
+      { kind: "spec", title: "Spec", body: "s", payload: { workItemId: work.id, acceptanceCriteria: ["It greets"], areaIds: ["app"], tier: 2, openQuestions: [], outOfScope: [], memoryRefs: [] } },
+      agent,
+    );
+    await core.decideQueueItem("ship", spec.id, { decision: "accept" }, owner);
+    await build(work.id, { "src/hello.ts": "x\n" });
+    expect(gh.prs.get(1)!.body).not.toMatch(/^(closes|fixes|refs)\b/im);
+  });
+
+  it("a work item with no github issue source gets no closing or reference line", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["app"]);
+    await build(workItemId, { "src/hello.ts": "x\n" });
+    expect(gh.prs.get(1)!.body).not.toMatch(/^(closes|fixes|refs)\b/im);
   });
 
   it("tier 2: the item waits, an agent may accept, and accepting merges the pull request", async () => {
