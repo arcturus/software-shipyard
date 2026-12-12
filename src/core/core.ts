@@ -8,6 +8,7 @@ import path from "node:path";
 import { classifyPaths } from "./paths.js";
 import { Yard, trimEnd } from "./store.js";
 import {
+  AUTOMATION_SETTINGS,
   BudgetStop,
   CHANGE_TASKS,
   DEFAULT_KNOWLEDGE_AREAS,
@@ -26,6 +27,9 @@ import {
   type Activity,
   type Actor,
   type AreaPayload,
+  type AutomationSetting,
+  type AutomationSettings,
+  type AutomationSwitch,
   type BudgetPayload,
   type BuildConfig,
   type ChangeHost,
@@ -46,6 +50,7 @@ import {
   type KnowledgeTier,
   type MemoryEntry,
   type MemoryKind,
+  type PendingAutoStart,
   type Permission,
   type Policy,
   type Project,
@@ -119,6 +124,13 @@ const BUILD_GIT = [
   "-c",
   "core.hooksPath=/dev/null",
 ];
+/** Who starts a job when an automation setting does, not a person. */
+const AUTOMATION_ACTOR: Actor = { kind: "system", id: "automation", via: "job" };
+/** How the activity log names each setting. */
+const AUTOMATION_LABELS: Record<AutomationSetting, string> = {
+  buildOnSpecAccepted: "Build when a spec is accepted",
+  shapeOnArrival: "Shape new work items as they arrive",
+};
 /** What the core remembers about a build's workspace while it exists. */
 /** `from` is the branch the build started from: the change is merged back into that one. */
 type BuildRecord = { branch: string; baseCommit: string; path: string; from?: string };
@@ -292,6 +304,7 @@ export class Core implements ShipyardCore {
     if (input.repo !== undefined) next.repo = checkRepo(input.repo);
     if (input.signals !== undefined) next.signals = checkSignals(input.signals);
     if (input.build !== undefined) next.build = checkBuild(input.build);
+    const automation = input.automation !== undefined ? checkAutomation(input.automation) : undefined;
 
     return this.yard.exclusive(async () => {
       const project = this.loadProject(projectId);
@@ -310,6 +323,7 @@ export class Core implements ShipyardCore {
       if (next.repo !== undefined) set("repo", next.repo);
       if (next.signals !== undefined) set("signals", next.signals);
       if (next.build !== undefined) set("build", next.build);
+      if (automation !== undefined) set("automation", { ...project.automation, ...automation });
       if (input.mode !== undefined) {
         if (!input.mode || typeof input.mode !== "object") throw new ShipyardError("invalid", "The mode must be an object.");
         set("mode", checkMode({ ...project.mode, ...clean({ storage: input.mode.storage, access: input.mode.access }) }));
@@ -591,6 +605,13 @@ export class Core implements ShipyardCore {
         const job = await this.createJob(restart.project, restart.input, actor);
         this.schedule(job, restart.project, restart.handler);
       }
+      if (accepted.kind === "spec") {
+        // In observe mode agents may not write to the project, so the switch has no effect.
+        const project = this.loadProject(projectId);
+        if (project.mode.access === "act") {
+          await this.requestAutoStart(project, "build", (accepted.payload as SpecPayload).workItemId, "buildOnSpecAccepted");
+        }
+      }
       return accepted;
     });
   }
@@ -732,12 +753,16 @@ export class Core implements ShipyardCore {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
   }
 
-  async getWorkItem(projectId: string, workItemId: string): Promise<{ item: WorkItem; spec?: WorkSpec; change?: WorkChange }> {
+  async getWorkItem(
+    projectId: string,
+    workItemId: string,
+  ): Promise<{ item: WorkItem; spec?: WorkSpec; change?: WorkChange; autoStart?: PendingAutoStart }> {
     this.loadProject(projectId);
     const item = this.loadWork(projectId, workItemId);
     const spec = this.specOf(projectId, workItemId);
     const change = this.changeOf(projectId, workItemId);
-    return { item, ...(spec ? { spec } : {}), ...(change ? { change } : {}) };
+    const autoStart = this.loadPending(projectId).find((entry) => entry.workItemId === workItemId);
+    return { item, ...(spec ? { spec } : {}), ...(change ? { change } : {}), ...(autoStart ? { autoStart } : {}) };
   }
 
   async createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem> {
@@ -786,6 +811,7 @@ export class Core implements ShipyardCore {
         detail: source.type === "github-issue" ? `${item.title} (${source.repo}#${source.number})` : item.title,
       });
       await this.yard.commit(`work.created ${projectId}/${item.id} by ${describe(actor)}`);
+      await this.requestAutoStart(this.loadProject(projectId), "shape", item.id, "shapeOnArrival");
       return item;
     });
   }
@@ -833,6 +859,22 @@ export class Core implements ShipyardCore {
           change.decision = { by: actor, at: this.iso(), note: "work item dropped", edited: false, mode: "human-web" };
           this.saveItem(change);
           this.record({ actor, projectId, action: "item.rejected", subject: change.id, ref: { type: "item", id: change.id }, detail: `${change.title}: work item dropped` });
+        }
+      }
+      // Anything waiting to start for this item goes with it.
+      const waiting = this.loadPending(projectId);
+      const kept = waiting.filter((entry) => entry.workItemId !== item.id);
+      if (kept.length !== waiting.length) {
+        this.savePending(projectId, kept);
+        for (const entry of waiting.filter((candidate) => candidate.workItemId === item.id)) {
+          this.record({
+            actor,
+            projectId,
+            action: "automation.cancelled",
+            subject: item.id,
+            ref: { type: "work", id: item.id },
+            detail: `${entry.type} no longer waits to start (${AUTOMATION_LABELS[entry.setting]}): the work item was dropped`,
+          });
         }
       }
       const hadWorkspace = inFlight;
@@ -1914,12 +1956,140 @@ export class Core implements ShipyardCore {
     }
   }
 
+  private projectBusy(projectId: string): boolean {
+    for (const running of this.active.values()) if (running.job.projectId === projectId) return true;
+    return false;
+  }
+
+  /**
+   * An automation setting asks for a job. Starts it at once when the project is free; otherwise it
+   * waits in the project's pending list. Call only while holding the yard's lock, after the action
+   * that triggered it was committed. It never throws: that action stands whatever happens here.
+   */
+  private async requestAutoStart(
+    project: Project,
+    type: "build" | "shape",
+    workItemId: string,
+    setting: AutomationSetting,
+  ): Promise<void> {
+    const automation = project.automation?.[setting];
+    if (!automation?.enabled) return;
+    const ref = { type: "work" as const, id: workItemId };
+    try {
+      const checked = this.checkJobInput({ projectId: project.id, type, budgetUsd: automation.budgetUsd, params: { workItemId } });
+      if (this.projectBusy(project.id)) {
+        const pending = this.loadPending(project.id);
+        if (pending.some((entry) => entry.workItemId === workItemId && entry.type === type)) return;
+        const work = this.readWork(project.id, workItemId);
+        pending.push({
+          projectId: project.id,
+          workItemId,
+          type,
+          setting,
+          budgetUsd: automation.budgetUsd,
+          requestedAt: this.iso(),
+          workCreatedAt: work.createdAt,
+        });
+        this.savePending(project.id, pending);
+        this.record({
+          actor: AUTOMATION_ACTOR,
+          projectId: project.id,
+          action: "automation.waiting",
+          subject: workItemId,
+          ref,
+          detail: `${type} waits for the project to be free (${AUTOMATION_LABELS[setting]}, budget $${automation.budgetUsd})`,
+        });
+        await this.yard.commit(`automation.waiting ${project.id}/${workItemId} ${type}`);
+        return;
+      }
+      const job = await this.createJob(checked.project, checked.input, AUTOMATION_ACTOR, { detail: automaticDetail(setting) });
+      this.schedule(job, checked.project, checked.handler);
+    } catch (error) {
+      await this.recordSkipped(project.id, workItemId, type, setting, error);
+    }
+  }
+
+  /**
+   * Starts the oldest waiting automatic start of a project (by its work item's creation), if the
+   * project is free. A start that can no longer run is dropped and logged. Never rejects.
+   */
+  private async startPending(projectId: string): Promise<void> {
+    try {
+      let start: { job: Job; project: Project; handler: JobHandler } | undefined;
+      await this.yard.exclusive(async () => {
+        if (!PROJECT_ID.test(projectId) || !this.yard.exists("projects", projectId, "project.yaml")) return;
+        let pending = this.loadPending(projectId);
+        while (!start && pending.length > 0 && !this.projectBusy(projectId)) {
+          const next = pending[0]!;
+          pending = pending.slice(1);
+          this.savePending(projectId, pending);
+          try {
+            const checked = this.checkJobInput({
+              projectId,
+              type: next.type,
+              budgetUsd: next.budgetUsd,
+              params: { workItemId: next.workItemId },
+            });
+            const job = await this.createJob(checked.project, checked.input, AUTOMATION_ACTOR, { detail: automaticDetail(next.setting) });
+            start = { job, project: checked.project, handler: checked.handler };
+          } catch (error) {
+            await this.recordSkipped(projectId, next.workItemId, next.type, next.setting, error);
+          }
+        }
+      });
+      if (start) this.schedule(start.job, start.project, start.handler);
+    } catch (error) {
+      console.warn(`shipyard: could not start a waiting automatic job of ${projectId}: ${errorText(error)}`);
+    }
+  }
+
+  /** Logs an automatic start that could not run. Call only while holding the yard's lock. Never throws. */
+  private async recordSkipped(
+    projectId: string,
+    workItemId: string,
+    type: JobType,
+    setting: AutomationSetting,
+    error: unknown,
+  ): Promise<void> {
+    try {
+      this.record({
+        actor: AUTOMATION_ACTOR,
+        projectId,
+        action: "automation.skipped",
+        subject: workItemId,
+        ref: { type: "work", id: workItemId },
+        detail: `${type} was not started (${AUTOMATION_LABELS[setting]}): ${errorText(error)}`,
+      });
+      await this.yard.commit(`automation.skipped ${projectId}/${workItemId} ${type}`);
+    } catch (recordError) {
+      console.warn(`shipyard: could not log a skipped automatic ${type} of ${workItemId}: ${errorText(recordError)}`);
+    }
+  }
+
+  /** The project's waiting automatic starts, oldest work item first. Job state, kept under `.state/`. */
+  private loadPending(projectId: string): PendingAutoStart[] {
+    if (!this.yard.exists(".state", "automation", `${projectId}.json`)) return [];
+    try {
+      const list = this.yard.readJson<PendingAutoStart[]>(".state", "automation", `${projectId}.json`);
+      if (!Array.isArray(list)) return [];
+      // Array.prototype.sort is stable: equal times keep the order they were requested in.
+      return list.sort((a, b) => String(a.workCreatedAt ?? "").localeCompare(String(b.workCreatedAt ?? "")));
+    } catch {
+      return [];
+    }
+  }
+
+  private savePending(projectId: string, list: PendingAutoStart[]): void {
+    if (list.length === 0) this.yard.remove(".state", "automation", `${projectId}.json`);
+    else this.yard.writeJson(list, ".state", "automation", `${projectId}.json`);
+  }
+
   /** Stores a queued job and takes the project's slot. Call only while holding the yard's lock. */
   private async createJob(
     project: Project,
     input: CheckedJobInput,
     actor: Actor,
-    options: { after?: string; manual?: boolean } = {},
+    options: { after?: string; manual?: boolean; detail?: string } = {},
   ): Promise<Job> {
     // A chained task takes over the slot of the job that just ended (`after`).
     this.assertProjectFree(project.id, options.after);
@@ -1956,7 +2126,9 @@ export class Core implements ShipyardCore {
         action: "job.started",
         subject: created.id,
         ref: { type: "job", id: created.id },
-        detail: created.budgetUsd > 0 ? `${created.type}, budget $${created.budgetUsd}` : `${created.type}, no cost`,
+        detail:
+          (created.budgetUsd > 0 ? `${created.type}, budget $${created.budgetUsd}` : `${created.type}, no cost`) +
+          (options.detail ? `, ${options.detail}` : ""),
       });
       await this.yard.commit(`job.started ${project.id}/${created.id} by ${describe(actor)}`);
     } catch (error) {
@@ -2177,6 +2349,8 @@ export class Core implements ShipyardCore {
         console.warn(`shipyard: could not save job ${job.id}: ${errorText(error)}`);
       }
       this.active.delete(job.id);
+      // The slot is free. A chained task started above already holds it again and keeps priority.
+      void this.startPending(job.projectId);
     }
   }
 
@@ -2756,6 +2930,42 @@ function checkBuild(build: unknown): BuildConfig {
     return value.map((command: string) => command.trim());
   };
   return { setup: commands(candidate.setup, "setup"), checks: commands(candidate.checks, "check") };
+}
+
+/** Every automatic start carries a spending cap, so a switch cannot be on without a budget > 0. */
+function checkAutomation(automation: unknown): AutomationSettings {
+  if (!automation || typeof automation !== "object" || Array.isArray(automation)) {
+    throw new ShipyardError("invalid", "The automation settings must be an object.");
+  }
+  const candidate = automation as Record<string, unknown>;
+  for (const key of Object.keys(candidate)) {
+    if (!(AUTOMATION_SETTINGS as readonly string[]).includes(key)) {
+      throw new ShipyardError("invalid", `Unknown automation setting "${key}". Use one of: ${AUTOMATION_SETTINGS.join(", ")}.`);
+    }
+  }
+  const result: AutomationSettings = {};
+  for (const key of AUTOMATION_SETTINGS) {
+    const value = candidate[key];
+    if (value === undefined) continue;
+    const entry = value as Partial<AutomationSwitch> | null;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") {
+      throw new ShipyardError("invalid", `The ${key} setting needs enabled (true or false) and budgetUsd.`);
+    }
+    const budget = entry.budgetUsd ?? 0;
+    if (typeof budget !== "number" || !Number.isFinite(budget) || budget < 0) {
+      throw new ShipyardError("invalid", `The ${key} budget must be a number of US dollars.`);
+    }
+    if (entry.enabled && budget <= 0) {
+      throw new ShipyardError("invalid", `The ${key} setting needs a budget greater than 0 to be turned on.`);
+    }
+    result[key] = { enabled: entry.enabled, budgetUsd: budget };
+  }
+  return result;
+}
+
+/** What the `job.started` entry of an automatic job says about the setting that started it. */
+function automaticDetail(setting: AutomationSetting): string {
+  return `started automatically by the setting "${AUTOMATION_LABELS[setting]}" (automation.${setting})`;
 }
 
 function checkChecks(checks: unknown): CheckResult[] {

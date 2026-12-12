@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router-dom";
-import type { Job, Project, WorkItem } from "../../../src/core/types";
+import type { Job, PendingAutoStart, Project, WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api, type WorkDetail } from "../api";
 import { ChangeAlerts, ChangeDetails, ChangeDiffView, PullRequestLink, reviewsOf } from "../components/change";
@@ -18,7 +18,8 @@ export function WorkItemPage() {
     shouldPoll: (d) =>
       d.item.status === "shaping" ||
       d.item.status === "building" ||
-      (d.item.status === "in-review" && !d.change?.held),
+      (d.item.status === "in-review" && !d.change?.held) ||
+      d.autoStart !== undefined,
   });
   const detail = useAsync(() => api.getProject(projectId), [projectId]);
   const status = work.data?.item.status;
@@ -130,6 +131,8 @@ export function WorkItemPage() {
       </dl>
 
       {work.error ? <p className="note note-warn">Couldn't refresh just now: {work.error.message}</p> : null}
+
+      <AutomationNote waiting={work.data.autoStart} jobs={itemJobs} activeJob={activeJob} />
 
       {item.status === "new" ? (
         <NextStepNew
@@ -454,6 +457,59 @@ export function WorkItemPage() {
 
       {!closed ? <DropForm item={item} onDropped={() => void work.reload()} /> : null}
     </div>
+  );
+}
+
+const AUTOMATION_SETTING_LABEL: Record<PendingAutoStart["setting"], string> = {
+  buildOnSpecAccepted: "Build when a spec is accepted",
+  shapeOnArrival: "Shape new work items as they arrive",
+};
+const STEP_LABEL: Record<string, string> = { shape: "Shaping", build: "Building" };
+
+/** Says when a step of this item was started by an automation setting, or is waiting to be. */
+function AutomationNote({
+  waiting,
+  jobs,
+  activeJob,
+}: {
+  waiting: PendingAutoStart | undefined;
+  jobs: Job[];
+  activeJob: Job | undefined;
+}) {
+  const automatic = jobs.filter(
+    (j) => (j.type === "shape" || j.type === "build") && j.startedBy.kind === "system" && j.startedBy.id === "automation",
+  );
+  if (!waiting && automatic.length === 0) return null;
+  return (
+    <section className="panel">
+      <h3>Automatic steps</h3>
+      {waiting ? (
+        <p className="note note-info">
+          {STEP_LABEL[waiting.type] ?? waiting.type} will start by itself, with a budget of {formatUsd(waiting.budgetUsd)},
+          as soon as the project is free (setting “{AUTOMATION_SETTING_LABEL[waiting.setting]}”, asked{" "}
+          {formatDateTime(waiting.requestedAt)}).{" "}
+          {activeJob ? (
+            <>
+              The project is busy with <Link to={`/jobs/${activeJob.id}`}>another job</Link>. Waiting work items start
+              oldest first.
+            </>
+          ) : (
+            "Waiting work items start oldest first."
+          )}
+        </p>
+      ) : null}
+      {automatic.length > 0 ? (
+        <ul>
+          {automatic.map((j) => (
+            <li key={j.id}>
+              {STEP_LABEL[j.type] ?? j.type} was started automatically by the project's settings, not by a person, on{" "}
+              {formatDateTime(j.createdAt)}: <Link to={`/jobs/${j.id}`}>{j.status}</Link>. A failed or cancelled
+              automatic step is not retried; you decide what happens next.
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
   );
 }
 

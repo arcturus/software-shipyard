@@ -1008,3 +1008,237 @@ describe("jobs with work items", () => {
     expect((await core.listActivity()).some((entry) => entry.action === "policy.tier-proposed" && entry.subject === "code:billing")).toBe(true);
   });
 });
+
+describe("automation", () => {
+  const buildHandler: JobHandler = { type: "build", run: (ctx) => run(ctx) };
+  const automationActor = { kind: "system", id: "automation", via: "job" };
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const repoGit = (args: string[]) =>
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", ...args], {
+      cwd: repoPath,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+  beforeEach(async () => {
+    repoGit(["init", "-q", "-b", "main"]);
+    fs.writeFileSync(path.join(repoPath, "readme.md"), "# Readme\n");
+    repoGit(["add", "-A"]);
+    repoGit(["commit", "-q", "-m", "first"]);
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: [handler, shapeHandler, policyHandler, intakeHandler, buildHandler] });
+    await makeProject();
+  });
+
+  /** A work item with a spec waiting for review. */
+  async function specFor(title = "Add export"): Promise<{ workId: string; itemId: string }> {
+    const work = await core.createWorkItem("mike", { title, intent: "x" }, owner);
+    const item = await core.propose("mike", { kind: "spec", title: `Spec: ${title}`, body: "b", payload: specPayload(work.id) }, system);
+    return { workId: work.id, itemId: item.id };
+  }
+
+  const jobsOf = async (workItemId: string): Promise<Job[]> =>
+    (await core.listJobs({ projectId: "mike" })).filter((job) => job.params?.workItemId === workItemId);
+
+  /** Waits until every given work item has a finished job of this type. */
+  async function finished(type: string, workItemIds: string[]): Promise<Job[]> {
+    for (let i = 0; i < 400; i++) {
+      const jobs = (await core.listJobs({ projectId: "mike" })).filter((job) => job.type === type);
+      const done = workItemIds.every((id) =>
+        jobs.some((job) => job.params?.workItemId === id && !["queued", "running"].includes(job.status)),
+      );
+      if (done) return jobs;
+      await sleep(10);
+    }
+    throw new Error(`the ${type} jobs did not finish`);
+  }
+
+  /** Starts a job, waiting out the moment in which an ended job still holds the project's slot. */
+  async function startWhenFree(input: Parameters<ShipyardCore["startJob"]>[0]): Promise<Job> {
+    for (let i = 0; ; i++) {
+      try {
+        return await core.startJob(input, owner);
+      } catch (error) {
+        if (i > 200 || !(error instanceof ShipyardError) || !/already has a job/.test(error.message)) throw error;
+        await sleep(10);
+      }
+    }
+  }
+
+  it("only the owner in the web app sets automation, and a switch needs a budget to be on", async () => {
+    const automation = { shapeOnArrival: { enabled: true, budgetUsd: 2 } };
+    await expectCode(core.updateProject("mike", { automation }, agent), "forbidden");
+    await expectCode(core.updateProject("mike", { automation }, system), "forbidden");
+    await expectCode(core.updateProject("mike", { automation }, { kind: "system", id: "intake", via: "job" }), "forbidden");
+    await expectCode(core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 0 } } }, owner), "invalid");
+    await expectCode(core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true } } as never }, owner), "invalid");
+    await expectCode(core.updateProject("mike", { automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: -1 } } }, owner), "invalid");
+    await expectCode(core.updateProject("mike", { automation: { deployOnMerge: { enabled: true, budgetUsd: 1 } } as never }, owner), "invalid");
+    expect((await core.getProject("mike")).automation).toBeUndefined();
+
+    // Creating a project never takes automation, whoever asks.
+    const made = await core.createProject({ id: "sneaky", name: "S", owner: { name: "F" }, entry: "shape", automation } as never, agent);
+    expect(made.automation).toBeUndefined();
+
+    await core.updateProject("mike", { automation }, owner);
+    const updated = await core.updateProject("mike", { automation: { buildOnSpecAccepted: { enabled: false, budgetUsd: 0 } } }, owner);
+    expect(updated.automation).toEqual({ shapeOnArrival: { enabled: true, budgetUsd: 2 }, buildOnSpecAccepted: { enabled: false, budgetUsd: 0 } });
+    expect((await core.getProject("mike")).automation).toEqual(updated.automation);
+    const [latest] = await core.listActivity({ projectId: "mike", limit: 1 });
+    expect(latest).toMatchObject({ action: "project.updated", detail: "automation", actor: owner });
+  });
+
+  it("a project.yaml without automation has both switches off and starts nothing by itself", async () => {
+    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).not.toContain("automation");
+    await core.updateProject("mike", { mode: { access: "act" } }, owner);
+    const { workId, itemId } = await specFor();
+    await core.decideQueueItem("mike", itemId, { decision: "accept" }, owner);
+    await sleep(30);
+    expect(await core.listJobs({ projectId: "mike" })).toEqual([]);
+    expect((await core.getWorkItem("mike", workId)).item.status).toBe("ready");
+  });
+
+  it("accepting a spec in act mode starts a build with the switch's budget, started by the system", async () => {
+    await core.updateProject("mike", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
+    const seen: string[] = [];
+    run = async (ctx) => {
+      seen.push(`${ctx.job.type} ${String(ctx.job.params?.workItemId)}`);
+      return { summary: "built" };
+    };
+    const { workId, itemId } = await specFor();
+    await core.decideQueueItem("mike", itemId, { decision: "accept" }, owner);
+
+    const [job] = await jobsOf(workId);
+    expect(job).toMatchObject({ type: "build", budgetUsd: 4, startedBy: automationActor, params: { workItemId: workId } });
+    expect(await waitForJob(job!.id)).toMatchObject({ status: "succeeded" });
+    expect(seen).toEqual([`build ${workId}`]);
+    const started = (await core.listActivity({ projectId: "mike" })).find((entry) => entry.action === "job.started" && entry.subject === job!.id);
+    expect(started?.actor).toEqual(automationActor);
+    expect(started?.detail).toContain("Build when a spec is accepted");
+    expect(started?.detail).toContain("automation.buildOnSpecAccepted");
+  });
+
+  it("accepting a spec starts nothing with the build switch off, or with the project in observe mode", async () => {
+    await core.updateProject("mike", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: false, budgetUsd: 4 } } }, owner);
+    const off = await specFor("Off");
+    await core.decideQueueItem("mike", off.itemId, { decision: "accept" }, owner);
+
+    await core.updateProject("mike", { mode: { access: "observe" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
+    const observing = await specFor("Observing");
+    await core.decideQueueItem("mike", observing.itemId, { decision: "accept" }, owner);
+
+    await sleep(30);
+    expect(await core.listJobs({ projectId: "mike" })).toEqual([]);
+    expect((await core.getWorkItem("mike", off.workId)).item.status).toBe("ready");
+    expect((await core.getWorkItem("mike", observing.workId)).item.status).toBe("ready");
+    expect((await core.getWorkItem("mike", observing.workId)).autoStart).toBeUndefined();
+    expect((await core.listActivity({ projectId: "mike" })).filter((entry) => entry.action.startsWith("automation."))).toEqual([]);
+  });
+
+  it("shapes work items created by the owner, by an agent through MCP and by intake, each with the default budget", async () => {
+    await core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 2 } } }, owner);
+    run = async (ctx) => {
+      if (ctx.job.type === "intake") {
+        await ctx.createWorkItem({
+          title: "Crash",
+          intent: "It crashes",
+          source: { type: "github-issue", repo: "acme/mike", number: 3, url: "https://github.com/acme/mike/issues/3", labels: [] },
+        });
+        return { summary: "1 created" };
+      }
+      return { summary: "shaped" };
+    };
+    const byOwner = await core.createWorkItem("mike", { title: "By the owner", intent: "x" }, owner);
+    const byAgent = await core.createWorkItem("mike", { title: "By an agent", intent: "x" }, agent);
+    await finished("shape", [byOwner.id, byAgent.id]);
+
+    const intake = await startWhenFree({ projectId: "mike", type: "intake" });
+    await waitForJob(intake.id);
+    const fromIssue = (await core.listWorkItems("mike")).find((item) => item.createdBy.kind === "system");
+    expect(fromIssue?.createdBy).toMatchObject({ kind: "system", id: "intake" });
+    const shapes = await finished("shape", [byOwner.id, byAgent.id, fromIssue!.id]);
+
+    expect(shapes).toHaveLength(3);
+    for (const id of [byOwner.id, byAgent.id, fromIssue!.id]) {
+      const job = shapes.find((candidate) => candidate.params?.workItemId === id);
+      expect(job, id).toMatchObject({ type: "shape", budgetUsd: 2, startedBy: automationActor, status: "succeeded" });
+    }
+  });
+
+  it("work items arriving while the project is busy are all shaped, one after another, oldest first; a dropped one never is", async () => {
+    await core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 1 } } }, owner);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const order: string[] = [];
+    run = async (ctx) => {
+      if (ctx.job.type === "relearn-map") {
+        await held;
+        return { summary: "mapped" };
+      }
+      order.push(String(ctx.job.params?.workItemId));
+      await sleep(5);
+      return { summary: "shaped" };
+    };
+    const blocker = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+    const first = await core.createWorkItem("mike", { title: "First", intent: "x" }, owner);
+    const second = await core.createWorkItem("mike", { title: "Second", intent: "x" }, agent);
+    const third = await core.createWorkItem("mike", { title: "Third", intent: "x" }, owner);
+    const dropped = await core.createWorkItem("mike", { title: "Dropped", intent: "x" }, owner);
+
+    expect((await core.getWorkItem("mike", first.id)).autoStart).toMatchObject({ type: "shape", setting: "shapeOnArrival", budgetUsd: 1 });
+    await core.dropWorkItem("mike", dropped.id, { reason: "Not needed" }, owner);
+    expect((await core.getWorkItem("mike", dropped.id)).autoStart).toBeUndefined();
+    expect(await core.listJobs({ projectId: "mike" })).toHaveLength(1);
+    const waiting = (await core.listActivity({ projectId: "mike" })).filter((entry) => entry.action === "automation.waiting");
+    expect(waiting).toHaveLength(4);
+
+    release();
+    await waitForJob(blocker.id);
+    const shapes = await finished("shape", [first.id, second.id, third.id]);
+    await sleep(30);
+
+    expect(order).toEqual([first.id, second.id, third.id]);
+    expect((await core.listJobs({ projectId: "mike" })).filter((job) => job.type === "shape")).toHaveLength(3);
+    expect(await jobsOf(dropped.id)).toEqual([]);
+    // One after another: each started after the one before had finished.
+    const sorted = [...shapes].sort((a, b) => order.indexOf(String(a.params?.workItemId)) - order.indexOf(String(b.params?.workItemId)));
+    for (let i = 1; i < sorted.length; i++) {
+      expect(sorted[i]!.createdAt >= sorted[i - 1]!.finishedAt!).toBe(true);
+    }
+    for (const id of [first.id, second.id, third.id]) expect((await core.getWorkItem("mike", id)).autoStart).toBeUndefined();
+  });
+
+  it("a failed automatic build and a cancelled automatic shape are not restarted, and their items go back as today", async () => {
+    await core.updateProject(
+      "mike",
+      {
+        mode: { access: "act" },
+        automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 3 }, shapeOnArrival: { enabled: false, budgetUsd: 0 } },
+      },
+      owner,
+    );
+    run = async (ctx) => {
+      await ctx.openWorkspace(String(ctx.job.params?.workItemId));
+      throw new Error("boom");
+    };
+    const built = await specFor("Fails");
+    await core.decideQueueItem("mike", built.itemId, { decision: "accept" }, owner);
+    const [build] = await jobsOf(built.workId);
+    expect(await waitForJob(build!.id)).toMatchObject({ status: "failed", startedBy: automationActor });
+    await sleep(50);
+    expect(await jobsOf(built.workId)).toHaveLength(1);
+    expect((await core.getWorkItem("mike", built.workId)).item.status).toBe("ready");
+
+    await core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 1 } } }, owner);
+    run = (ctx) =>
+      new Promise<{ summary: string }>((_, reject) => {
+        ctx.signal.addEventListener("abort", () => reject(new Error("cancelled")));
+      });
+    const work = await core.createWorkItem("mike", { title: "Cancelled", intent: "x" }, owner);
+    const [shape] = await jobsOf(work.id);
+    for (let i = 0; i < 100 && (await core.getJob(shape!.id)).status !== "running"; i++) await sleep(10);
+    await core.cancelJob(shape!.id, owner);
+    expect(await waitForJob(shape!.id)).toMatchObject({ status: "cancelled", startedBy: automationActor });
+    await sleep(50);
+    expect(await jobsOf(work.id)).toHaveLength(1);
+    expect((await core.getWorkItem("mike", work.id)).item.status).toBe("new");
+  });
+});

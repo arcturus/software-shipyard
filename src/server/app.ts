@@ -248,7 +248,10 @@ export function createApp(options: AppOptions): Hono {
 
   api.get("/projects/:id/work/:workItemId", async (c) => {
     const { id, workItemId } = c.req.param();
-    return c.json(await workItemView(core, id, workItemId));
+    const view = await workItemView(core, id, workItemId);
+    // An automatic start of this item that is waiting for the project to be free, if any.
+    const { autoStart } = await core.getWorkItem(id, workItemId);
+    return c.json({ ...view, ...(autoStart !== undefined ? { autoStart } : {}) });
   });
 
   api.get("/projects/:id/work/:workItemId/diff", async (c) => {

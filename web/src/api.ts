@@ -8,6 +8,7 @@ import type {
   JobType,
   MemoryEntry,
   MemoryKind,
+  PendingAutoStart,
   Permission,
   Policy,
   Project,
@@ -133,6 +134,8 @@ export interface WorkDetail {
   change?: WorkChange;
   /** Every job run for this work item, oldest first. Absent on a server that does not send it yet. */
   jobs?: Job[];
+  /** An automatic start of this item waiting for the project to be free, if any. */
+  autoStart?: PendingAutoStart;
 }
 /** The unified diff of a change item. `available` is false once its commits are gone. */
 export interface ChangeDiff {

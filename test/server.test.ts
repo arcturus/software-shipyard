@@ -614,6 +614,24 @@ describe("build under tiers", () => {
     expect((await call("PATCH", "/api/projects/shipyard", { build: { setup: [], checks: [] } })).status).toBe(200);
   });
 
+  it("refuses an automation switch turned on without a budget greater than 0, before calling the core", async () => {
+    const bad: unknown[] = [
+      { automation: { buildOnSpecAccepted: { enabled: true } } },
+      { automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 0 } } },
+      { automation: { shapeOnArrival: { enabled: true, budgetUsd: -1 } } },
+      { automation: { shapeOnArrival: { enabled: "yes", budgetUsd: 2 } } },
+      { automation: { deployOnMerge: { enabled: true, budgetUsd: 2 } } },
+    ];
+    for (const body of bad) {
+      const res = await call("PATCH", "/api/projects/shipyard", body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+    }
+    expect(lastCall("updateProject")).toBeUndefined();
+    const automation = { buildOnSpecAccepted: { enabled: true, budgetUsd: 5 }, shapeOnArrival: { enabled: false, budgetUsd: 0 } };
+    expect((await call("PATCH", "/api/projects/shipyard", { automation })).status).toBe(200);
+    expect(lastCall("updateProject")!.args).toEqual(["shipyard", { automation }, OWNER]);
+  });
+
   it("starts a build job with the work item's id, and maps the core's refusals", async () => {
     const url = "/api/projects/shipyard/jobs";
     const body = { type: "build", budgetUsd: 3, params: { workItemId: "w-ship" } };
