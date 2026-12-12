@@ -608,9 +608,12 @@ describe("jobs", () => {
     expect(item?.payload).toEqual({ jobId: stopped.id, type: "relearn-map", budgetUsd: 1 });
 
     run = async () => ({ summary: "continued" });
-    await core.decideQueueItem("mike", item!.id, { decision: "accept" }, agent);
+    const accepted = await core.decideQueueItem("mike", item!.id, { decision: "accept" }, agent);
     let jobs = await core.listJobs({ projectId: "mike" });
     expect(jobs).toHaveLength(2);
+    // The decision records the job it started, and so does the stored item.
+    expect(accepted.decision?.startedJobId).toBe(jobs[0]!.id);
+    expect((await core.getQueueItem("mike", item!.id)).decision?.startedJobId).toBe(jobs[0]!.id);
     const restarted = await waitForJob(jobs[0]!.id);
     expect(restarted).toMatchObject({ status: "succeeded", budgetUsd: 1, type: "relearn-map", startedBy: agent, summary: "continued" });
 
@@ -621,15 +624,17 @@ describe("jobs", () => {
     await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
     const pending = await core.listQueue({ projectId: "mike", kind: "budget", status: "pending" });
     expect(pending).toHaveLength(1);
-    await core.decideQueueItem("mike", pending[0]!.id, { decision: "reject" }, owner);
+    const rejected = await core.decideQueueItem("mike", pending[0]!.id, { decision: "reject" }, owner);
+    expect(rejected.decision?.startedJobId).toBeUndefined();
     expect(await core.listJobs({ projectId: "mike" })).toHaveLength(3);
 
     await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
     const again = (await core.listQueue({ projectId: "mike", kind: "budget", status: "pending" }))[0]!;
     run = async () => ({ summary: "bigger" });
-    await core.decideQueueItem("mike", again.id, { decision: "accept", editedPayload: { ...(again.payload as object), budgetUsd: 4 } }, owner);
+    const bigger = await core.decideQueueItem("mike", again.id, { decision: "accept", editedPayload: { ...(again.payload as object), budgetUsd: 4 } }, owner);
     jobs = await core.listJobs({ projectId: "mike" });
     expect(jobs).toHaveLength(5);
+    expect(bigger.decision?.startedJobId).toBe(jobs[0]!.id);
     expect(await waitForJob(jobs[0]!.id)).toMatchObject({ status: "succeeded", budgetUsd: 4, startedBy: owner });
   });
 
@@ -1152,10 +1157,12 @@ describe("automation", () => {
       return { summary: "built" };
     };
     const { workId, itemId } = await specFor();
-    await core.decideQueueItem("mike", itemId, { decision: "accept" }, owner);
+    const accepted = await core.decideQueueItem("mike", itemId, { decision: "accept" }, owner);
 
     const [job] = await jobsOf(workId);
     expect(job).toMatchObject({ type: "build", budgetUsd: 4, startedBy: automationActor, params: { workItemId: workId } });
+    expect(accepted.decision?.startedJobId).toBe(job!.id);
+    expect((await core.getQueueItem("mike", itemId)).decision?.startedJobId).toBe(job!.id);
     expect(await waitForJob(job!.id)).toMatchObject({ status: "succeeded" });
     expect(seen).toEqual([`build ${workId}`]);
     const started = (await core.listActivity({ projectId: "mike" })).find((entry) => entry.action === "job.started" && entry.subject === job!.id);
@@ -1167,11 +1174,13 @@ describe("automation", () => {
   it("accepting a spec starts nothing with the build switch off, or with the project in observe mode", async () => {
     await core.updateProject("mike", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: false, budgetUsd: 4 } } }, owner);
     const off = await specFor("Off");
-    await core.decideQueueItem("mike", off.itemId, { decision: "accept" }, owner);
+    const offAccepted = await core.decideQueueItem("mike", off.itemId, { decision: "accept" }, owner);
+    expect(offAccepted.decision?.startedJobId).toBeUndefined();
 
     await core.updateProject("mike", { mode: { access: "observe" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
     const observing = await specFor("Observing");
-    await core.decideQueueItem("mike", observing.itemId, { decision: "accept" }, owner);
+    const observingAccepted = await core.decideQueueItem("mike", observing.itemId, { decision: "accept" }, owner);
+    expect(observingAccepted.decision?.startedJobId).toBeUndefined();
 
     await sleep(30);
     expect(await core.listJobs({ projectId: "mike" })).toEqual([]);
@@ -1179,6 +1188,59 @@ describe("automation", () => {
     expect((await core.getWorkItem("mike", observing.workId)).item.status).toBe("ready");
     expect((await core.getWorkItem("mike", observing.workId)).autoStart).toBeUndefined();
     expect((await core.listActivity({ projectId: "mike" })).filter((entry) => entry.action.startsWith("automation."))).toEqual([]);
+  });
+
+  it("accepting a spec while the project is busy only queues the build, and records no started job", async () => {
+    await core.updateProject("mike", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    run = async (ctx) => {
+      if (ctx.job.type === "relearn-map") await held;
+      return { summary: "done" };
+    };
+    const blocker = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+    const { workId, itemId } = await specFor("Busy");
+    const accepted = await core.decideQueueItem("mike", itemId, { decision: "accept" }, owner);
+    expect(accepted.decision?.startedJobId).toBeUndefined();
+    expect((await core.getQueueItem("mike", itemId)).decision?.startedJobId).toBeUndefined();
+    expect(await jobsOf(workId)).toEqual([]);
+    expect((await core.getWorkItem("mike", workId)).autoStart).toMatchObject({ type: "build" });
+
+    release();
+    await waitForJob(blocker.id);
+    await finished("build", [workId]);
+    // The build started later by the pending list is not attributed to the decision.
+    expect((await core.getQueueItem("mike", itemId)).decision?.startedJobId).toBeUndefined();
+  });
+
+  it("rejecting any item, and accepting memory, area or tier items, records no started job", async () => {
+    await core.updateProject("mike", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
+    const memory = await core.propose("mike", { kind: "system-map", title: "Backend", body: "b" }, system);
+    const area = await core.propose(
+      "mike",
+      { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["backend/src/Billing"], description: "" } },
+      system,
+    );
+    const tier = await core.propose(
+      "mike",
+      { kind: "tier", title: "System map to tier 1", body: "b", payload: { target: { type: "knowledge", kind: "system-map" }, from: 2, to: 1 } },
+      system,
+    );
+    const rejectedMemory = await core.propose("mike", { kind: "hotspot", title: "Hot", body: "b" }, system);
+    const rejectedSpec = await specFor("Rejected");
+
+    const decided = [
+      await core.decideQueueItem("mike", memory.id, { decision: "accept" }, owner),
+      await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner),
+      await core.decideQueueItem("mike", tier.id, { decision: "accept" }, owner),
+      await core.decideQueueItem("mike", rejectedMemory.id, { decision: "reject" }, owner),
+      await core.decideQueueItem("mike", rejectedSpec.itemId, { decision: "reject" }, owner),
+    ];
+    for (const item of decided) {
+      expect(item.decision, item.kind).toBeDefined();
+      expect(item.decision?.startedJobId, item.kind).toBeUndefined();
+    }
+    expect(await core.listJobs({ projectId: "mike" })).toEqual([]);
   });
 
   it("shapes work items created by the owner, by an agent through MCP and by intake, each with the default budget", async () => {

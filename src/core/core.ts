@@ -743,16 +743,24 @@ export class Core implements ShipyardCore {
         this.record({ actor, projectId, action: policyChange.action, subject: policyChange.subject, ref, detail: policyChange.detail });
       }
       await this.yard.commit(`item.accepted ${projectId}/${accepted.id} by ${describe(actor)}`);
+      let started: Job | undefined;
       if (restart) {
         const job = await this.createJob(restart.project, restart.input, actor);
         this.schedule(job, restart.project, restart.handler);
+        started = job;
       }
       if (accepted.kind === "spec") {
         // In observe mode agents may not write to the project, so the switch has no effect.
         const project = this.loadProject(projectId);
         if (project.mode.access === "act") {
-          await this.requestAutoStart(project, "build", (accepted.payload as SpecPayload).workItemId, "buildOnSpecAccepted");
+          started = await this.requestAutoStart(project, "build", (accepted.payload as SpecPayload).workItemId, "buildOnSpecAccepted");
         }
+      }
+      if (started && accepted.decision) {
+        // Bookkeeping only: lets the front ends go to the job this decision started.
+        accepted.decision = { ...accepted.decision, startedJobId: started.id };
+        this.saveItem(accepted);
+        await this.yard.commit(`item.started-job ${projectId}/${accepted.id} ${started.id}`);
       }
       return accepted;
     });
@@ -2401,21 +2409,22 @@ export class Core implements ShipyardCore {
    * An automation setting asks for a job. Starts it at once when the project is free; otherwise it
    * waits in the project's pending list. Call only while holding the yard's lock, after the action
    * that triggered it was committed. It never throws: that action stands whatever happens here.
+   * Returns the job it started at once, or undefined when nothing started now.
    */
   private async requestAutoStart(
     project: Project,
     type: "build" | "shape",
     workItemId: string,
     setting: AutomationSetting,
-  ): Promise<void> {
+  ): Promise<Job | undefined> {
     const automation = project.automation?.[setting];
-    if (!automation?.enabled) return;
+    if (!automation?.enabled) return undefined;
     const ref = { type: "work" as const, id: workItemId };
     try {
       const checked = this.checkJobInput({ projectId: project.id, type, budgetUsd: automation.budgetUsd, params: { workItemId } });
       if (this.projectBusy(project.id, checked.input)) {
         const pending = this.loadPending(project.id);
-        if (pending.some((entry) => entry.workItemId === workItemId && entry.type === type)) return;
+        if (pending.some((entry) => entry.workItemId === workItemId && entry.type === type)) return undefined;
         const work = this.readWork(project.id, workItemId);
         pending.push({
           projectId: project.id,
@@ -2436,12 +2445,14 @@ export class Core implements ShipyardCore {
           detail: `${type} waits for the project to be free (${AUTOMATION_LABELS[setting]}, budget $${automation.budgetUsd})`,
         });
         await this.yard.commit(`automation.waiting ${project.id}/${workItemId} ${type}`);
-        return;
+        return undefined;
       }
       const job = await this.createJob(checked.project, checked.input, AUTOMATION_ACTOR, { detail: automaticDetail(setting) });
       this.schedule(job, checked.project, checked.handler);
+      return job;
     } catch (error) {
       await this.recordSkipped(project.id, workItemId, type, setting, error);
+      return undefined;
     }
   }
 
