@@ -10,6 +10,7 @@ import type {
   QueueStatus,
   ReviewKind,
   SpecPayload,
+  Tier,
   TierPayload,
 } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
@@ -326,8 +327,8 @@ function ItemReviewLoaded({
   const isChange = item.kind === "change";
   const change = isChange && isChangePayload(item.payload) ? item.payload : undefined;
 
-  // A spec, a change and a code tier change are read against the project's policy: area names, paths, tiers.
-  const needsPolicy = !!spec || isChange || (!!tierChange && tierChange.target.type === "code");
+  // A spec, a change and a tier change are read against the project's policy: area names, paths, tiers, caps.
+  const needsPolicy = !!spec || isChange || !!tierChange;
   const projectDetail = useAsync(
     async () => (needsPolicy ? await api.getProject(item.projectId) : undefined),
     [item.projectId, needsPolicy],
@@ -338,6 +339,19 @@ function ItemReviewLoaded({
     tierChange && tierChange.target.type === "code"
       ? codeAreas?.find((a) => tierChange.target.type === "code" && a.id === tierChange.target.areaId)
       : undefined;
+  // A knowledge kind may never go looser than its cap, nor to tier 0. Until the policy has loaded,
+  // only the proposed tier and stricter ones are offered (the proposal already passed the cap check).
+  const knowledgeCap =
+    tierChange && tierChange.target.type === "knowledge"
+      ? projectDetail.data?.policy.knowledgeAreas.find(
+          (k) => tierChange.target.type === "knowledge" && k.kind === tierChange.target.kind,
+        )?.cap
+      : undefined;
+  const tierOptions: Tier[] = !tierChange
+    ? []
+    : tierChange.target.type === "code"
+      ? [0, 1, 2, 3]
+      : ([1, 2, 3] as Tier[]).filter((t) => t >= Math.max(1, knowledgeCap ?? tierChange.to));
   const specWorkId = spec?.workItemId ?? change?.workItemId;
   const checkout = projectDetail.data?.project.repo;
   const workItem = useAsync(
@@ -352,6 +366,7 @@ function ItemReviewLoaded({
   const [areaPaths, setAreaPaths] = useState((area?.paths ?? []).join("\n"));
   const [areaDescription, setAreaDescription] = useState(area?.description ?? "");
   const [criteria, setCriteria] = useState<string[]>(spec?.acceptanceCriteria ?? []);
+  const [tierTo, setTierTo] = useState<Tier | undefined>(tierChange?.to);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState<"accept" | "reject" | undefined>(undefined);
   const [error, setError] = useState<Error | undefined>(undefined);
@@ -371,12 +386,16 @@ function ItemReviewLoaded({
   const bodyChanged = body !== item.body;
   const editedCriteria = criteria.map((c) => c.trim()).filter(Boolean);
   const criteriaChanged = !!spec && editedCriteria.join("\n") !== spec.acceptanceCriteria.join("\n");
+  const tierToChanged = !!tierChange && tierTo !== undefined && tierTo !== tierChange.to;
+  // The tier shown in the panel and its help text: the chosen one while editing, else the proposed one.
+  const shownTierTo: Tier | undefined = tierChange ? (editing && tierTo !== undefined ? tierTo : tierChange.to) : undefined;
   const payloadChanged =
     (!!area &&
       (areaName.trim() !== area.name ||
         areaDescription.trim() !== area.description ||
         editedPaths.join("\n") !== area.paths.join("\n"))) ||
-    criteriaChanged;
+    criteriaChanged ||
+    tierToChanged;
   const changed = editing && (titleChanged || bodyChanged || payloadChanged);
   const invalid = editing && (!title.trim() || (!!area && (!areaName.trim() || editedPaths.length === 0)));
 
@@ -387,6 +406,7 @@ function ItemReviewLoaded({
     setAreaPaths((area?.paths ?? []).join("\n"));
     setAreaDescription(area?.description ?? "");
     setCriteria(spec?.acceptanceCriteria ?? []);
+    setTierTo(tierChange?.to);
     setEditing(false);
   }
 
@@ -408,6 +428,10 @@ function ItemReviewLoaded({
       }
       if (criteriaChanged && spec) {
         input.editedPayload = { ...spec, acceptanceCriteria: editedCriteria } satisfies SpecPayload;
+      }
+      if (tierToChanged && tierChange && tierTo !== undefined) {
+        // Only the target tier can be edited; the target and the tier it moves from stay as proposed.
+        input.editedPayload = { target: tierChange.target, from: tierChange.from, to: tierTo } satisfies TierPayload;
       }
     }
     try {
@@ -598,8 +622,30 @@ function ItemReviewLoaded({
               <>Knowledge kind “{KIND_LABEL[tierChange.target.kind]}”</>
             )}
             : from <TierBadge tier={tierChange.from} context={tierChange.target.type === "code" ? "code" : "review"} />{" "}
-            to <TierBadge tier={tierChange.to} context={tierChange.target.type === "code" ? "code" : "review"} />
+            to{" "}
+            {editing ? (
+              <select
+                aria-label="Target tier"
+                value={tierTo ?? tierChange.to}
+                onChange={(e) => setTierTo(Number(e.target.value) as Tier)}
+              >
+                {tierOptions.map((t) => (
+                  <option key={t} value={t}>
+                    Tier {t} ({TIER_NAME[t]}){t === tierChange.to ? " (proposed)" : ""}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <TierBadge tier={tierChange.to} context={tierChange.target.type === "code" ? "code" : "review"} />
+            )}
           </p>
+          {editing && tierChange.target.type === "knowledge" ? (
+            <p className="field-hint">
+              {knowledgeCap !== undefined
+                ? `This kind can't go looser than tier ${knowledgeCap}.`
+                : "Only the proposed tier and stricter ones are offered until the policy has loaded."}
+            </p>
+          ) : null}
           {tierArea ? (
             <dl className="meta meta-stacked">
               <div>
@@ -629,7 +675,7 @@ function ItemReviewLoaded({
           ) : null}
           {tierChange.target.type === "code" ? (
             <p className="muted">
-              After the change: {TIER_CODE_HELP[tierChange.to]}
+              After the change: {TIER_CODE_HELP[shownTierTo ?? tierChange.to]}
               {observeOnly
                 ? " This project is observe-only, so agents still write nothing until you switch it to acting."
                 : ""}
