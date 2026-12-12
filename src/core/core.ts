@@ -2836,7 +2836,7 @@ function pullRequestBody(work: WorkItem, spec: WorkSpec | undefined, change: Wor
   const lines: string[] = [];
   lines.push(`Opened by the Software Shipyard for work item \`${work.id}\`.`);
   if (work.source.type === "github-issue" && work.source.repo.toLowerCase() === repo.toLowerCase()) {
-    lines.push("", `Refs #${work.source.number}`);
+    lines.push("", `Closes #${work.source.number}`);
   }
   lines.push("", "## Acceptance criteria", "");
   const criteria = spec?.acceptanceCriteria ?? [];
