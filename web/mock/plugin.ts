@@ -875,6 +875,19 @@ function createApi(state: MockState) {
           throw new HttpError(400, "invalid", "Build commands must be non-empty strings, at most 10 of each.");
         }
       }
+      if (input.automation !== undefined) {
+        // Stored only: the mock does not start jobs by itself.
+        for (const value of Object.values(input.automation)) {
+          if (value && value.enabled && !(typeof value.budgetUsd === "number" && value.budgetUsd > 0)) {
+            throw new HttpError(400, "invalid", "A switch that is on needs a budget greater than 0.");
+          }
+        }
+        const next = { ...p.automation, ...input.automation };
+        if (JSON.stringify(next) !== JSON.stringify(p.automation ?? {})) {
+          p.automation = next;
+          changed.push("automation");
+        }
+      }
       for (const key of ["name", "description", "owner", "people", "repo", "signals", "build"] as const) {
         if (input[key] !== undefined && JSON.stringify(input[key]) !== JSON.stringify(p[key] ?? "")) {
           (p as unknown as Record<string, unknown>)[key] = input[key];

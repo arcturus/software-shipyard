@@ -71,6 +71,8 @@ export interface Project {
   };
   /** How the shipyard prepares and checks a change an agent built. Owner only. */
   build?: BuildConfig;
+  /** Steps the shipyard starts by itself. Owner only. Absent, or a switch absent, means off. */
+  automation?: AutomationSettings;
   /** How the project entered: shape (new) or relearn (existing). */
   entry: "shape" | "relearn";
   createdAt: string;
@@ -87,6 +89,41 @@ export interface BuildConfig {
   setup: string[];
   /** Each must exit 0 for the change to be proposed, e.g. `npm run typecheck`, `npm test`. */
   checks: string[];
+}
+
+/** One automation switch. `budgetUsd` is the budget of each job it starts; it must be > 0 when on. */
+export interface AutomationSwitch {
+  enabled: boolean;
+  budgetUsd: number;
+}
+
+/**
+ * - buildOnSpecAccepted: when the owner accepts a `spec` item, start the `build` job for its
+ *   work item. Only in `act` mode.
+ * - shapeOnArrival: when a work item is created (by the owner, an agent or intake), start the
+ *   `shape` job for it.
+ * Jobs started this way record `{ kind: "system", id: "automation", via: "job" }` as `startedBy`.
+ * When the project already has a job, the start waits and runs when the project is free.
+ */
+export interface AutomationSettings {
+  buildOnSpecAccepted?: AutomationSwitch;
+  shapeOnArrival?: AutomationSwitch;
+}
+
+export const AUTOMATION_SETTINGS = ["buildOnSpecAccepted", "shapeOnArrival"] as const;
+export type AutomationSetting = (typeof AUTOMATION_SETTINGS)[number];
+
+/** An automatic start waiting for its project to be free. Kept as job state under `.state/`. */
+export interface PendingAutoStart {
+  projectId: string;
+  workItemId: string;
+  type: "build" | "shape";
+  setting: AutomationSetting;
+  /** The switch's budget when the start was requested. */
+  budgetUsd: number;
+  requestedAt: string;
+  /** The work item's creation time: waiting starts run oldest work item first. */
+  workCreatedAt: string;
 }
 
 export interface CreateProjectInput {
@@ -112,6 +149,8 @@ export interface UpdateProjectInput {
   signals?: Signal[];
   mode?: Partial<Project["mode"]>;
   build?: BuildConfig;
+  /** Each switch given replaces the stored one; a switch not given is left as it is. */
+  automation?: AutomationSettings;
 }
 
 // ----------------------------------------------------------------- policy
@@ -798,7 +837,11 @@ export interface ShipyardCore {
 
   /** Newest first. */
   listWorkItems(projectId: string, filter?: { status?: WorkStatus }): Promise<WorkItem[]>;
-  getWorkItem(projectId: string, workItemId: string): Promise<{ item: WorkItem; spec?: WorkSpec; change?: WorkChange }>;
+  /** `autoStart`: an automatic start of this work item that is waiting for the project to be free. */
+  getWorkItem(
+    projectId: string,
+    workItemId: string,
+  ): Promise<{ item: WorkItem; spec?: WorkSpec; change?: WorkChange; autoStart?: PendingAutoStart }>;
   /** A human in the web app or an agent through MCP. */
   createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem>;
   /** Owner in the web app only. Not allowed once the item is done. */

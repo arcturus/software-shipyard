@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import type { Project, Signal, UpdateProjectInput } from "../../../src/core/types";
+import type { AutomationSettings, Project, Signal, UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
 import { ErrorNote, Field, Loading, PageHeader } from "../components/ui";
 import { DEFAULT_EXCLUDE_LABELS, GITHUB_REPO_PATTERN, githubRepoOf } from "../lib/model";
@@ -26,6 +26,16 @@ function parseCommands(text: string): string[] {
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
+}
+
+function budgetText(usd: number | undefined): string {
+  return usd !== undefined && usd > 0 ? String(usd) : "";
+}
+
+/** A budget in dollars greater than 0, or undefined when the text is not one. */
+function parseBudget(text: string): number | undefined {
+  const value = Number(text.trim());
+  return text.trim() !== "" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 function parseLabels(text: string): string[] {
@@ -80,6 +90,10 @@ function EditForm({ project }: { project: Project }) {
   const [confirmAct, setConfirmAct] = useState(false);
   const [buildSetup, setBuildSetup] = useState((project.build?.setup ?? []).join("\n"));
   const [buildChecks, setBuildChecks] = useState((project.build?.checks ?? []).join("\n"));
+  const [autoBuild, setAutoBuild] = useState(project.automation?.buildOnSpecAccepted?.enabled ?? false);
+  const [autoBuildBudget, setAutoBuildBudget] = useState(budgetText(project.automation?.buildOnSpecAccepted?.budgetUsd));
+  const [autoShape, setAutoShape] = useState(project.automation?.shapeOnArrival?.enabled ?? false);
+  const [autoShapeBudget, setAutoShapeBudget] = useState(budgetText(project.automation?.shapeOnArrival?.budgetUsd));
   const [submitted, setSubmitted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
@@ -103,12 +117,27 @@ function EditForm({ project }: { project: Project }) {
     setupCommands.join("\n") !== (project.build?.setup ?? []).join("\n") ||
     checkCommands.join("\n") !== (project.build?.checks ?? []).join("\n");
 
+  const autoBuildUsd = parseBudget(autoBuildBudget);
+  const autoShapeUsd = parseBudget(autoShapeBudget);
+  const autoBuildError = autoBuild && autoBuildUsd === undefined ? "Give a budget in dollars, greater than 0." : undefined;
+  const autoShapeError = autoShape && autoShapeUsd === undefined ? "Give a budget in dollars, greater than 0." : undefined;
+  const nextAutomation: AutomationSettings = {
+    buildOnSpecAccepted: { enabled: autoBuild, budgetUsd: autoBuildUsd ?? 0 },
+    shapeOnArrival: { enabled: autoShape, budgetUsd: autoShapeUsd ?? 0 },
+  };
+  const automationChanged = (["buildOnSpecAccepted", "shapeOnArrival"] as const).some((key) => {
+    const before = project.automation?.[key] ?? { enabled: false, budgetUsd: 0 };
+    const after = nextAutomation[key]!;
+    return before.enabled !== after.enabled || (after.enabled && before.budgetUsd !== after.budgetUsd);
+  });
+
   const ownerChanged = ownerName.trim() !== project.owner.name;
   const turningOnAct = project.mode.access === "observe" && access === "act";
   const needsConfirm = turningOnAct && !confirmAct;
   // The repository the shipyard would open pull requests in, read from the address as it is typed now.
   const githubRepo = githubRepoOf(repoRemote);
-  const valid = !nameError && !ownerError && !pathError && signalsValid && !needsConfirm && !buildError;
+  const valid =
+    !nameError && !ownerError && !pathError && signalsValid && !needsConfirm && !buildError && !autoBuildError && !autoShapeError;
 
   function setSignal(i: number, patch: Partial<SignalRow>) {
     setSignals(signals.map((s, j) => (j === i ? { ...s, ...patch } : s)));
@@ -142,6 +171,7 @@ function EditForm({ project }: { project: Project }) {
     };
     // Sent only when changed, so saving other fields never rewrites the commands.
     if (buildChanged) input.build = { setup: setupCommands, checks: checkCommands };
+    if (automationChanged) input.automation = nextAutomation;
     setBusy(true);
     setError(undefined);
     try {
@@ -471,6 +501,84 @@ function EditForm({ project }: { project: Project }) {
           </Field>
           {buildChanged ? (
             <p className="note note-info">You have changed the build commands. They take effect from the next build.</p>
+          ) : null}
+        </fieldset>
+
+        <fieldset className="automation">
+          <legend>Automatic steps</legend>
+          <p className="field-hint">
+            Without these, every work item waits for you to start shaping it and, once you accept its spec, to start
+            building it. Each switch lets the shipyard start that step by itself, with the budget you set here. A
+            job started this way is recorded as started by the system, and the activity log names the switch. The
+            project runs one job at a time: when it is busy, an automatic start waits its turn, oldest work item
+            first. A failed or cancelled automatic job is not retried; you decide what happens next.
+          </p>
+          <label className="radio">
+            <input type="checkbox" checked={autoShape} onChange={(e) => setAutoShape(e.target.checked)} />
+            <span>
+              <strong>Shape new work items as they arrive</strong>
+              <span className="field-hint">
+                When a work item is created (from a GitHub issue when you check GitHub, by you here, or by an agent),
+                an agent drafts its spec for you to review. Shaping only reads the project.
+              </span>
+            </span>
+          </label>
+          {autoShape ? (
+            <>
+              <Field label="Budget for each shaping job, in US dollars" error={show(autoShapeError)}>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.5"
+                  value={autoShapeBudget}
+                  onChange={(e) => setAutoShapeBudget(e.target.value)}
+                  placeholder="2"
+                />
+              </Field>
+              <div className="note note-warn">
+                <p>
+                  <strong>This spends money on every new issue.</strong> Each work item that arrives starts its own
+                  shaping job, up to {autoShapeUsd !== undefined ? `$${autoShapeUsd}` : "the budget above"} each. Checking
+                  GitHub when it has twenty open issues can spend twenty times that, without you clicking anything
+                  else. Use the labels left for people under Signals to keep issues out.
+                </p>
+              </div>
+            </>
+          ) : null}
+          <label className="radio">
+            <input type="checkbox" checked={autoBuild} onChange={(e) => setAutoBuild(e.target.checked)} />
+            <span>
+              <strong>Build when a spec is accepted</strong>
+              <span className="field-hint">
+                When you accept a spec, an agent starts building the change at once, on its own branch, and the change
+                then goes through review as usual. Accepting a spec is still yours alone; this only saves the second
+                click.
+              </span>
+            </span>
+          </label>
+          {autoBuild ? (
+            <>
+              <Field
+                label="Budget for each build, in US dollars"
+                hint="One budget covers the build and the review and revisions that follow it."
+                error={show(autoBuildError)}
+              >
+                <input
+                  type="number"
+                  min="0"
+                  step="0.5"
+                  value={autoBuildBudget}
+                  onChange={(e) => setAutoBuildBudget(e.target.value)}
+                  placeholder="5"
+                />
+              </Field>
+              {access !== "act" ? (
+                <p className="note note-info">
+                  This project is in observe mode, so agents may not write to it and this switch has no effect. It
+                  starts builds only once the project is acting.
+                </p>
+              ) : null}
+            </>
           ) : null}
         </fieldset>
 

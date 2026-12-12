@@ -47,6 +47,18 @@ export const modeSchema = z.object({
 const buildCommandsSchema = z.array(z.string().trim().min(1)).max(10);
 export const buildSchema = z.strictObject({ setup: buildCommandsSchema, checks: buildCommandsSchema });
 
+/** Form only; the core checks it again and decides who may set it. A switch that is on needs a budget > 0. */
+const automationSwitchSchema = z
+  .strictObject({ enabled: z.boolean(), budgetUsd: z.number().nonnegative() })
+  .refine((value) => !value.enabled || value.budgetUsd > 0, {
+    message: "a switch that is on needs a budget greater than 0",
+    path: ["budgetUsd"],
+  });
+export const automationSchema = z.strictObject({
+  buildOnSpecAccepted: automationSwitchSchema.optional(),
+  shapeOnArrival: automationSwitchSchema.optional(),
+});
+
 export const createProjectSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -70,6 +82,7 @@ export const updateProjectSchema = z
     signals: z.array(signalSchema).optional(),
     mode: modeSchema.optional(),
     build: buildSchema.optional(),
+    automation: automationSchema.optional(),
   })
   .refine((value) => Object.values(value).some((v) => v !== undefined), "give at least one field to change");
 

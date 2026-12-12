@@ -448,3 +448,32 @@ build -> open-pr -> review -> (revise -> review)* -> merge
 - No draft pull requests.
 - Extra activity actions: `change.built`, `change.revised`, `change.pr-opened`, `change.reviewed`.
 - A tier 1 change without a passed review of its current commit is held at tier 2.
+
+## Automation: steps that start by themselves
+
+### Contract
+
+- `Project.automation?: AutomationSettings` = `{ buildOnSpecAccepted?: AutomationSwitch, shapeOnArrival?: AutomationSwitch }`, with `AutomationSwitch = { enabled: boolean, budgetUsd: number }`. A missing field or switch means off, so an existing `project.yaml` loads unchanged with both switches off. `UpdateProjectInput.automation` takes the same shape; each switch given replaces the stored one, and a switch not given is left as it is.
+- `getWorkItem` also returns `autoStart?: PendingAutoStart` (`{ projectId, workItemId, type: "build" | "shape", setting, budgetUsd, requestedAt, workCreatedAt }`) while an automatic start of that item is waiting for the project to be free.
+
+### Rules (core)
+
+- Only `updateProject` sets `automation`, so only a `human` via `web` can (`forbidden` otherwise). `createProject` never takes it. A switch that is on needs `budgetUsd > 0` (`invalid` otherwise); an unknown setting is `invalid`. No MCP tool reads or changes these settings.
+- **`buildOnSpecAccepted`**: after a `spec` item is accepted and committed, and only when the project's `mode.access` is `act`, the core asks for a `build` job for its work item with the switch's budget. In observe mode the switch has no effect.
+- **`shapeOnArrival`**: after a work item is created and committed, whoever created it (the owner via web, an agent via MCP, or a job such as `intake` as a `system` actor), the core asks for a `shape` job with the switch's budget. It is not limited to `act` mode: shaping only reads.
+- An automatic start is checked like any job (`checkJobInput`). If the project is free the job starts at once. If the project already has a job, the start waits in the project's pending list, kept as job state in `.state/automation/<projectId>.json`, and `automation.waiting` is logged. It is never refused for being busy.
+- Each time a job ends and frees the project's slot, the oldest waiting start (by its work item's `createdAt`; equal times keep the order they were asked in) is checked again with `checkJobInput` and started. A chained task (`open-pr`, `review`, `revise`, `merge`) has already taken the slot by then, so the chain keeps priority. A waiting start that can no longer run (no checkout, the item is no longer `new` or `ready`, the project went to observe mode for a build) is dropped and logged as `automation.skipped`; so is a start that fails its check when first asked for. Nothing is put in the queue for it.
+- Dropping a work item removes its waiting starts and logs `automation.cancelled`.
+- Automatic jobs have `startedBy: { kind: "system", id: "automation", via: "job" }`. Their `job.started` entry is logged at the moment the job actually starts, and its `detail` names the setting, e.g. `build, budget $5, started automatically by the setting "Build when a spec is accepted" (automation.buildOnSpecAccepted)`.
+- Failure handling is unchanged: a failed, cancelled or budget-stopped automatic job ends like any other (a build returns its item to `ready`, a shape job to `new`), and nothing is retried automatically.
+- At startup the core leaves the pending list as it is; nothing starts from it until a job of that project ends.
+
+### HTTP API
+
+- `PATCH /api/projects/:id` also accepts `automation`. Its form is checked before the core is called: a switch is `{ enabled, budgetUsd }` with `budgetUsd >= 0`, and greater than 0 when `enabled` (400 otherwise).
+- `GET /api/projects/:id/work/:workItemId` also returns `autoStart?: PendingAutoStart`.
+
+### Web
+
+- **Edit project**: a section "Automatic steps" with the two switches, a budget for each, and plain explanations. The shaping switch warns that it spends money on every new issue. The build switch says it has no effect while the project is in observe mode.
+- **Work item page**: says when a shape or build job of the item was started automatically, and when an automatic start is waiting for the project to be free.
