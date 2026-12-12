@@ -525,7 +525,7 @@ function RunningNow({
           {activeJobs.map((j) => (
             <li key={j.id}>
               <Link to={`/jobs/${j.id}`}>{j.type}</Link> ({j.status})
-              {j.params?.workItemId ? (
+              {typeof j.params?.workItemId === "string" ? (
                 j.params.workItemId === itemId ? (
                   " for this work item"
                 ) : (
