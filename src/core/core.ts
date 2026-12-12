@@ -477,6 +477,60 @@ export class Core implements ShipyardCore {
     return this.yard.exclusive(() => this.tightenLocked(projectId, target, reason, actor, to));
   }
 
+  /**
+   * The owner sets a code area's tier in effect from the web app. It is recorded
+   * as a `tier` item proposed and accepted by the owner in one step, and applied
+   * like any accepted tier item, so loosening still only happens through one.
+   * A request that would not change the tier writes nothing.
+   */
+  async setAreaTier(projectId: string, areaId: string, to: Tier, note: string | undefined, actor: Actor): Promise<Policy> {
+    ownerOnly(actor, "set a code area's tier");
+    this.loadProject(projectId);
+    if (to !== 0 && to !== 1 && to !== 2 && to !== 3) throw new ShipyardError("invalid", "A tier must be 0, 1, 2 or 3.");
+    if (typeof areaId !== "string" || !SAFE_ID.test(areaId)) {
+      throw new ShipyardError("invalid", `No code area "${String(areaId)}" in the policy.`);
+    }
+    if (note !== undefined && typeof note !== "string") throw new ShipyardError("invalid", "The note must be text.");
+
+    return this.yard.exclusive(async () => {
+      const policy = this.loadPolicy(projectId);
+      const target: TierTarget = { type: "code", areaId };
+      const area = this.findTarget(policy, target) as CodeArea;
+      const from: Tier = area.tierInEffect;
+      if (from === to) return policy;
+
+      const at = this.iso();
+      const reason = isText(note) ? note.trim() : undefined;
+      const item: QueueItem = {
+        id: this.newId("q", (id) => this.yard.exists("projects", projectId, "queue", `${id}.md`)),
+        projectId,
+        kind: "tier",
+        title: `${area.name}: tier ${from} to ${to}`,
+        body: reason ?? "Set by the owner on the Edit project page.",
+        areaId,
+        anchor: { date: at.slice(0, 10) },
+        evidence: [],
+        payload: { target, from, to },
+        status: "accepted",
+        tier: tierFor(policy, "tier"),
+        proposedBy: actor,
+        createdAt: at,
+        decision: clean({ by: actor, at, note: reason, edited: false, mode: "human-web" as const }),
+      };
+      const ref = { type: "item" as const, id: item.id };
+      // Side effects first: if the policy refuses, nothing is written.
+      const policyChange = this.applyAccepted(policy, item);
+      this.saveItem(item);
+      this.record({ actor, projectId, action: "item.proposed", subject: item.id, ref, detail: `${item.kind}: ${item.title}` });
+      this.record({ actor, projectId, action: "item.accepted", subject: item.id, ref, detail: item.title });
+      if (policyChange) {
+        this.record({ actor, projectId, action: policyChange.action, subject: policyChange.subject, ref, detail: policyChange.detail });
+      }
+      await this.yard.commit(`item.accepted ${projectId}/${item.id} by ${describe(actor)}`);
+      return policy;
+    });
+  }
+
   /** The body of `tighten`. Call only while holding the yard's lock. */
   private async tightenLocked(projectId: string, target: TierTarget, reason: string, actor: Actor, to?: Tier): Promise<Policy> {
     {

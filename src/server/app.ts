@@ -92,6 +92,11 @@ const updateMemorySchema = z
 
 const retireMemorySchema = z.object({ reason: z.string().trim().min(1) });
 
+const setAreaTierSchema = z.object({
+  to: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]),
+  note: z.string().optional(),
+});
+
 const queueQuerySchema = z.object({
   status: z.enum(["pending", "accepted", "rejected"]).optional(),
   projectId: z.string().min(1).optional(),
@@ -236,6 +241,12 @@ export function createApp(options: AppOptions): Hono {
   api.patch("/projects/:id", async (c) => {
     const input = parse(updateProjectSchema, await jsonBody(c));
     return c.json({ project: await core.updateProject(c.req.param("id"), compactDeep(input), OWNER) });
+  });
+
+  api.post("/projects/:id/areas/:areaId/tier", async (c) => {
+    const { id, areaId } = c.req.param();
+    const { to, note } = parse(setAreaTierSchema, await jsonBody(c));
+    return c.json({ policy: await core.setAreaTier(id, areaId, to, note, OWNER) });
   });
 
   api.get("/projects/:id/work", async (c) => {

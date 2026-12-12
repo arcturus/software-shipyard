@@ -341,6 +341,73 @@ describe("tiers", () => {
     expect(next.status).toBe("pending");
   });
 
+  describe("the owner setting a code area's tier", () => {
+    beforeEach(async () => {
+      const area = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["backend/src/Billing"], description: "Stripe" } }, system);
+      await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner);
+    });
+
+    const billingTier = async () => (await core.getPolicy("mike")).codeAreas.find((area) => area.id === "billing")?.tierInEffect;
+
+    it("only the owner in the web app can do it", async () => {
+      await expectCode(core.setAreaTier("mike", "billing", 1, undefined, agent), "forbidden");
+      await expectCode(core.setAreaTier("mike", "billing", 1, undefined, system), "forbidden");
+      expect(await billingTier()).toBe(0);
+    });
+
+    it("refuses a tier outside 0 to 3 and an unknown area", async () => {
+      await expectCode(core.setAreaTier("mike", "billing", 4 as never, undefined, owner), "invalid");
+      await expectCode(core.setAreaTier("mike", "billing", -1 as never, undefined, owner), "invalid");
+      await expectCode(core.setAreaTier("mike", "ghost", 2, undefined, owner), "invalid");
+      await expectCode(core.setAreaTier("nope", "billing", 2, undefined, owner), "not_found");
+      expect(await billingTier()).toBe(0);
+    });
+
+    it("loosening records an accepted tier item decided by the owner and logs policy.loosened", async () => {
+      const policy = await core.setAreaTier("mike", "billing", 1, "Well covered by tests.", owner);
+      expect(policy.codeAreas.find((area) => area.id === "billing")?.tierInEffect).toBe(1);
+      expect(await billingTier()).toBe(1);
+      expect(fs.readFileSync(path.join(yardPath, "projects/mike/policy.yaml"), "utf8")).toMatch(/id: billing[\s\S]*tierInEffect: 1/);
+
+      const items = await core.listQueue({ projectId: "mike", kind: "tier" });
+      expect(items).toHaveLength(1);
+      expect(items[0]).toMatchObject({
+        status: "accepted",
+        areaId: "billing",
+        proposedBy: owner,
+        payload: { target: { type: "code", areaId: "billing" }, from: 0, to: 1 },
+        decision: { by: owner, mode: "human-web", edited: false, note: "Well covered by tests." },
+      });
+      const recent = await core.listActivity({ limit: 3 });
+      expect(recent.map((activity) => activity.action)).toEqual(["policy.loosened", "item.accepted", "item.proposed"]);
+      expect(recent[0]).toMatchObject({ subject: "code:billing", detail: "tier 0 to 1", actor: owner });
+    });
+
+    it("raising the tier to 2 and lowering it again logs policy.tier-changed", async () => {
+      await core.setAreaTier("mike", "billing", 2, undefined, owner);
+      expect(await billingTier()).toBe(2);
+      expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({ action: "policy.loosened" });
+
+      await core.setAreaTier("mike", "billing", 3, undefined, owner);
+      expect(await billingTier()).toBe(3);
+      expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({ action: "policy.tier-changed", detail: "tier 2 to 3" });
+
+      await core.setAreaTier("mike", "billing", 0, undefined, owner);
+      expect(await billingTier()).toBe(0);
+      expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({ action: "policy.tier-changed", detail: "tier 3 to 0" });
+      expect(await core.listQueue({ projectId: "mike", kind: "tier", status: "accepted" })).toHaveLength(3);
+    });
+
+    it("writes nothing when the tier would not change", async () => {
+      const commits = commitCount();
+      const activities = activityCount();
+      await core.setAreaTier("mike", "billing", 0, undefined, owner);
+      expect(commitCount()).toBe(commits);
+      expect(activityCount()).toBe(activities);
+      expect(await core.listQueue({ projectId: "mike", kind: "tier" })).toHaveLength(0);
+    });
+  });
+
   it("a pending item is governed by the stricter of its tier and the current one", async () => {
     const item = await core.propose("mike", { kind: "system-map", title: "Backend", body: "b" }, system);
     await tighten(core, "mike", { type: "knowledge", kind: "system-map" }, "tighten while pending", system);

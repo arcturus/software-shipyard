@@ -916,6 +916,12 @@ export interface ShipyardCore {
   updateProject(projectId: string, input: UpdateProjectInput, actor: Actor): Promise<Project>;
 
   getPolicy(projectId: string): Promise<Policy>;
+  /**
+   * Owner in the web app only. Sets a code area's tier in effect by recording a `tier` item
+   * proposed and accepted by the owner in one step (mode `human-web`). Logs `policy.loosened`
+   * or `policy.tier-changed`. Writes nothing when the tier would not change.
+   */
+  setAreaTier(projectId: string, areaId: string, to: Tier, note: string | undefined, actor: Actor): Promise<Policy>;
 
   propose(projectId: string, input: ProposeInput, actor: Actor): Promise<QueueItem>;
   /** Without projectId: across all projects. Newest first. */

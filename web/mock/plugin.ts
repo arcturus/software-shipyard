@@ -904,6 +904,49 @@ function createApi(state: MockState) {
       return [200, { project: p }];
     }
 
+    // The owner sets a code area's tier: a tier item proposed and accepted by the owner in one step.
+    if (a === "projects" && b && c === "areas" && d && e === "tier" && parts.length === 5 && method === "POST") {
+      project(b);
+      const pol = policy(b);
+      const input = (body ?? {}) as { to?: unknown; note?: unknown };
+      if (![0, 1, 2, 3].includes(input.to as number)) throw new HttpError(400, "invalid", "A tier must be 0, 1, 2 or 3.");
+      const to = input.to as Policy["codeAreas"][number]["tierInEffect"];
+      const area = pol.codeAreas.find((x) => x.id === d);
+      if (!area) throw new HttpError(400, "invalid", `No code area “${d}” in the policy.`);
+      const from = area.tierInEffect;
+      if (from === to) return [200, { policy: pol }];
+      const note = typeof input.note === "string" && input.note.trim() ? input.note.trim() : undefined;
+      const tierItem: QueueItem = {
+        id: `q-mock-${rand()}`,
+        projectId: b,
+        kind: "tier",
+        title: `${area.name}: tier ${from} to ${to}`,
+        body: note ?? "Set by the owner on the Edit project page.",
+        anchor: { date: now().slice(0, 10) },
+        evidence: [],
+        payload: { target: { type: "code", areaId: area.id }, from, to },
+        status: "accepted",
+        tier: 3,
+        areaId: area.id,
+        proposedBy: OWNER,
+        createdAt: now(),
+        decision: note ? { by: OWNER, at: now(), edited: false, mode: "human-web", note } : { by: OWNER, at: now(), edited: false, mode: "human-web" },
+      };
+      state.queue.unshift(tierItem);
+      area.tierInEffect = to;
+      if (area.proposedTier === to) {
+        delete area.proposedTier;
+        delete area.proposedEvidence;
+      }
+      pol.updatedAt = now();
+      const strictness = { 0: 4, 3: 3, 2: 2, 1: 1 } as const;
+      const ref = { type: "item" as const, id: tierItem.id };
+      log({ actor: OWNER, projectId: b, action: "item.proposed", subject: tierItem.id, detail: `tier: ${tierItem.title}`, ref });
+      log({ actor: OWNER, projectId: b, action: "item.accepted", subject: tierItem.id, detail: tierItem.title, ref });
+      log({ actor: OWNER, projectId: b, action: strictness[to] < strictness[from] ? "policy.loosened" : "policy.tier-changed", subject: `code:${area.id}`, detail: `tier ${from} to ${to}`, ref });
+      return [200, { policy: pol }];
+    }
+
     if (a === "projects" && b && c === "work") {
       project(b);
       if (!d && method === "GET") {

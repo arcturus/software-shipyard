@@ -850,3 +850,38 @@ describe("the review pipeline", () => {
     expect(core.calls.length).toBe(before);
   });
 });
+
+describe("setting a code area's tier", () => {
+  it("sets the tier as the owner and returns the policy", async () => {
+    const res = await call("POST", "/api/projects/mike/areas/backend/tier", { to: 1, note: "Well tested." });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.policy.codeAreas.find((a: { id: string }) => a.id === "backend").tierInEffect).toBe(1);
+    expect(lastCall("setAreaTier")!.args).toEqual(["mike", "backend", 1, "Well tested.", OWNER]);
+  });
+
+  it("passes no note when none is given", async () => {
+    expect((await call("POST", "/api/projects/mike/areas/billing/tier", { to: 2 })).status).toBe(200);
+    expect(lastCall("setAreaTier")!.args).toEqual(["mike", "billing", 2, undefined, OWNER]);
+  });
+
+  it("refuses an agent token without calling the core", async () => {
+    for (const token of [MANAGER_TOKEN, null]) {
+      const res = await call("POST", "/api/projects/mike/areas/backend/tier", { to: 1 }, token);
+      expect(res.status).toBe(401);
+    }
+    expect(lastCall("setAreaTier")).toBeUndefined();
+  });
+
+  it("returns 400 for a tier outside 0 to 3 or an unknown area", async () => {
+    for (const to of [-1, 4, 1.5, "2"]) {
+      const res = await call("POST", "/api/projects/mike/areas/backend/tier", { to });
+      expect(res.status, String(to)).toBe(400);
+      expect((await res.json()).error.code).toBe("invalid");
+    }
+    expect(lastCall("setAreaTier")).toBeUndefined();
+    const unknown = await call("POST", "/api/projects/mike/areas/ghost/tier", { to: 2 });
+    expect(unknown.status).toBe(400);
+    expect((await unknown.json()).error.code).toBe("invalid");
+  });
+});

@@ -243,6 +243,18 @@ export function createStubCore(): StubCore {
       );
     },
 
+    async setAreaTier(projectId, areaId, to, note, actor) {
+      record("setAreaTier", projectId, areaId, to, note, actor);
+      needProject(projectId);
+      ownerOnly(actor);
+      if (![0, 1, 2, 3].includes(to)) throw new ShipyardError("invalid", "A tier must be 0, 1, 2 or 3.");
+      const policy = policies.get(projectId);
+      const area = policy?.codeAreas.find((a) => a.id === areaId);
+      if (!policy || !area) throw new ShipyardError("invalid", `No code area "${areaId}" in the policy.`);
+      area.tierInEffect = to;
+      if (area.proposedTier === to) delete area.proposedTier;
+      return policy;
+    },
     async propose(projectId, input: ProposeInput, actor: Actor) {
       record("propose", projectId, input, actor);
       needProject(projectId);

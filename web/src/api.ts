@@ -15,6 +15,7 @@ import type {
   QueueItem,
   QueueStatus,
   ReviewKind,
+  Tier,
   UpdateProjectInput,
   WorkChange,
   WorkItem,
@@ -161,6 +162,13 @@ export const api = {
   getProject: (id: string) => request<ProjectDetail>("GET", `/api/projects/${enc(id)}`),
   updateProject: (id: string, input: UpdateProjectInput) =>
     request<{ project: Project }>("PATCH", `/api/projects/${enc(id)}`, input).then((r) => r.project),
+  /** Owner only: sets a code area's tier in effect, recorded as a tier item the owner accepted. */
+  setAreaTier: (projectId: string, areaId: string, input: { to: Tier; note?: string }) =>
+    request<{ policy: Policy }>(
+      "POST",
+      `/api/projects/${enc(projectId)}/areas/${enc(areaId)}/tier`,
+      input,
+    ).then((r) => r.policy),
 
   listWork: (projectId: string, filter: { status?: WorkStatus } = {}) =>
     request<{ items: WorkItem[] }>("GET", `/api/projects/${enc(projectId)}/work${query(filter)}`).then(
