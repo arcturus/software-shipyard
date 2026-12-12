@@ -3,7 +3,14 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import type { AutomationSettings, Project, Signal, UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
 import { ErrorNote, Field, Loading, PageHeader } from "../components/ui";
-import { DEFAULT_EXCLUDE_LABELS, GITHUB_REPO_PATTERN, githubRepoOf } from "../lib/model";
+import {
+  DEFAULT_EXCLUDE_LABELS,
+  GITHUB_REPO_PATTERN,
+  MIN_SCHEDULE_MINUTES,
+  formatDateTime,
+  githubRepoOf,
+  nextScheduledTurn,
+} from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 import { ACCESS_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
@@ -36,6 +43,12 @@ function budgetText(usd: number | undefined): string {
 function parseBudget(text: string): number | undefined {
   const value = Number(text.trim());
   return text.trim() !== "" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** A schedule interval: a whole number of minutes, at least the minimum, or undefined when the text is not one. */
+function parseMinutes(text: string): number | undefined {
+  const value = Number(text.trim());
+  return text.trim() !== "" && Number.isSafeInteger(value) && value >= MIN_SCHEDULE_MINUTES ? value : undefined;
 }
 
 function parseLabels(text: string): string[] {
@@ -95,6 +108,10 @@ function EditForm({ project }: { project: Project }) {
   const [autoShape, setAutoShape] = useState(project.automation?.shapeOnArrival?.enabled ?? false);
   const [autoShapeBudget, setAutoShapeBudget] = useState(budgetText(project.automation?.shapeOnArrival?.budgetUsd));
   const [concurrency, setConcurrency] = useState(project.concurrency ?? 1);
+  const [scheduleOn, setScheduleOn] = useState(project.schedule?.intake?.enabled ?? false);
+  const [scheduleMinutes, setScheduleMinutes] = useState(
+    project.schedule?.intake ? String(project.schedule.intake.everyMinutes) : "",
+  );
   const [submitted, setSubmitted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
@@ -132,13 +149,31 @@ function EditForm({ project }: { project: Project }) {
     return before.enabled !== after.enabled || (after.enabled && before.budgetUsd !== after.budgetUsd);
   });
 
+  const scheduleEvery = parseMinutes(scheduleMinutes);
+  const scheduleError =
+    scheduleOn && scheduleEvery === undefined ? `Give a whole number of minutes, at least ${MIN_SCHEDULE_MINUTES}.` : undefined;
+  const scheduleBefore = project.schedule?.intake;
+  // Turning it off keeps the interval that was set, so the setting stays valid.
+  const nextIntakeSchedule = { enabled: scheduleOn, everyMinutes: scheduleEvery ?? scheduleBefore?.everyMinutes ?? 0 };
+  const scheduleChanged = scheduleBefore
+    ? scheduleBefore.enabled !== scheduleOn || (scheduleOn && scheduleBefore.everyMinutes !== nextIntakeSchedule.everyMinutes)
+    : scheduleOn;
+
   const ownerChanged = ownerName.trim() !== project.owner.name;
   const turningOnAct = project.mode.access === "observe" && access === "act";
   const needsConfirm = turningOnAct && !confirmAct;
   // The repository the shipyard would open pull requests in, read from the address as it is typed now.
   const githubRepo = githubRepoOf(repoRemote);
   const valid =
-    !nameError && !ownerError && !pathError && signalsValid && !needsConfirm && !buildError && !autoBuildError && !autoShapeError;
+    !nameError &&
+    !ownerError &&
+    !pathError &&
+    signalsValid &&
+    !needsConfirm &&
+    !buildError &&
+    !autoBuildError &&
+    !autoShapeError &&
+    !scheduleError;
 
   function setSignal(i: number, patch: Partial<SignalRow>) {
     setSignals(signals.map((s, j) => (j === i ? { ...s, ...patch } : s)));
@@ -174,6 +209,7 @@ function EditForm({ project }: { project: Project }) {
     if (buildChanged) input.build = { setup: setupCommands, checks: checkCommands };
     if (automationChanged) input.automation = nextAutomation;
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
+    if (scheduleChanged) input.schedule = { intake: nextIntakeSchedule };
     setBusy(true);
     setError(undefined);
     try {
@@ -364,6 +400,57 @@ function EditForm({ project }: { project: Project }) {
           >
             Add a signal
           </button>
+        </fieldset>
+
+        <fieldset className="schedule">
+          <legend>Scheduled check</legend>
+          <p className="field-hint">
+            Without a schedule, GitHub is only checked when you press Check GitHub on the project page. With one, the
+            shipyard runs that same check by itself at the interval you set. The check costs nothing and writes nothing
+            to GitHub. Each project's check falls at its own fixed minute inside the interval, so projects with the same
+            interval do not all check at once. When the time comes while a check is still running, or every job slot of
+            the project is taken, that check is skipped (the activity log says so) and the next one runs on time.
+          </p>
+          <label className="radio">
+            <input type="checkbox" checked={scheduleOn} onChange={(e) => setScheduleOn(e.target.checked)} />
+            <span>
+              <strong>Check GitHub on a schedule</strong>
+              <span className="field-hint">
+                Picks up new open issues from the GitHub signals above, and notices pull requests merged or closed on
+                GitHub.
+              </span>
+            </span>
+          </label>
+          {scheduleOn ? (
+            <>
+              <Field
+                label="Check every, in minutes"
+                hint={
+                  scheduleEvery !== undefined
+                    ? `If saved now, the next check is due about ${formatDateTime(nextScheduledTurn(project.id, scheduleEvery, new Date()).toISOString())}.`
+                    : `A whole number, at least ${MIN_SCHEDULE_MINUTES}.`
+                }
+                error={show(scheduleError)}
+              >
+                <input
+                  type="number"
+                  min={MIN_SCHEDULE_MINUTES}
+                  step="1"
+                  value={scheduleMinutes}
+                  onChange={(e) => setScheduleMinutes(e.target.value)}
+                  placeholder="60"
+                />
+              </Field>
+              {autoShape ? (
+                <div className="note note-warn">
+                  <p>
+                    <strong>With "Shape new work items as they arrive" on, a scheduled check can spend money.</strong> Each
+                    new issue it finds starts a shaping job with that switch's budget, without you clicking anything.
+                  </p>
+                </div>
+              ) : null}
+            </>
+          ) : null}
         </fieldset>
 
         <fieldset>

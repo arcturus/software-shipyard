@@ -523,3 +523,36 @@ These override anything above that disagrees, in particular "one running job per
 - **Edit project**: a "Jobs at a time" choice from 1 to 4, saying that more jobs at once spend more at once, and that lowering it lets running jobs finish.
 - **Project page**: a "Running now" section with every active job, the slots in use and the waiting starts; a relearn pass is offered only while a slot is free and no pass of that type runs.
 - **Work item page**: says whether a start is blocked by this item's own job or by a full project, and lists the project's running jobs and waiting starts when more than one job may run. The change's pipeline shows why it was sent back (the conflicting files or the failing checks with their output), earlier send-backs, and the update commit.
+
+## Scheduled intake
+
+The shipyard can run the `intake` job ("Check GitHub") by itself, on a timer, for each project whose owner turns it on. No new job type: the timer starts the existing `intake`, which uses no worker, costs nothing and writes nothing to GitHub. Types: `Project.schedule`, `UpdateProjectInput.schedule`, `ScheduleSettings`, `MIN_SCHEDULE_MINUTES`, `scheduleOffset`, `nextScheduledTurn`; and `shutdownCore` in `src/core/index.ts`.
+
+### Setting
+
+- `Project.schedule?: ScheduleSettings` = `{ intake?: { enabled: boolean, everyMinutes: number } }`. A missing field, or a missing `intake`, means off, so an existing `project.yaml` behaves as before and never gets a scheduled job. There is no default interval.
+- `everyMinutes` must be a whole number, at least `MIN_SCHEDULE_MINUTES` (5), whether or not the setting is enabled (`invalid` otherwise); any key other than `intake` is `invalid`. `UpdateProjectInput.schedule` takes the same shape; a setting given replaces the stored one.
+- Only `updateProject` sets it, so only a `human` via `web` can (`forbidden` otherwise, for agents and for every `system` actor). `createProject` never takes it, and no MCP tool changes it; `get_project` and `list_projects` return the whole project, so they show it.
+
+### The offset rule
+
+- `scheduleOffset(projectId, everyMinutes)` is a hash of the project id (`h = h * 31 + charCode`, modulo 2^32) modulo the interval: a minute from 0 to `everyMinutes - 1`.
+- Counting whole minutes since 1970-01-01 UTC, a project's turn falls in every minute `m` with `m % everyMinutes == scheduleOffset(projectId, everyMinutes)`. The offset depends only on the id and the interval, so it is the same after a restart, and projects that share an interval but have different offsets do not start at the same minute. Two ids can still hash to the same offset: this is staggering, not a guaranteed gap.
+- `nextScheduledTurn(projectId, everyMinutes, now)` is the start of the next such minute after `now`. The web app shows it as when the next check is due.
+
+### Timer (core)
+
+- The core keeps one timer while it runs, started by `createCore` (`init`). It ticks every minute and looks at every minute since the last tick; a project whose turn fell in one of them gets one start. The minute the core starts in is not looked at. Ticks run one after another, never side by side.
+- A turn starts `intake` as `{ kind: "system", id: "scheduler", via: "job" }`, through `checkJobInput` and `createJob` like any job. Its `job.started` entry has that actor, and its `detail` says `started by the schedule (schedule.intake, every N minutes)`.
+- **Skip when busy.** If the project is busy when its turn comes, because an `intake` job of it is still running or every job slot of the project is taken (`Project.concurrency`), the turn is skipped and `schedule.skipped` is logged with the scheduler actor and the reason. It is not queued and not retried; the next turn comes at its usual time. A turn whose job cannot start for another reason (for example no `intake` handler) is logged the same way.
+- `shutdownCore(core)` clears the timer and waits for a turn under way to finish, so no scheduled job starts afterwards. Jobs already running are left to finish. The server calls it on SIGINT and SIGTERM; tests call it to stop the timer. The timer alone does not keep the process alive.
+- Work items created by a scheduled `intake` trigger `shapeOnArrival` like any other, which spends that switch's budget.
+
+### HTTP API
+
+- `PATCH /api/projects/:id` also accepts `schedule`. Its form is checked before the core is called: only `intake`, with `enabled` a boolean and `everyMinutes` an integer of at least 5 (400 otherwise).
+
+### Web
+
+- **Edit project**: a "Scheduled check" section with a switch and the interval in minutes, saying that the check is free, that each project has its own minute, that a busy turn is skipped, and when the next check would be due. With "Shape new work items as they arrive" on, it warns that a scheduled check can spend money.
+- **Project page**: the definition says whether the scheduled check is on, its interval, and when the next check is due.

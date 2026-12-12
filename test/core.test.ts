@@ -2,13 +2,17 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BudgetStop,
   ShipyardError,
   WorkerError,
   createCore,
+  nextScheduledTurn,
+  scheduleOffset,
+  shutdownCore,
   tighten,
+  type Activity,
   type Actor,
   type Job,
   type JobContext,
@@ -102,7 +106,8 @@ beforeEach(async () => {
   core = await open();
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await shutdownCore(core);
   fs.rmSync(path.dirname(yardPath), { recursive: true, force: true });
   fs.rmSync(repoPath, { recursive: true, force: true });
 });
@@ -1345,5 +1350,209 @@ describe("automation", () => {
     await sleep(50);
     expect(await jobsOf(work.id)).toHaveLength(1);
     expect((await core.getWorkItem("mike", work.id)).item.status).toBe("new");
+  });
+});
+
+describe("schedule", () => {
+  const schedulerActor: Actor = { kind: "system", id: "scheduler", via: "job" };
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const MINUTE = 60_000;
+  // Midnight UTC: a whole number of hours, so minutes counted from here line up with every interval that divides 60.
+  const START = Date.UTC(2026, 0, 1);
+  let clock: number;
+
+  function openScheduled(): Promise<ShipyardCore> {
+    return createCore({
+      yardPath,
+      worker: fakeWorker,
+      handlers: [handler, shapeHandler, policyHandler, intakeHandler],
+      now: () => new Date(clock),
+    });
+  }
+
+  beforeEach(async () => {
+    await shutdownCore(core);
+    // Only the schedule's timer is fake; jobs, git and the polling below run on real time.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    clock = START;
+    core = await openScheduled();
+  });
+
+  afterEach(async () => {
+    await shutdownCore(core);
+    vi.useRealTimers();
+  });
+
+  const scheduled = async (projectId?: string): Promise<Job[]> =>
+    (await core.listJobs(projectId ? { projectId } : {})).filter(
+      (job) => job.startedBy.kind === "system" && job.startedBy.id === "scheduler",
+    );
+
+  /** Moves the clock and the schedule's timer on by one minute. */
+  async function minute(): Promise<void> {
+    clock += MINUTE;
+    await vi.advanceTimersByTimeAsync(MINUTE);
+  }
+
+  /** Waits until exactly `count` scheduled jobs exist and all have finished, then lets the last one give back its slot. */
+  async function settled(count: number, projectId?: string): Promise<Job[]> {
+    for (let i = 0; i < 400; i++) {
+      const jobs = await scheduled(projectId);
+      if (jobs.length > count) throw new Error(`expected ${count} scheduled jobs, found ${jobs.length}`);
+      if (jobs.length === count && jobs.every((job) => !["queued", "running"].includes(job.status))) {
+        await sleep(50);
+        return jobs;
+      }
+      await sleep(10);
+    }
+    throw new Error(`expected ${count} scheduled jobs to finish`);
+  }
+
+  /** Minutes after START at which the project's scheduled jobs were started. */
+  const startMinutes = async (projectId: string): Promise<number[]> =>
+    (await scheduled(projectId)).map((job) => (Date.parse(job.createdAt) - START) / MINUTE).sort((a, b) => a - b);
+
+  it("only the owner in the web app sets the schedule, at a whole number of minutes, at least 5", async () => {
+    await makeProject();
+    const schedule = { intake: { enabled: true, everyMinutes: 15 } };
+    for (const actor of [agent, system, schedulerActor, { kind: "system", id: "automation", via: "job" } as Actor]) {
+      await expectCode(core.updateProject("mike", { schedule }, actor), "forbidden");
+    }
+    for (const everyMinutes of [4, 0, -5, 7.5, "10", null, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expectCode(
+        core.updateProject("mike", { schedule: { intake: { enabled: true, everyMinutes: everyMinutes as never } } }, owner),
+        "invalid",
+      );
+    }
+    await expectCode(core.updateProject("mike", { schedule: { intake: { enabled: true } } as never }, owner), "invalid");
+    await expectCode(core.updateProject("mike", { schedule: { relearn: { enabled: true, everyMinutes: 60 } } as never }, owner), "invalid");
+    expect((await core.getProject("mike")).schedule).toBeUndefined();
+
+    // Creating a project never takes a schedule, whoever asks.
+    const made = await core.createProject({ id: "sneaky", name: "S", owner: { name: "F" }, entry: "shape", schedule } as never, agent);
+    expect(made.schedule).toBeUndefined();
+
+    expect((await core.updateProject("mike", { schedule }, owner)).schedule).toEqual(schedule);
+    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).toContain("everyMinutes: 15");
+    const [latest] = await core.listActivity({ projectId: "mike", limit: 1 });
+    expect(latest).toMatchObject({ action: "project.updated", detail: "schedule", actor: owner });
+  });
+
+  it("starts intake once per interval, at the project's offset, started by the scheduler", async () => {
+    await makeProject();
+    await core.updateProject("mike", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
+    const offset = scheduleOffset("mike", 5);
+    const turns: number[] = [];
+    for (let m = 1; m <= 15; m++) {
+      await minute();
+      if (m % 5 === offset) {
+        turns.push(m);
+        await settled(turns.length);
+      }
+    }
+    await shutdownCore(core);
+
+    expect(turns).toHaveLength(3);
+    expect(await startMinutes("mike")).toEqual(turns);
+    const jobs = await scheduled();
+    expect(jobs).toHaveLength(3);
+    for (const job of jobs) {
+      expect(job).toMatchObject({ projectId: "mike", type: "intake", status: "succeeded", budgetUsd: 0, startedBy: schedulerActor });
+    }
+    const started = (await core.listActivity({ projectId: "mike" })).filter((entry) => entry.action === "job.started");
+    expect(started).toHaveLength(3);
+    for (const entry of started) {
+      expect(entry.actor).toEqual(schedulerActor);
+      expect(entry.detail).toContain("schedule.intake");
+    }
+  });
+
+  it("staggers projects that share an interval, and keeps each project's offset after a restart", async () => {
+    const ids = ["alpha", "beta"] as const;
+    for (const id of ids) {
+      await core.createProject({ id, name: id, owner: { name: "F" }, entry: "shape" }, owner);
+      await core.updateProject(id, { schedule: { intake: { enabled: true, everyMinutes: 60 } } }, owner);
+    }
+    const offsets = { alpha: scheduleOffset("alpha", 60), beta: scheduleOffset("beta", 60) };
+    expect(offsets.alpha).not.toBe(offsets.beta);
+    const now = new Date(clock);
+    expect(nextScheduledTurn("alpha", 60, now).getTime()).not.toBe(nextScheduledTurn("beta", 60, now).getTime());
+
+    /** One hour, minute by minute: each project gets its turn once, at its offset. */
+    async function hour(round: number): Promise<void> {
+      for (let m = 1; m <= 60; m++) {
+        await minute();
+        for (const id of ids) if (m % 60 === offsets[id]) await settled(round, id);
+      }
+    }
+
+    await hour(1);
+    const first = { alpha: await startMinutes("alpha"), beta: await startMinutes("beta") };
+    expect(first.alpha.map((m) => m % 60)).toEqual([offsets.alpha]);
+    expect(first.beta.map((m) => m % 60)).toEqual([offsets.beta]);
+    expect(first.alpha[0]).not.toBe(first.beta[0]);
+
+    await shutdownCore(core);
+    core = await openScheduled();
+    await hour(2);
+    expect((await startMinutes("alpha")).map((m) => m % 60)).toEqual([offsets.alpha, offsets.alpha]);
+    expect((await startMinutes("beta")).map((m) => m % 60)).toEqual([offsets.beta, offsets.beta]);
+  });
+
+  it("skips a turn while the project's intake is still running, and logs schedule.skipped", async () => {
+    await makeProject();
+    await core.updateProject("mike", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    run = async () => {
+      await held;
+      return { summary: "checked" };
+    };
+    const offset = scheduleOffset("mike", 5);
+    for (let m = 1; m <= (offset === 0 ? 5 : offset); m++) await minute();
+    let first: Job | undefined;
+    for (let i = 0; i < 400 && !(first = (await scheduled())[0]); i++) await sleep(10);
+    expect(first).toBeDefined();
+    for (let i = 0; i < 100 && (await core.getJob(first!.id)).status !== "running"; i++) await sleep(10);
+
+    // The next turn comes while it still runs.
+    for (let m = 1; m <= 5; m++) await minute();
+    let skipped: Activity | undefined;
+    for (let i = 0; i < 400; i++) {
+      skipped = (await core.listActivity({ projectId: "mike" })).find((entry) => entry.action === "schedule.skipped");
+      if (skipped) break;
+      await sleep(10);
+    }
+    expect(skipped).toMatchObject({ actor: schedulerActor, projectId: "mike", action: "schedule.skipped" });
+    expect(skipped!.detail).toContain(first!.id);
+    expect((await core.listJobs({ projectId: "mike" })).filter((job) => job.type === "intake")).toHaveLength(1);
+
+    release();
+    expect(await waitForJob(first!.id)).toMatchObject({ status: "succeeded", startedBy: schedulerActor });
+    expect((await core.listJobs({ projectId: "mike" })).filter((job) => job.type === "intake")).toHaveLength(1);
+  });
+
+  it("never starts a job for a project without a schedule, or with its schedule off", async () => {
+    await makeProject();
+    await core.createProject({ id: "off", name: "Off", owner: { name: "F" }, entry: "shape" }, owner);
+    await core.updateProject("off", { schedule: { intake: { enabled: false, everyMinutes: 5 } } }, owner);
+    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).not.toContain("schedule");
+    for (let m = 1; m <= 60; m++) await minute();
+    // Waits for the last turn to finish.
+    await shutdownCore(core);
+    await sleep(30);
+    expect(await core.listJobs()).toEqual([]);
+    expect((await core.listActivity()).filter((entry) => entry.action.startsWith("schedule."))).toEqual([]);
+  });
+
+  it("clears the timer on shutdown, so no scheduled job starts afterwards", async () => {
+    await makeProject();
+    await core.updateProject("mike", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
+    expect(vi.getTimerCount()).toBe(1);
+    await shutdownCore(core);
+    expect(vi.getTimerCount()).toBe(0);
+    for (let m = 1; m <= 30; m++) await minute();
+    await sleep(50);
+    expect(await core.listJobs()).toEqual([]);
   });
 });

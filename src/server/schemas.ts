@@ -1,6 +1,6 @@
 import path from "node:path";
 import { z } from "zod";
-import { JOB_TYPES, MAX_CONCURRENCY, MIN_CONCURRENCY, WORK_STATUSES } from "../core/types.js";
+import { JOB_TYPES, MAX_CONCURRENCY, MIN_CONCURRENCY, MIN_SCHEDULE_MINUTES, WORK_STATUSES } from "../core/types.js";
 
 /**
  * Input shapes shared by the web API and the MCP layer. They check form only
@@ -59,6 +59,13 @@ export const automationSchema = z.strictObject({
   shapeOnArrival: automationSwitchSchema.optional(),
 });
 
+/** Form only; the core checks it again and decides who may set it. Only intake can be scheduled. */
+export const scheduleSchema = z.strictObject({
+  intake: z
+    .strictObject({ enabled: z.boolean(), everyMinutes: z.number().int().min(MIN_SCHEDULE_MINUTES) })
+    .optional(),
+});
+
 export const createProjectSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -85,6 +92,8 @@ export const updateProjectSchema = z
     automation: automationSchema.optional(),
     /** Jobs at a time. Form only; the core checks it again and decides who may set it. */
     concurrency: z.number().int().min(MIN_CONCURRENCY).max(MAX_CONCURRENCY).optional(),
+    /** When the shipyard checks the project's signals by itself. */
+    schedule: scheduleSchema.optional(),
   })
   .refine((value) => Object.values(value).some((v) => v !== undefined), "give at least one field to change");
 

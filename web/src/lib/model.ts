@@ -150,6 +150,23 @@ export function isChangeTask(value: unknown): value is ChangeTask {
 /** Review rounds before an unresolved change goes to a person. Mirrors the contract's MAX_REVIEW_ROUNDS. */
 export const MAX_REVIEW_ROUNDS = 3;
 
+/** The shortest schedule interval, in minutes. Mirrors the contract's MIN_SCHEDULE_MINUTES. */
+export const MIN_SCHEDULE_MINUTES = 5;
+
+/**
+ * The start of the next minute in which a project's scheduled check falls. Mirrors the contract's
+ * `nextScheduledTurn` (the contract file is imported for types only): the turn falls in every
+ * minute since 1970-01-01 UTC whose remainder by the interval equals a hash of the project id.
+ */
+export function nextScheduledTurn(projectId: string, everyMinutes: number, now: Date): Date {
+  let hash = 0;
+  for (let i = 0; i < projectId.length; i++) hash = (Math.imul(hash, 31) + projectId.charCodeAt(i)) >>> 0;
+  const offset = hash % everyMinutes;
+  const minute = Math.floor(now.getTime() / 60_000);
+  const wait = (((offset - (minute + 1)) % everyMinutes) + everyMinutes) % everyMinutes;
+  return new Date((minute + 1 + wait) * 60_000);
+}
+
 /** `owner/repo` when a remote address is a GitHub repository, as the core reads it. */
 export function githubRepoOf(remote: string | undefined): string | undefined {
   if (!remote) return undefined;

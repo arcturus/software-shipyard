@@ -80,6 +80,8 @@ export interface Project {
    * happen one at a time.
    */
   concurrency?: number;
+  /** Jobs the shipyard starts by itself on a timer. Owner only. Absent, or a setting absent, means off. */
+  schedule?: ScheduleSettings;
   /** How the project entered: shape (new) or relearn (existing). */
   entry: "shape" | "relearn";
   createdAt: string;
@@ -161,11 +163,48 @@ export interface UpdateProjectInput {
   automation?: AutomationSettings;
   /** Jobs at a time, a whole number from 1 to 4. */
   concurrency?: number;
+  /** Each setting given replaces the stored one; a setting not given is left as it is. */
+  schedule?: ScheduleSettings;
 }
 
 /** The range of `Project.concurrency`. */
 export const MIN_CONCURRENCY = 1;
 export const MAX_CONCURRENCY = 4;
+
+/**
+ * - intake: start the `intake` job every `everyMinutes` minutes (a whole number, at least
+ *   `MIN_SCHEDULE_MINUTES`). Each project's turn falls at a fixed offset inside the interval
+ *   (see `scheduleOffset`), so projects that share an interval do not all start at once.
+ *   A turn that finds the project busy (an intake job running, or every job slot taken) is
+ *   skipped and logged as `schedule.skipped`; it is not queued.
+ * Jobs started this way record `{ kind: "system", id: "scheduler", via: "job" }` as `startedBy`.
+ */
+export interface ScheduleSettings {
+  intake?: { enabled: boolean; everyMinutes: number };
+}
+
+/** The shortest interval a schedule may have, in minutes. */
+export const MIN_SCHEDULE_MINUTES = 5;
+
+/**
+ * The minute, from 0 to `everyMinutes - 1`, at which a project's scheduled turn falls inside
+ * each interval: a hash of the project id, modulo the interval. It depends only on the id and
+ * the interval, so it stays the same across restarts. A turn falls in every minute `m` (counted
+ * in whole minutes since 1970-01-01 UTC) for which `m % everyMinutes` equals this offset.
+ */
+export function scheduleOffset(projectId: string, everyMinutes: number): number {
+  let hash = 0;
+  for (let i = 0; i < projectId.length; i++) hash = (Math.imul(hash, 31) + projectId.charCodeAt(i)) >>> 0;
+  return hash % everyMinutes;
+}
+
+/** The start of the next minute after `now` in which the project's scheduled turn falls. */
+export function nextScheduledTurn(projectId: string, everyMinutes: number, now: Date): Date {
+  const minute = Math.floor(now.getTime() / 60_000);
+  const offset = scheduleOffset(projectId, everyMinutes);
+  const wait = (((offset - (minute + 1)) % everyMinutes) + everyMinutes) % everyMinutes;
+  return new Date((minute + 1 + wait) * 60_000);
+}
 
 // ----------------------------------------------------------------- policy
 
