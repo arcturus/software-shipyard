@@ -647,6 +647,29 @@ describe("build under tiers", () => {
     }
   });
 
+  it("refuses a schedule interval below 5 minutes or not a whole number, before calling the core; only the owner's token may set it", async () => {
+    const bad: unknown[] = [
+      { schedule: { intake: { enabled: true, everyMinutes: 4 } } },
+      { schedule: { intake: { enabled: true, everyMinutes: 0 } } },
+      { schedule: { intake: { enabled: true, everyMinutes: -10 } } },
+      { schedule: { intake: { enabled: true, everyMinutes: 7.5 } } },
+      { schedule: { intake: { enabled: true, everyMinutes: "10" } } },
+      { schedule: { intake: { enabled: true } } },
+      { schedule: { intake: { enabled: "yes", everyMinutes: 10 } } },
+      { schedule: { relearn: { enabled: true, everyMinutes: 60 } } },
+    ];
+    for (const body of bad) {
+      const res = await call("PATCH", "/api/projects/shipyard", body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+    }
+    expect(lastCall("updateProject")).toBeUndefined();
+    const schedule = { intake: { enabled: true, everyMinutes: 5 } };
+    expect((await call("PATCH", "/api/projects/shipyard", { schedule }, MANAGER_TOKEN)).status).toBe(401);
+    expect(lastCall("updateProject")).toBeUndefined();
+    expect((await call("PATCH", "/api/projects/shipyard", { schedule })).status).toBe(200);
+    expect(lastCall("updateProject")!.args).toEqual(["shipyard", { schedule }, OWNER]);
+  });
+
   it("starts a build job with the work item's id, and maps the core's refusals", async () => {
     const url = "/api/projects/shipyard/jobs";
     const body = { type: "build", budgetUsd: 3, params: { workItemId: "w-ship" } };

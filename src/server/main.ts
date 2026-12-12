@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
-import { createCore } from "../core/index.js";
+import { createCore, shutdownCore } from "../core/index.js";
 import { createGhChangeHost } from "../host/github.js";
 import { handlers } from "../jobs/index.js";
 import { createClaudeWorker } from "../worker/claude.js";
@@ -104,6 +104,7 @@ async function main(): Promise<void> {
   });
 
   const shutdown = () => {
+    void shutdownCore(core);
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 2000).unref();
   };

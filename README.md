@@ -48,9 +48,10 @@ On start it prints:
 - The tiers for code: tier 0 paths cannot be written; a tier 1 change merges once its checks and the agent review pass; tier 2 needs the owner, in the web app or through an agent on instruction; tier 3, and any path in no area, needs the owner in the web app. A change that still fails review after three rounds goes to the owner whatever its tier.
 - GitHub: for a project with a GitHub repository the shipyard pushes `shipyard/...` branches, opens pull requests, comments on them with each review, and merges them when the policy or the owner allows. Pull requests merged or closed on GitHub are noticed by "Check GitHub". Without a GitHub repository the same chain runs and merges locally.
 - A spending cap on every job that uses an agent.
+- Scheduled intake: the owner can have the shipyard run "Check GitHub" by itself every N minutes (at least 5), per project. Each project's check falls at its own fixed minute inside the interval, and a check that finds the project busy is skipped.
 - A backup of the yard: if it has an `origin` remote, it is pushed after each commit.
 
-Not built yet: learning after a merge, depth passes, the drift report, live signals and a scheduler.
+Not built yet: learning after a merge, depth passes, the drift report, live signals (webhooks, and sources other than GitHub) and scheduling of any job other than intake.
 
 Known limits:
 

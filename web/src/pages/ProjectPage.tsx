@@ -24,7 +24,7 @@ import {
   MEMORY_KINDS,
   formatDateTime,
   formatUsd,
-  isJobActive, githubRepoOf } from "../lib/model";
+  isJobActive, githubRepoOf, nextScheduledTurn } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 import { ACCESS_LABEL, ENTRY_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
@@ -471,6 +471,25 @@ function Definition({ project }: { project: Project }) {
                 </li>
               ))}
             </ul>
+          )}
+        </dd>
+      </div>
+      <div>
+        <dt>Scheduled check</dt>
+        <dd>
+          {project.schedule?.intake?.enabled ? (
+            <>
+              GitHub is checked every {project.schedule.intake.everyMinutes} minutes.
+              <div className="muted">
+                Next check due about{" "}
+                {formatDateTime(
+                  nextScheduledTurn(project.id, project.schedule.intake.everyMinutes, new Date()).toISOString(),
+                )}
+                . A check that comes while the project is busy is skipped.
+              </div>
+            </>
+          ) : (
+            <span className="muted">Off. GitHub is checked only when you press Check GitHub.</span>
           )}
         </dd>
       </div>

@@ -12,6 +12,15 @@ export async function createCore(options: CoreOptions): Promise<ShipyardCore> {
 }
 
 /**
+ * Shuts a core down: clears the timer of the projects' schedules and waits for a scheduled turn
+ * under way to finish, so no scheduled job starts afterwards. Jobs already running are left to
+ * finish. Does nothing for a core not made by `createCore`.
+ */
+export async function shutdownCore(core: ShipyardCore): Promise<void> {
+  if (core instanceof Core) await core.shutdown();
+}
+
+/**
  * Tightens a code or knowledge area's tier at once, with no review item, and
  * logs `policy.tightened`. Without `to` it moves one step (1 to 2, 2 to 3).
  * It can never loosen: that only happens through an accepted `tier` item.

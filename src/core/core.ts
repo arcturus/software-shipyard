@@ -17,6 +17,7 @@ import {
   MAX_REVIEW_ROUNDS,
   MEMORY_KINDS,
   MIN_CONCURRENCY,
+  MIN_SCHEDULE_MINUTES,
   WORK_STATUSES,
   OWNER_ONLY_KINDS,
   POLICY_KINDS,
@@ -27,6 +28,7 @@ import {
   isLoosening,
   reviewPassed,
   roundsUsed,
+  scheduleOffset,
   type Activity,
   type Actor,
   type AreaPayload,
@@ -64,6 +66,7 @@ import {
   type ReviewInput,
   type ReviewKind,
   type ReviewRound,
+  type ScheduleSettings,
   type SentBack,
   type ShipyardCore,
   type Signal,
@@ -130,6 +133,10 @@ const BUILD_GIT = [
 ];
 /** Who starts a job when an automation setting does, not a person. */
 const AUTOMATION_ACTOR: Actor = { kind: "system", id: "automation", via: "job" };
+/** Who starts a job when a project's schedule does, not a person. */
+const SCHEDULER_ACTOR: Actor = { kind: "system", id: "scheduler", via: "job" };
+/** How often the schedule's timer looks for projects whose turn has come. Turns fall on whole minutes. */
+const SCHEDULE_TICK_MS = 60_000;
 /** How the activity log names each setting. */
 const AUTOMATION_LABELS: Record<AutomationSetting, string> = {
   buildOnSpecAccepted: "Build when a spec is accepted",
@@ -150,6 +157,12 @@ export class Core implements ShipyardCore {
   private readonly submitted = new Set<string>();
   /** One merge at a time per project: the tail of each project's chain of merges. */
   private readonly mergeLocks = new Map<string, Promise<void>>();
+  /** The schedule's one timer, while the core is running. Cleared by `shutdown`. */
+  private scheduleTimer: NodeJS.Timeout | undefined;
+  /** The last minute (since 1970-01-01 UTC) the schedule has looked at. */
+  private scheduleMinute = 0;
+  /** Ticks run one after another; this is the tail of that chain. It never rejects. */
+  private scheduleChain: Promise<void> = Promise.resolve();
 
   constructor(options: CoreOptions) {
     this.yard = new Yard(options.yardPath);
@@ -208,6 +221,92 @@ export class Core implements ShipyardCore {
         }
         await this.yard.commit(`job.failed ${interrupted.length} interrupted by restart`);
       });
+    }
+    this.startScheduleTimer();
+  }
+
+  /**
+   * Stops the schedule: clears its timer and waits for a turn under way to finish, so no
+   * scheduled job starts afterwards. Jobs already running are left to finish.
+   */
+  async shutdown(): Promise<void> {
+    if (this.scheduleTimer !== undefined) {
+      clearInterval(this.scheduleTimer);
+      this.scheduleTimer = undefined;
+    }
+    await this.scheduleChain;
+  }
+
+  // --------------------------------------------------------------- schedule
+
+  private startScheduleTimer(): void {
+    if (this.scheduleTimer !== undefined) return;
+    // Turns from the current minute on: the minute the core starts in is not looked at again.
+    this.scheduleMinute = minuteOf(this.now());
+    this.scheduleTimer = setInterval(() => {
+      this.scheduleChain = this.scheduleChain
+        .then(() => this.runScheduledTurns())
+        .catch((error: unknown) => console.warn(`shipyard: the schedule could not run: ${errorText(error)}`));
+    }, SCHEDULE_TICK_MS);
+    // The timer alone must not keep the process alive.
+    this.scheduleTimer.unref?.();
+  }
+
+  /**
+   * Starts `intake` for every project whose turn fell in a minute since the last tick. Turns
+   * missed while a tick was late still count, but a project gets at most one start per tick.
+   */
+  private async runScheduledTurns(): Promise<void> {
+    if (this.scheduleTimer === undefined) return;
+    const minute = minuteOf(this.now());
+    const from = this.scheduleMinute;
+    if (minute <= from) return;
+    this.scheduleMinute = minute;
+    for (const project of await this.listProjects()) {
+      const intake = project.schedule?.intake;
+      // A project without a schedule, or with a damaged one, never gets a scheduled job.
+      if (!intake || intake.enabled !== true || !isScheduleInterval(intake.everyMinutes)) continue;
+      if (!turnBetween(project.id, intake.everyMinutes, from, minute)) continue;
+      await this.startScheduledIntake(project.id, intake.everyMinutes);
+    }
+  }
+
+  /** A scheduled turn: starts `intake`, or, when the project is busy, skips the turn and logs it. Never throws. */
+  private async startScheduledIntake(projectId: string, everyMinutes: number): Promise<void> {
+    const ref = { type: "project" as const, id: projectId };
+    const skip = async (reason: string): Promise<void> => {
+      this.record({
+        actor: SCHEDULER_ACTOR,
+        projectId,
+        action: "schedule.skipped",
+        subject: projectId,
+        ref,
+        detail: `intake was not started (schedule.intake, every ${everyMinutes} minutes): ${reason}`,
+      });
+      await this.yard.commit(`schedule.skipped ${projectId} intake`);
+    };
+    try {
+      const start = await this.yard.exclusive(async (): Promise<{ job: Job; project: Project; handler: JobHandler } | undefined> => {
+        // Shut down while waiting for the lock: start nothing.
+        if (this.scheduleTimer === undefined) return undefined;
+        const problem = this.slotProblem(projectId, { type: "intake" });
+        if (problem) {
+          await skip(problem);
+          return undefined;
+        }
+        const checked = this.checkJobInput({ projectId, type: "intake" });
+        const job = await this.createJob(checked.project, checked.input, SCHEDULER_ACTOR, {
+          detail: `started by the schedule (schedule.intake, every ${everyMinutes} minutes)`,
+        });
+        return { job, project: checked.project, handler: checked.handler };
+      });
+      if (start) this.schedule(start.job, start.project, start.handler);
+    } catch (error) {
+      try {
+        await this.yard.exclusive(() => skip(errorText(error)));
+      } catch (recordError) {
+        console.warn(`shipyard: could not log a skipped scheduled intake of ${projectId}: ${errorText(recordError)}`);
+      }
     }
   }
 
@@ -312,6 +411,7 @@ export class Core implements ShipyardCore {
     if (input.build !== undefined) next.build = checkBuild(input.build);
     const automation = input.automation !== undefined ? checkAutomation(input.automation) : undefined;
     const concurrency = input.concurrency !== undefined ? checkConcurrency(input.concurrency) : undefined;
+    const schedule = input.schedule !== undefined ? checkSchedule(input.schedule) : undefined;
 
     const updated = await this.yard.exclusive(async () => {
       const project = this.loadProject(projectId);
@@ -333,6 +433,10 @@ export class Core implements ShipyardCore {
       if (automation !== undefined) set("automation", { ...project.automation, ...automation });
       // 1 is the default, so it is stored as no value and project files stay as they were.
       if (concurrency !== undefined) set("concurrency", concurrency === MIN_CONCURRENCY ? undefined : concurrency);
+      if (schedule !== undefined) {
+        const merged: ScheduleSettings = { ...project.schedule, ...schedule };
+        set("schedule", Object.keys(merged).length > 0 ? merged : undefined);
+      }
       if (input.mode !== undefined) {
         if (!input.mode || typeof input.mode !== "object") throw new ShipyardError("invalid", "The mode must be an object.");
         set("mode", checkMode({ ...project.mode, ...clean({ storage: input.mode.storage, access: input.mode.access }) }));
@@ -3339,6 +3443,47 @@ function checkConcurrency(value: unknown): number {
     throw new ShipyardError("invalid", `Jobs at a time must be a whole number from ${MIN_CONCURRENCY} to ${MAX_CONCURRENCY}.`);
   }
   return value;
+}
+
+/** A schedule's interval: a whole number of minutes, at least 5. */
+function isScheduleInterval(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= MIN_SCHEDULE_MINUTES;
+}
+
+/** Only the intake job can be scheduled, and only at a whole number of minutes, at least 5. */
+function checkSchedule(schedule: unknown): ScheduleSettings {
+  if (!schedule || typeof schedule !== "object" || Array.isArray(schedule)) {
+    throw new ShipyardError("invalid", "The schedule settings must be an object.");
+  }
+  const candidate = schedule as Record<string, unknown>;
+  for (const key of Object.keys(candidate)) {
+    if (key !== "intake") throw new ShipyardError("invalid", `Unknown schedule setting "${key}". Only intake can be scheduled.`);
+  }
+  const result: ScheduleSettings = {};
+  const value = candidate.intake;
+  if (value !== undefined) {
+    const entry = value as { enabled?: unknown; everyMinutes?: unknown } | null;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") {
+      throw new ShipyardError("invalid", "The intake schedule needs enabled (true or false) and everyMinutes.");
+    }
+    if (!isScheduleInterval(entry.everyMinutes)) {
+      throw new ShipyardError("invalid", `The intake schedule's interval must be a whole number of minutes, at least ${MIN_SCHEDULE_MINUTES}.`);
+    }
+    result.intake = { enabled: entry.enabled, everyMinutes: entry.everyMinutes };
+  }
+  return result;
+}
+
+/** Whole minutes since 1970-01-01 UTC. */
+function minuteOf(date: Date): number {
+  return Math.floor(date.getTime() / 60_000);
+}
+
+/** True when a project's scheduled turn falls in a minute after `from`, up to and including `to`. */
+function turnBetween(projectId: string, everyMinutes: number, from: number, to: number): boolean {
+  const offset = scheduleOffset(projectId, everyMinutes);
+  const first = from + 1 + ((((offset - (from + 1)) % everyMinutes) + everyMinutes) % everyMinutes);
+  return first <= to;
 }
 
 /** A project's jobs at a time, as stored: absent or damaged means 1. */
