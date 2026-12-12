@@ -101,6 +101,7 @@ describe("projects", () => {
     expect(body.project.id).toBe("mike");
     expect(body.policy.codeAreas).toHaveLength(3);
     expect(body.counts).toEqual({ pending: 3, memory: 2, work: 2 });
+    expect(body.waiting).toEqual([]); // no automatic start waits for a free slot
   });
 
   it("returns 404 for an unknown project", async () => {
@@ -630,6 +631,20 @@ describe("build under tiers", () => {
     const automation = { buildOnSpecAccepted: { enabled: true, budgetUsd: 5 }, shapeOnArrival: { enabled: false, budgetUsd: 0 } };
     expect((await call("PATCH", "/api/projects/shipyard", { automation })).status).toBe(200);
     expect(lastCall("updateProject")!.args).toEqual(["shipyard", { automation }, OWNER]);
+  });
+
+  it("refuses jobs at a time outside 1 to 4, before calling the core; only the owner's token may set it", async () => {
+    for (const concurrency of [0, 5, -1, 2.5, "2", null]) {
+      const res = await call("PATCH", "/api/projects/shipyard", { concurrency });
+      expect(res.status, JSON.stringify(concurrency)).toBe(400);
+    }
+    expect(lastCall("updateProject")).toBeUndefined();
+    expect((await call("PATCH", "/api/projects/shipyard", { concurrency: 3 }, MANAGER_TOKEN)).status).toBe(401);
+    expect(lastCall("updateProject")).toBeUndefined();
+    for (const concurrency of [1, 4]) {
+      expect((await call("PATCH", "/api/projects/shipyard", { concurrency })).status).toBe(200);
+      expect(lastCall("updateProject")!.args).toEqual(["shipyard", { concurrency }, OWNER]);
+    }
   });
 
   it("starts a build job with the work item's id, and maps the core's refusals", async () => {

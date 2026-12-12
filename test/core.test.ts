@@ -466,6 +466,28 @@ describe("jobs", () => {
     expect((await waitForJob(second.id)).status).toBe("succeeded");
   });
 
+  it("with jobs at a time above 1, runs that many, one of each project-wide type, and says how many run when full", async () => {
+    await core.updateProject("mike", { concurrency: 2 }, owner);
+    const releases: (() => void)[] = [];
+    run = () => new Promise((resolve) => releases.push(() => resolve({ summary: "done" })));
+    const map = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+    // A second job of the same project-wide type is refused even with a free slot.
+    const same = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner).catch((error: unknown) => error);
+    expect(same).toMatchObject({ code: "conflict" });
+    expect((same as Error).message).toMatch(/already has a relearn-map job/);
+    const policy = await core.startJob({ projectId: "mike", type: "relearn-policy", budgetUsd: 1 }, owner);
+    const full = await core.startJob({ projectId: "mike", type: "intake" }, owner).catch((error: unknown) => error);
+    expect(full).toMatchObject({ code: "conflict" });
+    expect((full as Error).message).toMatch(/already has 2 jobs running/);
+    expect((full as Error).message).toContain(map.id);
+    expect((full as Error).message).toContain(policy.id);
+    for (let i = 0; i < 100 && releases.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(releases).toHaveLength(2); // both ran at the same time
+    for (const release of releases) release();
+    expect((await waitForJob(map.id)).status).toBe("succeeded");
+    expect((await waitForJob(policy.id)).status).toBe("succeeded");
+  });
+
   it("validates the project, the budget and the checkout", async () => {
     await expectCode(core.startJob({ projectId: "nope", type: "relearn-map", budgetUsd: 1 }, owner), "not_found");
     await expectCode(core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 0 }, owner), "invalid");
@@ -761,6 +783,27 @@ describe("updating a project", () => {
     await expectCode(core.updateProject("mike", { mode: { access: "write" as never } }, owner), "invalid");
     await expectCode(core.updateProject("mike", { signals: [{ kind: "rss" as never, ref: "x" }] }, owner), "invalid");
     expect((await core.getProject("mike")).name).toBe("Mike");
+  });
+
+  it("only the owner sets jobs at a time, a whole number from 1 to 4; 1 is the default and is not stored", async () => {
+    expect((await core.getProject("mike")).concurrency).toBeUndefined();
+    await expectCode(core.updateProject("mike", { concurrency: 2 }, agent), "forbidden");
+    await expectCode(core.updateProject("mike", { concurrency: 2 }, system), "forbidden");
+    await expectCode(core.updateProject("mike", { concurrency: 2 }, { kind: "system", id: "automation", via: "job" }), "forbidden");
+    for (const bad of [0, 5, -1, 1.5, "2", null, Number.NaN]) {
+      await expectCode(core.updateProject("mike", { concurrency: bad as never }, owner), "invalid");
+    }
+    expect((await core.getProject("mike")).concurrency).toBeUndefined();
+
+    const made = await core.createProject({ id: "sneaky", name: "S", owner: { name: "F" }, entry: "shape", concurrency: 4 } as never, agent);
+    expect(made.concurrency).toBeUndefined();
+
+    expect((await core.updateProject("mike", { concurrency: 3 }, owner)).concurrency).toBe(3);
+    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).toContain("concurrency: 3");
+    const [latest] = await core.listActivity({ projectId: "mike", limit: 1 });
+    expect(latest).toMatchObject({ action: "project.updated", detail: "concurrency", actor: owner });
+    expect((await core.updateProject("mike", { concurrency: 1 }, owner)).concurrency).toBeUndefined();
+    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).not.toContain("concurrency");
   });
 
   it("tier changes are not blocked in observe mode", async () => {

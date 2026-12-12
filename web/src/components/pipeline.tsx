@@ -220,7 +220,7 @@ export function ChangePipeline({
   jobs: Job[];
   changeItem: QueueItem | undefined;
   project: Project | undefined;
-  /** Any job running for the project, since only one runs at a time. */
+  /** The job that stops a start now: one of this item's, or any when the project's jobs at a time are all in use. */
   activeJob: Job | undefined;
   onStarted: () => void;
 }) {
@@ -292,6 +292,8 @@ export function ChangePipeline({
         </div>
       )}
 
+      {change ? <SendBackNotes change={change} /> : null}
+
       {change ? (
         <p className="pipeline-budget">
           <strong>
@@ -332,6 +334,78 @@ export function ChangePipeline({
         </details>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * Why the shipyard sent the change back before merging (a conflict with the
+ * target, or checks failing after it brought the target in), the earlier send-backs,
+ * and the update commit the merge relies on.
+ */
+function SendBackNotes({ change }: { change: WorkChange }) {
+  const current = change.sentBack;
+  const earlier = (change.sendBacks ?? []).filter((s) => s !== current && s.at !== current?.at);
+  const update = change.update;
+  if (!current && earlier.length === 0 && !update) return null;
+  return (
+    <>
+      {current ? (
+        <div className="note note-warn" role="alert">
+          <p>
+            <strong>
+              Sent back before merging:{" "}
+              {current.reason === "conflict"
+                ? `bringing ${current.target} into the change conflicts.`
+                : `the checks failed after bringing ${current.target} into the change.`}
+            </strong>{" "}
+            A revision resolves it, then the agent reviews the change again. Each send-back counts as one of the
+            change's review rounds.
+          </p>
+          {current.files.length > 0 ? (
+            <ul>
+              {current.files.map((f) => (
+                <li key={f}>
+                  <code>{f}</code>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {current.checks.filter((c) => !c.ok).map((c) => (
+            <details key={c.command}>
+              <summary>
+                <code>{c.command}</code> failed{c.exitCode !== null ? ` (exit code ${c.exitCode})` : ""}
+              </summary>
+              <pre className="preserve">{c.outputTail}</pre>
+            </details>
+          ))}
+        </div>
+      ) : null}
+      {update && !current ? (
+        <p className="muted">
+          The shipyard merged {update.targetCommit.slice(0, 7)} from the target into the branch as{" "}
+          <code>{update.commit.slice(0, 7)}</code> on {formatDateTime(update.at)}
+          {update.checkedAt
+            ? update.checks.every((c) => c.ok)
+              ? `; the checks passed after it (${update.checks.length}).`
+              : "; checks failed after it."
+            : "; the checks have not run after it yet."}
+        </p>
+      ) : null}
+      {earlier.length > 0 ? (
+        <details className="pipeline-earlier">
+          <summary>
+            Earlier send-backs ({earlier.length})
+          </summary>
+          <ul>
+            {earlier.map((s) => (
+              <li key={s.at}>
+                {formatDateTime(s.at)}: {s.reason === "conflict" ? `conflict in ${s.files.join(", ") || "the branch"}` : "failing checks"}
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+    </>
   );
 }
 
@@ -397,8 +471,10 @@ function StartTask({
       )}
       {activeJob ? (
         <p>
-          Another job is running for this project. <Link to={`/jobs/${activeJob.id}`}>Follow it</Link>. Only one job runs
-          per project at a time.
+          {activeJob.params?.workItemId === item.id
+            ? "A job is running for this work item. "
+            : "Another job is running for this project and no slot is free. "}
+          <Link to={`/jobs/${activeJob.id}`}>Follow it</Link>. The task can start once it ends.
         </p>
       ) : (
         <form className="start-job plain" onSubmit={submit}>

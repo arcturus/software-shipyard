@@ -94,6 +94,7 @@ function EditForm({ project }: { project: Project }) {
   const [autoBuildBudget, setAutoBuildBudget] = useState(budgetText(project.automation?.buildOnSpecAccepted?.budgetUsd));
   const [autoShape, setAutoShape] = useState(project.automation?.shapeOnArrival?.enabled ?? false);
   const [autoShapeBudget, setAutoShapeBudget] = useState(budgetText(project.automation?.shapeOnArrival?.budgetUsd));
+  const [concurrency, setConcurrency] = useState(project.concurrency ?? 1);
   const [submitted, setSubmitted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
@@ -172,6 +173,7 @@ function EditForm({ project }: { project: Project }) {
     // Sent only when changed, so saving other fields never rewrites the commands.
     if (buildChanged) input.build = { setup: setupCommands, checks: checkCommands };
     if (automationChanged) input.automation = nextAutomation;
+    if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
     setBusy(true);
     setError(undefined);
     try {
@@ -510,8 +512,9 @@ function EditForm({ project }: { project: Project }) {
             Without these, every work item waits for you to start shaping it and, once you accept its spec, to start
             building it. Each switch lets the shipyard start that step by itself, with the budget you set here. A
             job started this way is recorded as started by the system, and the activity log names the switch. The
-            project runs one job at a time: when it is busy, an automatic start waits its turn, oldest work item
-            first. A failed or cancelled automatic job is not retried; you decide what happens next.
+            project runs {concurrency === 1 ? "one job" : `up to ${concurrency} jobs`} at a time (see Jobs at a time
+            below): when it is full, an automatic start waits its turn, oldest work item first. A failed or cancelled
+            automatic job is not retried; you decide what happens next.
           </p>
           <label className="radio">
             <input type="checkbox" checked={autoShape} onChange={(e) => setAutoShape(e.target.checked)} />
@@ -579,6 +582,41 @@ function EditForm({ project }: { project: Project }) {
                 </p>
               ) : null}
             </>
+          ) : null}
+        </fieldset>
+
+        <fieldset className="concurrency">
+          <legend>Jobs at a time</legend>
+          <p className="field-hint">
+            How many jobs of this project may run at once. With 1, work items are built one after another, each going
+            through its whole review before the next starts. With more, several work items build and go through review
+            side by side. The steps of one work item never overlap, a map, policy or GitHub check runs at most once at a
+            time, and merges still happen one at a time.
+          </p>
+          <Field label="Jobs at a time">
+            <select value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))}>
+              {[1, 2, 3, 4].map((n) => (
+                <option key={n} value={n}>
+                  {n === 1 ? "1 (one job at a time)" : String(n)}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <div className={concurrency > 1 ? "note note-warn" : "note note-info"}>
+            <p>
+              <strong>What a higher number costs.</strong> Several agents work at once, so the usage allowance is used up
+              that many times faster, though each change keeps its own budget. Each build also runs the setup and check
+              commands above on this machine, so {concurrency > 1 ? `up to ${concurrency}` : "several"} of them can run
+              side by side.
+            </p>
+            <p>
+              When the default branch has moved by the time a change is merged, the shipyard first merges it into the
+              change and runs the checks again. A conflict or a failing check sends the change back for a revision and
+              a new review, which also costs from its budget.
+            </p>
+          </div>
+          {concurrency < (project.concurrency ?? 1) ? (
+            <p className="note note-info">Jobs already running finish. Only new starts wait for the lower number.</p>
           ) : null}
         </fieldset>
 

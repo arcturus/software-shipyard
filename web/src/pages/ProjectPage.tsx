@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import type { Job, JobType, MemoryKind, Policy, Project } from "../../../src/core/types";
+import type { Job, JobType, MemoryKind, PendingAutoStart, Policy, Project } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api } from "../api";
 import {
@@ -77,7 +77,13 @@ export function ProjectPage() {
   const { project, policy, counts } = detail.data;
   const byKind = new Map<MemoryKind, number>();
   for (const entry of memory.data ?? []) byKind.set(entry.kind, (byKind.get(entry.kind) ?? 0) + 1);
-  const activeJob = (jobs.data ?? []).find((j) => isJobActive(j.status));
+  const activeJobs = (jobs.data ?? []).filter((j) => isJobActive(j.status));
+  const limit = project.concurrency ?? 1;
+  const full = activeJobs.length >= limit;
+  // What stops a project-wide job of this type from starting now: a full project, or one of the same type.
+  const blockerOf = (type: JobType): Job | undefined =>
+    full ? activeJobs[0] : activeJobs.find((j) => j.type === type && j.params?.["workItemId"] === undefined);
+  const waiting = detail.data.waiting ?? [];
   const openWork = (work.data ?? []).filter((w) => isWorkOpen(w.status));
   const closedWork = (work.data ?? []).length - openWork.length;
   const githubSignals = project.signals.filter((sig) => sig.kind === "github");
@@ -128,6 +134,18 @@ export function ProjectPage() {
         <Definition project={project} />
       </section>
 
+      {activeJobs.length > 0 || waiting.length > 0 ? (
+        <section className="section">
+          <h2>Running now</h2>
+          <RunningNow
+            project={project}
+            activeJobs={activeJobs}
+            waiting={waiting}
+            titles={new Map((work.data ?? []).map((w) => [w.id, w.title]))}
+          />
+        </section>
+      ) : null}
+
       <section className="section">
         <div className="section-head">
           <h2>Work</h2>
@@ -141,7 +159,7 @@ export function ProjectPage() {
           project={project}
           githubRepos={githubSignals.map((sig) => sig.ref)}
           jobs={jobs.data ?? []}
-          activeJob={activeJob}
+          activeJob={blockerOf("intake")}
           onStarted={() => void jobs.reload()}
         />
         {work.error ? <ErrorNote error={work.error} onRetry={() => void work.reload()} /> : null}
@@ -174,10 +192,17 @@ export function ProjectPage() {
             A Relearn pass needs a local checkout to read, and this project has no checkout path set.{" "}
             <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to add one.
           </p>
-        ) : activeJob ? (
+        ) : full ? (
           <p className="note note-info">
-            A job is running for this project. <Link to={`/jobs/${activeJob.id}`}>Follow it</Link>. Only one job
-            runs per project at a time.
+            {activeJobs.length === 1 ? (
+              <>
+                A job is running for this project. <Link to={`/jobs/${activeJobs[0]!.id}`}>Follow it</Link>.
+              </>
+            ) : (
+              <>{activeJobs.length} jobs are running for this project (see Running now above).</>
+            )}{" "}
+            This project runs {limit === 1 ? "one job" : `up to ${limit} jobs`} at a time; you can change that under{" "}
+            <Link to={`/projects/${project.id}/edit`}>Edit project</Link>.
           </p>
         ) : (
           <div className="pass-list">
@@ -188,6 +213,7 @@ export function ProjectPage() {
               help="Proposes the code areas and one system map entry per area."
               button="Start the map pass"
               defaultBudget="3"
+              disabledReason={blockerOf("relearn-map") ? "A map pass is already running." : undefined}
               onStarted={() => void jobs.reload()}
             />
             <StartJob
@@ -200,7 +226,9 @@ export function ProjectPage() {
               disabledReason={
                 pendingTierAreas === 0
                   ? "There are no confirmed code areas yet. Run the map pass and accept the areas it proposes first."
-                  : undefined
+                  : blockerOf("relearn-policy")
+                    ? "A policy pass is already running."
+                    : undefined
               }
               onStarted={() => void jobs.reload()}
             />
@@ -290,6 +318,64 @@ export function ProjectPage() {
         ) : null}
       </section>
     </div>
+  );
+}
+
+/** Every job of the project that is running now, and the automatic starts waiting for a free slot. */
+function RunningNow({
+  project,
+  activeJobs,
+  waiting,
+  titles,
+}: {
+  project: Project;
+  activeJobs: Job[];
+  waiting: PendingAutoStart[];
+  titles: Map<string, string>;
+}) {
+  const limit = project.concurrency ?? 1;
+  const itemOf = (workItemId: unknown) =>
+    typeof workItemId === "string" ? (
+      <>
+        {" "}
+        for <Link to={`/projects/${project.id}/work/${workItemId}`}>{titles.get(workItemId) ?? workItemId}</Link>
+      </>
+    ) : null;
+  return (
+    <>
+      <p className="section-lead">
+        {activeJobs.length} of {limit} {limit === 1 ? "slot" : "slots"} in use. This project runs{" "}
+        {limit === 1 ? "one job" : `up to ${limit} jobs`} at a time; merges always happen one at a time.
+      </p>
+      {activeJobs.length > 0 ? (
+        <ul className="plain-list">
+          {activeJobs.map((job) => (
+            <li key={job.id}>
+              <JobStatusBadge status={job.status} /> <Link to={`/jobs/${job.id}`}>{JOB_TYPE_LABEL[job.type] ?? job.type}</Link>
+              {itemOf(job.params?.["workItemId"])}
+              <span className="muted"> · started {formatDateTime(job.startedAt ?? job.createdAt)}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {waiting.length > 0 ? (
+        <>
+          <h3>Waiting for a free slot</h3>
+          <ol>
+            {waiting.map((entry) => (
+              <li key={`${entry.workItemId}:${entry.type}`}>
+                {JOB_TYPE_LABEL[entry.type] ?? entry.type}
+                {itemOf(entry.workItemId)}
+                <span className="muted">
+                  {" "}
+                  · started automatically when a slot is free, budget {formatUsd(entry.budgetUsd)}
+                </span>
+              </li>
+            ))}
+          </ol>
+        </>
+      ) : null}
+    </>
   );
 }
 

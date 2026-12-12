@@ -93,6 +93,33 @@ export function assertAdmissible(change: WorkspaceChange, options: { checkIgnore
 }
 
 /**
+ * For the merge step, after the shipyard brought a change up to date: runs the project's setup
+ * once, then every check, in the worktree. No agent is involved and nothing is repaired. A setup
+ * command that fails ends it there, and its result is returned with the others as a failure.
+ */
+export async function runSetupAndChecks(ctx: JobContext, runner: CommandRunner, worktree: string): Promise<CheckResult[]> {
+  const run = async (command: string, kind: string): Promise<CheckResult> => {
+    if (ctx.signal.aborted) throw new Error("The job was cancelled.");
+    ctx.log(`Running ${kind} after the update: ${command}`);
+    const result = await runner.run(command, worktree, { timeoutMs: COMMAND_TIMEOUT_MS, signal: ctx.signal });
+    if (ctx.signal.aborted) throw new Error("The job was cancelled.");
+    ctx.log(`${result.ok ? "Passed" : "Failed"} in ${(result.durationMs / 1000).toFixed(1)}s: ${command}`);
+    return result;
+  };
+  for (const command of ctx.project.build?.setup ?? []) {
+    const result = await run(command, "setup");
+    if (!result.ok) {
+      ctx.log(describeFailure(result));
+      return [{ ...result, command: `setup: ${result.command}` }];
+    }
+  }
+  const results: CheckResult[] = [];
+  for (const command of ctx.project.build?.checks ?? []) results.push(await run(command, "check"));
+  for (const check of results.filter((entry) => !entry.ok)) ctx.log(describeFailure(check));
+  return results;
+}
+
+/**
  * One agent run, a commit, setup, the checks, and up to `MAX_FIX_ROUNDS` repairs.
  * Returns the agent's last answer, the committed change and the passing check results.
  * Throws when the change is inadmissible, setup fails, or checks still fail.

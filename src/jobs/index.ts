@@ -13,7 +13,7 @@ export { buildHandler, createBuildHandler } from "./build.js";
 export { createShellRunner, type CommandRunner } from "./runner.js";
 export { createGhIssueSource, type Issue, type IssueSource } from "./github.js";
 export { createIntakeHandler } from "./intake.js";
-export { mergeHandler, openPrHandler } from "./pipeline.js";
+export { createMergeHandler, mergeHandler, openPrHandler } from "./pipeline.js";
 export { reviewHandler } from "./review.js";
 export { createReviseHandler, reviseHandler } from "./revise.js";
 export { relearnMapHandler } from "./relearn-map.js";

@@ -76,7 +76,7 @@ The yard is a git repository. The core creates it (and runs `git init`) if it do
 4. **Tightening is automatic.** The core exposes an internal `tighten(projectId, target, reason, actor)` used by jobs later; it applies at once and logs `policy.tightened`. (Not on the public interface yet; export it from `src/core/index.ts`.)
 5. **Every mutation** appends to `activity.jsonl` and commits.
 6. **Project creation** writes `project.yaml` and a `policy.yaml` with no code areas and `DEFAULT_KNOWLEDGE_AREAS`. Ids must match `^[a-z0-9][a-z0-9-]{1,40}$`; a duplicate is a `conflict`.
-7. **Jobs.** `startJob` validates the project and budget (> 0), stores the job as `queued` and runs it in the background in this process. One running job per project at a time (`conflict` otherwise). A handler that throws `BudgetStop` ends as `stopped-budget` and the core proposes a `budget` item. `relearn-map` needs `project.repo.path` to exist (`invalid` otherwise). On process start, jobs left `running` or `queued` are marked `failed` with error "interrupted by restart".
+7. **Jobs.** `startJob` validates the project and budget (> 0), stores the job as `queued` and runs it in the background in this process. One running job per project at a time (`conflict` otherwise); the section "Several jobs at a time" below lets the owner raise this to 4. A handler that throws `BudgetStop` ends as `stopped-budget` and the core proposes a `budget` item. `relearn-map` needs `project.repo.path` to exist (`invalid` otherwise). On process start, jobs left `running` or `queued` are marked `failed` with error "interrupted by restart".
 
 ## Tokens
 
@@ -477,3 +477,49 @@ build -> open-pr -> review -> (revise -> review)* -> merge
 
 - **Edit project**: a section "Automatic steps" with the two switches, a budget for each, and plain explanations. The shaping switch warns that it spends money on every new issue. The build switch says it has no effect while the project is in observe mode.
 - **Work item page**: says when a shape or build job of the item was started automatically, and when an automatic start is waiting for the project to be free.
+
+## Several jobs at a time
+
+These override anything above that disagrees, in particular "one running job per project at a time". Types: `Project.concurrency`, `UpdateProjectInput.concurrency`, `MIN_CONCURRENCY`, `MAX_CONCURRENCY`, `ChangeUpdate`, `SentBack`, `WorkChange.sentBack`, `WorkChange.sendBacks`, `ChangePayload.update`, `roundsUsed`, and the `check` option of `JobContext.finalizeChange`.
+
+### Setting
+
+- `Project.concurrency?: number`: how many jobs of the project may run at once, an integer from `MIN_CONCURRENCY` (1) to `MAX_CONCURRENCY` (4). Missing means 1, so an existing `project.yaml` behaves as before; 1 is stored as missing.
+- Only `updateProject` sets it, so only a `human` via `web` can (`forbidden` otherwise); a value that is not an integer from 1 to 4 is `invalid`. `createProject` never takes it, and no MCP tool reads or changes it.
+- Raising it starts waiting automatic starts at once, as many as the new free slots allow. Lowering it stops nothing: running jobs finish, and no new job starts until the number running is below the new limit.
+
+### Scheduling (core)
+
+- A new job is refused with `conflict` when the project already runs as many jobs as its setting allows. With a limit of 1 the message is the one it always was; otherwise it says how many jobs are running and the limit, e.g. `Project p already has 2 jobs running, as many as its jobs at a time allow (2): …`.
+- Whatever the setting, a job for a work item is refused while that work item has any active job, and a project-wide job (`relearn-map`, `relearn-policy`, `intake`) is refused while a job of the same type runs.
+- A chained task takes over the slot of the task it follows, so it is never refused for capacity; the per-item and per-type rules still apply.
+- Automatic starts wait as before. When a slot frees, or the setting is raised, the waiting starts are taken oldest first until the project is full; a start whose work item is busy stays waiting and the next one is tried.
+- Builds work in separate worktrees, one per work item, as before.
+- On restart every interrupted job is marked failed as before; each interrupted change task leaves its change `held` with `next` unchanged, so starting `next` resumes it. An interrupted build is cleaned up and its item returns to `ready`.
+
+### Merges one at a time, with an update first
+
+- Merges of a project are serialized by a merge lock in the core: the `merge` task's `finalizeChange` and the owner's acceptance of a `change` item both take it. The merge lock is always taken before the yard lock.
+- **Update before merge.** Inside `finalizeChange`, when the target's tip (fetched for a change with a pull request, the local branch otherwise) is not already in the branch, the shipyard merges it into the branch with a merge commit (`--no-ff`, never a rebase), authored by the shipyard and saying so in its message. The tip becomes the change's new base, `files`, `outsideSpec` and `headCommit` are recomputed, and `change.update` records `{ commit, reviewedCommit, targetCommit, checks, at, checkedAt }`. Logged as `change.updated`.
+- The merge job then runs the project's setup and checks on the update commit through the `check` option (the core runs no shell command itself). The results are recorded on `change.update` and `change.checks`, the branch is pushed to the pull request when there is one, and `change.update-checked` or `change.update-failed` is logged. The pull request gets a comment.
+- The agent review of the commit before the update still counts for the update commit only when all hold: the update is exactly that commit's merge with the recorded target tip (parents checked, and its tree equal to `git merge-tree --write-tree` of the two, which needs git 2.38 or later), the checks ran on it, there was at least one, and all passed. Otherwise the change's tier is held at 2 or stricter as for any unreviewed commit.
+- The owner's acceptance in the queue merges as before, with no update step.
+
+### Send-backs
+
+- **Conflict.** When the update conflicts, the shipyard aborts it, leaves the branch as it was, and sends the change back: `sentBack = { reason: "conflict", at, target, targetCommit, files, checks: [] }` with the conflicting files, `next` = `"revise"`, appended to `sendBacks`, logged as `change.sent-back`, and commented on the pull request. The revise workspace redoes the merge without committing, so the agent sees the conflict markers; committing is refused while markers remain, and the commit completes the merge. Then the agent review runs again, and the change merges only after a review passes or the owner decides.
+- **Failing checks.** When a check fails on the update commit, the change is sent back the same way with `reason: "checks"` and the failing checks with their output. The update commit stays on the branch.
+- **Rounds.** `roundsUsed(change)` = review rounds + send-backs. A send-back that would make it exceed `MAX_REVIEW_ROUNDS` is not made: `escalated` is set to a sentence giving the reason and the rounds used, and the change goes to a person. `recordReview` uses `roundsUsed` for the same limit.
+- The revision after a send-back draws on the change's budget like any revision, and is `held` when the budget is spent.
+- `submitChange` clears `sentBack` and `update`.
+
+### HTTP API
+
+- `PATCH /api/projects/:id` also accepts `concurrency`, an integer from 1 to 4 (400 otherwise).
+- `GET /api/projects/:id` also returns `waiting: PendingAutoStart[]`, the project's automatic starts waiting for a slot, oldest first.
+
+### Web
+
+- **Edit project**: a "Jobs at a time" choice from 1 to 4, saying that more jobs at once spend more at once, and that lowering it lets running jobs finish.
+- **Project page**: a "Running now" section with every active job, the slots in use and the waiting starts; a relearn pass is offered only while a slot is free and no pass of that type runs.
+- **Work item page**: says whether a start is blocked by this item's own job or by a full project, and lists the project's running jobs and waiting starts when more than one job may run. The change's pipeline shows why it was sent back (the conflicting files or the failing checks with their output), earlier send-backs, and the update commit.
