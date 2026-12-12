@@ -1150,6 +1150,18 @@ details summary {
 .intake-row .field-hint {
   flex: 1 1 18rem;
 }
+.pager {
+  display: flex;
+  gap: 0.9rem;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-top: 0.5rem;
+}
+.pager-buttons {
+  display: flex;
+  gap: 0.5rem;
+}
 .signal-row {
   border-top: 1px solid var(--border);
   padding: 0.3rem 0 0.4rem;
