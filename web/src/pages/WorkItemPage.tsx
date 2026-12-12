@@ -52,7 +52,11 @@ export function WorkItemPage() {
   const { item, spec, specItem, changeItem, change } = work.data;
   const project = detail.data?.project;
   const areas = detail.data?.policy.codeAreas;
-  const activeJob = (jobs.data ?? []).find((j) => isJobActive(j.status));
+  const activeJobs = (jobs.data ?? []).filter((j) => isJobActive(j.status));
+  const limit = project?.concurrency ?? 1;
+  // The job that stops a new start for this item: one of its own, or any when every slot is taken.
+  const activeJob =
+    activeJobs.find((j) => j.params?.workItemId === item.id) ?? (activeJobs.length >= limit ? activeJobs[0] : undefined);
   const shapeJob = (jobs.data ?? []).find((j) => j.type === "shape" && j.params?.workItemId === item.id);
   // The API lists jobs newest first, so this is the latest build of this work item.
   const buildJob = (jobs.data ?? []).find((j) => j.type === "build" && j.params?.workItemId === item.id);
@@ -133,6 +137,14 @@ export function WorkItemPage() {
       {work.error ? <p className="note note-warn">Couldn't refresh just now: {work.error.message}</p> : null}
 
       <AutomationNote waiting={work.data.autoStart} jobs={itemJobs} activeJob={activeJob} />
+
+      <RunningNow
+        projectId={projectId}
+        itemId={item.id}
+        limit={limit}
+        activeJobs={activeJobs}
+        waiting={detail.data?.waiting ?? []}
+      />
 
       {item.status === "new" ? (
         <NextStepNew
@@ -466,6 +478,89 @@ const AUTOMATION_SETTING_LABEL: Record<PendingAutoStart["setting"], string> = {
 };
 const STEP_LABEL: Record<string, string> = { shape: "Shaping", build: "Building" };
 
+/** Why a step cannot start now: this item already has a job, or every slot of the project is taken. */
+function BusyNote({ job, item, project }: { job: Job; item: WorkItem; project: Project | undefined }) {
+  const limit = project?.concurrency ?? 1;
+  if (job.params?.workItemId === item.id) {
+    return (
+      <p className="note note-info">
+        A {job.type} job is running for this work item. <Link to={`/jobs/${job.id}`}>Follow it</Link>. A work item
+        runs one job at a time.
+      </p>
+    );
+  }
+  return (
+    <p className="note note-info">
+      Another job is running for this project. <Link to={`/jobs/${job.id}`}>Follow it</Link>.{" "}
+      {limit === 1
+        ? "Only one job runs per project at a time."
+        : `This project runs up to ${limit} jobs at a time and all of them are in use.`}
+    </p>
+  );
+}
+
+/** The project's running jobs and the automatic starts waiting for a slot, when more than one job may run. */
+function RunningNow({
+  projectId,
+  itemId,
+  limit,
+  activeJobs,
+  waiting,
+}: {
+  projectId: string;
+  itemId: string;
+  limit: number;
+  activeJobs: Job[];
+  waiting: PendingAutoStart[];
+}) {
+  if (limit <= 1 || (activeJobs.length === 0 && waiting.length === 0)) return null;
+  return (
+    <section className="panel">
+      <h3>Running now in this project</h3>
+      <p className="muted">
+        {activeJobs.length} of {limit} jobs at a time in use.
+      </p>
+      {activeJobs.length > 0 ? (
+        <ul>
+          {activeJobs.map((j) => (
+            <li key={j.id}>
+              <Link to={`/jobs/${j.id}`}>{j.type}</Link> ({j.status})
+              {j.params?.workItemId ? (
+                j.params.workItemId === itemId ? (
+                  " for this work item"
+                ) : (
+                  <>
+                    {" "}
+                    for <Link to={`/projects/${projectId}/work/${j.params.workItemId}`}>{j.params.workItemId}</Link>
+                  </>
+                )
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {waiting.length > 0 ? (
+        <>
+          <h4>Waiting for a free slot</h4>
+          <ol>
+            {waiting.map((w) => (
+              <li key={`${w.workItemId}-${w.type}`}>
+                {STEP_LABEL[w.type] ?? w.type}{" "}
+                {w.workItemId === itemId ? (
+                  "this work item"
+                ) : (
+                  <Link to={`/projects/${projectId}/work/${w.workItemId}`}>{w.workItemId}</Link>
+                )}
+                , asked {formatDateTime(w.requestedAt)}
+              </li>
+            ))}
+          </ol>
+        </>
+      ) : null}
+    </section>
+  );
+}
+
 /** Says when a step of this item was started by an automation setting, or is waiting to be. */
 function AutomationNote({
   waiting,
@@ -486,7 +581,7 @@ function AutomationNote({
       {waiting ? (
         <p className="note note-info">
           {STEP_LABEL[waiting.type] ?? waiting.type} will start by itself, with a budget of {formatUsd(waiting.budgetUsd)},
-          as soon as the project is free (setting “{AUTOMATION_SETTING_LABEL[waiting.setting]}”, asked{" "}
+          as soon as a slot is free (setting “{AUTOMATION_SETTING_LABEL[waiting.setting]}”, asked{" "}
           {formatDateTime(waiting.requestedAt)}).{" "}
           {activeJob ? (
             <>
@@ -585,10 +680,7 @@ function NextStepNew({
           <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to add one.
         </p>
       ) : activeJob ? (
-        <p className="note note-info">
-          Another job is running for this project. <Link to={`/jobs/${activeJob.id}`}>Follow it</Link>. Only one
-          job runs per project at a time.
-        </p>
+        <BusyNote job={activeJob} item={item} project={project} />
       ) : (
         <form className="start-job plain" onSubmit={submit}>
           <label className="field">
@@ -697,10 +789,7 @@ function NextStepBuild({
           <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to add one.
         </p>
       ) : activeJob ? (
-        <p className="note note-info">
-          Another job is running for this project. <Link to={`/jobs/${activeJob.id}`}>Follow it</Link>. Only one
-          job runs per project at a time.
-        </p>
+        <BusyNote job={activeJob} item={item} project={project} />
       ) : (
         <>
           {checks.length === 0 ? (

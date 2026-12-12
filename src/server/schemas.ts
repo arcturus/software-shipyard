@@ -1,6 +1,6 @@
 import path from "node:path";
 import { z } from "zod";
-import { JOB_TYPES, WORK_STATUSES } from "../core/types.js";
+import { JOB_TYPES, MAX_CONCURRENCY, MIN_CONCURRENCY, WORK_STATUSES } from "../core/types.js";
 
 /**
  * Input shapes shared by the web API and the MCP layer. They check form only
@@ -83,6 +83,8 @@ export const updateProjectSchema = z
     mode: modeSchema.optional(),
     build: buildSchema.optional(),
     automation: automationSchema.optional(),
+    /** Jobs at a time. Form only; the core checks it again and decides who may set it. */
+    concurrency: z.number().int().min(MIN_CONCURRENCY).max(MAX_CONCURRENCY).optional(),
   })
   .refine((value) => Object.values(value).some((v) => v !== undefined), "give at least one field to change");
 

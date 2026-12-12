@@ -73,6 +73,13 @@ export interface Project {
   build?: BuildConfig;
   /** Steps the shipyard starts by itself. Owner only. Absent, or a switch absent, means off. */
   automation?: AutomationSettings;
+  /**
+   * Jobs at a time: how many jobs of this project may run at once, 1 to 4. Owner only.
+   * Absent means 1. Whatever the number, a work item has at most one job at a time, each
+   * project-wide job type (relearn-map, relearn-policy, intake) at most one, and merges
+   * happen one at a time.
+   */
+  concurrency?: number;
   /** How the project entered: shape (new) or relearn (existing). */
   entry: "shape" | "relearn";
   createdAt: string;
@@ -103,7 +110,8 @@ export interface AutomationSwitch {
  * - shapeOnArrival: when a work item is created (by the owner, an agent or intake), start the
  *   `shape` job for it.
  * Jobs started this way record `{ kind: "system", id: "automation", via: "job" }` as `startedBy`.
- * When the project already has a job, the start waits and runs when the project is free.
+ * When the project has no free slot (see `Project.concurrency`), or the work item already has
+ * a job, the start waits and runs when it can.
  */
 export interface AutomationSettings {
   buildOnSpecAccepted?: AutomationSwitch;
@@ -151,7 +159,13 @@ export interface UpdateProjectInput {
   build?: BuildConfig;
   /** Each switch given replaces the stored one; a switch not given is left as it is. */
   automation?: AutomationSettings;
+  /** Jobs at a time, a whole number from 1 to 4. */
+  concurrency?: number;
 }
+
+/** The range of `Project.concurrency`. */
+export const MIN_CONCURRENCY = 1;
+export const MAX_CONCURRENCY = 4;
 
 // ----------------------------------------------------------------- policy
 
@@ -300,6 +314,46 @@ export interface ChangePayload {
   reviews: ReviewRound[];
   /** Set when the change came to a person for a reason other than its tier. */
   escalated?: string;
+  /**
+   * Set when, before the merge, the shipyard merged the target branch into the change because
+   * the branch had moved since the build. `headCommit` is then that update commit.
+   */
+  update?: ChangeUpdate;
+}
+
+/**
+ * The shipyard's own commit that brings a change up to date with its target branch: a merge
+ * commit (never a rebase) whose first parent is `reviewedCommit` and second `targetCommit`,
+ * made by the shipyard, not by an agent, followed by the project's setup and checks.
+ */
+export interface ChangeUpdate {
+  /** The update (merge) commit. */
+  commit: string;
+  /** The change's head just before the update: what the agent review covered. */
+  reviewedCommit: string;
+  /** The tip of the target branch that was merged in. It is the change's new base. */
+  targetCommit: string;
+  /** The setup and checks run on the update commit. */
+  checks: CheckResult[];
+  at: string;
+  /** When the checks of the update were recorded. Absent while they have not run. */
+  checkedAt?: string;
+}
+
+/**
+ * Why the shipyard, not a review, sent a change back to the `revise` task: the target branch
+ * moved, and merging it into the change conflicted, or the checks failed on the result.
+ */
+export interface SentBack {
+  reason: "conflict" | "checks";
+  at: string;
+  /** The target branch and the tip of it that was merged in. */
+  target: string;
+  targetCommit: string;
+  /** conflict: the files git could not merge. */
+  files: string[];
+  /** checks: the setup or check commands that failed, with their output. */
+  checks: CheckResult[];
 }
 
 export interface PullRequestRef {
@@ -372,7 +426,19 @@ export interface WorkChange extends ChangePayload {
   spentUsd: number;
   /** Why the chain stopped before `next` ran, if it did (out of budget, a failed task). */
   held?: string;
+  /** While `next` is "revise" because the shipyard sent the change back: why. Cleared by the revision. */
+  sentBack?: SentBack;
+  /**
+   * Every send-back so far, oldest first. Each counts as a round towards `MAX_REVIEW_ROUNDS`,
+   * together with `reviews`.
+   */
+  sendBacks?: SentBack[];
   updatedAt: string;
+}
+
+/** Rounds a change has used: its agent reviews plus the shipyard's send-backs. */
+export function roundsUsed(change: Pick<WorkChange, "reviews" | "sendBacks">): number {
+  return change.reviews.length + (change.sendBacks?.length ?? 0);
 }
 
 /**
@@ -725,8 +791,17 @@ export interface JobContext {
   openPullRequest(workItemId: string): Promise<WorkChange>;
   /** For review: records the round, posts it on the pull request, and sets what comes next. */
   recordReview(workItemId: string, review: ReviewInput): Promise<WorkChange>;
-  /** For merge: merges if the policy allows it without a person, otherwise creates the review item. */
-  finalizeChange(workItemId: string): Promise<{ merged: boolean; change: WorkChange }>;
+  /**
+   * For merge: merges if the policy allows it without a person, otherwise creates the review item.
+   * Runs under the project's merge lock. When the target branch moved since the change's base,
+   * the shipyard first merges it into the change as its own commit and calls `check` on the
+   * worktree to run the setup and checks (none run without it). A conflict or a failing check
+   * sends the change back to `revise` (`next: "revise"`, `sentBack` set) instead.
+   */
+  finalizeChange(
+    workItemId: string,
+    options?: { check?: (workspace: Workspace) => Promise<CheckResult[]> },
+  ): Promise<{ merged: boolean; change: WorkChange }>;
   /** For intake: notices pull requests merged or closed on GitHub and records them. Returns what it found. */
   syncPullRequests(): Promise<{ merged: string[]; closed: string[] }>;
   /** Records what the system suggests for a code area. It has no effect on the tier in effect. */

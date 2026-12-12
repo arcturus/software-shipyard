@@ -119,6 +119,8 @@ export interface ProjectDetail {
   project: Project;
   policy: Policy;
   counts: ProjectCounts;
+  /** Automatic starts waiting for a free slot, in the order they start. Absent on an older server. */
+  waiting?: PendingAutoStart[];
 }
 
 /** `work` is absent on a server that does not know work items yet. */
@@ -134,7 +136,7 @@ export interface WorkDetail {
   change?: WorkChange;
   /** Every job run for this work item, oldest first. Absent on a server that does not send it yet. */
   jobs?: Job[];
-  /** An automatic start of this item waiting for the project to be free, if any. */
+  /** An automatic start of this item waiting for a free slot, if any. */
   autoStart?: PendingAutoStart;
 }
 /** The unified diff of a change item. `available` is false once its commits are gone. */

@@ -129,6 +129,21 @@ describe("tool listing", () => {
     expect(lastCall("listProjects")).toBeUndefined();
   });
 
+  it("offers no tool that changes a project's settings, so jobs at a time stays with the owner", async () => {
+    const { tools } = await (await connect(MANAGER_TOKEN)).listTools();
+    for (const tool of tools) {
+      expect(JSON.stringify(tool.inputSchema), tool.name).not.toContain("concurrency");
+      expect(tool.name, tool.name).not.toMatch(/update_project|project_settings/);
+    }
+    const before = core.calls.filter((c) => c.method === "updateProject").length;
+    const client = await connect(MANAGER_TOKEN);
+    const created = await callTool(client, "create_project", { id: "busy", name: "Busy", owner: { name: "Me" }, entry: "shape", concurrency: 4 }).catch(
+      (error: Error) => ({ isError: true, text: error.message, data: undefined }),
+    );
+    if (!created.isError) expect(created.data.project.concurrency).toBeUndefined();
+    expect(core.calls.filter((c) => c.method === "updateProject").length).toBe(before);
+  });
+
   it("tells the agent when it may call decide_queue_item", async () => {
     const { tools } = await (await connect(MANAGER_TOKEN)).listTools();
     const decide = tools.find((t) => t.name === "decide_queue_item")!;

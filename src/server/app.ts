@@ -20,7 +20,7 @@ import {
   updateProjectSchema,
   workQuerySchema,
 } from "./schemas.js";
-import { countOpenWork, workItemView } from "./views.js";
+import { countOpenWork, waitingStarts, workItemView } from "./views.js";
 import { bearerToken, findAgent, isOwnerToken, type Tokens } from "./tokens.js";
 
 /**
@@ -222,13 +222,15 @@ export function createApp(options: AppOptions): Hono {
   api.get("/projects/:id", async (c) => {
     const id = c.req.param("id");
     const project = await core.getProject(id);
-    const [policy, pending, memory, work] = await Promise.all([
+    const [policy, pending, memory, work, waiting] = await Promise.all([
       core.getPolicy(id),
       core.listQueue({ projectId: id, status: "pending" }),
       core.listMemory(id),
       countOpenWork(core, id),
+      // Automatic starts waiting for a free slot, in the order they will start.
+      waitingStarts(core, id),
     ]);
-    return c.json({ project, policy, counts: { pending: pending.length, memory: memory.length, work } });
+    return c.json({ project, policy, counts: { pending: pending.length, memory: memory.length, work }, waiting });
   });
 
   api.patch("/projects/:id", async (c) => {
