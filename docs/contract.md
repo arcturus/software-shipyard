@@ -532,7 +532,7 @@ The shipyard can run the `intake` job ("Check GitHub") by itself, on a timer, fo
 
 - `Project.schedule?: ScheduleSettings` = `{ intake?: { enabled: boolean, everyMinutes: number } }`. A missing field, or a missing `intake`, means off, so an existing `project.yaml` behaves as before and never gets a scheduled job. There is no default interval.
 - `everyMinutes` must be a whole number, at least `MIN_SCHEDULE_MINUTES` (5), whether or not the setting is enabled (`invalid` otherwise); any key other than `intake` is `invalid`. `UpdateProjectInput.schedule` takes the same shape; a setting given replaces the stored one.
-- Only `updateProject` sets it, so only a `human` via `web` can (`forbidden` otherwise, for agents and for every `system` actor). `createProject` never takes it, and no MCP tool reads or changes it.
+- Only `updateProject` sets it, so only a `human` via `web` can (`forbidden` otherwise, for agents and for every `system` actor). `createProject` never takes it, and no MCP tool changes it; `get_project` and `list_projects` return the whole project, so they show it.
 
 ### The offset rule
 

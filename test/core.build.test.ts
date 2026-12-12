@@ -331,9 +331,8 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-  // A chain step may still be writing to the yard just after its job shows a final status; retry the removal.
-  fs.rmSync(path.dirname(yardPath), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-  fs.rmSync(repoPath, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  fs.rmSync(path.dirname(yardPath), { recursive: true, force: true });
+  fs.rmSync(repoPath, { recursive: true, force: true });
 });
 
 describe("project settings for building", () => {
