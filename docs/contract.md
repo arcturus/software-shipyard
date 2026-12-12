@@ -556,3 +556,29 @@ The shipyard can run the `intake` job ("Check GitHub") by itself, on a timer, fo
 
 - **Edit project**: a "Scheduled check" section with a switch and the interval in minutes, saying that the check is free, that each project has its own minute, that a busy turn is skipped, and when the next check would be due. With "Shape new work items as they arrive" on, it warns that a scheduled check can spend money.
 - **Project page**: the definition says whether the scheduled check is on, its interval, and when the next check is due.
+
+## The owner sets a code area's tier
+
+The owner can change the tier in effect of a code area from Edit project, without waiting for the policy pass to propose a `tier` item. Adding, renaming, removing or changing the paths of code areas still goes through `area` items, and knowledge-area tiers can still only change through `tier` items and `tighten`.
+
+### Core
+
+- `setAreaTier(projectId, areaId, to, note, actor): Promise<Policy>` on `ShipyardCore`.
+- Only a `human` via `web` (`forbidden` otherwise, for agents and for every `system` actor). An unknown project is `not_found`; a `to` other than 0, 1, 2 or 3, or an `areaId` that names no code area in the policy, is `invalid`.
+- It records a `tier` item with payload `{ target: { type: "code", areaId }, from, to }`, proposed and accepted by that owner in one locked step (`status: "accepted"`, `decision.mode: "human-web"`, `edited: false`, the note as `decision.note` and as the body), and applies it through the same path as accepting a `tier` item in the queue. Rule 3 above therefore still holds: loosening is only ever applied through an accepted `tier` item.
+- It logs `item.proposed`, `item.accepted` and then `policy.loosened` (when agents get more freedom) or `policy.tier-changed`, and commits once. `proposedTier` and `proposedEvidence` are cleared when `proposedTier` equals `to`.
+- A request that would not change the tier writes nothing: no item, no activity, no commit.
+- A pending `tier` item from the policy pass for the same area stays pending. Accepting it later replaces the tier the owner set.
+- No MCP tool calls it: agents still cannot change the policy.
+
+### HTTP API
+
+| Route | Body | Returns |
+|---|---|---|
+| `POST /api/projects/:id/areas/:areaId/tier` | `{ to: 0 \| 1 \| 2 \| 3, note?: string }` | `{ policy: Policy }` |
+
+The body is checked before the core is called (400 otherwise). It acts as the owner.
+
+### Web
+
+- **Edit project**: a "Code area tiers" section with one 0–3 selector per code area, showing the tier in effect and the proposed tier, if any. Raising a tier above its current value, or loosening it, shows a warning and needs a confirmation tick before saving. On save, after the project update, the page sends one tier request per changed area.

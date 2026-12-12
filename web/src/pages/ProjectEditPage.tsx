@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import type { AutomationSettings, Project, Signal, UpdateProjectInput } from "../../../src/core/types";
+import type { AutomationSettings, CodeArea, Policy, Project, Signal, Tier, UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
 import { ErrorNote, Field, Loading, PageHeader } from "../components/ui";
 import {
@@ -26,6 +26,21 @@ const SIGNAL_LABEL: Record<Signal["kind"], string> = {
 };
 
 const MAX_COMMANDS = 10;
+
+const TIERS: Tier[] = [0, 1, 2, 3];
+const TIER_LABEL: Record<Tier, string> = {
+  0: "0 (observe only)",
+  1: "1 (merges once the review passes)",
+  2: "2 (a human decides)",
+  3: "3 (only the owner decides)",
+};
+/** How restrictive a tier is: 0 (observe only) is the strictest, 1 the loosest. Mirrors the core's. */
+const RESTRICTIVENESS: Record<Tier, number> = { 0: 4, 3: 3, 2: 2, 1: 1 };
+
+/** A change that needs the confirmation tick: the tier goes up, or agents get more freedom. */
+function needsTierConfirm(from: Tier, to: Tier): boolean {
+  return to > from || RESTRICTIVENESS[to] < RESTRICTIVENESS[from];
+}
 
 /** One command per line; empty lines are dropped. */
 function parseCommands(text: string): string[] {
@@ -77,10 +92,10 @@ export function ProjectEditPage() {
       </div>
     );
   }
-  return <EditForm project={detail.data.project} />;
+  return <EditForm project={detail.data.project} policy={detail.data.policy} />;
 }
 
-function EditForm({ project }: { project: Project }) {
+function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const navigate = useNavigate();
   const [name, setName] = useState(project.name);
   const [description, setDescription] = useState(project.description ?? "");
@@ -112,6 +127,10 @@ function EditForm({ project }: { project: Project }) {
   const [scheduleMinutes, setScheduleMinutes] = useState(
     project.schedule?.intake ? String(project.schedule.intake.everyMinutes) : "",
   );
+  const [tiers, setTiers] = useState<Record<string, Tier>>(() =>
+    Object.fromEntries(policy.codeAreas.map((area) => [area.id, area.tierInEffect])),
+  );
+  const [confirmTiers, setConfirmTiers] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
@@ -162,6 +181,10 @@ function EditForm({ project }: { project: Project }) {
   const ownerChanged = ownerName.trim() !== project.owner.name;
   const turningOnAct = project.mode.access === "observe" && access === "act";
   const needsConfirm = turningOnAct && !confirmAct;
+  const tierOf = (area: CodeArea): Tier => tiers[area.id] ?? area.tierInEffect;
+  const changedAreas = policy.codeAreas.filter((area) => tierOf(area) !== area.tierInEffect);
+  const raisedAreas = changedAreas.filter((area) => needsTierConfirm(area.tierInEffect, tierOf(area)));
+  const needsTierConfirmTick = raisedAreas.length > 0 && !confirmTiers;
   // The repository the shipyard would open pull requests in, read from the address as it is typed now.
   const githubRepo = githubRepoOf(repoRemote);
   const valid =
@@ -170,6 +193,7 @@ function EditForm({ project }: { project: Project }) {
     !pathError &&
     signalsValid &&
     !needsConfirm &&
+    !needsTierConfirmTick &&
     !buildError &&
     !autoBuildError &&
     !autoShapeError &&
@@ -214,6 +238,10 @@ function EditForm({ project }: { project: Project }) {
     setError(undefined);
     try {
       await api.updateProject(project.id, input);
+      // One request per changed area, after the project update. Each is recorded as a tier item you accepted.
+      for (const area of changedAreas) {
+        await api.setAreaTier(project.id, area.id, { to: tierOf(area) });
+      }
       navigate(`/projects/${project.id}`);
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
@@ -539,6 +567,67 @@ function EditForm({ project }: { project: Project }) {
               {submitted && needsConfirm ? (
                 <span className="field-error" role="alert">
                   Tick the box to confirm, or switch back to observe only.
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+        </fieldset>
+
+        <fieldset className="area-tiers">
+          <legend>Code area tiers</legend>
+          <p className="field-hint">
+            The tier in effect of each code area: who accepts a change there after the agent review. Saving a changed
+            tier records it as a tier item you proposed and accepted, and the activity log shows it. Adding or changing
+            the areas themselves still goes through the review queue.
+          </p>
+          {policy.codeAreas.length === 0 ? (
+            <p className="field-hint">This project has no code areas yet. The policy pass proposes them.</p>
+          ) : (
+            policy.codeAreas.map((area) => (
+              <Field
+                key={area.id}
+                label={area.name}
+                hint={
+                  area.proposedTier !== undefined
+                    ? `Proposed: tier ${area.proposedTier}. In effect now: tier ${area.tierInEffect}.`
+                    : `In effect now: tier ${area.tierInEffect}. No tier proposed.`
+                }
+              >
+                <select
+                  aria-label={`Tier of ${area.name}`}
+                  value={tierOf(area)}
+                  onChange={(e) => {
+                    setTiers({ ...tiers, [area.id]: Number(e.target.value) as Tier });
+                    setConfirmTiers(false);
+                  }}
+                >
+                  {TIERS.map((t) => (
+                    <option key={t} value={t}>
+                      {TIER_LABEL[t]}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            ))
+          )}
+          {raisedAreas.length > 0 ? (
+            <div className="note note-warn" role="alert">
+              <p>
+                <strong>You are changing the tier of {raisedAreas.map((area) => area.name).join(", ")}.</strong>
+              </p>
+              <p>
+                The new tiers take effect as soon as you save. In act mode, the next builds are governed by them: a
+                tier 1 area merges an agent's change without waiting for you once the checks and the agent review
+                pass. A tier item the policy pass proposed for the same area stays pending; accepting it later would
+                replace the tier you set here.
+              </p>
+              <label className="radio">
+                <input type="checkbox" checked={confirmTiers} onChange={(e) => setConfirmTiers(e.target.checked)} />
+                <span>I understand, and I want these tiers to take effect for {project.name}.</span>
+              </label>
+              {submitted && needsTierConfirmTick ? (
+                <span className="field-error" role="alert">
+                  Tick the box to confirm, or put the tiers back.
                 </span>
               ) : null}
             </div>
