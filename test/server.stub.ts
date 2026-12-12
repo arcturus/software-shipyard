@@ -149,7 +149,7 @@ export function createStubCore(): StubCore {
   const workDiffs = new Map<string, string>();
   const transcripts = new Map<string, TranscriptLine[]>();
 
-  const record =(method: string, ...args: unknown[]) => calls.push({ method, args });
+  const record = (method: string, ...args: unknown[]) => calls.push({ method, args });
 
   const needProject = (id: string): Project => {
     const project = projects.get(id);

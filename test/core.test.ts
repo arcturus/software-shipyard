@@ -501,6 +501,8 @@ describe("transcripts", () => {
     expect(job.hasTranscript).toBeUndefined();
     const warnings = job.log.filter((entry) => entry.message.startsWith("Warning: could not write the transcript"));
     expect(warnings).toHaveLength(1);
+    // The folder still sits at the path: reading answers "unavailable" rather than throwing.
+    expect(await core.getJobTranscript(job.id)).toEqual({ available: false, reason: "not-recorded" });
   });
 
   it("says when a job has no transcript, and refuses an unknown job", async () => {

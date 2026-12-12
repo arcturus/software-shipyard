@@ -2653,7 +2653,13 @@ export class Core implements ShipyardCore {
       Number.isFinite(options.limit) && options.limit! > 0
         ? Math.min(Math.floor(options.limit!), MAX_TRANSCRIPT_PAGE)
         : DEFAULT_TRANSCRIPT_PAGE;
-    const lines = this.yard.readLines(...file);
+    let lines: string[];
+    try {
+      lines = this.yard.readLines(...file);
+    } catch {
+      // Something unreadable sits at the path (for example a directory): answer "unavailable", not a server error.
+      return { available: false, reason: job.hasTranscript ? "removed" : "not-recorded" };
+    }
     const messages: TranscriptLine[] = [];
     for (const line of lines.slice(offset, offset + limit)) {
       try {
