@@ -47,6 +47,7 @@ The yard is a git repository. The core creates it (and runs `git init`) if it do
   .state/                        # not committed
     tokens.json                  # see "Tokens"
     jobs/<jobId>.json            # Job
+    jobs/<jobId>.transcript.jsonl # the job's agent transcript, one TranscriptLine per line (see "Job transcripts")
   activity.jsonl                 # one Activity per line, append-only
   projects/<projectId>/
     project.yaml                 # Project
@@ -116,10 +117,20 @@ All routes under `/api` need `Authorization: Bearer <ownerToken>`. JSON in and o
 | `GET /api/jobs?projectId=` | | `{ jobs: Job[] }` |
 | `POST /api/projects/:id/jobs` | `{ type: JobType, budgetUsd: number }` | `{ job: Job }` (202) |
 | `GET /api/jobs/:jobId` | | `{ job: Job }` |
+| `GET /api/jobs/:jobId/transcript?offset=&limit=` | | `{ transcript: JobTranscript }` (see "Job transcripts") |
 | `POST /api/jobs/:jobId/cancel` | | `{ job: Job }` |
 | `GET /api/activity?projectId=&limit=` | | `{ activity: Activity[] }` |
 
 The server also serves `web/dist` at `/` (falling back to `index.html` for unknown non-API paths) when that folder exists.
+
+### Job transcripts
+
+- Every agent run of a job is kept in `<yard>/.state/jobs/<jobId>.transcript.jsonl`, under `.state/`, so it is never committed or pushed with the yard. It holds file contents of the project's repository.
+- The worker passes every SDK message to `WorkerTask.onMessage` as it arrives; the job appends each through `JobContext.transcript.append`. Each agent task (`runWorkerTask`, the relearn-map call, every build or revision repair round) first writes a marker through `transcript.startTask(name)`. Lines are `TranscriptLine`: `{ at, kind: "task", task }` or `{ at, kind: "message", message }`. A job that fails or is cancelled keeps what was written up to then.
+- A write error never fails the job: it is one `Warning: could not write the transcript: ...` line in the job's log.
+- The first line written sets `job.hasTranscript = true`; the record is not changed afterwards.
+- Retention: when a job ends, the core keeps the transcripts of the `TRANSCRIPT_KEEP` (50) newest jobs of that project with `hasTranscript` (by `createdAt`) and deletes the other transcript files. Job records, logs and results are never touched. A failed deletion is a warning.
+- `GET /api/jobs/:jobId/transcript` (owner token only, like all of `/api`; not on MCP): `offset` (default 0) and `limit` (default 200, at most `MAX_TRANSCRIPT_PAGE` = 500, otherwise 400). It returns `{ available: true, total, offset, messages }`, or `{ available: false, reason }` with `reason` `"not-recorded"` (no transcript was written: an older job, or one that ran no agent) or `"removed"` (deleted by the retention limit).
 
 ## MCP
 

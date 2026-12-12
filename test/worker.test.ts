@@ -39,6 +39,25 @@ describe("fake worker", () => {
     controller.abort();
     await expect(createFakeWorker().run(task({ signal: controller.signal }))).rejects.toThrow(/cancelled/);
   });
+
+  it("sends text, a tool call, a tool result and the result to onMessage, and ignores a throwing callback", async () => {
+    const seen: { type: string; subtype?: string; message?: { content: { type: string }[] } }[] = [];
+    await createFakeWorker().run(task({ onMessage: (message) => void seen.push(message as (typeof seen)[number]) }));
+    expect(seen.map((m) => m.message?.content[0]?.type ?? `${m.type}:${m.subtype}`)).toEqual([
+      "text",
+      "tool_use",
+      "tool_result",
+      "result:success",
+    ]);
+    const result = await createFakeWorker().run(
+      task({
+        onMessage: () => {
+          throw new Error("disk full");
+        },
+      }),
+    );
+    expect(result.output).toEqual(FAKE_RELEARN_MAP_OUTPUT);
+  });
 });
 
 describe("read-only gate", () => {

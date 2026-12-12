@@ -630,7 +630,35 @@ export interface Job {
   /** Queue items this job proposed. */
   itemIds: string[];
   log: { at: string; message: string }[];
+  /**
+   * Set when the first line of the job's transcript was written, and never changed after. A job
+   * with this flag but no transcript file had its transcript removed by the retention limit.
+   */
+  hasTranscript?: boolean;
 }
+
+/** How many transcripts each project keeps: those of its newest jobs that have one. */
+export const TRANSCRIPT_KEEP = 50;
+/** The largest page of transcript lines one request may ask for. */
+export const MAX_TRANSCRIPT_PAGE = 500;
+/** The page size when none is asked for. */
+export const DEFAULT_TRANSCRIPT_PAGE = 200;
+
+/**
+ * One line of a job's transcript, `.state/jobs/<jobId>.transcript.jsonl`.
+ * - task: the start of one agent task, naming it.
+ * - message: one message of the agent run, as the worker gave it (text, tool call, tool result, result).
+ */
+export type TranscriptLine = { at: string; kind: "task"; task: string } | { at: string; kind: "message"; message: unknown };
+
+/**
+ * One page of a job's transcript, or why there is none.
+ * - not-recorded: the job wrote no transcript (it ran before transcripts were kept, or ran no agent).
+ * - removed: the job had a transcript and the retention limit deleted it.
+ */
+export type JobTranscript =
+  | { available: true; total: number; offset: number; messages: TranscriptLine[] }
+  | { available: false; reason: "not-recorded" | "removed" };
 
 export interface StartJobInput {
   projectId: string;
@@ -754,6 +782,11 @@ export interface WorkerTask {
   budgetUsd: number;
   maxTurns?: number;
   onProgress?: (message: string) => void;
+  /**
+   * Called with every message of the run as it arrives (assistant text, tool calls, tool results,
+   * the result), for the job's transcript. A throw from it is caught by the worker and ignored.
+   */
+  onMessage?: (message: unknown) => void;
   signal?: AbortSignal;
 }
 
@@ -793,6 +826,14 @@ export interface JobContext {
   remainingBudgetUsd(): number;
   addSpend(usd: number): void;
   log(message: string): void;
+  /**
+   * The job's transcript, under `.state/jobs/`. `startTask` writes a marker line naming an agent
+   * task; `append` writes one message of it. Neither ever throws: a write error is a job log line.
+   */
+  transcript: {
+    startTask(name: string): void;
+    append(message: unknown): void;
+  };
   /** Adds a review item (auto-accepted if its tier is 1). Records it on the job. */
   propose(input: ProposeInput): Promise<QueueItem>;
   listMemory(filter?: { kind?: MemoryKind; areaId?: string }): Promise<MemoryEntry[]>;
@@ -978,6 +1019,11 @@ export interface ShipyardCore {
   getJob(jobId: string): Promise<Job>;
   listJobs(filter?: { projectId?: string }): Promise<Job[]>;
   cancelJob(jobId: string, actor: Actor): Promise<Job>;
+  /**
+   * One page of a job's transcript, oldest line first. `limit` defaults to `DEFAULT_TRANSCRIPT_PAGE`
+   * and is capped at `MAX_TRANSCRIPT_PAGE`. Owner only: not exposed through MCP.
+   */
+  getJobTranscript(jobId: string, options?: { offset?: number; limit?: number }): Promise<JobTranscript>;
 
   listActivity(filter?: { projectId?: string; limit?: number }): Promise<Activity[]>;
 }

@@ -346,7 +346,7 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
       }
       const writeGuard = writeGuardFor(ctx, workspace, deps.isIgnored);
 
-      const runAgent = async (text: string): Promise<ReviseOutput> => {
+      const runAgent = async (text: string, repairRound?: number): Promise<ReviseOutput> => {
         const { output } = await runWorkerTask(ctx, {
           instructions: text,
           cwd: workspace.path,
@@ -356,6 +356,7 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
           what: "an account of the revision",
           access: "write",
           writeGuard,
+          ...(repairRound ? { repairRound } : {}),
         });
         return output;
       };

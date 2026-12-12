@@ -1,10 +1,13 @@
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createCore, shutdownCore } from "../src/core/index.js";
+import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { createApp } from "../src/server/app.js";
+import { createFakeWorker } from "../src/worker/fake.js";
 import { loadOrCreateTokens, tokensPath } from "../src/server/tokens.js";
-import { MANAGER_TOKEN, OWNER_TOKEN, TOKENS, seedChange, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
+import { NOW, MANAGER_TOKEN, OWNER_TOKEN, TOKENS, seedChange, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
 
 const OWNER = { kind: "human", id: "owner", via: "web" };
 
@@ -217,6 +220,41 @@ describe("jobs", () => {
     expect((await call("POST", "/api/projects/mike/jobs", { type: "relearn-map", budgetUsd: 1 })).status).toBe(409);
   });
 
+  it("serves a job's transcript to the owner only, by page", async () => {
+    core.transcripts.set("job-mike", [
+      { at: NOW, kind: "task", task: "a map" },
+      { at: NOW, kind: "message", message: { type: "assistant" } },
+      { at: NOW, kind: "message", message: { type: "result" } },
+    ]);
+    const url = "/api/jobs/job-mike/transcript";
+    expect((await call("GET", url, undefined, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("GET", url, undefined, null)).status).toBe(401);
+    expect(core.calls.filter((c) => c.method === "getJobTranscript")).toHaveLength(0);
+
+    const res = await call("GET", `${url}?offset=1&limit=1`);
+    expect(res.status).toBe(200);
+    expect((await res.json()).transcript).toEqual({
+      available: true,
+      total: 3,
+      offset: 1,
+      messages: [{ at: NOW, kind: "message", message: { type: "assistant" } }],
+    });
+    expect(lastCall("getJobTranscript")!.args).toEqual(["job-mike", { offset: 1, limit: 1 }]);
+
+    expect((await call("GET", `${url}?limit=0`)).status).toBe(400);
+    expect((await call("GET", `${url}?limit=100000`)).status).toBe(400);
+    expect((await call("GET", `${url}?offset=-1`)).status).toBe(400);
+    expect((await call("GET", "/api/jobs/ghost/transcript")).status).toBe(404);
+  });
+
+  it("tells an older job from one whose transcript was removed", async () => {
+    const older = await (await call("GET", "/api/jobs/job-ship/transcript")).json();
+    expect(older.transcript).toEqual({ available: false, reason: "not-recorded" });
+    core.jobs.find((job) => job.id === "job-ship")!.hasTranscript = true;
+    const removed = await (await call("GET", "/api/jobs/job-ship/transcript")).json();
+    expect(removed.transcript).toEqual({ available: false, reason: "removed" });
+  });
+
   it("gets and cancels a job", async () => {
     expect((await (await call("GET", "/api/jobs/job-mike")).json()).job.id).toBe("job-mike");
     expect((await call("GET", "/api/jobs/ghost")).status).toBe(404);
@@ -305,6 +343,69 @@ describe("web app and tokens on disk", () => {
     const second = await loadOrCreateTokens(dir);
     expect(second).toEqual(first);
     expect(JSON.parse(await readFile(tokensPath(dir), "utf8"))).toEqual(first);
+  });
+
+  it("with the real core, a job whose transcript retention removed still opens unchanged", async () => {
+    const yardPath = path.join(dir, "yard");
+    const repoPath = path.join(dir, "repo");
+    await mkdir(repoPath, { recursive: true });
+    const real = await createCore({ yardPath, worker: createFakeWorker(), handlers: [relearnMapHandler] });
+    try {
+      const web = createApp({ core: real, tokens: TOKENS });
+      const get = (url: string, token: string | null = OWNER_TOKEN) =>
+        web.request(url, token ? { headers: { authorization: `Bearer ${token}` } } : {});
+      await real.createProject({ id: "mike", name: "Mike", owner: { name: "Owner" }, entry: "relearn", repo: { path: repoPath } }, OWNER as never);
+
+      const jobsDir = path.join(yardPath, ".state", "jobs");
+      const records = Array.from({ length: 51 }, (_, i) => ({
+        id: `job-20260101-old${String(i).padStart(3, "0")}`,
+        projectId: "mike",
+        type: "relearn-map",
+        status: "succeeded",
+        budgetUsd: 1,
+        spentUsd: 0.1,
+        worker: "fake",
+        startedBy: OWNER,
+        createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+        summary: `old ${i}`,
+        itemIds: [],
+        log: [],
+        hasTranscript: true,
+      }));
+      for (const record of records) {
+        await writeFile(path.join(jobsDir, `${record.id}.json`), JSON.stringify(record));
+        await writeFile(path.join(jobsDir, `${record.id}.transcript.jsonl`), `${JSON.stringify({ at: NOW, kind: "task", task: "old" })}\n`);
+      }
+
+      const started = await real.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, OWNER as never);
+      const oldest = path.join(jobsDir, `${records[0]!.id}.transcript.jsonl`);
+      for (let i = 0; i < 400; i++) {
+        const job = await real.getJob(started.id);
+        if (!["queued", "running"].includes(job.status) && !(await stat(oldest).then(() => true, () => false))) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const files = (await readdir(jobsDir)).filter((file) => file.endsWith(".transcript.jsonl"));
+      expect(files).toHaveLength(50);
+      expect(files).toContain(`${started.id}.transcript.jsonl`);
+      expect(files).not.toContain(`${records[0]!.id}.transcript.jsonl`);
+      expect(files).not.toContain(`${records[1]!.id}.transcript.jsonl`);
+
+      const res = await get(`/api/jobs/${records[0]!.id}`);
+      expect(res.status).toBe(200);
+      expect((await res.json()).job).toEqual(records[0]);
+      const removed = await (await get(`/api/jobs/${records[0]!.id}/transcript`)).json();
+      expect(removed.transcript).toEqual({ available: false, reason: "removed" });
+
+      const page = await (await get(`/api/jobs/${started.id}/transcript?offset=0&limit=2`)).json();
+      expect(page.transcript).toMatchObject({ available: true, total: 5, offset: 0 });
+      expect(page.transcript.messages.map((line: { kind: string }) => line.kind)).toEqual(["task", "message"]);
+      expect((await get(`/api/jobs/${started.id}/transcript`, MANAGER_TOKEN)).status).toBe(401);
+      expect((await get(`/api/jobs/${started.id}/transcript`, null)).status).toBe(401);
+    } finally {
+      await shutdownCore(real);
+    }
   });
 
   it("refuses a malformed tokens file and leaves it in place", async () => {

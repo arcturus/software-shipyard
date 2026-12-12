@@ -150,6 +150,7 @@ export const relearnMapHandler: JobHandler = {
     const anchor = { ...(commit ? { commit } : {}), date: new Date().toISOString().slice(0, 10) };
     ctx.log(commit ? `Mapping ${repoPath} at commit ${commit.slice(0, 12)}` : `Mapping ${repoPath} (not a git checkout)`);
 
+    ctx.transcript.startTask("a map");
     let result: WorkerResult;
     try {
       result = await ctx.worker.run({
@@ -160,6 +161,7 @@ export const relearnMapHandler: JobHandler = {
         budgetUsd: ctx.remainingBudgetUsd(),
         maxTurns: 150,
         onProgress: (message) => ctx.log(message),
+        onMessage: (message) => ctx.transcript.append(message),
         signal: ctx.signal,
       });
     } catch (error) {

@@ -843,6 +843,56 @@ details summary {
   color: var(--muted);
 }
 
+.transcript > summary {
+  font-size: 1rem;
+  font-weight: 650;
+}
+.transcript-lines {
+  list-style: none;
+  margin: 0.5rem 0;
+  padding: 0;
+  display: grid;
+  gap: 0.4rem;
+}
+.transcript-lines li {
+  overflow-wrap: anywhere;
+}
+.transcript-text {
+  white-space: pre-wrap;
+}
+.transcript-task {
+  margin-top: 0.6rem;
+  padding: 0.3rem 0.6rem;
+  background: var(--accent-soft);
+  border-radius: var(--radius);
+}
+.transcript-tool,
+.transcript-result {
+  border-left: 3px solid var(--border);
+  padding-left: 0.6rem;
+}
+.transcript-label {
+  font-size: 0.85rem;
+  font-weight: 650;
+}
+.transcript-pre {
+  margin: 0.2rem 0;
+  padding: 0.4rem 0.6rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  max-height: 30rem;
+  overflow: auto;
+}
+.transcript-actions {
+  display: flex;
+  gap: 0.8rem;
+  align-items: center;
+}
+
 /* -------------------------------------------------------------- gate */
 
 .gate {

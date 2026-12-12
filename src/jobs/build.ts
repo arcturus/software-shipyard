@@ -325,7 +325,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
 
       const writeGuard = writeGuardFor(ctx, workspace, deps.isIgnored);
 
-      const runAgent = async (instructions: string): Promise<BuildOutput> => {
+      const runAgent = async (instructions: string, repairRound?: number): Promise<BuildOutput> => {
         const { output } = await runWorkerTask(ctx, {
           instructions,
           cwd: workspace.path,
@@ -335,6 +335,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
           what: "an account of the change",
           access: "write",
           writeGuard,
+          ...(repairRound ? { repairRound } : {}),
         });
         return output;
       };

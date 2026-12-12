@@ -133,7 +133,8 @@ export async function implementAndCheck<T>(
     /** For messages: "build" or "revision". */
     what: string;
     instructions: string;
-    runAgent: (instructions: string) => Promise<T>;
+    /** `repairRound` is set for a repair after failing checks, so the transcript can name it. */
+    runAgent: (instructions: string, repairRound?: number) => Promise<T>;
     commitMessage: string;
     /**
      * True only when nothing has run in the worktree yet: then whatever git reports as ignored
@@ -191,7 +192,7 @@ export async function implementAndCheck<T>(
       throw new BudgetStop(`The job reached its budget with ${plural(failed.length, "check")} still failing.`);
     }
     ctx.log(`Asking the agent to repair the change (round ${round} of ${MAX_FIX_ROUNDS}).`);
-    output = await options.runAgent(fixInstructions(options.instructions, failed, round));
+    output = await options.runAgent(fixInstructions(options.instructions, failed, round), round);
     change = await ctx.commitWorkspace(workItemId, `Repair after failing checks (round ${round})\n\nWork item ${workItemId}.`);
     assertAdmissible(change, { checkIgnored: false, what });
     results = await runChecks();
