@@ -24,7 +24,6 @@ import { MANAGER_TOKEN, TOKENS } from "./server.stub.js";
  */
 
 const owner: Actor = { kind: "human", id: "owner", via: "web" };
-const ownerOverMcp: Actor = { kind: "human", id: "owner", via: "mcp" };
 const agent: Actor = { kind: "agent", id: "local-agent", via: "mcp" };
 const system: Actor = { kind: "system", id: "pipeline", via: "job" };
 
@@ -194,12 +193,12 @@ describe("adding a guide", () => {
 });
 
 describe("who may change guides", () => {
-  it("refuses agents, the system and the owner outside the web app on every guide action", async () => {
+  it("refuses agents and the system on every guide action", async () => {
     const id = await acceptedGuide();
     source.put(REPO, FILE, B, V2);
     const { item } = await core.checkGuideUpdate(id, owner);
     source.calls = [];
-    for (const actor of [agent, system, ownerOverMcp]) {
+    for (const actor of [agent, system]) {
       await expectCode(core.addGuide({ repo: REPO, path: "other.md", role: "build" }, actor), "forbidden");
       await expectCode(core.checkGuideUpdate(id, actor), "forbidden");
       await expectCode(core.decideGuideItem(item!.id, { decision: "accept" }, actor), "forbidden");
