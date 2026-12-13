@@ -296,6 +296,8 @@ export function nextStep(next: WorkChange["next"]): string {
       return "Next: a revision to deal with the review's findings.";
     case "merge":
       return "Next: the merge step.";
+    case "adopt":
+      return "Next: the checks on the branch resolved by hand.";
     case "decision":
       return "It now waits for a person.";
     default:

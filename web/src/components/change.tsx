@@ -195,7 +195,21 @@ export function PullRequestLink({ pr }: { pr: PullRequestRef }) {
  * What a reader must see before anything else about a change: that it came to
  * a person for a reason other than its tier.
  */
-export function ChangeAlerts({ change }: { change: Pick<ChangePayload, "escalated" | "reviews" | "conflict"> }) {
+export function ChangeAlerts({ change }: { change: Pick<ChangePayload, "escalated" | "reviews" | "conflict" | "handResolution"> }) {
+  const hand = change.handResolution;
+  if (hand?.state === "adopted" && hand.reviewedAt && change.escalated) {
+    return (
+      <div className="note note-warn" role="alert">
+        <p>
+          <strong>This change has commits that no shipyard agent wrote.</strong> {change.escalated}
+        </p>
+        <p>
+          It came to you for that reason, whatever its tier, and it will not merge on its own. The commits are listed
+          below with their authors.
+        </p>
+      </div>
+    );
+  }
   if (change.conflict?.byHand && change.escalated) {
     return (
       <div className="note note-error" role="alert">
@@ -398,6 +412,8 @@ export function ChangeDetails({ change, areas }: { change: ChangePayload; areas:
         </div>
       ) : null}
 
+      <HandResolutionNotes change={change} />
+
       <section>
         <h3>Files changed</h3>
         <p className="muted">
@@ -485,6 +501,84 @@ export function ChangeDetails({ change, areas }: { change: ChangePayload; areas:
 
       <ReviewRounds change={change} />
     </div>
+  );
+}
+
+/**
+ * What "I resolved it by hand" did to a change: the commits on it that no shipyard agent wrote, a
+ * waived round limit, and an attempt whose checks failed, with the failing checks.
+ */
+function HandResolutionNotes({ change }: { change: ChangePayload }) {
+  const commits = Array.isArray(change.outsideCommits) ? change.outsideCommits : [];
+  const hand = change.handResolution;
+  const failed = hand?.state === "failed" ? hand : undefined;
+  if (commits.length === 0 && !failed && hand?.state !== "checking") return null;
+  return (
+    <>
+      {failed ? (
+        <div className="note note-error" role="alert">
+          <p>
+            <strong>The branch you resolved by hand was not adopted.</strong> {failed.failure}
+          </p>
+          {(failed.checks ?? []).some((c) => !c.ok) ? (
+            <ul className="checks">
+              {(failed.checks ?? [])
+                .filter((c) => !c.ok)
+                .map((check, i) => (
+                  <CheckRow key={i} check={check} />
+                ))}
+            </ul>
+          ) : null}
+          <p>
+            Nothing about the change was altered: its head is still{" "}
+            <code title={change.headCommit}>{shortCommit(change.headCommit)}</code>. Fix the branch and choose “I
+            resolved it by hand” again, or reject the change.
+          </p>
+          <OutsideCommitList commits={failed.commits} />
+        </div>
+      ) : null}
+      {hand?.state === "checking" ? (
+        <div className="note note-info">
+          <p>
+            You said the branch was resolved by hand, at <code title={hand.tip}>{shortCommit(hand.tip)}</code>. The
+            shipyard runs the checks on it; the result comes back to the review queue after an agent review.
+          </p>
+          <OutsideCommitList commits={hand.commits} />
+        </div>
+      ) : null}
+      {commits.length > 0 ? (
+        <section>
+          <h3>Commits made outside the shipyard</h3>
+          <p className="muted">
+            {commits.length === 1 ? "This commit was" : `These ${commits.length} commits were`} not written by a shipyard
+            agent. They were adopted after you said the branch was resolved by hand and the checks passed on them; the
+            agent review was told which they are. This change does not merge without a person.
+          </p>
+          {hand?.state === "adopted" && hand.pastRoundLimit ? (
+            <p className="note note-warn">
+              The change had used all {MAX_REVIEW_ROUNDS} review rounds. The limit was waived this once because a person
+              did the work; it cannot be waived again for this change.
+            </p>
+          ) : null}
+          <OutsideCommitList commits={commits} />
+        </section>
+      ) : null}
+    </>
+  );
+}
+
+function OutsideCommitList({ commits }: { commits: NonNullable<ChangePayload["outsideCommits"]> }) {
+  if (commits.length === 0) return null;
+  return (
+    <ul className="plain-list outside-commits">
+      {commits.map((commit) => (
+        <li key={commit.sha}>
+          <code title={commit.sha}>{shortCommit(commit.sha)}</code> {commit.subject}{" "}
+          <span className="muted">by {commit.author}</span>{" "}
+          <span className="badge unreviewed">Not written by a shipyard agent</span>
+        </li>
+      ))}
+    </ul>
   );
 }
 

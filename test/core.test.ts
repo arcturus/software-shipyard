@@ -7,7 +7,9 @@ import { z } from "zod";
 import { runWorkerTask } from "../src/jobs/common.js";
 import type { Issue, IssueSource } from "../src/jobs/github.js";
 import { createIntakeHandler } from "../src/jobs/intake.js";
+import { createAdoptHandler } from "../src/jobs/pipeline.js";
 import { relearnMapHandler } from "../src/jobs/relearn-map.js";
+import { reviewInstructions } from "../src/jobs/review.js";
 import { createFakeWorker } from "../src/worker/fake.js";
 import {
   BudgetStop,
@@ -26,11 +28,14 @@ import {
   tighten,
   type Activity,
   type Actor,
+  type ChangeHost,
   type ChangePayload,
   type CheckResult,
   type Job,
   type JobContext,
   type JobHandler,
+  type Project,
+  type PullRequestRef,
   type ReviewInput,
   type ShipyardCore,
   type SpecPayload,
@@ -2853,4 +2858,456 @@ describe("a change whose target moved after it reached a person", () => {
     expect(git(["rev-parse", "HEAD"], worktree)).toBe(after.headCommit);
     await expectCode(core.resolveChangeConflicts("ship", after.itemId!, owner), "conflict");
   }, 30_000);
+});
+
+describe("I resolved it by hand", () => {
+  const passedChecks: CheckResult[] = [{ command: "npm test", ok: true, exitCode: 0, durationMs: 5, outputTail: "ok" }];
+  const pass: ReviewInput = { summary: "Fine.", findings: [], criteria: [{ criterion: "It greets", met: true, evidence: "docs" }] };
+  const fail: ReviewInput = {
+    summary: "Not yet.",
+    findings: [{ severity: "blocking", title: "Wrong", detail: "No." }],
+    criteria: [{ criterion: "It greets", met: false, evidence: "No." }],
+  };
+  let reviewOf: (round: number) => ReviewInput;
+  /** Whether the checks the adopt task runs pass. */
+  let adoptOk: boolean;
+
+  const wid = (ctx: JobContext): string => String(ctx.job.params?.workItemId);
+  const chain: JobHandler[] = [
+    {
+      type: "build",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        const workspace = await ctx.openWorkspace(id);
+        write(workspace.path, "docs/readme.md", "# Readme\nfrom the change\n");
+        await ctx.commitWorkspace(id, "Build");
+        await ctx.submitChange(id, { account: "Done.", checks: passedChecks });
+        return { summary: "built" };
+      },
+    },
+    {
+      type: "open-pr",
+      usesWorker: false,
+      run: async (ctx) => {
+        await ctx.openPullRequest(wid(ctx));
+        return { summary: "opened" };
+      },
+    },
+    {
+      type: "review",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        const change = await ctx.getChange(id);
+        await ctx.getWorkspace(id);
+        await ctx.recordReview(id, reviewOf(change.reviews.length + 1));
+        return { summary: "reviewed" };
+      },
+    },
+    {
+      type: "revise",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        const workspace = await ctx.getWorkspace(id, { reset: true });
+        fs.appendFileSync(path.join(workspace.path, "docs/notes.md"), "more\n");
+        await ctx.commitWorkspace(id, "Revise");
+        await ctx.submitChange(id, { account: "Revised.", checks: passedChecks });
+        return { summary: "revised" };
+      },
+    },
+    {
+      type: "merge",
+      usesWorker: false,
+      run: async (ctx) => {
+        const result = await ctx.finalizeChange(wid(ctx), { check: async () => passedChecks });
+        return { summary: result.merged ? "merged" : "not merged" };
+      },
+    },
+    // The real adopt task, with the project's checks run by a stand-in for the shell.
+    createAdoptHandler({
+      runner: {
+        run: async (command) => ({ command, ok: adoptOk, exitCode: adoptOk ? 0 : 1, durationMs: 1, outputTail: adoptOk ? "ok" : "1 test failed" }),
+      },
+    }),
+  ];
+
+  /** A stand-in for GitHub. Its branches are commits in the local repository's object store. */
+  class HandHost implements ChangeHost {
+    remote = new Map<string, string>();
+    merged: number[] = [];
+    head = "";
+    async fetchBranch(repo: string, _checkoutPath: string, branch: string): Promise<string> {
+      const tip = this.remote.get(branch);
+      if (!tip) throw new ShipyardError("conflict", `no branch ${branch} on ${repo}`);
+      return tip;
+    }
+    async pushBranch(_repo: string, checkoutPath: string, branch: string): Promise<void> {
+      this.remote.set(branch, git(["rev-parse", branch], checkoutPath));
+    }
+    async openPullRequest(repo: string, input: { head: string }): Promise<PullRequestRef> {
+      this.head = input.head;
+      return { repo, number: 1, url: `https://github.com/${repo}/pull/1` };
+    }
+    async comment(): Promise<void> {}
+    async getState(): Promise<{ state: "open" | "merged" | "closed"; mergeCommit?: string }> {
+      return { state: "open" };
+    }
+    async merge(pr: PullRequestRef): Promise<{ mergeCommit: string }> {
+      this.merged.push(pr.number);
+      const base = this.remote.get("main")!;
+      const head = this.remote.get(this.head)!;
+      const tree = git(["merge-tree", "--write-tree", base, head]).split("\n")[0]!;
+      const commit = git(["commit-tree", tree, "-p", base, "-p", head, "-m", "Merge pull request #1"]);
+      this.remote.set("main", commit);
+      return { mergeCommit: commit };
+    }
+    async close(): Promise<void> {}
+    async deleteBranch(): Promise<void> {}
+  }
+
+  function git(args: string[], cwd = repoPath): string {
+    return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", ...args], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+      .toString()
+      .trim();
+  }
+
+  function write(root: string, file: string, text: string): void {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  }
+
+  /** A commit made by a person in the change's worktree. */
+  function commitByHand(worktree: string, file: string, text: string, subject: string): string {
+    write(worktree, file, text);
+    const as = ["-c", "user.name=Pat Person", "-c", "user.email=pat@localhost", "-c", "commit.gpgsign=false"];
+    execFileSync("git", [...as, "add", "-A"], { cwd: worktree, stdio: ["ignore", "pipe", "pipe"] });
+    execFileSync("git", [...as, "commit", "-q", "-m", subject], { cwd: worktree, stdio: ["ignore", "pipe", "pipe"] });
+    return git(["rev-parse", "HEAD"], worktree);
+  }
+
+  /** A commit made by a person on GitHub: in the object store, on no local branch. */
+  function commitOn(parent: string, file: string, text: string, subject: string): string {
+    const index = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "hand-index-")), "index");
+    const env = {
+      ...process.env,
+      GIT_INDEX_FILE: index,
+      GIT_AUTHOR_NAME: "Pat Person",
+      GIT_AUTHOR_EMAIL: "pat@localhost",
+      GIT_COMMITTER_NAME: "Pat Person",
+      GIT_COMMITTER_EMAIL: "pat@localhost",
+    };
+    const run = (args: string[], input?: string): string =>
+      execFileSync("git", args, { cwd: repoPath, env, input: input ?? "", stdio: ["pipe", "pipe", "pipe"] }).toString().trim();
+    run(["read-tree", parent]);
+    const blob = run(["hash-object", "-w", "--stdin"], text);
+    run(["update-index", "--add", "--cacheinfo", `100644,${blob},${file}`]);
+    const tree = run(["write-tree"]);
+    fs.rmSync(path.dirname(index), { recursive: true, force: true });
+    return run(["-c", "commit.gpgsign=false", "commit-tree", tree, "-p", parent, "-m", subject]);
+  }
+
+  const yard = () => path.join(path.dirname(yardPath), "hand-yard");
+  const openHandCore = (changeHost?: ChangeHost) =>
+    createCore({ yardPath: yard(), worker: fakeWorker, handlers: chain, ...(changeHost ? { changeHost } : {}) });
+  const changeOf = async (workItemId: string): Promise<WorkChange> => (await core.getWorkItem("ship", workItemId)).change!;
+  const readme = () => fs.readFileSync(path.join(repoPath, "docs/readme.md"), "utf8");
+
+  async function refusal(promise: Promise<unknown>): Promise<ShipyardError> {
+    const error = await promise.then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(ShipyardError);
+    return error as ShipyardError;
+  }
+
+  /** Waits until the work item's chain has stopped: done, waiting for a person, or held. */
+  async function stopped(workItemId: string): Promise<WorkChange> {
+    for (let i = 0; i < 1500; i++) {
+      const jobs = (await core.listJobs({ projectId: "ship" })).filter((job) => job.params?.workItemId === workItemId);
+      const change = (await core.getWorkItem("ship", workItemId)).change;
+      if (!jobs.some((job) => job.status === "queued" || job.status === "running") && change) {
+        if (change.next === null || change.next === "decision" || change.held !== undefined) return change;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`the chain of ${workItemId} did not stop`);
+  }
+
+  /** Builds a change to docs/readme.md until it waits for a person. */
+  async function pending(): Promise<{ workItemId: string; itemId: string; head: string; worktree: string }> {
+    const work = await core.createWorkItem("ship", { title: "Greet", intent: "x" }, owner);
+    const spec = await core.propose(
+      "ship",
+      {
+        kind: "spec",
+        title: "Spec: greet",
+        body: "b",
+        payload: { workItemId: work.id, acceptanceCriteria: ["It greets"], areaIds: ["docs"], tier: 2, openQuestions: [], outOfScope: [], memoryRefs: [] },
+      },
+      agent,
+    );
+    await core.decideQueueItem("ship", spec.id, { decision: "accept" }, owner);
+    await core.startJob({ projectId: "ship", type: "build", budgetUsd: 5, params: { workItemId: work.id } }, owner);
+    const change = await stopped(work.id);
+    expect(change.next).toBe("decision");
+    // The ended merge job gives up the project's slot just after the change reaches a person.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return { workItemId: work.id, itemId: change.itemId!, head: change.headCommit, worktree: path.join(yard(), ".state", "worktrees", "ship", work.id) };
+  }
+
+  /** Reopens the yard with a GitHub host, and gives the project a GitHub remote whose main is the local main. */
+  async function useHost(): Promise<HandHost> {
+    await shutdownCore(core);
+    const gh = new HandHost();
+    gh.remote.set("main", git(["rev-parse", "main"]));
+    core = await openHandCore(gh);
+    await core.updateProject("ship", { repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" } }, owner);
+    return gh;
+  }
+
+  beforeEach(async () => {
+    await shutdownCore(core);
+    git(["init", "-q", "-b", "main"]);
+    write(repoPath, "docs/readme.md", "# Readme\n");
+    git(["add", "-A"]);
+    git(["commit", "-q", "-m", "first"]);
+    reviewOf = () => pass;
+    adoptOk = true;
+    core = await openHandCore();
+    await core.createProject({ id: "ship", name: "Ship", owner: { name: "F" }, entry: "relearn", repo: { path: repoPath }, mode: { access: "act" } }, owner);
+    await core.updateProject("ship", { build: { setup: [], checks: ["npm test"] } }, owner);
+    for (const id of ["docs", "locked"]) {
+      const area = await core.propose("ship", { kind: "area", title: id, body: "", payload: { id, name: id, paths: [id], description: id } }, agent);
+      await core.decideQueueItem("ship", area.id, { decision: "accept" }, owner);
+    }
+    // docs goes to tier 2; locked stays at tier 0, observe only.
+    const tier = await core.propose(
+      "ship",
+      { kind: "tier", title: "docs tier", body: "", payload: { target: { type: "code", areaId: "docs" }, from: 0, to: 2 } },
+      agent,
+    );
+    await core.decideQueueItem("ship", tier.id, { decision: "accept" }, owner);
+  });
+
+  it("adopts a commit made by hand in the worktree: checks, agent review, back to the owner, and Accept merges", async () => {
+    const { workItemId, itemId, head, worktree } = await pending();
+    const tip = commitByHand(worktree, "docs/readme.md", "# Readme\nfrom the change\nfixed by hand\n", "Fix the greeting by hand");
+
+    // Accept no longer ends in "reject and build again": the item offers the action.
+    const moved = await refusal(core.decideQueueItem("ship", itemId, { decision: "accept" }, owner));
+    expect(moved.code).toBe("conflict");
+    expect(moved.message).toContain("I resolved it by hand");
+    expect(moved.message).not.toMatch(/build the work item again/);
+    const item = await core.getQueueItem("ship", itemId);
+    expect(item.status).toBe("pending");
+    expect((item.payload as ChangePayload).branchMoved).toMatchObject({ where: "local", tip, reviewedCommit: head });
+
+    // Only the owner, in the web app; no agent can start the task that adopts the commits either.
+    await expectCode(core.resolvedByHand("ship", itemId, agent), "forbidden");
+    await expectCode(core.resolvedByHand("ship", itemId, system), "forbidden");
+    await expectCode(core.startJob({ projectId: "ship", type: "adopt", params: { workItemId } }, agent), "forbidden");
+    expect((await core.getQueueItem("ship", itemId)).status).toBe("pending");
+
+    const result = await core.resolvedByHand("ship", itemId, owner);
+    expect(result.item).toMatchObject({ id: itemId, status: "replaced" });
+    expect(result.change).toMatchObject({ next: "adopt", headCommit: head });
+    expect(result.change.handResolution).toMatchObject({
+      state: "checking",
+      previousHead: head,
+      tip,
+      commits: [{ sha: tip, author: "Pat Person", subject: "Fix the greeting by hand" }],
+    });
+    expect(result.job).toMatchObject({ type: "adopt", params: { workItemId } });
+
+    // The checks, then the agent review, then back to a person.
+    const after = await stopped(workItemId);
+    expect(after.next).toBe("decision");
+    expect(after.itemId).not.toBe(itemId);
+    expect(after.headCommit).toBe(tip);
+    expect(after.checks).toEqual([expect.objectContaining({ command: "npm test", ok: true })]);
+    expect(after.reviews).toHaveLength(2);
+    expect(after.reviews[1]!.headCommit).toBe(tip);
+    expect(after.outsideCommits).toEqual([{ sha: tip, author: "Pat Person", subject: "Fix the greeting by hand" }]);
+    expect(after.handResolution).toMatchObject({ state: "adopted", tip });
+    expect(after.branchMoved).toBeUndefined();
+    expect(after.escalated).toMatch(/not written by a shipyard agent/);
+    const fresh = await core.getQueueItem("ship", after.itemId!);
+    expect(fresh.status).toBe("pending");
+    expect(fresh.tier).toBeGreaterThanOrEqual(2);
+    expect((fresh.payload as ChangePayload).outsideCommits).toEqual(after.outsideCommits);
+    expect((await core.listActivity({ projectId: "ship" })).some((entry) => entry.action === "change.adopted")).toBe(true);
+
+    await core.decideQueueItem("ship", fresh.id, { decision: "accept" }, owner);
+    expect(readme()).toBe("# Readme\nfrom the change\nfixed by hand\n");
+    expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("done");
+  }, 30_000);
+
+  it("refuses, changing nothing, while conflict markers remain, when the built commit is not in the branch, or when a tier 0 path is touched", async () => {
+    const { workItemId, itemId, head, worktree } = await pending();
+    const before = await changeOf(workItemId);
+    const itemBefore = await core.getQueueItem("ship", itemId);
+    const unchanged = async (): Promise<void> => {
+      expect(await changeOf(workItemId)).toEqual(before);
+      expect(await core.getQueueItem("ship", itemId)).toEqual(itemBefore);
+      expect((await core.listJobs({ projectId: "ship" })).some((job) => job.type === "adopt")).toBe(false);
+    };
+
+    commitByHand(worktree, "docs/readme.md", "# Readme\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> main\n", "Half a merge");
+    const markers = await refusal(core.resolvedByHand("ship", itemId, owner));
+    expect(markers.code).toBe("conflict");
+    expect(markers.message).toContain("conflict markers");
+    expect(markers.message).toContain("docs/readme.md");
+    await unchanged();
+
+    git(["reset", "-q", "--hard", head], worktree);
+    commitByHand(worktree, "locked/secret.md", "x\n", "Touch a locked path");
+    const locked = await refusal(core.resolvedByHand("ship", itemId, owner));
+    expect(locked.code).toBe("forbidden");
+    expect(locked.message).toContain("locked/secret.md");
+    await unchanged();
+
+    git(["reset", "-q", "--hard", `${head}~1`], worktree);
+    commitByHand(worktree, "docs/readme.md", "# Readme\nrewritten\n", "Rewrite the branch");
+    const rewritten = await refusal(core.resolvedByHand("ship", itemId, owner));
+    expect(rewritten.code).toBe("conflict");
+    expect(rewritten.message).toMatch(/does not contain/);
+    expect(rewritten.message).toContain(head.slice(0, 12));
+    await unchanged();
+  }, 30_000);
+
+  it("when the checks fail, the change keeps its head and a new item shows the failing check", async () => {
+    adoptOk = false;
+    const { workItemId, itemId, head, worktree } = await pending();
+    const tip = commitByHand(worktree, "docs/readme.md", "# Readme\nbroken by hand\n", "Break it by hand");
+    await core.resolvedByHand("ship", itemId, owner);
+
+    const after = await stopped(workItemId);
+    expect(after.next).toBe("decision");
+    expect(after.headCommit).toBe(head);
+    expect(after.reviews).toHaveLength(1);
+    expect(after.outsideCommits).toBeUndefined();
+    expect(after.roundLimitWaived).toBeUndefined();
+    expect(after.handResolution).toMatchObject({ state: "failed", tip, previousHead: head });
+    expect(after.handResolution!.failure).toContain("npm test");
+    expect(after.handResolution!.checks).toEqual([expect.objectContaining({ command: "npm test", ok: false, outputTail: "1 test failed" })]);
+    const item = await core.getQueueItem("ship", after.itemId!);
+    expect(item).toMatchObject({ status: "pending", kind: "change" });
+    expect((item.payload as ChangePayload).headCommit).toBe(head);
+    expect((item.payload as ChangePayload).handResolution).toMatchObject({ state: "failed" });
+    expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("change-review");
+    expect(git(["rev-parse", "HEAD"], worktree)).toBe(head);
+    expect(git(["status", "--porcelain"], worktree)).toBe("");
+  }, 30_000);
+
+  it(`at the round limit the action is allowed once, and the item says so; a second use at the limit is refused`, async () => {
+    reviewOf = (round) => (round < MAX_REVIEW_ROUNDS ? fail : pass);
+    const { workItemId, itemId, worktree } = await pending();
+    expect((await changeOf(workItemId)).reviews).toHaveLength(MAX_REVIEW_ROUNDS);
+    commitByHand(worktree, "docs/readme.md", "# Readme\nfrom the change\nfixed by hand\n", "Fix by hand");
+
+    const result = await core.resolvedByHand("ship", itemId, owner);
+    expect(result.change.handResolution?.pastRoundLimit).toBe(true);
+    const after = await stopped(workItemId);
+    expect(after.next).toBe("decision");
+    expect(after.reviews).toHaveLength(MAX_REVIEW_ROUNDS + 1);
+    expect(after.roundLimitWaived).toBe(true);
+    expect(after.escalated).toMatch(/waived/);
+    const item = await core.getQueueItem("ship", after.itemId!);
+    expect((item.payload as ChangePayload).handResolution).toMatchObject({ state: "adopted", pastRoundLimit: true });
+    expect((item.payload as ChangePayload).escalated).toMatch(/waived/);
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    commitByHand(worktree, "docs/readme.md", "# Readme\nfrom the change\nfixed by hand again\n", "Fix again by hand");
+    const again = await refusal(core.resolvedByHand("ship", after.itemId!, owner));
+    expect(again.code).toBe("conflict");
+    expect(again.message).toMatch(/already waived/);
+    expect((await core.getQueueItem("ship", after.itemId!)).status).toBe("pending");
+  }, 30_000);
+
+  it("fast-forwards a worktree behind the pull request's branch, and the adopted change merges on GitHub", async () => {
+    const gh = await useHost();
+    const { workItemId, itemId, head, worktree } = await pending();
+    const tip = commitOn(head, "docs/readme.md", "# Readme\nfrom the change\nfixed on GitHub\n", "Fix on GitHub");
+    gh.remote.set(`shipyard/${workItemId}`, tip);
+
+    const moved = await refusal(core.decideQueueItem("ship", itemId, { decision: "accept" }, owner));
+    expect(moved.message).toMatch(/changed on GitHub/);
+    expect(moved.message).toContain("I resolved it by hand");
+    expect(gh.merged).toEqual([]);
+    expect(((await core.getQueueItem("ship", itemId)).payload as ChangePayload).branchMoved).toMatchObject({ where: "github", tip });
+
+    await core.resolvedByHand("ship", itemId, owner);
+    expect(git(["rev-parse", "HEAD"], worktree)).toBe(tip);
+    const after = await stopped(workItemId);
+    expect(after.next).toBe("decision");
+    expect(after.headCommit).toBe(tip);
+    expect(after.outsideCommits).toEqual([{ sha: tip, author: "Pat Person", subject: "Fix on GitHub" }]);
+
+    await core.decideQueueItem("ship", after.itemId!, { decision: "accept" }, owner);
+    expect(gh.merged).toEqual([1]);
+    expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("done");
+  }, 30_000);
+
+  it("refuses a worktree ahead of GitHub or diverged from it, naming both commits and changing nothing", async () => {
+    const gh = await useHost();
+    const { workItemId, itemId, head, worktree } = await pending();
+    const before = await changeOf(workItemId);
+    const local = commitByHand(worktree, "docs/local.md", "local\n", "Local fix");
+
+    // GitHub still has the reviewed commit: the worktree is ahead, and nothing is pushed.
+    const ahead = await refusal(core.resolvedByHand("ship", itemId, owner));
+    expect(ahead.code).toBe("conflict");
+    expect(ahead.message).toMatch(/ahead of GitHub/);
+    expect(ahead.message).toContain(local.slice(0, 12));
+    expect(ahead.message).toContain(head.slice(0, 12));
+    expect(gh.remote.get(`shipyard/${workItemId}`)).toBe(head);
+
+    const remote = commitOn(head, "docs/remote.md", "remote\n", "Remote fix");
+    gh.remote.set(`shipyard/${workItemId}`, remote);
+    const diverged = await refusal(core.resolvedByHand("ship", itemId, owner));
+    expect(diverged.code).toBe("conflict");
+    expect(diverged.message).toMatch(/diverged/);
+    expect(diverged.message).toContain(local.slice(0, 12));
+    expect(diverged.message).toContain(remote.slice(0, 12));
+
+    expect(git(["rev-parse", "HEAD"], worktree)).toBe(local);
+    expect(await changeOf(workItemId)).toEqual(before);
+    expect((await core.getQueueItem("ship", itemId)).status).toBe("pending");
+  }, 30_000);
+
+  it("names the commits made outside the shipyard in the reviewer's instructions", () => {
+    const input = {
+      project: { name: "Ship" } as unknown as Project,
+      item: { title: "Greet" } as unknown as WorkItem,
+      spec: {
+        workItemId: "w-1",
+        body: "Greet.",
+        acceptanceCriteria: ["It greets"],
+        outOfScope: [],
+        areaIds: ["docs"],
+        openQuestions: [],
+        memoryRefs: [],
+        tier: 2,
+      } as unknown as WorkSpec,
+      areas: [],
+      files: [],
+      outsideSpec: [],
+      checks: passedChecks,
+      diff: { diff: "", truncated: false, available: false },
+      cited: [],
+      decisions: [],
+      earlier: [],
+      baseCommit: "a".repeat(40),
+    };
+    const text = reviewInstructions({ ...input, outsideCommits: [{ sha: "b".repeat(40), author: "Pat Person", subject: "Fix the greeting by hand" }] });
+    expect(text).toContain("### Commits made outside the shipyard");
+    expect(text).toContain(`- \`${"b".repeat(12)}\` by Pat Person: Fix the greeting by hand`);
+    expect(text).toMatch(/made outside the shipyard, not by a shipyard agent/);
+    const plain = reviewInstructions(input);
+    expect(plain).not.toContain("Commits made outside the shipyard");
+    expect(plain).toContain(`An agent implemented the spec below for the work item "Greet". You are a second`);
+  });
 });

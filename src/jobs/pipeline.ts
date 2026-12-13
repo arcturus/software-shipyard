@@ -1,5 +1,5 @@
 /**
- * The two change tasks that use no agent. The rules (what may be pushed, who may merge)
+ * The three change tasks that use no agent. The rules (what may be pushed, who may merge)
  * live in the core; these only ask it to act and say what happened.
  */
 import type { JobContext, JobHandler } from "../core/types.js";
@@ -77,3 +77,39 @@ export function createMergeHandler(deps: { runner: CommandRunner }): JobHandler 
 
 /** The merge job that runs the project's commands through the shell. */
 export const mergeHandler: JobHandler = createMergeHandler({ runner: createShellRunner() });
+
+/**
+ * After the owner's "I resolved it by hand": runs the project's setup and checks on the tip of the
+ * change's branch, through `deps.runner`, on this machine. The core decides what follows: passing,
+ * the tip becomes the change's head and the agent review is next; failing, the change keeps its
+ * head and comes back to a person showing the failing check. Only the owner can start this task.
+ */
+export function createAdoptHandler(deps: { runner: CommandRunner }): JobHandler {
+  return {
+    type: "adopt",
+    usesWorker: false,
+
+    async run(ctx: JobContext): Promise<{ summary: string }> {
+      const workItemId = requireWorkItemId(ctx);
+      requireCheckout(ctx);
+      const { item } = await ctx.getWorkItem(workItemId);
+      ctx.log(`Running the checks on the branch of "${item.title}", resolved by hand`);
+      const change = await ctx.checkHandResolution(workItemId, {
+        check: (workspace) => runSetupAndChecks(ctx, deps.runner, workspace.path),
+      });
+      const hand = change.handResolution;
+      const commits = hand ? plural(hand.commits.length, "commit") : "the commits";
+      const summary =
+        hand?.state === "adopted"
+          ? `Adopted ${commits} resolved by hand on "${item.title}": ${
+              hand.checks?.length ? `${plural(hand.checks.length, "check")} passed` : "no checks ran"
+            } on ${hand.tip.slice(0, 12)}, now the change's head. ${nextStep(change.next)}`
+          : `Did not adopt ${commits} resolved by hand on "${item.title}". ${hand?.failure ?? ""} ${nextStep(change.next)}`.replace(/\s+/g, " ").trim();
+      ctx.log(summary);
+      return { summary };
+    },
+  };
+}
+
+/** The adopt job that runs the project's commands through the shell. */
+export const adoptHandler: JobHandler = createAdoptHandler({ runner: createShellRunner() });

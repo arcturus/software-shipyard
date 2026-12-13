@@ -184,13 +184,17 @@ export const JOB_TYPE_LABEL: Record<JobType, string> = {
   revise: "Revise: apply the review's findings",
   merge: "Merge, or hand the change to a person",
   learn: "Learn: propose memory from your answers",
+  adopt: "Check a branch you resolved by hand",
 };
 
 /** Jobs that call no agent and so cost nothing. */
-export const FREE_JOB_TYPES: readonly JobType[] = ["intake", "open-pr", "merge"];
+export const FREE_JOB_TYPES: readonly JobType[] = ["intake", "open-pr", "merge", "adopt"];
 
-/** The steps a built change goes through after the build, in order. Each is a job of the same name. */
-export const CHANGE_TASKS = ["open-pr", "review", "revise", "merge"] as const satisfies readonly ChangeTask[];
+/**
+ * The steps a built change goes through after the build, in order. Each is a job of the same name.
+ * `adopt` runs only after you said a branch was resolved by hand.
+ */
+export const CHANGE_TASKS = ["open-pr", "review", "revise", "merge", "adopt"] as const satisfies readonly ChangeTask[];
 const _allTasks: Missing<ChangeTask, (typeof CHANGE_TASKS)[number]> extends never ? true : false = true;
 void _allTasks;
 
@@ -201,6 +205,7 @@ export const CHANGE_TASK_LABEL: Record<ChangeTask | "build", string> = {
   review: "Review",
   revise: "Revise",
   merge: "Merge",
+  adopt: "Check the branch resolved by hand",
 };
 
 export const CHANGE_TASK_HELP: Record<ChangeTask | "build", string> = {
@@ -209,6 +214,8 @@ export const CHANGE_TASK_HELP: Record<ChangeTask | "build", string> = {
   review: "A second agent reads the change against the spec. It cannot write, and it does not see the builder's account.",
   revise: "The building side applies the review's blocking findings; the checks run again.",
   merge: "The shipyard merges the change if the policy allows it without a person; otherwise it hands it to you. No agent, no cost.",
+  adopt:
+    "After you said the branch was resolved by hand: the shipyard runs the checks on its tip. Passing, the tip becomes the change's head and an agent reviews it; failing, the change keeps its head. No agent, no cost.",
 };
 
 export function isChangeTask(value: unknown): value is ChangeTask {

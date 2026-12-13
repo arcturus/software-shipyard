@@ -357,6 +357,14 @@ export function createApp(options: AppOptions): Hono {
     return c.json(result, result.job ? 202 : 200);
   });
 
+  // Owner only, like the rest of /api. No MCP tool does it: only the owner adopts commits no agent wrote.
+  // No body. 202 when the adopt task started, 200 when it could not start and the change is held.
+  api.post("/projects/:id/queue/:itemId/resolved-by-hand", async (c) => {
+    const { id, itemId } = c.req.param();
+    const result = await core.resolvedByHand(id, itemId, OWNER);
+    return c.json(result, result.job ? 202 : 200);
+  });
+
   api.get("/projects/:id/memory", async (c) => {
     const id = c.req.param("id");
     const { kind, areaId, q } = parse(memoryQuerySchema, query(c, "kind", "areaId", "q"));

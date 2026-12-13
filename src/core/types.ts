@@ -614,6 +614,19 @@ export interface ChangePayload {
    */
   conflict?: ChangeConflict;
   /**
+   * Set when accepting the change failed because its branch had moved since it was reviewed,
+   * locally or on GitHub. The owner can then say they resolved it by hand (`resolvedByHand`).
+   * Cleared when the owner does, and by a later accept that finds the branch as reviewed.
+   */
+  branchMoved?: BranchMoved;
+  /**
+   * Commits on the change's branch that no shipyard agent wrote, adopted through
+   * `resolvedByHand` once the checks passed on them, oldest first. Absent when there are none.
+   */
+  outsideCommits?: OutsideCommit[];
+  /** The latest "I resolved it by hand": what is being checked, what was adopted, or why it was not. */
+  handResolution?: HandResolution;
+  /**
    * The decision card of the latest build or revision: the agent's headline and bullets, the core's
    * required attention lines first, and the facts the core computed. Absent on changes built
    * before cards existed.
@@ -691,6 +704,55 @@ export interface ChangeConflict {
   byHand?: boolean;
 }
 
+/** Accepting found the change's branch at another commit than the one that was reviewed. */
+export interface BranchMoved {
+  /** local: the branch in the project's checkout. github: the pull request's branch. */
+  where: "local" | "github";
+  /** The tip of the branch when accepting failed. */
+  tip: string;
+  /** The change's head: the commit that was reviewed. */
+  reviewedCommit: string;
+  at: string;
+}
+
+/** A commit on a change's branch that no shipyard agent wrote. */
+export interface OutsideCommit {
+  sha: string;
+  /** The author's name, as git records it. */
+  author: string;
+  /** The first line of the commit message. */
+  subject: string;
+}
+
+/**
+ * The owner's "I resolved it by hand" on a change waiting for a decision: the tip of its branch,
+ * with commits the shipyard did not make, is checked by the `adopt` task. Passing, it becomes the
+ * change's head and goes to the agent review; failing, the head stays `previousHead`.
+ */
+export interface HandResolution {
+  at: string;
+  by: Actor;
+  /** The change's head before: the commit the shipyard built and the agent review covered. */
+  previousHead: string;
+  /** The tip of the branch, taken as the change's head when the checks pass. */
+  tip: string;
+  /** The commit the change's files are counted from once adopted. */
+  baseCommit: string;
+  /** `previousHead..tip`, oldest first. None of them was written by a shipyard agent. */
+  commits: OutsideCommit[];
+  /** checking: the adopt task runs the checks. adopted: they passed. failed: they did not, or the task failed. */
+  state: "checking" | "adopted" | "failed";
+  /** Set when the change had used every review round: the limit was waived this once, because a person did the work. */
+  pastRoundLimit?: boolean;
+  /** The setup and checks run on `tip`. */
+  checks?: CheckResult[];
+  checkedAt?: string;
+  /** failed: why, in one sentence. */
+  failure?: string;
+  /** adopted: when the agent review of `tip` was recorded. */
+  reviewedAt?: string;
+}
+
 export interface PullRequestRef {
   /** `owner/repo`. */
   repo: string;
@@ -737,8 +799,11 @@ export function reviewPassed(review: ReviewInput): boolean {
 /** Review rounds before an unresolved change goes to a person. */
 export const MAX_REVIEW_ROUNDS = 3;
 
-/** The steps a built change goes through. Each is a job of the same name. */
-export const CHANGE_TASKS = ["open-pr", "review", "revise", "merge"] as const;
+/**
+ * The steps a built change goes through. Each is a job of the same name. `adopt` runs only after
+ * the owner's "I resolved it by hand" (`resolvedByHand`), and only the owner can start it.
+ */
+export const CHANGE_TASKS = ["open-pr", "review", "revise", "merge", "adopt"] as const;
 export type ChangeTask = (typeof CHANGE_TASKS)[number];
 
 /**
@@ -774,6 +839,11 @@ export interface WorkChange extends ChangePayload {
    * listed: it does not count as a round.
    */
   sendBacks?: SentBack[];
+  /**
+   * Set once a "resolved by hand" was adopted when the change had already used every round. A
+   * second one at the limit is refused.
+   */
+  roundLimitWaived?: boolean;
   updatedAt: string;
 }
 
@@ -1026,7 +1096,9 @@ export interface GuideSource {
  * review: a second agent reviews the change, read-only (worker).
  * revise: the building agent applies the review's findings (worker).
  * merge: merge the change if the policy allows, otherwise hand it to a person (no worker).
- *   The last four take params: { workItemId } and run only when they are the change's `next` task.
+ * adopt: run the setup and checks on a branch the owner resolved by hand, and adopt its tip as
+ *   the change's head when they pass (no worker). Only the owner can start it.
+ *   The last five take params: { workItemId } and run only when they are the change's `next` task.
  * learn: propose memory entries from what the owner said while settling a merged work item;
  *   params: { workItemId } (worker, needs a checkout). Runs only for a `done` work item with a
  *   `mergeCommit` and something the owner said: an answered or discarded open question or a
@@ -1044,6 +1116,7 @@ export const JOB_TYPES = [
   "revise",
   "merge",
   "learn",
+  "adopt",
 ] as const;
 export type JobType = (typeof JOB_TYPES)[number];
 
@@ -1433,6 +1506,17 @@ export interface JobContext {
     workItemId: string,
     options?: { check?: (workspace: Workspace) => Promise<CheckResult[]> },
   ): Promise<{ merged: boolean; change: WorkChange }>;
+  /**
+   * For adopt: calls `check` on the worktree, which is at the tip the owner resolved by hand, and
+   * records the result. Passing (or with no `check`, no checks), the tip becomes the change's head,
+   * its files, tier and `outsideSpec` are recomputed and `next` is "review". Failing, the worktree
+   * goes back to the previous head and the change comes back to a person as a new item showing the
+   * failing check.
+   */
+  checkHandResolution(
+    workItemId: string,
+    options?: { check?: (workspace: Workspace) => Promise<CheckResult[]> },
+  ): Promise<WorkChange>;
   /** For intake: notices pull requests merged or closed on GitHub and records them. Returns what it found. */
   syncPullRequests(): Promise<{ merged: string[]; closed: string[] }>;
   /** Records what the system suggests for a code area. It has no effect on the tier in effect. */
@@ -1571,6 +1655,20 @@ export interface ShipyardCore {
    * Throws ShipyardError("conflict") for an item that is not pending or has no recorded conflict.
    */
   resolveChangeConflicts(projectId: string, itemId: string, actor: Actor): Promise<{ item: QueueItem; change: WorkChange; job?: Job }>;
+  /**
+   * Owner in the web app only, under the project's merge lock: "I resolved it by hand". For a
+   * pending `change` item whose branch has commits the shipyard did not make, on GitHub or in the
+   * change's worktree. A worktree behind the pull request's branch is fast-forwarded; one ahead of
+   * it or diverged from it is refused, naming both commits. Refused (`conflict`, or `forbidden`
+   * for a tier 0 path), with the change and the item left as they were, when the branch does not
+   * contain the change's head, a file of the change has conflict markers, a path is at tier 0,
+   * the worktree has uncommitted changes, or the change has used every review round and the limit
+   * was already waived once. Otherwise records the commits in `handResolution`, marks the item
+   * `replaced`, sets `next: "adopt"` and starts the adopt task, which runs the checks: passing,
+   * the tip becomes the head and the change goes to the agent review, then back to a person;
+   * failing, the head stays as it was and a new item shows the failing check.
+   */
+  resolvedByHand(projectId: string, itemId: string, actor: Actor): Promise<{ item: QueueItem; change: WorkChange; job?: Job }>;
 
   listMemory(projectId: string, filter?: { kind?: MemoryKind; areaId?: string }): Promise<MemoryEntry[]>;
   getMemoryEntry(projectId: string, kind: MemoryKind, entryId: string): Promise<MemoryEntry>;
