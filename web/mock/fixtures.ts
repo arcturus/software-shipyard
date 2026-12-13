@@ -272,6 +272,7 @@ export function seed(empty: boolean): MockState {
       signals: [],
       mode: { storage: "overlay", access: "act" },
       build: { setup: ["npm ci"], checks: ["npm run typecheck", "npm test"] },
+      automation: { acceptTier1Specs: { enabled: true, budgetUsd: 0 } },
       entry: "relearn",
       createdAt: "2026-12-02T09:00:00.000Z",
       createdBy: OWNER,
@@ -1045,7 +1046,11 @@ export function seed(empty: boolean): MockState {
     "w-20261205-sync01": lanternSpec("w-20261205-sync01", "q-20261205-spec11", "## What changes\n\nA book opens at the paragraph the reader last had on screen.", ["Reopening a book scrolls to the last position."], ["reader"], 2),
     "w-20261205-font01": lanternSpec("w-20261205-font01", "q-20261205-spec12", "## What changes\n\nThe reader settings offer three font sizes.", ["The reader settings offer small, medium and large.", "The chosen size is kept after a reload.", "Medium looks exactly as the reader does today."], ["reader"], 2),
     "w-20261205-expo01": lanternSpec("w-20261205-expo01", "q-20261205-spec13", "## What changes\n\nAn Export button downloads the reading list as plain text.", ["An Export button downloads the current list as a .txt file.", "Each line holds the title and the author.", "The export works for lists of more than 1,000 books."], ["reader"], 2),
-    "w-20261204-typo01": lanternSpec("w-20261204-typo01", "q-20261204-spec14", "## What changes\n\nThe getting started guide shows the current install command.", ["The guide shows the current package name."], ["docs"], 1),
+    // Accepted by the shipyard itself: it names only a tier 1 area and has no open questions.
+    "w-20261204-typo01": {
+      ...lanternSpec("w-20261204-typo01", "q-20261204-spec14", "## What changes\n\nThe getting started guide shows the current install command.", ["The guide shows the current package name."], ["docs"], 1),
+      acceptance: { by: { kind: "system", id: "automation", via: "job" }, at: "2026-12-04T10:00:00.000Z", edited: false, mode: "auto", setting: "acceptTier1Specs" },
+    },
     "w-20261204-dark01": lanternSpec("w-20261204-dark01", "q-20261204-spec15", "## What changes\n\nThe reader has a dark mode that follows the system setting by default.", ["The reader has a dark mode.", "It follows the system setting by default."], ["reader"], 2),
     "w-20261202-isbn01": {
       workItemId: "w-20261202-isbn01",

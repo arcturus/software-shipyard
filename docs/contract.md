@@ -471,7 +471,7 @@ build -> open-pr -> review -> (revise -> review)* -> merge
 
 ### Rules (core)
 
-- Only `updateProject` sets `automation`, so only a `human` via `web` can (`forbidden` otherwise). `createProject` never takes it. A switch that is on needs `budgetUsd > 0` (`invalid` otherwise); an unknown setting is `invalid`. No MCP tool reads or changes these settings.
+- Only `updateProject` sets `automation`, so only a `human` via `web` can (`forbidden` otherwise). `createProject` never takes it. A switch that is on needs `budgetUsd > 0` (`invalid` otherwise), except `acceptTier1Specs`, which starts no job (see below); an unknown setting is `invalid`. No MCP tool reads or changes these settings.
 - **`buildOnSpecAccepted`**: after a `spec` item is accepted and committed, and only when the project's `mode.access` is `act`, the core asks for a `build` job for its work item with the switch's budget. In observe mode the switch has no effect.
 - **`shapeOnArrival`**: after a work item is created and committed, whoever created it (the owner via web, an agent via MCP, or a job such as `intake` as a `system` actor), the core asks for a `shape` job with the switch's budget. It is not limited to `act` mode: shaping only reads.
 - An automatic start is checked like any job (`checkJobInput`). If the project is free the job starts at once. If the project already has a job, the start waits in the project's pending list, kept as job state in `.state/automation/<projectId>.json`, and `automation.waiting` is logged. It is never refused for being busy.
@@ -490,6 +490,37 @@ build -> open-pr -> review -> (revise -> review)* -> merge
 
 - **Edit project**: a section "Automatic steps" with the two switches, a budget for each, and plain explanations. The shaping switch warns that it spends money on every new issue. The build switch says it has no effect while the project is in observe mode.
 - **Work item page**: says when a shape or build job of the item was started automatically, and when an automatic start is waiting for the project to be free.
+
+## Automation: accepting specs that stay in tier 1 areas
+
+This overrides anything above that disagrees, in particular "only the owner accepts a spec". It is an exception the owner grants per project: off unless they turn it on in the web app. Types: `AutomationSettings.acceptTier1Specs`, `BUDGETLESS_AUTOMATION_SETTINGS`, `QueueItem.autoAcceptSkipped`, `WorkItem.specNeedsOwner`, and `WorkSpec.acceptance.mode` / `setting`.
+
+### Contract
+
+- `AutomationSettings.acceptTier1Specs?: AutomationSwitch`, the third switch. It starts no job, so its `budgetUsd` is ignored and may be 0 when it is on (it is listed in `BUDGETLESS_AUTOMATION_SETTINGS`). Absent or off: every spec waits for the owner, as before.
+- `QueueItem.autoAcceptSkipped?: string`: on a `spec` item proposed while the switch was on, one line saying why it was not accepted automatically.
+- `WorkSpec.acceptance` gains `mode?` (the decision's mode) and `setting?` (the automation setting that accepted it). Both are absent on specs accepted before this.
+- `WorkItem.specNeedsOwner?: boolean`: set when a change built from an automatically accepted spec was rejected.
+
+### Rules (core)
+
+- Only `updateProject` sets the switch, so only a `human` via `web` can (`forbidden` otherwise). No MCP tool changes it.
+- When a `spec` item is proposed (and committed, with its work item in `spec-review`), the core checks it against the project and the policy loaded at that moment. It is accepted automatically only if the switch is on, the project's `mode.access` is `act`, the work item does not have `specNeedsOwner`, `openQuestions` is empty, `areaIds` is non-empty, and every id in it is an existing code area with `tierInEffect === 1`. The spec's own `tier` field is not used.
+- If it passes, the spec is accepted through the same path as a person's acceptance (`spec.md` written, work item to `ready`), with decision `{ by: { kind: "system", id: "automation", via: "job" }, mode: "auto", note }`, the note naming `automation.acceptTier1Specs`. `item.accepted` is logged by `automation`. `spec.md` records `acceptance.mode: "auto"` and `acceptance.setting: "acceptTier1Specs"`. Then `buildOnSpecAccepted` is asked for a build exactly as after the owner's acceptance.
+- If it fails while the switch is on, the item stays pending and `autoAcceptSkipped` says why. Specs already waiting when the switch is turned on are not looked at again.
+- **Hold.** In the merge step, when the work item's spec was accepted automatically and the change touches an area the spec did not name, a path in no area, or any path whose tier in effect is not 1, its tier is raised to at least 2, so it does not merge automatically and goes to `change-review`. `escalated` says that the spec was accepted automatically and what went beyond it. A change escalated after the review round limit is held as before.
+- **Rejection.** Rejecting a change whose work item's spec was accepted automatically sends the work item back to `new` (not `ready`), so a new spec is needed, and sets `specNeedsOwner`. Every later spec of that work item then waits for the owner, whatever the switch says. No shape job is started for it by this.
+
+### HTTP API
+
+- `PATCH /api/projects/:id` also accepts `automation.acceptTier1Specs` as `{ enabled, budgetUsd }` with `budgetUsd >= 0`; it may be 0 when `enabled`.
+
+### Web
+
+- **Edit project**: the third switch in "Automatic steps", explaining that work in tier 1 areas can then go from spec to merge without anyone being asked.
+- **Project page**: the state of the three automatic steps.
+- **Work item page**: "Spec accepted automatically" with the time and the setting.
+- **Review item**: a spec that waited although the switch was on shows the one-line reason.
 
 ## Several jobs at a time
 

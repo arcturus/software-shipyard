@@ -122,6 +122,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const [autoBuildBudget, setAutoBuildBudget] = useState(budgetText(project.automation?.buildOnSpecAccepted?.budgetUsd));
   const [autoShape, setAutoShape] = useState(project.automation?.shapeOnArrival?.enabled ?? false);
   const [autoShapeBudget, setAutoShapeBudget] = useState(budgetText(project.automation?.shapeOnArrival?.budgetUsd));
+  const [autoAccept, setAutoAccept] = useState(project.automation?.acceptTier1Specs?.enabled ?? false);
   const [concurrency, setConcurrency] = useState(project.concurrency ?? 1);
   const [scheduleOn, setScheduleOn] = useState(project.schedule?.intake?.enabled ?? false);
   const [scheduleMinutes, setScheduleMinutes] = useState(
@@ -161,8 +162,10 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const nextAutomation: AutomationSettings = {
     buildOnSpecAccepted: { enabled: autoBuild, budgetUsd: autoBuildUsd ?? 0 },
     shapeOnArrival: { enabled: autoShape, budgetUsd: autoShapeUsd ?? 0 },
+    // It starts no job, so it has no budget.
+    acceptTier1Specs: { enabled: autoAccept, budgetUsd: 0 },
   };
-  const automationChanged = (["buildOnSpecAccepted", "shapeOnArrival"] as const).some((key) => {
+  const automationChanged = (["buildOnSpecAccepted", "shapeOnArrival", "acceptTier1Specs"] as const).some((key) => {
     const before = project.automation?.[key] ?? { enabled: false, budgetUsd: 0 };
     const after = nextAutomation[key]!;
     return before.enabled !== after.enabled || (after.enabled && before.budgetUsd !== after.budgetUsd);
@@ -730,8 +733,8 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
               <strong>Build when a spec is accepted</strong>
               <span className="field-hint">
                 When you accept a spec, an agent starts building the change at once, on its own branch, and the change
-                then goes through review as usual. Accepting a spec is still yours alone; this only saves the second
-                click.
+                then goes through review as usual. Accepting a spec is still yours alone, unless the switch below
+                accepts it for you; this only saves the second click.
               </span>
             </span>
           </label>
@@ -755,6 +758,30 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
                 <p className="note note-info">
                   This project is in observe mode, so agents may not write to it and this switch has no effect. It
                   starts builds only once the project is acting.
+                </p>
+              ) : null}
+            </>
+          ) : null}
+          <label className="radio">
+            <input type="checkbox" checked={autoAccept} onChange={(e) => setAutoAccept(e.target.checked)} />
+            <span>
+              <strong>Accept specs that stay in tier 1 areas</strong>
+              <span className="field-hint">
+                Work in autonomous (tier 1) areas can then go from spec to merge without anyone being asked. A spec is
+                accepted by the shipyard only if every area it names is at tier 1 now and it has no open questions;
+                any other spec waits for you, and a change that goes beyond its spec is held for you.
+              </span>
+            </span>
+          </label>
+          {autoAccept ? (
+            <>
+              <p className="note note-info">
+                It applies to specs proposed from now on; specs already waiting stay with you. It starts no job and
+                needs no budget. Whether a build then starts depends on Build when a spec is accepted.
+              </p>
+              {access !== "act" ? (
+                <p className="note note-info">
+                  This project is in observe mode, so this switch has no effect: no spec is accepted automatically.
                 </p>
               ) : null}
             </>

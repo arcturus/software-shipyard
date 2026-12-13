@@ -538,6 +538,126 @@ describe("tier 1 changes", () => {
   });
 });
 
+describe("changes built from an automatically accepted spec", () => {
+  const automationActor = { kind: "system", id: "automation", via: "job" };
+
+  /** A work item whose spec, naming these areas, the shipyard accepted by itself. */
+  async function autoReadyWork(areaIds: string[], title = "Add a greeting"): Promise<string> {
+    const work = await core.createWorkItem("ship", { title, intent: "Say hello" }, owner);
+    const spec = await core.propose(
+      "ship",
+      {
+        kind: "spec",
+        title: "Spec",
+        body: "Add a greeting.",
+        payload: { workItemId: work.id, acceptanceCriteria: ["It greets"], areaIds, tier: 1, openQuestions: [], outOfScope: [], memoryRefs: [] },
+      },
+      agent,
+    );
+    expect(spec).toMatchObject({ status: "accepted", decision: { by: automationActor, mode: "auto" } });
+    return work.id;
+  }
+
+  beforeEach(async () => {
+    await area("guide", ["guide"], 1);
+    await core.updateProject("ship", { automation: { acceptTier1Specs: { enabled: true, budgetUsd: 0 } } }, owner);
+  });
+
+  it("merge with no person when they stay inside the named tier 1 areas and pass checks and review", async () => {
+    const workItemId = await autoReadyWork(["docs"]);
+    const { job, item, change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(job.status).toBe("succeeded");
+    expect(item).toMatchObject({ status: "accepted", tier: 1, decision: { mode: "auto", by: { kind: "system" } } });
+    expect(change!.escalated).toBeUndefined();
+    expect(await status(workItemId)).toBe("done");
+    expect(fs.readFileSync(path.join(repoPath, "docs/readme.md"), "utf8")).toBe("# Better\n");
+    // Nobody was asked: neither the spec nor the change has a human decision.
+    const decisions = (await core.listActivity({ projectId: "ship" })).filter(
+      (entry) => entry.action === "item.accepted" && entry.actor.kind === "human" && entry.subject !== undefined && entry.subject.startsWith("q-"),
+    );
+    const specAndChange = new Set([item!.id, (await core.getWorkItem("ship", workItemId)).item.specItemId]);
+    expect(decisions.filter((entry) => specAndChange.has(entry.subject))).toEqual([]);
+  });
+
+  it("are held for a person when they touch a tier 1 area the spec did not name", async () => {
+    const workItemId = await autoReadyWork(["docs"]);
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "guide/start.md": "# Start\n" });
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(change).toMatchObject({ next: "decision", tier: 2, outsideSpec: ["guide"] });
+    expect(change!.escalated).toMatch(/accepted automatically/);
+    expect(change!.escalated).toContain("guide");
+    expect((item!.payload as ChangePayload).escalated).toMatch(/accepted automatically/);
+    expect(await status(workItemId)).toBe("change-review");
+    expect(fs.readFileSync(path.join(repoPath, "docs/readme.md"), "utf8")).toBe("# Readme\n");
+  });
+
+  it("are held for a person when they touch a path in no area", async () => {
+    const workItemId = await autoReadyWork(["docs"]);
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "loose.txt": "changed\n" });
+    expect(item).toMatchObject({ status: "pending" });
+    expect(change!.next).toBe("decision");
+    expect(change!.escalated).toMatch(/accepted automatically/);
+    expect(change!.escalated).toContain("(no area)");
+    expect(await status(workItemId)).toBe("change-review");
+    expect(fs.readFileSync(path.join(repoPath, "loose.txt"), "utf8")).toBe("loose\n");
+  });
+
+  it("are held for a person when they touch a path at a tier other than 1", async () => {
+    const workItemId = await autoReadyWork(["docs"]);
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "src/hello.ts": "export const hello = 1;\n" });
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(change!.escalated).toMatch(/accepted automatically/);
+    expect(change!.escalated).toContain("app at tier 2");
+    expect(await status(workItemId)).toBe("change-review");
+    expect(fs.existsSync(path.join(repoPath, "src/hello.ts"))).toBe(false);
+  });
+
+  it("are held when a named area was tightened before the merge, even inside the spec", async () => {
+    const workItemId = await autoReadyWork(["docs"]);
+    const usual = reviewHandler.run;
+    reviewHandler.run = async (ctx) => {
+      await tighten(core, "ship", { type: "code", areaId: "docs" }, "incident", owner, 2);
+      return usual(ctx);
+    };
+    let result: Awaited<ReturnType<typeof build>>;
+    try {
+      result = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    } finally {
+      reviewHandler.run = usual;
+    }
+    expect(result.item).toMatchObject({ status: "pending", tier: 2 });
+    expect(result.change!.escalated).toContain("docs at tier 2");
+  });
+
+  it("rejecting one sends the work item back for a new spec, which then waits for the owner", async () => {
+    const workItemId = await autoReadyWork(["docs"]);
+    const { item } = await build(workItemId, { "docs/readme.md": "# Better\n", "guide/start.md": "# Start\n" });
+    await core.decideQueueItem("ship", item!.id, { decision: "reject", note: "too wide" }, owner);
+    const { item: work } = await core.getWorkItem("ship", workItemId);
+    expect(work.status).toBe("new");
+    expect(work.specNeedsOwner).toBe(true);
+    expect(branches()).toBe("");
+
+    const next = await core.propose(
+      "ship",
+      {
+        kind: "spec",
+        title: "Spec, again",
+        body: "Only the readme.",
+        payload: { workItemId, acceptanceCriteria: ["It greets"], areaIds: ["docs"], tier: 1, openQuestions: [], outOfScope: [], memoryRefs: [] },
+      },
+      agent,
+    );
+    expect(next.status).toBe("pending");
+    expect(next.autoAcceptSkipped).toMatch(/wait for the owner/);
+    expect(await status(workItemId)).toBe("spec-review");
+    // The owner accepts it; the work item can be built again.
+    await core.decideQueueItem("ship", next.id, { decision: "accept" }, owner);
+    expect(await status(workItemId)).toBe("ready");
+    expect((await core.getWorkItem("ship", workItemId)).spec?.acceptance).toMatchObject({ by: owner, mode: "human-web" });
+  });
+});
+
 describe("deciding a change", () => {
   it("an agent may accept a tier 2 change but not a tier 3 one; accepting merges", async () => {
     const workItemId = await readyWork(["app"]);

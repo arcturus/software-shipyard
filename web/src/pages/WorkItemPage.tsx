@@ -424,6 +424,20 @@ export function WorkItemPage() {
       {spec ? (
         <section className="section">
           <h2>Accepted spec</h2>
+          {spec.acceptance.mode === "auto" ? (
+            <p className="note note-warn">
+              <span className="badge unreviewed">Not reviewed by a person</span> Spec accepted automatically on{" "}
+              {formatDateTime(spec.acceptance.at)}
+              {spec.acceptance.setting ? (
+                <>
+                  {" "}
+                  by the setting "{AUTOMATION_SETTING_LABEL[spec.acceptance.setting]}" (
+                  <code>automation.{spec.acceptance.setting}</code>)
+                </>
+              ) : null}
+              . A change that goes beyond the areas it names, or past tier 1, is held for you.
+            </p>
+          ) : null}
           <dl className="meta">
             <div>
               <dt>Accepted by</dt>
@@ -475,6 +489,7 @@ export function WorkItemPage() {
 const AUTOMATION_SETTING_LABEL: Record<PendingAutoStart["setting"], string> = {
   buildOnSpecAccepted: "Build when a spec is accepted",
   shapeOnArrival: "Shape new work items as they arrive",
+  acceptTier1Specs: "Accept specs that stay in tier 1 areas",
 };
 const STEP_LABEL: Record<string, string> = { shape: "Shaping", build: "Building" };
 
