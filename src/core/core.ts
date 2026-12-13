@@ -3532,6 +3532,7 @@ export class Core implements ShipyardCore {
           attention: [note, ...change.card.attention.filter((line) => !line.startsWith(OUTSIDE_PREFIX))],
           facts: {
             ...change.card.facts,
+            round: change.card.facts?.round ?? roundsUsed(change),
             files: files.length,
             linesAdded: lines.added,
             linesRemoved: lines.removed,
