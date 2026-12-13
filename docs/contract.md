@@ -794,3 +794,24 @@ Owner token only, like the rest of `/api`.
 - **Guide item**: the full text of a new guide, or the diff and both commits of an update, with Accept and Reject.
 - **Edit project**: a Guides section, saved on its own, to turn guides on per role and order them.
 - **Job page**: the guides used, each with its commit.
+
+## Resolving a change's conflicts with an agent
+
+When accepting a change fails because its target branch moved after it reached a person and merging it now conflicts, the owner can ask an agent to resolve the conflicts. This overrides anything above that disagrees. Types: `ChangeConflict`, `ChangePayload.conflict`, and the `resolveChangeConflicts` method of `ShipyardCore`.
+
+### Rules (core)
+
+- Accepting a `change` item: when the merge fails with `conflict`, the core checks with `git merge-tree` (writing nothing) whether merging the tip of the target branch into `headCommit` conflicts; with a pull request, the target is fetched from GitHub first. If it does, it records `{ target, targetCommit, files, at }` as `conflict` on the change and on the item's payload, logs `change.accept-conflict`, and returns `conflict` saying so. The item stays `pending`. A successful merge drops any recorded conflict.
+- `resolveChangeConflicts(projectId, itemId, actor)`: only a `human` via `web` (`forbidden` otherwise); no MCP tool calls it. It runs under the project's merge lock. The item must be a pending `change`, the one its change waits on, with a recorded conflict that is not `byHand` (`conflict` otherwise, changing nothing). The item becomes `replaced` (`item.replaced`), the work item goes back to `in-review`, and the change is sent back to `revise` with `sentBack.reason` `"conflict"` (`change.sent-back`). This send-back is not added to `sendBacks`, so it does not count towards `MAX_REVIEW_ROUNDS`. The revise task starts with what is left of the change's budget, or the change is held, saying why. Revise, review and merge then run as usual, and the result comes back as a new item. The revision clears `conflict`. Returns `{ item, change, job? }`.
+- When the change has already used `MAX_REVIEW_ROUNDS` rounds, it is not sent back: the item stays pending, `conflict.byHand` is set, and `escalated` says that a person must resolve the conflicts by hand (`change.conflict-by-hand`).
+- When the revise task the owner asked for fails with conflict markers still in the conflicting files, the workspace goes back to the change's head and the change comes back to a person as a new pending item (at least tier 2), with `conflict.byHand` set and `escalated` saying the agent could not resolve the conflicts and a person must resolve them by hand.
+
+### HTTP API
+
+| Route | Body | Returns |
+|---|---|---|
+| `POST /api/projects/:id/queue/:itemId/resolve-conflicts` | | `{ item, change, job? }` (202 when the revise task started, 200 otherwise) |
+
+### Web
+
+- **Review item (change)**: a pending change with a recorded conflict shows the target, the conflicting files and "Resolve conflicts with an agent". Once the conflicts must be resolved by hand, the alert at the top says so instead, and the action is not offered.

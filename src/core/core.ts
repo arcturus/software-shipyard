@@ -53,6 +53,7 @@ import {
   type BudgetPayload,
   type BuildConfig,
   type ChangeAccount,
+  type ChangeConflict,
   type ChangeFacts,
   type ChangeHost,
   type ChangePayload,
@@ -881,7 +882,33 @@ export class Core implements ShipyardCore {
           throw new ShipyardError("conflict", "This change is no longer the one waiting for a decision. It can be rejected.");
         }
         const merged: QueueItem = { ...item, status: "accepted", decision: clean({ by: actor, at, note, edited: false, mode }) };
-        await this.mergeAndRecord(project, policy, merged, change, actor, "change-review");
+        // A conflict recorded by an earlier attempt does not describe what merges now.
+        const recorded = change.conflict;
+        delete change.conflict;
+        try {
+          await this.mergeAndRecord(project, policy, merged, change, actor, "change-review");
+        } catch (error) {
+          if (!(error instanceof ShipyardError) || error.code !== "conflict") throw error;
+          // The target may have moved since the change reached a person: record the conflict, so the
+          // owner can ask an agent to resolve it. The item stays pending.
+          const conflict = await this.acceptConflict(project, change);
+          if (!conflict) throw error;
+          // Once a person must resolve these conflicts by hand, the same conflict stays theirs.
+          const kept: ChangeConflict = recorded !== undefined && recorded.byHand === true && sameConflict(recorded, conflict) ? recorded : conflict;
+          change.conflict = kept;
+          this.saveChange(projectId, change);
+          item.payload = changePayload(change);
+          this.saveItem(item);
+          const why = `"${conflict.target}" moved since this change was reviewed, and merging it into the change conflicts in ${conflict.files.length} file(s): ${conflict.files.join(", ")}.`;
+          this.record({ actor, projectId, action: "change.accept-conflict", subject: change.workItemId, ref: { type: "work", id: change.workItemId }, detail: why });
+          await this.yard.commit(`change.accept-conflict ${projectId}/${change.workItemId}`);
+          throw new ShipyardError(
+            "conflict",
+            kept.byHand
+              ? `${why} The change was not merged. The conflicts must be resolved by hand, or the change rejected.`
+              : `${why} The change was not merged. Resolve the conflicts with an agent, or reject the change.`,
+          );
+        }
         await this.yard.commit(`item.accepted ${projectId}/${merged.id} by ${describe(actor)}`);
         await this.removeWorkspace(project, change.workItemId);
         await this.requestLearn(projectId, change.workItemId);
@@ -1154,6 +1181,115 @@ export class Core implements ShipyardCore {
     const snapshot = structuredClone(started.job);
     this.schedule(started.job, started.project, started.handler);
     return { item: started.item, job: snapshot };
+  }
+
+  /**
+   * The owner asks an agent to resolve the conflicts recorded when accepting a change failed. The
+   * item ends as `replaced`, and the change goes back to `revise` through the usual send-back; the
+   * revision, a new agent review and the merge step follow, and the result comes back as a new item.
+   * Past the round limit the change stays with a person, who must resolve the conflicts by hand.
+   */
+  async resolveChangeConflicts(projectId: string, itemId: string, actor: Actor): Promise<{ item: QueueItem; change: WorkChange; job?: Job }> {
+    ownerOnly(actor, "ask an agent to resolve a change's conflicts");
+    this.loadProject(projectId);
+    return this.withMergeLock(projectId, async () => {
+      const result = await this.yard.exclusive(async () => {
+        const item = this.loadItem(projectId, itemId);
+        if (item.kind !== "change") throw new ShipyardError("conflict", `Item ${itemId} is a ${item.kind} item; only a change has conflicts to resolve.`);
+        if (item.status !== "pending") throw new ShipyardError("conflict", `Change ${itemId} was already ${item.status}.`);
+        const workItemId = (item.payload as Partial<ChangePayload> | undefined)?.workItemId;
+        const change = typeof workItemId === "string" ? this.changeOf(projectId, workItemId) : undefined;
+        if (!change || change.itemId !== item.id || change.next !== "decision" || !this.workExists(projectId, change.workItemId)) {
+          throw new ShipyardError("conflict", "This change is no longer the one waiting for a decision.");
+        }
+        const conflict = change.conflict;
+        if (!conflict) {
+          throw new ShipyardError("conflict", `Change ${itemId} has no recorded conflict. Accepting it finds one when its target branch has moved.`);
+        }
+        if (conflict.byHand) {
+          throw new ShipyardError("conflict", `The conflicts of change ${itemId} must be resolved by hand, or the change rejected.`);
+        }
+        const project = this.loadProject(projectId);
+        if (project.mode.access !== "act") {
+          throw new ShipyardError("forbidden", `Project ${project.id} is in observe mode, so its changes do not move.`);
+        }
+        const work = this.readWork(projectId, change.workItemId);
+        if (work.status !== "change-review" || work.changeItemId !== item.id) {
+          throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; this change is no longer the one under review.`);
+        }
+        const record = this.buildRecord(projectId, work.id);
+        if (!record || !fs.existsSync(record.path)) {
+          throw new ShipyardError("conflict", `Work item ${work.id} has no workspace left to resolve the conflicts in. Reject the change and build it again.`);
+        }
+        const why = `"${conflict.target}" moved since the change was reviewed, and merging it into the change conflicts in ${conflict.files.length} file(s): ${conflict.files.join(", ")}.`;
+        const ref = { type: "work" as const, id: work.id };
+
+        if (roundsUsed(change) >= MAX_REVIEW_ROUNDS) {
+          // Not sent back: it stays with a person, who resolves the conflicts by hand.
+          change.conflict = { ...conflict, byHand: true };
+          change.escalated = `${why} The change has already used ${roundsUsed(change)} of ${MAX_REVIEW_ROUNDS} rounds, so no agent is asked to resolve the conflicts. ${BY_HAND}`;
+          this.saveChange(projectId, change);
+          item.payload = changePayload(change);
+          this.saveItem(item);
+          this.record({ actor, projectId, action: "change.conflict-by-hand", subject: work.id, ref, detail: change.escalated });
+          await this.commentOnPr(change, `**Conflicts to resolve by hand.** ${change.escalated}`);
+          await this.yard.commit(`change.conflict-by-hand ${projectId}/${work.id} by ${describe(actor)}`);
+          return { item, change, started: undefined };
+        }
+
+        const decision: NonNullable<QueueItem["decision"]> = {
+          by: actor,
+          at: this.iso(),
+          edited: false,
+          mode: "human-web",
+          note: "Replaced: the owner asked an agent to resolve the conflicts with the target branch. The result comes back after a new agent review.",
+        };
+        item.status = "replaced";
+        item.decision = decision;
+        this.saveItem(item);
+        this.record({ actor, projectId, action: "item.replaced", subject: item.id, ref: { type: "item", id: item.id }, detail: `${item.title}: an agent resolves the conflicts` });
+        change.conflict = { ...conflict, resolveRequestedAt: this.iso() };
+        this.moveWork(work, "in-review", actor);
+        const sentBack: SentBack = { reason: "conflict", at: this.iso(), target: conflict.target, targetCommit: conflict.targetCommit, files: conflict.files, checks: [] };
+        // The owner chose this: it does not count as a round.
+        await this.sendBack(projectId, work, change, sentBack, `${why} The owner asked an agent to resolve the conflicts.`, actor, { countsAsRound: false });
+
+        // The revise task starts now with what is left of the change's budget, or the change is held.
+        const pipeline: Actor = { kind: "system", id: "pipeline", via: "job" };
+        const hold = async (reason: string): Promise<undefined> => {
+          change.held = reason;
+          this.saveChange(projectId, change);
+          this.record({ actor: pipeline, projectId, action: "change.held", subject: work.id, ref, detail: reason });
+          await this.yard.commit(`change.held ${projectId}/${work.id}`);
+          return undefined;
+        };
+        const handler = this.handlers.get("revise");
+        const remaining = Math.max(0, Math.round((change.budgetUsd - change.spentUsd) * 1e6) / 1e6);
+        let started: { job: Job; project: Project; handler: JobHandler } | undefined;
+        if (!handler) {
+          await hold("No handler is installed for the revise task.");
+        } else if (handler.usesWorker !== false && remaining < MIN_TASK_BUDGET) {
+          await hold(`Out of budget: $${change.spentUsd.toFixed(2)} of $${change.budgetUsd.toFixed(2)} spent. Start the revise task with a new budget to continue.`);
+        } else {
+          try {
+            const checked = this.checkJobInput(
+              clean({ projectId, type: "revise" as const, budgetUsd: handler.usesWorker !== false ? remaining : undefined, params: { workItemId: work.id } }),
+            );
+            const job = await this.createJob(checked.project, checked.input, actor, { manual: false, detail: `resolve the conflicts of ${item.id}` });
+            started = { job, project: checked.project, handler: checked.handler };
+            item.decision = { ...decision, startedJobId: job.id };
+            this.saveItem(item);
+            await this.yard.commit(`item.started-job ${projectId}/${item.id} ${job.id}`);
+          } catch (error) {
+            await hold(`The revise task could not be started: ${errorText(error)} Start the revise task to continue.`);
+          }
+        }
+        return { item, change, started };
+      });
+      const job = result.started ? structuredClone(result.started.job) : undefined;
+      if (result.started) this.schedule(result.started.job, result.started.project, result.started.handler);
+      return { item: result.item, change: structuredClone(result.change), ...(job ? { job } : {}) };
+    });
   }
 
   // ----------------------------------------------------------------- memory
@@ -1935,6 +2071,8 @@ export class Core implements ShipyardCore {
         // The send-back is answered, and an earlier update no longer describes the head.
         delete change.sentBack;
         delete change.update;
+        // So is a conflict the owner asked an agent to resolve.
+        delete change.conflict;
         this.saveChange(project.id, change);
         this.record({ actor, projectId: project.id, action: "change.revised", subject: work.id, ref, detail: `${files.length} file(s), now at ${headCommit.slice(0, 12)}, tier ${tier}` });
         // The pull request gets the card and a link, not the account.
@@ -2318,11 +2456,19 @@ export class Core implements ShipyardCore {
 
   /**
    * Sends a change back to `revise` because of the shipyard's update, not a review. It counts as a
-   * round. Call only while holding the yard's lock.
+   * round, unless the owner asked for it (`countsAsRound: false`). Call only while holding the yard's lock.
    */
-  private async sendBack(projectId: string, work: WorkItem, change: WorkChange, sentBack: SentBack, why: string, actor: Actor): Promise<void> {
+  private async sendBack(
+    projectId: string,
+    work: WorkItem,
+    change: WorkChange,
+    sentBack: SentBack,
+    why: string,
+    actor: Actor,
+    options: { countsAsRound?: boolean } = {},
+  ): Promise<void> {
     change.sentBack = sentBack;
-    change.sendBacks = [...(change.sendBacks ?? []), sentBack];
+    if (options.countsAsRound !== false) change.sendBacks = [...(change.sendBacks ?? []), sentBack];
     change.next = "revise";
     delete change.held;
     this.saveChange(projectId, change);
@@ -2350,6 +2496,29 @@ export class Core implements ShipyardCore {
       return tree !== "" && tree === clean;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * After accepting a change failed: whether merging the tip of its target branch into the change's
+   * head conflicts, and in which files. With a pull request, the target is fetched from GitHub first.
+   * Undefined when it merges cleanly or anything is in the way of finding out. Writes nothing.
+   */
+  private async acceptConflict(project: Project, change: WorkChange): Promise<ChangeConflict | undefined> {
+    const repoPath = project.repo.path;
+    if (!repoPath || !isGitCheckout(repoPath) || !isCommit(change.headCommit)) return undefined;
+    try {
+      const target = await this.mergeTarget(project, repoPath, change.workItemId);
+      const tip =
+        change.pr && this.changeHost
+          ? await this.changeHost.fetchBranch(change.pr.repo, repoPath, target)
+          : (await repoGit(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${target}^{commit}`])).trim();
+      if (!isCommit(tip)) return undefined;
+      const files = await mergeConflicts(repoPath, change.headCommit, tip);
+      if (files.length === 0) return undefined;
+      return { target, targetCommit: tip, files, at: this.iso() };
+    } catch {
+      return undefined;
     }
   }
 
@@ -2726,7 +2895,12 @@ export class Core implements ShipyardCore {
         const next = change.next;
         if (job.status !== "succeeded") {
           const how = job.status === "cancelled" ? "was cancelled" : job.status === "stopped-budget" ? "reached its budget" : "failed";
-          hold(`The ${job.type} task ${how}${job.error ? `: ${job.error}` : "."} Next: ${next}.`);
+          const unresolved = await this.unresolvedConflicts(project, job, change);
+          if (unresolved.length > 0) {
+            await this.handBackConflicts(project.id, change, job, unresolved, pipeline);
+          } else {
+            hold(`The ${job.type} task ${how}${job.error ? `: ${job.error}` : "."} Next: ${next}.`);
+          }
         } else {
           const handler = this.handlers.get(next);
           const current = this.loadProject(project.id);
@@ -2754,6 +2928,54 @@ export class Core implements ShipyardCore {
       await this.yard.commit(`change.chain ${project.id}/${workItemId} after ${job.type}`);
     });
     if (start) this.schedule(start.job, start.project, start.handler);
+  }
+
+  /**
+   * After a revise task the owner asked for to resolve a change's conflicts failed: the conflicting
+   * files that still have conflict markers in the workspace. Empty in every other case.
+   */
+  private async unresolvedConflicts(project: Project, job: Job, change: WorkChange): Promise<string[]> {
+    const sentBack = change.sentBack;
+    if (job.type !== "revise" || job.status !== "failed" || change.next !== "revise") return [];
+    if (!sentBack || sentBack.reason !== "conflict" || !change.conflict?.resolveRequestedAt) return [];
+    const record = this.buildRecord(project.id, change.workItemId);
+    if (!record || !fs.existsSync(record.path) || !(await isMerging(record.path))) return [];
+    const worktree = record.path;
+    return sentBack.files.filter((file) => hasConflictMarkers(path.join(worktree, file)));
+  }
+
+  /**
+   * The agent could not resolve the conflicts the owner asked it to: the workspace goes back to the
+   * change's head and the change comes back to a person as a new item, saying the conflicts must be
+   * resolved by hand. Call only while holding the yard's lock.
+   */
+  private async handBackConflicts(projectId: string, change: WorkChange, job: Job, unresolved: string[], actor: Actor): Promise<void> {
+    const work = this.readWork(projectId, change.workItemId);
+    const record = this.buildRecord(projectId, work.id);
+    if (record && fs.existsSync(record.path)) {
+      await repoGit(record.path, ["merge", "--abort"]).catch(() => undefined);
+      await repoGit(record.path, ["reset", "-q", "--hard", change.headCommit]).catch(() => undefined);
+    }
+    const target = change.sentBack?.target ?? change.conflict?.target ?? "the target branch";
+    if (change.conflict) change.conflict = { ...change.conflict, byHand: true };
+    change.escalated = `The agent could not resolve the conflicts with "${target}": ${unresolved.join(", ")} still had conflict markers, so its revision was not committed. ${BY_HAND}`;
+    delete change.sentBack;
+    delete change.held;
+    // It comes to a person, whatever its tier.
+    const tier: Tier = RESTRICTIVENESS[change.tier] < RESTRICTIVENESS[2] ? 2 : change.tier;
+    change.tier = tier;
+    const item = this.newChangeItem(work, change, tier, actor, job.id);
+    change.itemId = item.id;
+    change.next = "decision";
+    item.payload = changePayload(change);
+    this.saveItem(item);
+    this.saveChange(projectId, change);
+    work.changeItemId = item.id;
+    this.moveWork(work, "change-review", actor);
+    const ref = { type: "work" as const, id: work.id };
+    this.record({ actor, projectId, action: "item.proposed", subject: item.id, ref: { type: "item", id: item.id }, detail: `change: ${item.title}` });
+    this.record({ actor, projectId, action: "change.conflict-by-hand", subject: work.id, ref, detail: change.escalated });
+    await this.commentOnPr(change, `**Conflicts to resolve by hand.** ${change.escalated}`);
   }
 
   // ------------------------------------------------------------------- jobs
@@ -4351,7 +4573,44 @@ function changePayload(change: WorkChange): ChangePayload {
     reviews: change.reviews,
     escalated: change.escalated,
     update: change.update,
+    conflict: change.conflict,
     card: change.card,
+  });
+}
+
+/** What a change's `escalated` ends with when a person must resolve its conflicts. */
+const BY_HAND = "A person must resolve the conflicts by hand, or reject the change.";
+
+/** True when two recorded conflicts are against the same target tip, in the same files. */
+function sameConflict(a: ChangeConflict, b: ChangeConflict): boolean {
+  return a.target === b.target && a.targetCommit === b.targetCommit && a.files.join("\0") === b.files.join("\0");
+}
+
+/**
+ * The files that conflict when `theirs` is merged into `ours`, with `git merge-tree`: nothing is
+ * written to any branch, index or worktree. Empty when they merge cleanly. Rejects on any other error.
+ */
+function mergeConflicts(cwd: string, ours: string, theirs: string): Promise<string[]> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "git",
+      ["-C", cwd, "-c", "core.quotePath=false", "merge-tree", "--write-tree", ours, theirs],
+      { maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
+      (error, stdout, stderr) => {
+        if (!error) return resolve([]);
+        // Exit status 1 means conflicts: the tree, then one line per conflicted stage, then a blank line.
+        if ((error as { code?: unknown }).code !== 1) return reject(new Error(`${stderr || error.message}`.trim()));
+        const files: string[] = [];
+        for (const line of stdout.split("\n").slice(1)) {
+          if (line === "") break;
+          const tab = line.indexOf("\t");
+          const file = tab >= 0 ? line.slice(tab + 1) : line;
+          if (file && !files.includes(file)) files.push(file);
+        }
+        if (files.length === 0) return reject(new Error(`${stderr || "git merge-tree reported a conflict without files"}`.trim()));
+        resolve(files);
+      },
+    );
   });
 }
 

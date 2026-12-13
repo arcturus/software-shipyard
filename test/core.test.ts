@@ -11,6 +11,7 @@ import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { createFakeWorker } from "../src/worker/fake.js";
 import {
   BudgetStop,
+  MAX_REVIEW_ROUNDS,
   ShipyardError,
   TEXT_LIMITS,
   TooLongError,
@@ -22,9 +23,12 @@ import {
   tighten,
   type Activity,
   type Actor,
+  type ChangePayload,
+  type CheckResult,
   type Job,
   type JobContext,
   type JobHandler,
+  type ReviewInput,
   type ShipyardCore,
   type SpecPayload,
   type WorkChange,
@@ -2494,4 +2498,240 @@ describe("the pull request description", () => {
     expect(plain).toContain("Nothing unusual.");
     expect(plain).not.toContain("BUILDER-ACCOUNT-TEXT");
   });
+});
+
+describe("a change whose target moved after it reached a person", () => {
+  const passedChecks: CheckResult[] = [{ command: "npm test", ok: true, exitCode: 0, durationMs: 5, outputTail: "ok" }];
+  const pass: ReviewInput = { summary: "Fine.", findings: [], criteria: [{ criterion: "It greets", met: true, evidence: "docs" }] };
+  const fail: ReviewInput = {
+    summary: "Not yet.",
+    findings: [{ severity: "blocking", title: "Wrong", detail: "No." }],
+    criteria: [{ criterion: "It greets", met: false, evidence: "No." }],
+  };
+  let buildFiles: Record<string, string>;
+  let reviewOf: (round: number) => ReviewInput;
+  let reviseIn: (workspacePath: string) => void;
+
+  const wid = (ctx: JobContext): string => String(ctx.job.params?.workItemId);
+  const chain: JobHandler[] = [
+    {
+      type: "build",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        const workspace = await ctx.openWorkspace(id);
+        for (const [file, text] of Object.entries(buildFiles)) write(workspace.path, file, text);
+        await ctx.commitWorkspace(id, "Build");
+        await ctx.submitChange(id, { account: "Done.", checks: passedChecks });
+        return { summary: "built" };
+      },
+    },
+    {
+      type: "review",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        const change = await ctx.getChange(id);
+        await ctx.getWorkspace(id);
+        await ctx.recordReview(id, reviewOf(change.reviews.length + 1));
+        return { summary: "reviewed" };
+      },
+    },
+    {
+      type: "revise",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        const workspace = await ctx.getWorkspace(id, { reset: true });
+        reviseIn(workspace.path);
+        await ctx.commitWorkspace(id, "Revise");
+        await ctx.submitChange(id, { account: "Revised.", checks: passedChecks });
+        return { summary: "revised" };
+      },
+    },
+    {
+      type: "merge",
+      usesWorker: false,
+      run: async (ctx) => {
+        const result = await ctx.finalizeChange(wid(ctx), { check: async () => passedChecks });
+        return { summary: result.merged ? "merged" : "not merged" };
+      },
+    },
+  ];
+
+  function git(args: string[], cwd = repoPath): string {
+    return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", ...args], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+      .toString()
+      .trim();
+  }
+
+  function write(root: string, file: string, text: string): void {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  }
+
+  const changeOf = async (workItemId: string): Promise<WorkChange> => (await core.getWorkItem("ship", workItemId)).change!;
+  const readme = () => fs.readFileSync(path.join(repoPath, "docs/readme.md"), "utf8");
+
+  /** Waits until the work item's chain has stopped: done, waiting for a person, or held. */
+  async function stopped(workItemId: string): Promise<WorkChange> {
+    for (let i = 0; i < 1500; i++) {
+      const jobs = (await core.listJobs({ projectId: "ship" })).filter((job) => job.params?.workItemId === workItemId);
+      const change = (await core.getWorkItem("ship", workItemId)).change;
+      if (!jobs.some((job) => job.status === "queued" || job.status === "running") && change) {
+        if (change.next === null || change.next === "decision" || change.held !== undefined) return change;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`the chain of ${workItemId} did not stop`);
+  }
+
+  /** Builds a change to docs/readme.md until it waits for a person, then commits a conflicting edit to main. */
+  async function pendingThenConflicting(): Promise<{ workItemId: string; itemId: string; tip: string }> {
+    const work = await core.createWorkItem("ship", { title: "Greet", intent: "x" }, owner);
+    const spec = await core.propose(
+      "ship",
+      {
+        kind: "spec",
+        title: "Spec: greet",
+        body: "b",
+        payload: { workItemId: work.id, acceptanceCriteria: ["It greets"], areaIds: ["docs"], tier: 2, openQuestions: [], outOfScope: [], memoryRefs: [] },
+      },
+      agent,
+    );
+    await core.decideQueueItem("ship", spec.id, { decision: "accept" }, owner);
+    await core.startJob({ projectId: "ship", type: "build", budgetUsd: 5, params: { workItemId: work.id } }, owner);
+    const change = await stopped(work.id);
+    expect(change.next).toBe("decision");
+    // The ended merge job gives up the project's slot just after the change reaches a person.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    write(repoPath, "docs/readme.md", "# Readme\nfrom main\n");
+    git(["commit", "-q", "-am", "main moves"]);
+    return { workItemId: work.id, itemId: change.itemId!, tip: git(["rev-parse", "HEAD"]) };
+  }
+
+  beforeEach(async () => {
+    await shutdownCore(core);
+    git(["init", "-q", "-b", "main"]);
+    write(repoPath, "docs/readme.md", "# Readme\n");
+    git(["add", "-A"]);
+    git(["commit", "-q", "-m", "first"]);
+    buildFiles = { "docs/readme.md": "# Readme\nfrom the change\n" };
+    reviewOf = () => pass;
+    reviseIn = (workspacePath) => write(workspacePath, "docs/readme.md", "# Readme\nfrom main\nfrom the change\n");
+    core = await createCore({ yardPath: path.join(path.dirname(yardPath), "chain-yard"), worker: fakeWorker, handlers: chain });
+    await core.createProject({ id: "ship", name: "Ship", owner: { name: "F" }, entry: "relearn", repo: { path: repoPath }, mode: { access: "act" } }, owner);
+    const area = await core.propose("ship", { kind: "area", title: "docs", body: "", payload: { id: "docs", name: "docs", paths: ["docs"], description: "docs" } }, agent);
+    await core.decideQueueItem("ship", area.id, { decision: "accept" }, owner);
+    const tier = await core.propose(
+      "ship",
+      { kind: "tier", title: "docs tier", body: "", payload: { target: { type: "code", areaId: "docs" }, from: 0, to: 2 } },
+      agent,
+    );
+    await core.decideQueueItem("ship", tier.id, { decision: "accept" }, owner);
+  });
+
+  it("accepting records the conflict and keeps the item pending; the owner's resolve sends it back, and the result comes back reviewed", async () => {
+    const { workItemId, itemId, tip } = await pendingThenConflicting();
+
+    const refused = await core.decideQueueItem("ship", itemId, { decision: "accept" }, owner).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(refused).toBeInstanceOf(ShipyardError);
+    expect((refused as ShipyardError).code).toBe("conflict");
+    expect((refused as ShipyardError).message).toContain("docs/readme.md");
+    const item = await core.getQueueItem("ship", itemId);
+    expect(item.status).toBe("pending");
+    const recorded = await changeOf(workItemId);
+    expect(recorded.next).toBe("decision");
+    expect(recorded.conflict).toMatchObject({ target: "main", targetCommit: tip, files: ["docs/readme.md"] });
+    expect((item.payload as ChangePayload).conflict).toMatchObject({ target: "main", files: ["docs/readme.md"] });
+    expect(readme()).toBe("# Readme\nfrom main\n");
+
+    // Only the owner, in the web app.
+    await expectCode(core.resolveChangeConflicts("ship", itemId, agent), "forbidden");
+    await expectCode(core.resolveChangeConflicts("ship", itemId, system), "forbidden");
+    expect((await core.getQueueItem("ship", itemId)).status).toBe("pending");
+
+    const result = await core.resolveChangeConflicts("ship", itemId, owner);
+    expect(result.item).toMatchObject({ id: itemId, status: "replaced" });
+    expect(result.change.next).toBe("revise");
+    expect(result.change.sentBack).toMatchObject({ reason: "conflict", target: "main", targetCommit: tip, files: ["docs/readme.md"] });
+    // Asked for by the owner: not a round.
+    expect(result.change.sendBacks ?? []).toEqual([]);
+    expect(result.job).toMatchObject({ type: "revise", params: { workItemId } });
+    expect((await core.getQueueItem("ship", itemId)).status).toBe("replaced");
+    const sent = (await core.listActivity({ projectId: "ship" })).filter((entry) => entry.action === "change.sent-back");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ subject: workItemId, actor: owner });
+    expect(sent[0]!.detail).toContain("docs/readme.md");
+
+    // The usual chain: revise, a new agent review, the merge step, and a new item for a person.
+    const after = await stopped(workItemId);
+    expect(after.next).toBe("decision");
+    expect(after.itemId).not.toBe(itemId);
+    expect(after.conflict).toBeUndefined();
+    expect(after.reviews).toHaveLength(2);
+    expect(after.reviews[1]!.headCommit).toBe(after.headCommit);
+
+    // Without a recorded conflict, or once decided, nothing happens.
+    const fresh = after.itemId!;
+    await expectCode(core.resolveChangeConflicts("ship", fresh, owner), "conflict");
+    await expectCode(core.resolveChangeConflicts("ship", itemId, owner), "conflict");
+    expect((await core.getQueueItem("ship", fresh)).status).toBe("pending");
+    const unchanged = await changeOf(workItemId);
+    expect(unchanged).toMatchObject({ next: "decision", itemId: fresh, headCommit: after.headCommit });
+    expect(unchanged.sentBack).toBeUndefined();
+    expect((await core.listActivity({ projectId: "ship" })).filter((entry) => entry.action === "change.sent-back")).toHaveLength(1);
+
+    await core.decideQueueItem("ship", fresh, { decision: "accept" }, owner);
+    expect(readme()).toBe("# Readme\nfrom main\nfrom the change\n");
+  }, 30_000);
+
+  it(`past ${MAX_REVIEW_ROUNDS} rounds, resolving does not send the change back: it stays with a person, to resolve by hand`, async () => {
+    reviewOf = (round) => (round < MAX_REVIEW_ROUNDS ? fail : pass);
+    reviseIn = (workspacePath) => fs.appendFileSync(path.join(workspacePath, "docs/notes.md"), "more\n");
+    const { workItemId, itemId } = await pendingThenConflicting();
+    expect((await changeOf(workItemId)).reviews).toHaveLength(MAX_REVIEW_ROUNDS);
+    await expectCode(core.decideQueueItem("ship", itemId, { decision: "accept" }, owner), "conflict");
+
+    const result = await core.resolveChangeConflicts("ship", itemId, owner);
+    expect(result.job).toBeUndefined();
+    expect(result.item.status).toBe("pending");
+    expect(result.change.next).toBe("decision");
+    expect(result.change.sentBack).toBeUndefined();
+    expect(result.change.escalated).toMatch(/conflicts by hand/);
+    expect(result.change.conflict).toMatchObject({ byHand: true });
+    expect((result.item.payload as ChangePayload).escalated).toMatch(/conflicts by hand/);
+    expect((await core.listActivity({ projectId: "ship" })).some((entry) => entry.action === "change.sent-back")).toBe(false);
+    expect((await core.listJobs({ projectId: "ship" })).filter((job) => job.type === "revise")).toHaveLength(MAX_REVIEW_ROUNDS - 1);
+    // Asking again changes nothing.
+    await expectCode(core.resolveChangeConflicts("ship", itemId, owner), "conflict");
+    expect((await core.getQueueItem("ship", itemId)).status).toBe("pending");
+  }, 30_000);
+
+  it("when the agent leaves conflict markers, the change comes back to a person to resolve by hand", async () => {
+    reviseIn = () => undefined;
+    const { workItemId, itemId } = await pendingThenConflicting();
+    await expectCode(core.decideQueueItem("ship", itemId, { decision: "accept" }, owner), "conflict");
+    await core.resolveChangeConflicts("ship", itemId, owner);
+
+    const after = await stopped(workItemId);
+    expect(after.next).toBe("decision");
+    expect(after.held).toBeUndefined();
+    expect(after.itemId).not.toBe(itemId);
+    expect(after.escalated).toMatch(/could not resolve the conflicts/);
+    expect(after.escalated).toMatch(/conflicts by hand/);
+    expect(after.conflict).toMatchObject({ byHand: true, files: ["docs/readme.md"] });
+    const item = await core.getQueueItem("ship", after.itemId!);
+    expect(item).toMatchObject({ status: "pending", kind: "change" });
+    expect((item.payload as ChangePayload).escalated).toMatch(/conflicts by hand/);
+    expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("change-review");
+    // The workspace is back at the reviewed head, with no merge left half done.
+    const worktree = path.join(path.dirname(yardPath), "chain-yard", ".state", "worktrees", "ship", workItemId);
+    expect(git(["status", "--porcelain"], worktree)).toBe("");
+    expect(git(["rev-parse", "HEAD"], worktree)).toBe(after.headCommit);
+    await expectCode(core.resolveChangeConflicts("ship", after.itemId!, owner), "conflict");
+  }, 30_000);
 });

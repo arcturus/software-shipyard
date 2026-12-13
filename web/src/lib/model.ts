@@ -134,7 +134,7 @@ export const STATUS_LABEL: Record<QueueStatus, string> = {
   pending: "Pending",
   accepted: "Accepted",
   rejected: "Rejected",
-  replaced: "Replaced by a redraft",
+  replaced: "Replaced",
 };
 
 export const QUESTION_STATE_LABEL: Record<SpecQuestionState, string> = {

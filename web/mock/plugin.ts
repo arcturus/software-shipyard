@@ -903,6 +903,41 @@ function createApi(state: MockState) {
     return i;
   }
 
+  /** The owner asks an agent to resolve the conflicts recorded on a pending change. Simplified: no round limit. */
+  function resolveConflicts(i: QueueItem): { item: QueueItem; change: WorkChange; job?: Job } {
+    if (i.kind !== "change") throw new HttpError(409, "conflict", "Only a change has conflicts to resolve.");
+    if (i.status !== "pending") throw new HttpError(409, "conflict", `This change was already ${i.status}.`);
+    const payload = i.payload as ChangePayload | undefined;
+    const conflict = payload?.conflict;
+    if (!payload || !conflict || conflict.byHand) throw new HttpError(409, "conflict", "This change has no conflict an agent can be asked to resolve.");
+    const w = workItem(i.projectId, payload.workItemId);
+    const change = state.changes[w.id];
+    if (!change) throw new HttpError(409, "conflict", "This work item has no built change.");
+    i.status = "replaced";
+    const decision: NonNullable<QueueItem["decision"]> = {
+      by: OWNER,
+      at: now(),
+      edited: false,
+      mode: "human-web",
+      note: "Replaced: the owner asked an agent to resolve the conflicts.",
+    };
+    i.decision = decision;
+    log({ actor: OWNER, projectId: i.projectId, action: "item.replaced", subject: i.id, detail: i.title, ref: { type: "item", id: i.id } });
+    change.next = "revise";
+    change.conflict = { ...conflict, resolveRequestedAt: now() };
+    change.sentBack = { reason: "conflict", at: now(), target: conflict.target, targetCommit: conflict.targetCommit, files: conflict.files, checks: [] };
+    setWorkStatus(w, "in-review", OWNER);
+    log({ actor: OWNER, projectId: i.projectId, action: "change.sent-back", subject: w.id, detail: `Conflicts with ${conflict.target}: ${conflict.files.join(", ")}`, ref: { type: "work", id: w.id } });
+    try {
+      const job = startJob(i.projectId, "revise", Math.max(0.1, change.budgetUsd - change.spentUsd), { workItemId: w.id }, PIPELINE);
+      decision.startedJobId = job.id;
+      return { item: i, change, job };
+    } catch (error) {
+      change.held = `The revise task could not be started: ${error instanceof Error ? error.message : String(error)}`;
+      return { item: i, change };
+    }
+  }
+
   function redraft(i: QueueItem, input: { budgetUsd?: number }): { item: QueueItem; job: Job } {
     if (i.kind !== "spec") throw new HttpError(400, "invalid", "Only a spec can be redrafted.");
     if (i.status !== "pending") throw new HttpError(409, "conflict", `This spec was already ${i.status}.`);
@@ -1185,6 +1220,10 @@ function createApi(state: MockState) {
         return [200, { item: settleAssumption(i, Number(parts[5]), body as SettleAssumptionInput) }];
       }
       if (method === "POST" && e === "redraft") return [202, redraft(i, (body ?? {}) as { budgetUsd?: number })];
+      if (method === "POST" && e === "resolve-conflicts") {
+        const result = resolveConflicts(i);
+        return [result.job ? 202 : 200, result];
+      }
     }
 
     if (a === "projects" && b && c === "memory" && d && e && (method === "PATCH" || method === "DELETE")) {

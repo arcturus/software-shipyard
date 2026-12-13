@@ -230,6 +230,43 @@ describe("a spec's open questions", () => {
   });
 });
 
+describe("resolving a change's conflicts with an agent", () => {
+  const url = "/api/projects/shipyard/queue/q-change/resolve-conflicts";
+  const conflict = { target: "main", targetCommit: "ddd444", files: ["docs/hello.md"], at: NOW };
+
+  it("sends a change with a recorded conflict back to revise as the owner, and starts the revise job", async () => {
+    const item = seedChange(core);
+    item.payload = { ...(item.payload as object), conflict };
+    const res = await call("POST", url);
+    expect(res.status).toBe(202);
+    const body = await res.json();
+    expect(body.item).toMatchObject({ id: "q-change", status: "replaced" });
+    expect(body.change).toMatchObject({ next: "revise", sentBack: { reason: "conflict", target: "main", files: ["docs/hello.md"] } });
+    expect(body.job).toMatchObject({ type: "revise", params: { workItemId: "w-built" } });
+    expect(lastCall("resolveChangeConflicts")!.args).toEqual(["shipyard", "q-change", OWNER]);
+  });
+
+  it("maps a change without a recorded conflict, or one already decided, to 409", async () => {
+    seedChange(core);
+    const none = await call("POST", url);
+    expect(none.status).toBe(409);
+    expect((await none.json()).error.code).toBe("conflict");
+    const item = core.items.find((i) => i.id === "q-change")!;
+    item.payload = { ...(item.payload as object), conflict };
+    item.status = "rejected";
+    expect((await call("POST", url)).status).toBe(409);
+    expect(item.status).toBe("rejected");
+  });
+
+  it("is not reachable with an agent token", async () => {
+    const item = seedChange(core);
+    item.payload = { ...(item.payload as object), conflict };
+    expect((await call("POST", url, undefined, MANAGER_TOKEN)).status).toBe(401);
+    expect(lastCall("resolveChangeConflicts")).toBeUndefined();
+    expect(item.status).toBe("pending");
+  });
+});
+
 describe("a spec's assumptions", () => {
   const url = "/api/projects/mike/queue/q-spec";
   beforeEach(() => {
