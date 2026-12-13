@@ -254,6 +254,16 @@ export const api = {
       "POST",
       `/api/projects/${enc(projectId)}/queue/${enc(itemId)}/resolve-conflicts`,
     ),
+  /**
+   * Owner only: "I resolved it by hand", for a pending change whose branch has commits the
+   * shipyard did not make. The item is replaced and the adopt task runs the checks on the branch's
+   * tip; the change comes back after an agent review. `job` is the adopt job, when it started.
+   */
+  resolvedByHand: (projectId: string, itemId: string) =>
+    request<{ item: QueueItem; change: WorkChange; job?: Job }>(
+      "POST",
+      `/api/projects/${enc(projectId)}/queue/${enc(itemId)}/resolved-by-hand`,
+    ),
 
   listMemory: (projectId: string, filter: { kind?: MemoryKind; areaId?: string; q?: string } = {}) =>
     request<{ entries: MemoryEntry[] }>("GET", `/api/projects/${enc(projectId)}/memory${query(filter)}`).then(

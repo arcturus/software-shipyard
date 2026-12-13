@@ -139,6 +139,9 @@ function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memo
     finalizeChange: async () => {
       throw new Error("not used by the map pass");
     },
+    checkHandResolution: async () => {
+      throw new Error("not used by the map pass");
+    },
     syncPullRequests: async () => ({ merged: [], closed: [] }),
     signal: new AbortController().signal,
   };

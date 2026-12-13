@@ -389,6 +389,11 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
       }
       return { merged: answer.merged, change };
     },
+    checkHandResolution: async (id) => {
+      find(id);
+      calls.push("checkHandResolution");
+      return requireChange();
+    },
     syncPullRequests: async () => {
       calls.push("syncPullRequests");
       if (options.synced instanceof Error) throw options.synced;

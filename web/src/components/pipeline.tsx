@@ -18,7 +18,7 @@ import { PullRequestLink, reviewsOf } from "./change";
 import { ErrorNote } from "./ui";
 
 type Step = ChangeTask | "build";
-const STEPS: readonly Step[] = ["build", "open-pr", "review", "revise", "merge"];
+const STEPS: readonly Step[] = ["build", "open-pr", "review", "revise", "merge", "adopt"];
 
 function isStep(type: string): type is Step {
   return (STEPS as readonly string[]).includes(type);

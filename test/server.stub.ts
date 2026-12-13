@@ -429,6 +429,42 @@ export function createStubCore(): StubCore {
       jobs.push(job);
       return { item, change, job };
     },
+    async resolvedByHand(projectId, itemId, actor) {
+      record("resolvedByHand", projectId, itemId, actor);
+      const item = needItem(projectId, itemId);
+      ownerOnly(actor);
+      if (item.kind !== "change") throw new ShipyardError("conflict", "Only a change has a branch to resolve by hand.");
+      if (item.status !== "pending") throw new ShipyardError("conflict", `This change was already ${item.status}.`);
+      const payload = item.payload as Partial<WorkChange> | undefined;
+      if (!payload?.branchMoved) throw new ShipyardError("conflict", "The branch of this change has no commits made by hand.");
+      const workItemId = payload.workItemId ?? "";
+      const change: WorkChange = {
+        ...(payload as WorkChange),
+        account: "",
+        next: "adopt",
+        budgetUsd: 5,
+        spentUsd: 0,
+        handResolution: {
+          at: NOW,
+          by: actor,
+          previousHead: payload.headCommit ?? "",
+          tip: payload.branchMoved.tip,
+          baseCommit: payload.baseCommit ?? "",
+          commits: [{ sha: payload.branchMoved.tip, author: "Owner", subject: "Resolve the conflict" }],
+          state: "checking",
+        },
+        updatedAt: NOW,
+      };
+      delete change.branchMoved;
+      changes.set(`${projectId}/${workItemId}`, change);
+      item.status = "replaced";
+      item.decision = { by: actor, at: NOW, edited: false, mode: "human-web" };
+      const target = work.find((w) => w.projectId === projectId && w.id === workItemId);
+      if (target) target.status = "in-review";
+      const job: Job = { ...makeJob(projectId, `job-${jobs.length + 1}`), type: "adopt", budgetUsd: 0, params: { workItemId }, startedBy: actor };
+      jobs.push(job);
+      return { item, change, job };
+    },
 
     async listMemory(projectId, filter) {
       record("listMemory", projectId, filter);
@@ -548,7 +584,7 @@ export function createStubCore(): StubCore {
       if (jobs.some((j) => j.projectId === input.projectId && (j.status === "queued" || j.status === "running"))) {
         throw new ShipyardError("conflict", "A job is already running for this project.");
       }
-      const usesWorker = input.type !== "intake" && input.type !== "open-pr" && input.type !== "merge";
+      const usesWorker = input.type !== "intake" && input.type !== "open-pr" && input.type !== "merge" && input.type !== "adopt";
       if (usesWorker && !(input.budgetUsd !== undefined && input.budgetUsd > 0)) {
         throw new ShipyardError("invalid", "This job needs a budget above zero.");
       }

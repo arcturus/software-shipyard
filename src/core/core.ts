@@ -72,6 +72,7 @@ import {
   type GuideRole,
   type GuideSource,
   type GuideVersion,
+  type HandResolution,
   type Job,
   type JobContext,
   type JobHandler,
@@ -85,6 +86,7 @@ import {
   type LengthOverrun,
   type MemoryEntry,
   type MemoryKind,
+  type OutsideCommit,
   type PendingAutoStart,
   type Permission,
   type Policy,
@@ -957,9 +959,32 @@ export class Core implements ShipyardCore {
         // A conflict recorded by an earlier attempt does not describe what merges now.
         const recorded = change.conflict;
         delete change.conflict;
+        // So does a moved branch recorded by an earlier attempt: the merge records it again if it still holds.
+        const movedBefore = change.branchMoved;
+        delete change.branchMoved;
         try {
           await this.mergeAndRecord(project, policy, merged, change, actor, "change-review");
         } catch (error) {
+          // Read through a widened reference: the `delete` above narrows `change.branchMoved` to undefined,
+          // but the merge may have set it again.
+          const moved: WorkChange["branchMoved"] = (change as WorkChange).branchMoved;
+          if (moved !== undefined) {
+            // The branch moved since the review: the item stays pending and offers "I resolved it by hand".
+            this.saveChange(projectId, change);
+            item.payload = changePayload(change);
+            this.saveItem(item);
+            this.record({
+              actor,
+              projectId,
+              action: "change.branch-moved",
+              subject: change.workItemId,
+              ref: { type: "work", id: change.workItemId },
+              detail: `${change.branch} is at ${moved.tip.slice(0, 12)} ${moved.where === "github" ? "on GitHub" : "in the checkout"}, reviewed ${moved.reviewedCommit.slice(0, 12)}`,
+            });
+            await this.yard.commit(`change.branch-moved ${projectId}/${change.workItemId}`);
+            throw error;
+          }
+          if (movedBefore !== undefined) change.branchMoved = movedBefore;
           if (!(error instanceof ShipyardError) || error.code !== "conflict") {
             if (recorded !== undefined) change.conflict = recorded;
             throw error;
@@ -1369,6 +1394,208 @@ export class Core implements ShipyardCore {
       const job = result.started ? structuredClone(result.started.job) : undefined;
       if (result.started) this.schedule(result.started.job, result.started.project, result.started.handler);
       return { item: result.item, change: structuredClone(result.change), ...(job ? { job } : {}) };
+    });
+  }
+
+  /**
+   * "I resolved it by hand": the owner says the change's branch, with commits the shipyard did not
+   * make, is ready to look at again. Everything is checked before anything is written: a refusal
+   * leaves the change, the item and the worktree as they were. Then the item ends as `replaced`
+   * and the adopt task runs the checks on the branch's tip (`checkHandResolution`).
+   */
+  async resolvedByHand(projectId: string, itemId: string, actor: Actor): Promise<{ item: QueueItem; change: WorkChange; job?: Job }> {
+    ownerOnly(actor, "say a change's branch was resolved by hand");
+    this.loadProject(projectId);
+    return this.withMergeLock(projectId, async () => {
+      const result = await this.yard.exclusive(async () => {
+        const item = this.loadItem(projectId, itemId);
+        if (item.kind !== "change") throw new ShipyardError("conflict", `Item ${itemId} is a ${item.kind} item; only a change has a branch to resolve by hand.`);
+        if (item.status !== "pending") throw new ShipyardError("conflict", `Change ${itemId} was already ${item.status}.`);
+        const workItemId = (item.payload as Partial<ChangePayload> | undefined)?.workItemId;
+        const change = typeof workItemId === "string" ? this.changeOf(projectId, workItemId) : undefined;
+        if (!change || change.itemId !== item.id || change.next !== "decision" || !this.workExists(projectId, change.workItemId)) {
+          throw new ShipyardError("conflict", "This change is no longer the one waiting for a decision.");
+        }
+        const project = this.loadProject(projectId);
+        if (project.mode.access !== "act") {
+          throw new ShipyardError("forbidden", `Project ${project.id} is in observe mode, so its changes do not move.`);
+        }
+        const work = this.readWork(projectId, change.workItemId);
+        if (work.status !== "change-review" || work.changeItemId !== item.id) {
+          throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; this change is no longer the one under review.`);
+        }
+        const record = this.buildRecord(projectId, work.id);
+        const repoPath = project.repo.path;
+        if (!record || !fs.existsSync(record.path) || !repoPath || !isGitCheckout(repoPath)) {
+          throw new ShipyardError("conflict", `Work item ${work.id} has no workspace left, so there is no branch to look at. Reject the change.`);
+        }
+        const pastLimit = roundsUsed(change) >= MAX_REVIEW_ROUNDS;
+        if (pastLimit && change.roundLimitWaived) {
+          throw new ShipyardError(
+            "conflict",
+            `The change has used ${roundsUsed(change)} of ${MAX_REVIEW_ROUNDS} review rounds, and the limit was already waived once for commits resolved by hand. Accept or reject it.`,
+          );
+        }
+        const handler = this.handlers.get("adopt");
+        if (!handler) throw new ShipyardError("conflict", "No handler is installed for the adopt task, which runs the checks on the branch.");
+        this.assertProjectFree(projectId, { type: "adopt", params: { workItemId: work.id } });
+
+        const wt = record.path;
+        if (await isMerging(wt)) {
+          throw new ShipyardError("conflict", `A merge is under way in the worktree at ${wt}. Finish or abort it, then try again.`);
+        }
+        const dirty = await repoGit(wt, ["status", "--porcelain", "--untracked-files=no"]);
+        if (dirty.trim() !== "") {
+          throw new ShipyardError("conflict", `The worktree at ${wt} has uncommitted changes to tracked files. Commit or discard them, then try again.`);
+        }
+        const local = (await repoGit(wt, ["rev-parse", "HEAD"])).trim();
+        let tip = local;
+        // Set when the worktree was fast-forwarded: a refusal below puts it back.
+        let forwardedFrom: string | undefined;
+        if (change.pr && this.changeHost) {
+          const remote = await this.changeHost.fetchBranch(change.pr.repo, repoPath, change.branch);
+          if (remote !== local) {
+            if (await isAncestor(wt, local, remote)) {
+              try {
+                await repoGit(wt, [...BUILD_GIT, "merge", "--ff-only", "-q", "--no-verify", remote]);
+              } catch (error) {
+                throw new ShipyardError("conflict", `The worktree could not be fast-forwarded to ${remote.slice(0, 12)} from GitHub: ${firstLine(errorText(error))}`);
+              }
+              forwardedFrom = local;
+              tip = remote;
+            } else if (await isAncestor(wt, remote, local)) {
+              throw new ShipyardError(
+                "conflict",
+                `The worktree is ahead of GitHub: the worktree is at ${local.slice(0, 12)}, ${change.branch} on ${change.pr.repo} at ${remote.slice(0, 12)}. Push the worktree's commits to GitHub, or reset the worktree to GitHub's commit, then try again.`,
+              );
+            } else {
+              throw new ShipyardError(
+                "conflict",
+                `The worktree and GitHub have diverged: the worktree is at ${local.slice(0, 12)}, ${change.branch} on ${change.pr.repo} at ${remote.slice(0, 12)}. Make one a fast-forward of the other by hand, then try again.`,
+              );
+            }
+          }
+        }
+
+        let resolution: HandResolution;
+        try {
+          resolution = await this.checkHandTip(project, change, wt, tip, actor, pastLimit);
+        } catch (error) {
+          if (forwardedFrom) await repoGit(wt, ["reset", "-q", "--hard", forwardedFrom]).catch(() => undefined);
+          throw error;
+        }
+
+        // Admissible: from here on the change moves.
+        const decision: NonNullable<QueueItem["decision"]> = {
+          by: actor,
+          at: this.iso(),
+          edited: false,
+          mode: "human-web",
+          note: `Replaced: the owner said the branch was resolved by hand. The shipyard runs the checks on ${tip.slice(0, 12)}; the result comes back after a new agent review.`,
+        };
+        change.handResolution = resolution;
+        delete change.branchMoved;
+        delete change.held;
+        change.next = "adopt";
+        this.saveChange(projectId, change);
+        item.status = "replaced";
+        item.decision = decision;
+        item.payload = changePayload(change);
+        this.saveItem(item);
+        this.record({ actor, projectId, action: "item.replaced", subject: item.id, ref: { type: "item", id: item.id }, detail: `${item.title}: resolved by hand` });
+        this.moveWork(work, "in-review", actor);
+        const ref = { type: "work" as const, id: work.id };
+        const commitList = resolution.commits.map((commit) => `${commit.sha.slice(0, 12)} by ${commit.author}`).join(", ");
+        this.record({
+          actor,
+          projectId,
+          action: "change.resolved-by-hand",
+          subject: work.id,
+          ref,
+          detail: `${resolution.commits.length} commit(s) not written by a shipyard agent, up to ${tip.slice(0, 12)}: ${commitList}${
+            pastLimit ? `. The change had used all ${MAX_REVIEW_ROUNDS} review rounds; the limit is waived this once` : ""
+          }`,
+        });
+        await this.commentOnPr(
+          change,
+          `**Resolved by hand.** ${describe(actor)} said this branch was resolved by hand. ${resolution.commits.length} commit(s) were not written by a shipyard agent. The shipyard runs the checks on \`${tip.slice(0, 12)}\`, then an agent reviews it, and the change comes back to a person.`,
+        );
+        await this.yard.commit(`change.resolved-by-hand ${projectId}/${work.id} by ${describe(actor)}`);
+
+        // The adopt task starts now; it uses no agent and costs nothing.
+        let started: { job: Job; project: Project; handler: JobHandler } | undefined;
+        try {
+          const checked = this.checkJobInput({ projectId, type: "adopt", params: { workItemId: work.id } });
+          const job = await this.createJob(checked.project, checked.input, actor, { manual: false, detail: `check the branch of ${item.id} resolved by hand` });
+          started = { job, project: checked.project, handler: checked.handler };
+          item.decision = { ...decision, startedJobId: job.id };
+          this.saveItem(item);
+          await this.yard.commit(`item.started-job ${projectId}/${item.id} ${job.id}`);
+        } catch (error) {
+          change.held = `The adopt task could not be started: ${errorText(error)} Start the adopt task to continue.`;
+          this.saveChange(projectId, change);
+          this.record({ actor: { kind: "system", id: "pipeline", via: "job" }, projectId, action: "change.held", subject: work.id, ref, detail: change.held });
+          await this.yard.commit(`change.held ${projectId}/${work.id}`);
+        }
+        return { item, change, started };
+      });
+      const job = result.started ? structuredClone(result.started.job) : undefined;
+      if (result.started) this.schedule(result.started.job, result.started.project, result.started.handler);
+      return { item: result.item, change: structuredClone(result.change), ...(job ? { job } : {}) };
+    });
+  }
+
+  /**
+   * The checks of `resolvedByHand` on the branch's tip, which the worktree is at. Throws when the
+   * tip cannot be adopted; returns what would be recorded otherwise. Writes nothing.
+   */
+  private async checkHandTip(project: Project, change: WorkChange, wt: string, tip: string, actor: Actor, pastLimit: boolean): Promise<HandResolution> {
+    if (tip === change.headCommit) {
+      throw new ShipyardError(
+        "conflict",
+        `The branch ${change.branch} is still at ${tip.slice(0, 12)}, the commit the shipyard built and reviewed: there is nothing made by hand to look at. Commit the fix to the branch (in the worktree or on GitHub), then try again.`,
+      );
+    }
+    if (!(await isAncestor(wt, change.headCommit, tip))) {
+      throw new ShipyardError(
+        "conflict",
+        `The branch ${change.branch} (now ${tip.slice(0, 12)}) does not contain ${change.headCommit.slice(0, 12)}, the commit the shipyard built and reviewed. Only commits added on top of it can be adopted.`,
+      );
+    }
+    // Counted from where the branch meets its target: a merge of the target into the branch is not part of the change.
+    const repoPath = project.repo.path!;
+    let baseCommit = change.baseCommit;
+    try {
+      const target = await this.mergeTarget(project, repoPath, change.workItemId);
+      const targetTip =
+        change.pr && this.changeHost
+          ? await this.changeHost.fetchBranch(change.pr.repo, repoPath, target)
+          : (await repoGit(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${target}^{commit}`])).trim();
+      const meet = (await repoGit(wt, ["merge-base", tip, targetTip])).trim();
+      if (isCommit(meet) && meet !== baseCommit && (await isAncestor(wt, baseCommit, meet))) baseCommit = meet;
+    } catch {
+      // The recorded base stands.
+    }
+    const files = classifyPaths(this.loadPolicy(project.id), await changedPaths(wt, baseCommit, tip));
+    if (files.length === 0) throw new ShipyardError("conflict", `Nothing on ${change.branch} differs from ${baseCommit.slice(0, 12)}, so there is no change left to look at.`);
+    const blocked = files.filter((file) => file.tier === 0);
+    if (blocked.length > 0) {
+      throw new ShipyardError("forbidden", `The branch touches paths in tier 0 (observe only) areas: ${blocked.map((file) => file.path).join(", ")}.`);
+    }
+    const marked = files.filter((file) => file.status !== "deleted" && hasConflictMarkers(path.join(wt, file.path))).map((file) => file.path);
+    if (marked.length > 0) {
+      throw new ShipyardError("conflict", `These files still have conflict markers: ${marked.join(", ")}. Resolve them, commit, then try again.`);
+    }
+    const commits = await outsideCommits(wt, change.headCommit, tip);
+    return clean({
+      at: this.iso(),
+      by: actor,
+      previousHead: change.headCommit,
+      tip,
+      baseCommit,
+      commits,
+      state: "checking" as const,
+      pastRoundLimit: pastLimit ? true : undefined,
     });
   }
 
@@ -1903,7 +2130,9 @@ export class Core implements ShipyardCore {
       throw new ShipyardError("conflict", `The branch ${payload.branch} no longer exists. Reject this change and build the work item again.`);
     }
     if (tip !== payload.headCommit) {
-      throw new ShipyardError("conflict", `The branch ${payload.branch} changed after this change was proposed. Reject it and build the work item again.`);
+      // Recorded on the change, so the item can offer "I resolved it by hand".
+      payload.branchMoved = { where: "local", tip, reviewedCommit: payload.headCommit, at: this.iso() };
+      throw new ShipyardError("conflict", branchMovedMessage(`The branch ${payload.branch} changed after this change was proposed`, tip, payload.headCommit));
     }
     let current = "";
     try {
@@ -2421,7 +2650,18 @@ export class Core implements ShipyardCore {
       const blocking = round.findings.filter((finding) => finding.severity === "blocking").length;
       // The shipyard's send-backs count as rounds too.
       const sendBacks = change.sendBacks?.length ?? 0;
-      if (passed) {
+      // The review of a branch the owner resolved by hand: whatever it found, the change goes back to a person.
+      const hand = change.handResolution;
+      const handReview = hand?.state === "adopted" && hand.tip === change.headCommit && hand.reviewedAt === undefined;
+      if (hand && handReview) {
+        change.next = "merge";
+        change.handResolution = { ...hand, reviewedAt: this.iso() };
+        change.escalated = `${hand.commits.length} commit(s) on the branch were not written by a shipyard agent; ${describe(hand.by)} said the branch was resolved by hand. The agent review of them ${
+          passed ? "passed" : `did not pass: ${blocking} blocking finding(s)`
+        }. A person has to decide.${
+          hand.pastRoundLimit ? ` The change had used all ${MAX_REVIEW_ROUNDS} review rounds; the limit was waived this once because a person did the work.` : ""
+        }`;
+      } else if (passed) {
         change.next = "merge";
       } else if (roundsUsed(change) < MAX_REVIEW_ROUNDS) {
         change.next = "revise";
@@ -2726,6 +2966,8 @@ export class Core implements ShipyardCore {
       if (work.status !== "in-review" || change.next !== "merge") {
         throw new ShipyardError("conflict", `Work item ${work.id} is not waiting to be merged.`);
       }
+      // A moved branch recorded earlier does not describe this head; a merge below records it again if it still holds.
+      delete change.branchMoved;
       const policy = this.loadPolicy(project.id);
       const now = classifyPaths(policy, change.files.map((file) => ({ path: file.path, status: file.status })));
       const blockedNow = now.some((file) => file.tier === 0);
@@ -2740,6 +2982,8 @@ export class Core implements ShipyardCore {
       if (tier === 1 && (change.escalated !== undefined || !reviewed)) tier = 2;
       // An account or card stored over the length limit is kept from tier 1: a person reads it first.
       if (tier === 1 && (change.lengthOverruns?.length ?? 0) > 0) tier = 2;
+      // Commits no shipyard agent wrote never merge without a person.
+      if (tier === 1 && (change.outsideCommits?.length ?? 0) > 0) tier = 2;
       const outsideSpec = this.outsideSpec(project.id, work.id, now);
       // A spec nobody read authorises tier 1 work in the areas it names, and nothing more.
       if (this.specOf(project.id, work.id)?.acceptance.mode === "auto") {
@@ -2866,10 +3110,8 @@ export class Core implements ShipyardCore {
         // What merges must be exactly what was reviewed.
         const tip = await host.fetchBranch(pr.repo, repoPath, change.branch);
         if (tip !== change.headCommit) {
-          throw new ShipyardError(
-            "conflict",
-            `The branch of ${pr.url} changed on GitHub after it was reviewed (now ${tip.slice(0, 12)}, reviewed ${change.headCommit.slice(0, 12)}). Reject this change and build the work item again.`,
-          );
+          change.branchMoved = { where: "github", tip, reviewedCommit: change.headCommit, at: this.iso() };
+          throw new ShipyardError("conflict", branchMovedMessage(`The branch of ${pr.url} changed on GitHub after it was reviewed`, tip, change.headCommit));
         }
         mergeCommit = (
           await host.merge(pr, {
@@ -3103,7 +3345,16 @@ export class Core implements ShipyardCore {
         this.record({ actor: pipeline, projectId: project.id, action: "change.held", subject: workItemId, ref, detail: reason });
       };
 
-      if (change.next !== null && change.next !== "decision") {
+      if (
+        job.type === "adopt" &&
+        change.next === "adopt" &&
+        change.handResolution?.state === "checking" &&
+        this.readWork(project.id, workItemId).status === "in-review"
+      ) {
+        // The adopt task ended without recording its checks: the head stays as it was, and the change goes back to a person.
+        const how = job.status === "succeeded" ? "ended without recording the checks" : job.status === "cancelled" ? "was cancelled" : "failed";
+        await this.handBackHandResolution(project.id, change, job, `The adopt task ${how}${job.error ? `: ${job.error}` : "."}`, [], pipeline);
+      } else if (change.next !== null && change.next !== "decision") {
         const next = change.next;
         if (job.status !== "succeeded") {
           const how = job.status === "cancelled" ? "was cancelled" : job.status === "stopped-budget" ? "reached its budget" : "failed";
@@ -3190,9 +3441,180 @@ export class Core implements ShipyardCore {
     await this.commentOnPr(change, `**Conflicts to resolve by hand.** ${change.escalated}`);
   }
 
+  /**
+   * For adopt: runs `check` on the worktree, at the tip the owner resolved by hand, and records the
+   * result. Passing, the tip becomes the change's head and the agent review is next. Failing, the
+   * change keeps its head and comes back to a person (`handBackHandResolution`).
+   */
+  private async checkHandResolution(
+    job: Job,
+    workItemId: string,
+    actor: Actor,
+    options: { check?: (workspace: Workspace) => Promise<CheckResult[]> } = {},
+  ): Promise<WorkChange> {
+    this.assertJobFor(job, workItemId, ["adopt"], "check a branch resolved by hand");
+    const state = (): { project: Project; work: WorkItem; change: WorkChange; record: BuildRecord; hand: HandResolution } => {
+      const project = this.loadProject(job.projectId);
+      const work = this.loadWork(project.id, workItemId);
+      const change = this.requireChange(project.id, workItemId);
+      const record = this.buildRecord(project.id, workItemId);
+      const hand = change.handResolution;
+      if (work.status !== "in-review" || change.next !== "adopt" || hand?.state !== "checking" || !record || !fs.existsSync(record.path)) {
+        throw new ShipyardError("conflict", `Work item ${work.id} is not waiting for the checks of a branch resolved by hand.`);
+      }
+      return { project, work, change, record, hand };
+    };
+    const workspace = await this.yard.exclusive(async () => {
+      const { record, hand } = state();
+      const head = (await repoGit(record.path, ["rev-parse", "HEAD"])).trim();
+      if (head !== hand.tip) {
+        throw new ShipyardError("conflict", `The worktree moved to ${head.slice(0, 12)} after the owner's request, which was for ${hand.tip.slice(0, 12)}. Nothing was adopted.`);
+      }
+      return { path: record.path, branch: record.branch, baseCommit: hand.baseCommit };
+    });
+    let checks: CheckResult[] = [];
+    if (options.check) {
+      try {
+        checks = await options.check(workspace);
+      } catch (error) {
+        checks = [{ command: "(setup and checks)", ok: false, exitCode: null, durationMs: 0, outputTail: errorText(error).slice(-4000) }];
+      }
+    }
+    return this.yard.exclusive(async () => {
+      const { project, work, change, record, hand } = state();
+      const checked = checkChecks(checks);
+      const failed = checked.filter((check) => !check.ok);
+      const tip = hand.tip.slice(0, 12);
+      if (failed.length > 0) {
+        await this.handBackHandResolution(
+          project.id,
+          change,
+          job,
+          `${failed.length} of ${checked.length} setup or check command(s) failed on ${tip}: ${failed.map((check) => `\`${check.command}\``).join(", ")}.`,
+          checked,
+          actor,
+        );
+        await this.yard.commit(`change.hand-resolution-failed ${project.id}/${work.id}`);
+        return change;
+      }
+      const head = (await repoGit(record.path, ["rev-parse", "HEAD"])).trim();
+      const files = classifyPaths(this.loadPolicy(project.id), await changedPaths(record.path, hand.baseCommit, hand.tip));
+      const blocked = files.filter((file) => file.tier === 0);
+      if (head !== hand.tip || blocked.length > 0) {
+        const why =
+          head !== hand.tip
+            ? `The worktree moved to ${head.slice(0, 12)} while the checks ran on ${tip}.`
+            : `The branch touches paths that are now in tier 0 (observe only) areas: ${blocked.map((file) => file.path).join(", ")}.`;
+        await this.handBackHandResolution(project.id, change, job, why, checked, actor);
+        await this.yard.commit(`change.hand-resolution-failed ${project.id}/${work.id}`);
+        return change;
+      }
+      if (hand.baseCommit !== record.baseCommit) {
+        this.yard.writeJson({ ...record, baseCommit: hand.baseCommit }, ".state", "builds", project.id, `${work.id}.json`);
+      }
+      const outsideSpec = this.outsideSpec(project.id, work.id, files);
+      const computed = changeTier(files, checked);
+      const tier: Tier = RESTRICTIVENESS[computed] < RESTRICTIVENESS[2] ? 2 : computed;
+      change.baseCommit = hand.baseCommit;
+      change.headCommit = hand.tip;
+      change.files = files;
+      change.outsideSpec = outsideSpec;
+      change.checks = checked;
+      change.tier = tier;
+      change.outsideCommits = [...(change.outsideCommits ?? []), ...hand.commits];
+      change.handResolution = { ...hand, state: "adopted", checks: checked, checkedAt: this.iso() };
+      if (hand.pastRoundLimit) change.roundLimitWaived = true;
+      if (change.card) {
+        const lines = await lineCounts(record.path, hand.baseCommit, hand.tip).catch(() => ({ added: 0, removed: 0 }));
+        const note = `${OUTSIDE_PREFIX}${change.outsideCommits.length} commit(s) on the branch were not written by a shipyard agent.`;
+        change.card = {
+          ...change.card,
+          attention: [note, ...change.card.attention.filter((line) => !line.startsWith(OUTSIDE_PREFIX))],
+          facts: {
+            ...change.card.facts,
+            round: change.card.facts?.round ?? roundsUsed(change),
+            files: files.length,
+            linesAdded: lines.added,
+            linesRemoved: lines.removed,
+            tier,
+            checksPassed: checked.length,
+            checksFailed: 0,
+            checksSkipped: skippedChecks(project.build?.checks ?? [], checked).length,
+            outsideSpec,
+          },
+        };
+      }
+      // An earlier update, conflict or send-back does not describe this head.
+      delete change.update;
+      delete change.conflict;
+      delete change.sentBack;
+      delete change.branchMoved;
+      delete change.held;
+      change.next = "review";
+      this.saveChange(project.id, change);
+      this.record({
+        actor,
+        projectId: project.id,
+        action: "change.adopted",
+        subject: work.id,
+        ref: { type: "work", id: work.id },
+        detail: `${hand.commits.length} commit(s) resolved by hand adopted; now at ${tip}, ${files.length} file(s), tier ${tier}; ${
+          checked.length > 0 ? `${checked.length} check(s) passed` : "no checks ran"
+        }`,
+      });
+      await this.commentOnPr(
+        change,
+        `**Checked.** ${checked.length > 0 ? `${checked.length} check(s) passed` : "No checks ran"} on \`${tip}\`, which is now the change's head. An agent reviews it next.`,
+      );
+      await this.yard.commit(`change.adopted ${project.id}/${work.id}`);
+      return change;
+    });
+  }
+
+  /**
+   * The branch resolved by hand was not adopted: the worktree goes back to the change's head, and
+   * the change comes back to a person as a new item, which shows why. Call only while holding the
+   * yard's lock; the caller commits.
+   */
+  private async handBackHandResolution(projectId: string, change: WorkChange, job: Job, failure: string, checks: CheckResult[], actor: Actor): Promise<void> {
+    const work = this.readWork(projectId, change.workItemId);
+    const record = this.buildRecord(projectId, work.id);
+    const hand = change.handResolution;
+    if (record && fs.existsSync(record.path)) {
+      await repoGit(record.path, ["merge", "--abort"]).catch(() => undefined);
+      await repoGit(record.path, ["reset", "-q", "--hard", change.headCommit]).catch(() => undefined);
+    }
+    const restored = hand
+      ? ` The change keeps ${change.headCommit.slice(0, 12)} as its head, and its worktree was reset to it; the commits made by hand are still in git, up to ${hand.tip}.`
+      : "";
+    if (hand) change.handResolution = { ...hand, state: "failed", failure: `${failure}${restored}`, checks, checkedAt: this.iso() };
+    delete change.held;
+    // It comes to a person, whatever its tier.
+    const tier: Tier = RESTRICTIVENESS[change.tier] < RESTRICTIVENESS[2] ? 2 : change.tier;
+    change.tier = tier;
+    const item = this.newChangeItem(work, change, tier, actor, job.id);
+    change.itemId = item.id;
+    change.next = "decision";
+    item.payload = changePayload(change);
+    this.saveItem(item);
+    this.saveChange(projectId, change);
+    work.changeItemId = item.id;
+    this.moveWork(work, "change-review", actor);
+    if (!job.itemIds.includes(item.id)) {
+      job.itemIds.push(item.id);
+      this.saveJob(job);
+    }
+    const ref = { type: "work" as const, id: work.id };
+    this.record({ actor, projectId, action: "item.proposed", subject: item.id, ref: { type: "item", id: item.id }, detail: `change: ${item.title}` });
+    this.record({ actor, projectId, action: "change.hand-resolution-failed", subject: work.id, ref, detail: `${failure}${restored}` });
+    await this.commentOnPr(change, `**Not adopted.** ${failure}${restored}`);
+  }
+
   // ------------------------------------------------------------------- jobs
 
   async startJob(input: StartJobInput, actor: Actor): Promise<Job> {
+    // Adopting commits no shipyard agent wrote is the owner's call: no agent starts it, through MCP or otherwise.
+    if (input && typeof input === "object" && input.type === "adopt") ownerOnly(actor, "start the adopt task");
     const { project, handler, input: checked } = this.checkJobInput(input);
     const job = await this.yard.exclusive(() => this.createJob(project, checked, actor));
     const snapshot = structuredClone(job);
@@ -4165,6 +4587,7 @@ export class Core implements ShipyardCore {
         getChangeDiff: (workItemId) => this.getWorkChangeDiff(project.id, workItemId),
         openPullRequest: (workItemId) => this.openPullRequest(job, workItemId, actor),
         recordReview: (workItemId, review) => this.recordReview(job, workItemId, review, actor),
+        checkHandResolution: (workItemId, options) => this.checkHandResolution(job, workItemId, actor, options),
         finalizeChange: async (workItemId, options) => {
           const result = await this.finalizeChange(job, workItemId, actor, options);
           if (result.change.itemId && !job.itemIds.includes(result.change.itemId)) {
@@ -4791,9 +5214,30 @@ function changePayload(change: WorkChange): ChangePayload {
     escalated: change.escalated,
     update: change.update,
     conflict: change.conflict,
+    branchMoved: change.branchMoved,
+    outsideCommits: change.outsideCommits,
+    handResolution: change.handResolution,
     card: change.card,
     lengthOverruns: change.lengthOverruns,
   });
+}
+
+/** Why accepting failed when a change's branch moved since its review, and what the owner can do. */
+function branchMovedMessage(what: string, tip: string, reviewed: string): string {
+  return `${what} (now ${tip.slice(0, 12)}, reviewed ${reviewed.slice(0, 12)}). If you resolved it by hand, choose "I resolved it by hand": the shipyard runs the checks on the new commits and has them reviewed, then the change comes back to you. Otherwise reject the change.`;
+}
+
+/** The commits in `from..to`, oldest first, with their author's name and subject. */
+async function outsideCommits(cwd: string, from: string, to: string): Promise<OutsideCommit[]> {
+  const out = await repoGit(cwd, ["log", "--reverse", "--no-color", "--format=%H%x1f%an%x1f%s%x1e", `${from}..${to}`]);
+  return out
+    .split("\x1e")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== "")
+    .map((entry) => {
+      const [sha = "", author = "", subject = ""] = entry.split("\x1f");
+      return { sha, author, subject };
+    });
 }
 
 /** What a change's `escalated` ends with when a person must resolve its conflicts. */
@@ -4906,6 +5350,8 @@ export function pullRequestBody(
 
 /** The line that starts the core's attention line for an escalated change. */
 const ESCALATED_PREFIX = "Escalated to a person: ";
+/** How the card's line about commits resolved by hand starts, so a later adoption replaces it. */
+const OUTSIDE_PREFIX = "Not written by a shipyard agent: ";
 /** How `outsideSpec` names paths in no code area. */
 const NO_AREA = "(no area)";
 

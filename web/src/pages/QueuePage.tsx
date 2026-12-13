@@ -4,6 +4,7 @@ import type {
   AreaPayload,
   BudgetPayload,
   ChangeConflict,
+  ChangePayload,
   DecideInput,
   Permission,
   Project,
@@ -61,6 +62,7 @@ import {
   acceptEffect,
   formatDateTime,
   formatUsd,
+  shortCommit,
   specAssumptionsOf,
   specQuestionsOf,
 } from "../lib/model";
@@ -1164,6 +1166,17 @@ function ItemReviewLoaded({
               }}
             />
           ) : null}
+          {change && (change.branchMoved || change.handResolution?.state === "failed") ? (
+            <ResolvedByHand
+              item={item}
+              change={change}
+              disabled={busy !== undefined}
+              onStarted={async (after) => {
+                if (after.status !== "pending") await onDecided(after);
+                onStale();
+              }}
+            />
+          ) : null}
         </section>
       ) : (
         <section className="decision">
@@ -1209,10 +1222,18 @@ function ItemReviewLoaded({
           )}
           {item.status === "replaced" && item.decision?.startedJobId ? (
             isChange ? (
-              <p className="muted">
-                An agent is resolving the conflicts in <Link to={`/jobs/${item.decision.startedJobId}`}>this job</Link>. The
-                result comes back to the review queue as a new item after a new agent review.
-              </p>
+              change?.handResolution ? (
+                <p className="muted">
+                  The shipyard checks the branch you resolved by hand in{" "}
+                  <Link to={`/jobs/${item.decision.startedJobId}`}>this job</Link>. The result comes back to the review
+                  queue as a new item, after an agent review if the checks pass.
+                </p>
+              ) : (
+                <p className="muted">
+                  An agent is resolving the conflicts in <Link to={`/jobs/${item.decision.startedJobId}`}>this job</Link>. The
+                  result comes back to the review queue as a new item after a new agent review.
+                </p>
+              )
             ) : (
               <p className="muted">
                 The new draft is being shaped by <Link to={`/jobs/${item.decision.startedJobId}`}>this job</Link>.
@@ -1276,6 +1297,70 @@ function ResolveConflicts({
       </p>
       <button type="button" className="button" disabled={disabled || busy} onClick={() => void start()}>
         {busy ? "Starting…" : "Resolve conflicts with an agent"}
+      </button>
+      {error ? <ErrorNote error={error} /> : null}
+    </div>
+  );
+}
+
+/**
+ * "I resolved it by hand": shown on a pending change when accepting it failed because its branch
+ * moved, in place of "reject it and build again", and on a change whose last attempt was not adopted.
+ * The item is replaced and the shipyard runs the checks on the branch's tip; the change comes back
+ * as a new item.
+ */
+function ResolvedByHand({
+  item,
+  change,
+  disabled,
+  onStarted,
+}: {
+  item: QueueItem;
+  change: ChangePayload;
+  disabled: boolean;
+  onStarted: (item: QueueItem) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  const moved = change.branchMoved;
+
+  async function start() {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const { item: after } = await api.resolvedByHand(item.projectId, item.id);
+      await onStarted(after);
+      setBusy(false);
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="note note-warn resolved-by-hand">
+      <h4>{moved ? "The branch moved since the review" : "Try the branch again"}</h4>
+      {moved ? (
+        <p>
+          The branch <code>{change.branch}</code> is at <code title={moved.tip}>{shortCommit(moved.tip)}</code>{" "}
+          {moved.where === "github" ? "on GitHub" : "in the checkout"}, but the shipyard reviewed{" "}
+          <code title={moved.reviewedCommit}>{shortCommit(moved.reviewedCommit)}</code>, so it cannot be accepted as it
+          is.
+        </p>
+      ) : null}
+      <p>
+        If you resolved it by hand, say so. The shipyard brings the worktree up to the branch (a fast-forward only),
+        runs the checks on its tip and has an agent review it, then the change comes back here as a new item. The
+        commits it did not make are listed as not written by a shipyard agent. Nothing changes if conflict markers
+        remain, if the branch does not contain the reviewed commit, if it touches a tier 0 path, or if the worktree and
+        GitHub have diverged.
+      </p>
+      <p className="muted">
+        It counts as a review round. When the change has used them all it is still allowed once, because a person did
+        the work; the item then says so.
+      </p>
+      <button type="button" className="button" disabled={disabled || busy} onClick={() => void start()}>
+        {busy ? "Starting…" : "I resolved it by hand"}
       </button>
       {error ? <ErrorNote error={error} /> : null}
     </div>

@@ -267,6 +267,40 @@ describe("resolving a change's conflicts with an agent", () => {
   });
 });
 
+describe("I resolved it by hand", () => {
+  const url = "/api/projects/shipyard/queue/q-change/resolved-by-hand";
+  const branchMoved = { where: "github", tip: "eee555", reviewedCommit: "bbb222", at: NOW };
+
+  it("sends a change whose branch moved to the adopt task as the owner", async () => {
+    const item = seedChange(core);
+    item.payload = { ...(item.payload as object), branchMoved };
+    const res = await call("POST", url);
+    expect(res.status).toBe(202);
+    const body = await res.json();
+    expect(body.item).toMatchObject({ id: "q-change", status: "replaced" });
+    expect(body.change).toMatchObject({ next: "adopt", handResolution: { state: "checking", tip: "eee555" } });
+    expect(body.job).toMatchObject({ type: "adopt", params: { workItemId: "w-built" } });
+    expect(lastCall("resolvedByHand")!.args).toEqual(["shipyard", "q-change", OWNER]);
+  });
+
+  it("maps the core's refusal to 409", async () => {
+    seedChange(core);
+    const res = await call("POST", url);
+    expect(res.status).toBe(409);
+    expect((await res.json()).error.code).toBe("conflict");
+  });
+
+  it("is not reachable with an agent token", async () => {
+    const item = seedChange(core);
+    item.payload = { ...(item.payload as object), branchMoved };
+    for (const token of [MANAGER_TOKEN, null, "nonsense"]) {
+      expect((await call("POST", url, undefined, token)).status).toBe(401);
+    }
+    expect(lastCall("resolvedByHand")).toBeUndefined();
+    expect(item.status).toBe("pending");
+  });
+});
+
 describe("a spec's assumptions", () => {
   const url = "/api/projects/mike/queue/q-spec";
   beforeEach(() => {
