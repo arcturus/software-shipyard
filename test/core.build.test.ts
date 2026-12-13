@@ -467,6 +467,17 @@ describe("proposing a change", () => {
     expect(fs.existsSync(worktreeOf(workItemId))).toBe(true);
   });
 
+  it("lists a deleted file as deleted, and its area sets the change's tier", async () => {
+    const workItemId = await readyWork(["docs"]);
+    const { job, item } = await build(workItemId, { "src/app.ts": null });
+    expect(job.status).toBe("succeeded");
+    const payload = item!.payload as ChangePayload;
+    expect(payload.files).toEqual([{ path: "src/app.ts", status: "deleted", areaId: "app", tier: 2 }]);
+    expect(payload.tier).toBe(2);
+    expect(item).toMatchObject({ kind: "change", tier: 2 });
+    expect(git(["ls-tree", "-r", "--name-only", payload.headCommit])).not.toContain("src/app.ts");
+  });
+
   it("refuses a build that changed nothing", async () => {
     const workItemId = await readyWork();
     const { job, item } = await build(workItemId, {});

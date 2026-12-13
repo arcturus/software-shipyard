@@ -1,6 +1,7 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import type { Worker, WorkerResult, WorkerTask } from "../core/types.js";
+import { deleteFile } from "./paths.js";
 
 /** A small, plausible relearn-map output. Used by tests and by SHIPYARD_WORKER=fake. */
 export const FAKE_RELEARN_MAP_OUTPUT = {
@@ -66,12 +67,33 @@ export function fakeBuildPath(): string {
   return process.env["SHIPYARD_FAKE_BUILD_PATH"]?.trim() || "docs/fake-change.md";
 }
 
+/** The file the fake worker deletes during a build or revise, from SHIPYARD_FAKE_DELETE_PATH; none when unset. */
+export function fakeDeletePath(): string | undefined {
+  return process.env["SHIPYARD_FAKE_DELETE_PATH"]?.trim() || undefined;
+}
+
+/**
+ * The fake worker's deletion: when `SHIPYARD_FAKE_DELETE_PATH` is set, it deletes that one file
+ * with `deleteFile`, the same checks and refusals as the real worker's delete tool. It throws when
+ * refused. Returns the deleted path, relative to `cwd`, or nothing when no deletion was asked for.
+ */
+export function fakeDelete(task: WorkerTask): string | undefined {
+  const target = fakeDeletePath();
+  if (!target) return undefined;
+  const root = realpathSync(task.cwd);
+  const result = deleteFile(root, target, task.writeGuard);
+  if (!result.deleted) throw new Error(`Fake worker: the deletion was refused. ${result.message}`);
+  return path.relative(root, path.resolve(root, target)).split(path.sep).join("/");
+}
+
 /**
  * The fake worker's build: one small file inside `cwd`, at `SHIPYARD_FAKE_BUILD_PATH`
  * (default `docs/fake-change.md`). It obeys the same limits as a real write: inside
  * the working directory, not git data, and not refused by `writeGuard`. It throws when refused.
+ * When `SHIPYARD_FAKE_DELETE_PATH` is set it first deletes that file (`fakeDelete`), then writes as usual.
  */
 export function fakeBuild(task: WorkerTask) {
+  const deleted = fakeDelete(task);
   const target = fakeBuildPath();
   const resolved = path.resolve(task.cwd, target);
   const rel = path.relative(task.cwd, resolved);
@@ -87,7 +109,7 @@ export function fakeBuild(task: WorkerTask) {
   mkdirSync(path.dirname(resolved), { recursive: true });
   appendFileSync(resolved, `Placeholder change from the fake worker, written ${new Date().toISOString()}. No model wrote this.\n`);
   return {
-    summary: `Placeholder from the fake worker: it added a line to \`${relPosix}\` and did not implement the spec. No model read the spec or the code.`,
+    summary: `Placeholder from the fake worker: it added a line to \`${relPosix}\`${deleted ? ` and deleted \`${deleted}\`` : ""} and did not implement the spec. No model read the spec or the code.`,
     criteria: [
       {
         criterion: "The work described in the spec is done.",
