@@ -2,6 +2,7 @@ import type { JobHandler } from "../core/types.js";
 import { buildHandler } from "./build.js";
 import { createGhIssueSource } from "./github.js";
 import { createIntakeHandler } from "./intake.js";
+import { learnHandler } from "./learn.js";
 import { mergeHandler, openPrHandler } from "./pipeline.js";
 import { relearnMapHandler } from "./relearn-map.js";
 import { relearnPolicyHandler } from "./relearn-policy.js";
@@ -13,6 +14,7 @@ export { buildHandler, createBuildHandler } from "./build.js";
 export { createShellRunner, type CommandRunner } from "./runner.js";
 export { createGhIssueSource, type Issue, type IssueSource } from "./github.js";
 export { createIntakeHandler } from "./intake.js";
+export { learnHandler } from "./learn.js";
 export { createMergeHandler, mergeHandler, openPrHandler } from "./pipeline.js";
 export { reviewHandler } from "./review.js";
 export { createReviseHandler, reviseHandler } from "./revise.js";
@@ -33,4 +35,5 @@ export const handlers: JobHandler[] = [
   reviewHandler,
   reviseHandler,
   mergeHandler,
+  learnHandler,
 ];

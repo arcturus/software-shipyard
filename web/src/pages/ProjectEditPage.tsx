@@ -124,6 +124,8 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const [autoShapeBudget, setAutoShapeBudget] = useState(budgetText(project.automation?.shapeOnArrival?.budgetUsd));
   const [autoAccept, setAutoAccept] = useState(project.automation?.acceptTier1Specs?.enabled ?? false);
   const [autoAssume, setAutoAssume] = useState(project.automation?.assumeInTier1?.enabled ?? false);
+  const [autoLearn, setAutoLearn] = useState(project.automation?.learnAfterMerge?.enabled ?? false);
+  const [autoLearnBudget, setAutoLearnBudget] = useState(budgetText(project.automation?.learnAfterMerge?.budgetUsd));
   const [concurrency, setConcurrency] = useState(project.concurrency ?? 1);
   const [scheduleOn, setScheduleOn] = useState(project.schedule?.intake?.enabled ?? false);
   const [scheduleMinutes, setScheduleMinutes] = useState(
@@ -160,14 +162,19 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const autoShapeUsd = parseBudget(autoShapeBudget);
   const autoBuildError = autoBuild && autoBuildUsd === undefined ? "Give a budget in dollars, greater than 0." : undefined;
   const autoShapeError = autoShape && autoShapeUsd === undefined ? "Give a budget in dollars, greater than 0." : undefined;
+  const autoLearnUsd = parseBudget(autoLearnBudget);
+  const autoLearnError = autoLearn && autoLearnUsd === undefined ? "Give a budget in dollars, greater than 0." : undefined;
   const nextAutomation: AutomationSettings = {
     buildOnSpecAccepted: { enabled: autoBuild, budgetUsd: autoBuildUsd ?? 0 },
     shapeOnArrival: { enabled: autoShape, budgetUsd: autoShapeUsd ?? 0 },
     // It starts no job, so it has no budget.
     acceptTier1Specs: { enabled: autoAccept, budgetUsd: 0 },
     assumeInTier1: { enabled: autoAssume, budgetUsd: 0 },
+    learnAfterMerge: { enabled: autoLearn, budgetUsd: autoLearnUsd ?? 0 },
   };
-  const automationChanged = (["buildOnSpecAccepted", "shapeOnArrival", "acceptTier1Specs", "assumeInTier1"] as const).some((key) => {
+  const automationChanged = (
+    ["buildOnSpecAccepted", "shapeOnArrival", "acceptTier1Specs", "assumeInTier1", "learnAfterMerge"] as const
+  ).some((key) => {
     const before = project.automation?.[key] ?? { enabled: false, budgetUsd: 0 };
     const after = nextAutomation[key]!;
     return before.enabled !== after.enabled || (after.enabled && before.budgetUsd !== after.budgetUsd);
@@ -202,6 +209,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     !buildError &&
     !autoBuildError &&
     !autoShapeError &&
+    !autoLearnError &&
     !scheduleError;
 
   function setSignal(i: number, patch: Partial<SignalRow>) {
@@ -806,6 +814,31 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
               accepted with nobody asked. The agent decides what counts as an assumption and can get it wrong; you can
               still replace an assumption while a spec waits. It starts no job and needs no budget.
             </p>
+          ) : null}
+          <label className="radio">
+            <input type="checkbox" checked={autoLearn} onChange={(e) => setAutoLearn(e.target.checked)} />
+            <span>
+              <strong>Learn from answers after a merge</strong>
+              <span className="field-hint">
+                When a work item's change is merged, an agent reads how you settled its spec (the questions you
+                answered or discarded, the assumptions you replaced, your notes on rejected drafts and changes) and
+                proposes decisions and system map entries for what is likely to come up again, so the next shaping
+                agent does not ask the same thing. Nothing is written to memory until you accept a proposal in the
+                review queue. A work item with nothing you said to learn from starts no job.
+              </span>
+            </span>
+          </label>
+          {autoLearn ? (
+            <Field label="Budget for each learn job, in US dollars" error={show(autoLearnError)}>
+              <input
+                type="number"
+                min="0"
+                step="0.5"
+                value={autoLearnBudget}
+                onChange={(e) => setAutoLearnBudget(e.target.value)}
+                placeholder="1"
+              />
+            </Field>
           ) : null}
         </fieldset>
 

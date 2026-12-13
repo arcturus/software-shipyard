@@ -5,9 +5,19 @@ import { PENDING_CHANGED_EVENT } from "../App";
 import { api, type WorkDetail } from "../api";
 import { ChangeAlerts, ChangeDetails, ChangeDiffView, PullRequestLink, reviewsOf } from "../components/change";
 import { ChangePipeline } from "../components/pipeline";
-import { ActorText, AnchorText, ErrorNote, Loading, Markdown, PageHeader, TierBadge } from "../components/ui";
+import {
+  ActorText,
+  AnchorText,
+  ErrorNote,
+  JobStatusBadge,
+  Loading,
+  Markdown,
+  PageHeader,
+  StatusBadge,
+  TierBadge,
+} from "../components/ui";
 import { SpecAssumptions, SpecDetails, WorkPath, WorkSourceText, WorkStatusBadge, isSpecPayload } from "../components/work";
-import { MAX_REVIEW_ROUNDS, formatDateTime, formatUsd, isJobActive, shortCommit } from "../lib/model";
+import { KIND_LABEL, MAX_REVIEW_ROUNDS, formatDateTime, formatUsd, isJobActive, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
 export function WorkItemPage() {
@@ -358,6 +368,16 @@ export function WorkItemPage() {
         </section>
       ) : null}
 
+      {item.status === "done" ? (
+        <LearnSection
+          item={item}
+          project={project}
+          jobs={(jobs.data ?? itemJobs).filter((j) => j.type === "learn" && j.params?.workItemId === item.id)}
+          activeJob={activeJob}
+          onStarted={reload}
+        />
+      ) : null}
+
       {item.status === "dropped" ? (
         <section className="panel">
           <h3>Dropped</h3>
@@ -509,8 +529,127 @@ const AUTOMATION_SETTING_LABEL: Record<PendingAutoStart["setting"], string> = {
   shapeOnArrival: "Shape new work items as they arrive",
   acceptTier1Specs: "Accept specs that stay in tier 1 areas",
   assumeInTier1: "Let the agent decide open points itself in tier 1 work",
+  learnAfterMerge: "Learn from answers after a merge",
 };
-const STEP_LABEL: Record<string, string> = { shape: "Shaping", build: "Building" };
+const STEP_LABEL: Record<string, string> = { shape: "Shaping", build: "Building", learn: "Learning" };
+
+/**
+ * After the merge: the learn jobs of this work item with the memory proposals each made and their
+ * status, and a button to start one by hand.
+ */
+function LearnSection({
+  item,
+  project,
+  jobs,
+  activeJob,
+  onStarted,
+}: {
+  item: WorkItem;
+  project: Project | undefined;
+  /** This work item's learn jobs, in any order. */
+  jobs: Job[];
+  activeJob: Job | undefined;
+  onStarted: () => void;
+}) {
+  const [budget, setBudget] = useState("1");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  const ordered = [...jobs].sort((x, y) => x.createdAt.localeCompare(y.createdAt));
+  // Reloaded whenever a learn job appears, ends or proposes something.
+  const key = ordered.map((j) => `${j.id}:${j.status}:${j.itemIds.length}`).join(",");
+  const details = useAsync(() => Promise.all(ordered.map((j) => api.getJob(j.id))), [key], {
+    pollMs: 2500,
+    shouldPoll: (list) => list.some((d) => isJobActive(d.job.status)),
+  });
+
+  const amount = Number(budget);
+  const valid = budget.trim() !== "" && Number.isFinite(amount) && amount > 0;
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!valid) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api.startJob(item.projectId, { type: "learn", budgetUsd: amount, params: { workItemId: item.id } });
+      onStarted();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="panel">
+      <h3>Learn</h3>
+      <p>
+        Learn asks an agent to read how you settled this work item (the open questions you answered or discarded, the
+        assumptions you replaced, your notes on rejected drafts and changes) and to propose decisions and system map
+        entries for what is likely to come up again. Each proposal waits in the review queue; nothing reaches the
+        memory until you accept it.
+      </p>
+      {(details.data ?? []).length > 0 ? (
+        <ul className="plain-list">
+          {(details.data ?? []).map(({ job, items }) => (
+            <li key={job.id}>
+              <Link to={`/jobs/${job.id}`}>Learn job</Link> <JobStatusBadge status={job.status} />{" "}
+              <span className="muted">
+                {job.startedBy.kind === "system" && job.startedBy.id === "automation"
+                  ? "started automatically after the merge"
+                  : "started by hand"}
+                , {formatDateTime(job.createdAt)}
+              </span>
+              {job.summary ? <div className="muted">{job.summary}</div> : null}
+              {items.length > 0 ? (
+                <ul>
+                  {items.map((proposal) => (
+                    <li key={proposal.id}>
+                      {KIND_LABEL[proposal.kind]}:{" "}
+                      <Link to={`/queue/${item.projectId}/${proposal.id}?status=all`}>{proposal.title}</Link>{" "}
+                      <StatusBadge status={proposal.status} />
+                    </li>
+                  ))}
+                </ul>
+              ) : !isJobActive(job.status) ? (
+                <div className="muted">No proposal.</div>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {details.error ? <ErrorNote error={details.error} onRetry={() => void details.reload()} /> : null}
+      {project && !project.repo.path ? (
+        <p className="note note-info">
+          Learn needs a local checkout to read, and this project has no checkout path set.{" "}
+          <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to add one.
+        </p>
+      ) : activeJob ? (
+        <BusyNote job={activeJob} item={item} project={project} />
+      ) : (
+        <form className="start-job plain" onSubmit={submit}>
+          <label className="field">
+            <span className="field-label">Budget (US dollars)</span>
+            <input
+              type="number"
+              min="0.5"
+              step="0.5"
+              inputMode="decimal"
+              value={budget}
+              onChange={(e) => setBudget(e.target.value)}
+            />
+            <span className="field-hint">The job stops when it reaches this amount and asks you whether to continue.</span>
+          </label>
+          <button type="submit" className="button" disabled={busy || !valid}>
+            {busy ? "Starting…" : "Learn"}
+          </button>
+          {!valid ? <span className="field-error">Enter an amount above zero.</span> : null}
+          {error ? <ErrorNote error={error} /> : null}
+        </form>
+      )}
+    </section>
+  );
+}
 
 /** Why a step cannot start now: this item already has a job, or every slot of the project is taken. */
 function BusyNote({ job, item, project }: { job: Job; item: WorkItem; project: Project | undefined }) {
@@ -606,7 +745,10 @@ function AutomationNote({
   activeJob: Job | undefined;
 }) {
   const automatic = jobs.filter(
-    (j) => (j.type === "shape" || j.type === "build") && j.startedBy.kind === "system" && j.startedBy.id === "automation",
+    (j) =>
+      (j.type === "shape" || j.type === "build" || j.type === "learn") &&
+      j.startedBy.kind === "system" &&
+      j.startedBy.id === "automation",
   );
   if (!waiting && automatic.length === 0) return null;
   return (
