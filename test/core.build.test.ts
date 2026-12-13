@@ -3,8 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
   ShipyardError,
+  TEXT_LIMITS,
+  TooLongError,
   createCore,
   tighten,
   type Actor,
@@ -1177,6 +1180,12 @@ describe("the chain with a pull request", () => {
     expect(pr.body).toContain("docs/readme.md");
     expect(pr.body).toContain(workItemId);
     expect(pr.body).toContain("Tier 1");
+    // The card and where to read the rest, not the builder's account.
+    expect(pr.body).toContain("**Built the change: 1 file(s); checks passed.**");
+    expect(pr.body).toContain("**Worth your attention**");
+    expect(pr.body).toContain(`/projects/ship/work/${workItemId}`);
+    expect(pr.body).not.toContain("The builder's account");
+    expect(gh.comments.some((text) => text.startsWith("**Revised**") && text.includes("**Worth your attention**") && !text.includes("Revised after round"))).toBe(true);
     expect(gh.calls.filter((call) => call.startsWith("push"))).toHaveLength(2); // the build, then the revision
     expect(gh.comments.some((text) => text.includes("round 1: changes needed") && text.includes("Wrong greeting") && text.includes("src/hello.ts:1"))).toBe(true);
     expect(gh.comments.some((text) => text.includes("round 2: passed"))).toBe(true);
@@ -1433,6 +1442,150 @@ describe("pull requests decided on GitHub", () => {
     await core.decideQueueItem("ship", item!.id, { decision: "accept" }, owner);
     expect(gh.calls).not.toContain("merge 1");
     expect((await core.getWorkItem("ship", workItemId)).item).toMatchObject({ status: "done", mergeCommit: commit });
+  });
+});
+
+describe("the decision card and the accounts of a change", () => {
+  const words = (n: number): string => Array.from({ length: n }, (_, i) => `w${i}`).join(" ");
+
+  it("puts the core's required lines under attention even when the agent's card left them out", async () => {
+    await core.updateProject("ship", { build: { setup: [], checks: ["npm test", "npm run lint"] } }, owner);
+    write(repoPath, "package.json", JSON.stringify({ dependencies: { yaml: "2" } }));
+    git(["add", "-A"]);
+    git(["commit", "-q", "-m", "manifest"]);
+    const workItemId = await readyWork(["app"]);
+    const agentCard = { headline: "Changed the readme.", attention: ["The agent's own point."], notVerified: ["Nothing ran."] };
+    run = async (ctx) => {
+      const workspace = await ctx.openWorkspace(workItemId);
+      write(workspace.path, "docs/readme.md", "# Changed\n");
+      write(workspace.path, "loose.txt", "changed\n");
+      write(workspace.path, "package.json", JSON.stringify({ dependencies: { yaml: "2", leftpad: "1" } }));
+      fs.rmSync(path.join(workspace.path, "src/app.ts"));
+      await ctx.commitWorkspace(workItemId, "Build");
+      // `npm test` failed and `npm run lint` did not run; the agent's card mentions neither.
+      await ctx.submitChange(workItemId, { account: "Done.", card: agentCard, checks: failed });
+      return { summary: "built" };
+    };
+    const started = await core.startJob({ projectId: "ship", type: "build", budgetUsd: 1, params: { workItemId } }, owner);
+    expect((await waitForJob(started.id)).status).toBe("succeeded");
+    await settle();
+
+    const change = await changeOf(workItemId);
+    const card = change.card!;
+    expect(card.headline).toBe("Changed the readme.");
+    expect(card.attention).toContain("Check failed: `npm test`.");
+    expect(card.attention).toContain("Check not run: `npm run lint`.");
+    expect(card.attention).toContain("Touches areas the spec did not name: docs.");
+    expect(card.attention.some((line) => line.includes("(no area)") && line.includes("`loose.txt`") && line.includes("`package.json`"))).toBe(true);
+    expect(card.attention).toContain("Deletes `src/app.ts`.");
+    expect(card.attention).toContain("New dependency: `leftpad` in `package.json`.");
+    // The agent's own bullets come after the core's.
+    expect(card.attention.at(-1)).toBe("The agent's own point.");
+    expect(card.notVerified).toEqual(["Nothing ran."]);
+    expect(card.facts).toMatchObject({ files: 4, tier: 3, checksPassed: 0, checksFailed: 1, checksSkipped: 1, round: 0 });
+    expect([...card.facts!.outsideSpec].sort()).toEqual(["(no area)", "docs"]);
+    expect(card.facts!.linesAdded).toBeGreaterThan(0);
+    // The change waiting for a person carries the same card.
+    const item = await core.getQueueItem("ship", change.itemId!);
+    expect((item.payload as ChangePayload).card).toEqual(card);
+  });
+
+  it("refuses an account or a card over a limit, naming the field", async () => {
+    const workItemId = await readyWork(["docs"]);
+    const attempt = async (input: Parameters<JobContext["submitChange"]>[1]): Promise<Job> => {
+      run = async (ctx) => {
+        const workspace = await ctx.openWorkspace(workItemId);
+        write(workspace.path, "docs/readme.md", "# Better\n");
+        await ctx.commitWorkspace(workItemId, "Build");
+        await ctx.submitChange(workItemId, input);
+        return { summary: "built" };
+      };
+      const started = await start({ projectId: "ship", type: "build", budgetUsd: 1, params: { workItemId } });
+      await waitForJob(started.id);
+      await settle();
+      return core.getJob(started.id);
+    };
+    const card = { headline: "Changed the readme.", attention: [], notVerified: [] };
+    const tooLong = await attempt({ account: words(TEXT_LIMITS.builderAccountWords + 1), checks: passed });
+    expect(tooLong.status).toBe("failed");
+    expect(tooLong.error).toContain(`account is ${TEXT_LIMITS.builderAccountWords + 1} words`);
+    const headline = await attempt({ account: "Done.", card: { ...card, headline: words(TEXT_LIMITS.headlineWords + 1) }, checks: passed });
+    expect(headline.error).toContain("card.headline");
+    const bullets = await attempt({ account: "Done.", card: { ...card, attention: Array(TEXT_LIMITS.attentionItems + 1).fill("x") }, checks: passed });
+    expect(bullets.error).toContain("card.attention");
+    expect(await status(workItemId)).toBe("ready");
+
+    // A revision gets the reviser's limit.
+    reviewOf = (round) => (round === 1 ? fail : pass);
+    const originalRevise = reviseHandler.run;
+    let reviseError: unknown;
+    reviseHandler.run = async (ctx) => {
+      const workspace = await ctx.getWorkspace(wid(ctx), { reset: true });
+      reviseIn(workspace.path, 1);
+      await ctx.commitWorkspace(wid(ctx), "Revise");
+      try {
+        await ctx.submitChange(wid(ctx), { account: words(TEXT_LIMITS.reviserAccountWords + 1), checks: passed });
+      } catch (error) {
+        reviseError = error;
+        throw error;
+      }
+      return { summary: "revised" };
+    };
+    try {
+      await attempt({ account: words(TEXT_LIMITS.builderAccountWords), checks: passed });
+    } finally {
+      reviseHandler.run = originalRevise;
+    }
+    expect(reviseError).toBeInstanceOf(TooLongError);
+    expect((reviseError as TooLongError).field).toBe("account");
+    expect((reviseError as Error).message).toContain(`the limit is ${TEXT_LIMITS.reviserAccountWords}`);
+  });
+
+  it("keeps one account per round: after a build and two revisions, the first is as the build stored it", async () => {
+    const workItemId = await readyWork(["docs"]);
+    reviewOf = () => fail;
+    let first: unknown;
+    const usual = reviewHandler.run;
+    reviewHandler.run = async (ctx) => {
+      first ??= structuredClone((await ctx.getChange(wid(ctx))).accounts?.[0]);
+      return usual(ctx);
+    };
+    try {
+      await build(workItemId, { "docs/readme.md": "# Better\n" }, passed, undefined, 5);
+    } finally {
+      reviewHandler.run = usual;
+    }
+    const change = await changeOf(workItemId);
+    expect(change.accounts).toHaveLength(3);
+    expect(change.accounts!.map((entry) => [entry.round, entry.account])).toEqual([
+      [0, "Done."],
+      [1, "Revised after round 1."],
+      [2, "Revised after round 2."],
+    ]);
+    expect(JSON.stringify(change.accounts![0])).toBe(JSON.stringify(first));
+    // The latest account is still kept in `account`, and the escalation is on the card.
+    expect(change.account).toBe("Revised after round 2.");
+    expect(change.card!.attention[0]).toMatch(/^Escalated to a person: The agent review did not pass after 3 rounds/);
+    const item = await core.getQueueItem("ship", change.itemId!);
+    expect(item.body).toContain("### Build\n\nDone.");
+    expect(item.body).toContain("### Revision after round 2\n\nRevised after round 2.");
+    expect((item.payload as ChangePayload).card?.attention[0]).toMatch(/^Escalated to a person/);
+  });
+
+  it("a change stored before cards existed still loads, with its one account", async () => {
+    const workItemId = await readyWork(["docs"]);
+    reviewOf = () => fail;
+    await build(workItemId, { "docs/readme.md": "# Better\n" }, passed, undefined, 5);
+    const file = path.join(yardPath, "projects", "ship", "work", workItemId, "change.yaml");
+    const stored = parseYaml(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    delete stored["card"];
+    delete stored["accounts"];
+    stored["account"] = "An old account, written before cards.";
+    fs.writeFileSync(file, stringifyYaml(stored));
+    const change = (await core.getWorkItem("ship", workItemId)).change!;
+    expect(change.card).toBeUndefined();
+    expect(change.accounts).toBeUndefined();
+    expect(change.account).toBe("An old account, written before cards.");
   });
 });
 

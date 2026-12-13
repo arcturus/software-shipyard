@@ -12,6 +12,8 @@ import { createFakeWorker } from "../src/worker/fake.js";
 import {
   BudgetStop,
   ShipyardError,
+  TEXT_LIMITS,
+  TooLongError,
   WorkerError,
   createCore,
   nextScheduledTurn,
@@ -1240,6 +1242,57 @@ describe("work items", () => {
     expect(await core.listQueue({ projectId: "mike" })).toHaveLength(0);
   });
 
+  it("refuses a spec over any limit with a TooLongError naming the field, and stores nothing", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(" ");
+    const card = (extra: Record<string, unknown> = {}) => ({ headline: "Add an export.", attention: [], notVerified: [], ...extra });
+    const cases: { body?: string; extra: Record<string, unknown>; field: string }[] = [
+      { body: words(TEXT_LIMITS.specBodyWords + 1), extra: {}, field: "body" },
+      { extra: { acceptanceCriteria: ["Short.", words(TEXT_LIMITS.criterionWords + 1)] }, field: "acceptanceCriteria[1]" },
+      { extra: { memoryRefs: [{ kind: "decision", id: "d", why: words(TEXT_LIMITS.memoryRefWhyWords + 1) }] }, field: "memoryRefs[0].why" },
+      { extra: { card: card({ headline: words(TEXT_LIMITS.headlineWords + 1) }) }, field: "card.headline" },
+      { extra: { card: card({ attention: Array(TEXT_LIMITS.attentionItems + 1).fill("A risk.") }) }, field: "card.attention" },
+      { extra: { card: card({ attention: [words(TEXT_LIMITS.bulletWords + 1)] }) }, field: "card.attention[0]" },
+      { extra: { card: card({ notVerified: Array(TEXT_LIMITS.notVerifiedItems + 1).fill("A gap.") }) }, field: "card.notVerified" },
+      { extra: { card: card({ notVerified: ["ok", words(TEXT_LIMITS.bulletWords + 1)] }) }, field: "card.notVerified[1]" },
+    ];
+    for (const entry of cases) {
+      const error = await core
+        .propose("mike", { kind: "spec", title: "S", body: entry.body ?? "b", payload: specPayload(work.id, entry.extra) }, system)
+        .then(
+          () => undefined,
+          (caught: unknown) => caught,
+        );
+      expect(error, entry.field).toBeInstanceOf(TooLongError);
+      expect((error as TooLongError).code).toBe("invalid");
+      expect((error as TooLongError).field).toBe(entry.field);
+      expect((error as TooLongError).message).toContain(entry.field);
+    }
+    expect((await core.getWorkItem("mike", work.id)).item.status).toBe("new");
+    expect(await core.listQueue({ projectId: "mike" })).toHaveLength(0);
+    // At the limits exactly, the spec is taken.
+    const atLimit = specPayload(work.id, {
+      acceptanceCriteria: [words(TEXT_LIMITS.criterionWords)],
+      card: card({ headline: words(TEXT_LIMITS.headlineWords), attention: Array(TEXT_LIMITS.attentionItems).fill(words(TEXT_LIMITS.bulletWords)) }),
+    });
+    await core.propose("mike", { kind: "spec", title: "S", body: words(TEXT_LIMITS.specBodyWords), payload: atLimit }, system);
+  });
+
+  it("keeps a spec's card through acceptance, and a spec without a card loads as before", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const card = { headline: "Add a CSV export.", attention: ["It touches billing."], notVerified: ["Large files."] };
+    const item = await core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id, { card }) }, system);
+    expect((await core.getQueueItem("mike", item.id)).payload).toMatchObject({ card });
+    await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
+    expect((await core.getWorkItem("mike", work.id)).spec?.card).toEqual(card);
+
+    const plain = await core.createWorkItem("mike", { title: "Plain", intent: "x" }, owner);
+    const old = await core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(plain.id) }, system);
+    const loaded = await core.getQueueItem("mike", old.id);
+    expect(loaded.body).toBe("b");
+    expect((loaded.payload as SpecPayload).card).toBeUndefined();
+  });
+
   it("accepting a spec writes spec.md, using the owner's edits, and makes the work ready", async () => {
     const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
     const item = await core.propose("mike", { kind: "spec", title: "Spec: Add export", body: "Do this.", payload: specPayload(work.id), anchor: { commit: "abc" } }, system);
@@ -2409,5 +2462,36 @@ describe("the pull request description", () => {
 
   it("has no Assumptions section when the spec has none", () => {
     expect(pullRequestBody(work, spec(), change, "acme/mike")).not.toContain("## Assumptions");
+  });
+
+  it("carries the card and a link to the item, not the builder's account", () => {
+    const carded: WorkChange = {
+      ...change,
+      account: "BUILDER-ACCOUNT-TEXT",
+      card: {
+        headline: "Restyled the docs page; checks passed.",
+        attention: ["Check failed: `npm test`."],
+        notVerified: ["Dark mode."],
+        facts: { files: 1, linesAdded: 3, linesRemoved: 1, tier: 1, checksPassed: 1, checksFailed: 0, checksSkipped: 0, outsideSpec: [], round: 0 },
+      },
+    };
+    const body = pullRequestBody(work, spec(), carded, "acme/mike", "https://yard.example");
+    expect(body).toContain("**Restyled the docs page; checks passed.**");
+    expect(body).toContain("**Worth your attention**");
+    expect(body).toContain("- Check failed: `npm test`.");
+    expect(body).toContain("**Not verified**");
+    expect(body).toContain("- Dark mode.");
+    expect(body).toContain("1 file(s), +3 −1 lines");
+    expect(body).toContain("(https://yard.example/projects/mike/work/w-1)");
+    expect(body).not.toContain("The builder's account");
+    expect(body).not.toContain("BUILDER-ACCOUNT-TEXT");
+    // The card comes before the rest of the description.
+    expect(body.indexOf("Restyled the docs page")).toBeLessThan(body.indexOf("## Acceptance criteria"));
+
+    // Without a public address, the item is named by its path; a card with nothing unusual says so.
+    const plain = pullRequestBody(work, spec(), { ...carded, card: { ...carded.card!, attention: [] } }, "acme/mike");
+    expect(plain).toContain("`/projects/mike/work/w-1`");
+    expect(plain).toContain("Nothing unusual.");
+    expect(plain).not.toContain("BUILDER-ACCOUNT-TEXT");
   });
 });

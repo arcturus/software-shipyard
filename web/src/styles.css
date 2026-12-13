@@ -750,6 +750,34 @@ details summary {
   color: var(--muted);
 }
 
+.queue-link-headline {
+  display: block;
+  font-size: 0.86rem;
+  margin: 0.1rem 0;
+}
+
+/* The decision card of a spec or change, and the closed "Details" below it. */
+.decision-card-headline {
+  font-size: 1.05rem;
+  margin: 0 0 0.3rem;
+}
+.decision-card h4 {
+  margin: 0.7rem 0 0.2rem;
+}
+.decision-card ul {
+  margin: 0;
+}
+.item-details {
+  margin: 1rem 0;
+}
+.item-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.accounts-by-round > li {
+  margin-bottom: 0.8rem;
+}
+
 .queue-detail {
   min-width: 0;
 }

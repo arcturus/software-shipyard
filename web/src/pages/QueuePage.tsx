@@ -27,7 +27,16 @@ import {
   StatusBadge,
   TierBadge,
 } from "../components/ui";
-import { ChangeAlerts, ChangeDetails, ChangeDiffView, PullRequestLink, isChangePayload } from "../components/change";
+import {
+  ChangeAlerts,
+  ChangeDetails,
+  ChangeDiffView,
+  DecisionCardView,
+  FoldedDetails,
+  PullRequestLink,
+  cardOf,
+  isChangePayload,
+} from "../components/change";
 import {
   SpecAssumptions,
   SpecDetails,
@@ -257,6 +266,8 @@ export function QueuePage() {
           <ol className="queue-list" aria-label="Items">
             {items.map((item) => {
               const current = item.id === selectedItem && item.projectId === selectedProject;
+              // A spec or change made since cards existed shows its headline under the title.
+              const headline = item.kind === "spec" || item.kind === "change" ? cardOf(item.payload)?.headline : undefined;
               return (
                 <li key={`${item.projectId}/${item.id}`}>
                   <Link
@@ -266,6 +277,7 @@ export function QueuePage() {
                     onClick={() => setFlash(undefined)}
                   >
                     <span className="queue-link-title">{item.title}</span>
+                    {headline ? <span className="queue-link-headline">{headline}</span> : null}
                     <span className="queue-link-meta">
                       {KIND_LABEL[item.kind]} · {projectName(item.projectId)}
                       {item.status !== "pending" ? ` · ${item.status}` : ""}
@@ -351,6 +363,8 @@ function ItemReviewLoaded({
   const spec = item.kind === "spec" && isSpecPayload(item.payload) ? item.payload : undefined;
   const isChange = item.kind === "change";
   const change = isChange && isChangePayload(item.payload) ? item.payload : undefined;
+  // A spec or change made since cards existed is read card first, with the rest under a closed "Details".
+  const card = spec ? cardOf(spec) : change ? cardOf(change) : undefined;
 
   // A spec, a change and a tier change are read against the project's policy: area names, paths, tiers, caps.
   const needsPolicy = !!spec || isChange || !!tierChange;
@@ -481,6 +495,14 @@ function ItemReviewLoaded({
     }
   }
 
+  // The owner must act on these, so with a card they stay outside "Details".
+  const questionsAndAssumptions = spec ? (
+    <>
+      <SpecQuestions item={item} spec={spec} editable={canDecide} onChanged={() => onStale()} />
+      <SpecAssumptions item={item} spec={spec} editable={canDecide} onChanged={() => onStale()} />
+    </>
+  ) : null;
+
   return (
     <article className="item">
       <div className="item-badges">
@@ -509,6 +531,10 @@ function ItemReviewLoaded({
         <h2 className="item-title">{item.title}</h2>
       )}
 
+      {card ? <DecisionCardView card={card} /> : null}
+      {card ? questionsAndAssumptions : null}
+
+      <FoldedDetails folded={!!card} open={editing}>
       <dl className="meta">
         <div>
           <dt>Project</dt>
@@ -763,7 +789,9 @@ function ItemReviewLoaded({
             {item.kind === "spec"
               ? "Spec"
               : isChange
-                ? "The agent's account"
+                ? card
+                  ? "The agents' accounts, by round"
+                  : "The agent's account"
                 : item.kind === "area" || item.kind === "tier" || item.kind === "budget"
                 ? "Reasoning"
                 : "Content"}
@@ -865,13 +893,7 @@ function ItemReviewLoaded({
         </section>
       ) : null}
 
-      {spec ? (
-        <SpecQuestions item={item} spec={spec} editable={canDecide} onChanged={() => onStale()} />
-      ) : null}
-
-      {spec ? (
-        <SpecAssumptions item={item} spec={spec} editable={canDecide} onChanged={() => onStale()} />
-      ) : null}
+      {card ? null : questionsAndAssumptions}
 
       {isChange && item.evidence.length === 0 ? null : (
       <section>
@@ -887,6 +909,7 @@ function ItemReviewLoaded({
         )}
       </section>
       )}
+      </FoldedDetails>
 
       {pending ? (
         <section className="decision">

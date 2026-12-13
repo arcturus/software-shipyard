@@ -5,6 +5,7 @@
 import { z } from "zod";
 import {
   ShipyardError,
+  TEXT_LIMITS,
   type CodeArea,
   type JobContext,
   type JobHandler,
@@ -15,8 +16,19 @@ import {
   type WorkItem,
   type WorkSpec,
 } from "../core/types.js";
-import { buildOutputSchema, changeBody, findingLine, list, memoryBlock, memoryForSpec, type BuildDeps } from "./build.js";
-import { nextStep, plural, requireCheckout, requireWorkItemId, runWorkerTask, toJsonSchema, withGuides } from "./common.js";
+import { buildOutputSchema, cardInstruction, findingLine, list, memoryBlock, memoryForSpec, type BuildDeps } from "./build.js";
+import {
+  cardSchema,
+  nextStep,
+  plural,
+  requireCheckout,
+  requireWorkItemId,
+  runWorkerTask,
+  shortenInstructions,
+  submitWithShortening,
+  toJsonSchema,
+  withGuides,
+} from "./common.js";
 import { implementAndCheck, writeGuardFor } from "./implement.js";
 import { createShellRunner } from "./runner.js";
 import { wrapUntrusted } from "./shape.js";
@@ -24,6 +36,13 @@ import { wrapUntrusted } from "./shape.js";
 // ------------------------------------------------------------------ output
 
 export const reviseOutputSchema = buildOutputSchema.extend({
+  card: cardSchema("What this revision changed. The shipyard adds the check results itself.").optional(),
+  summary: z
+    .string()
+    .min(1)
+    .describe(
+      `Your account of this round, markdown, at most ${TEXT_LIMITS.reviserAccountWords} words: only what changed since the previous round and which findings it answers. Earlier accounts are kept; do not repeat them.`,
+    ),
   answers: z
     .array(
       z.object({
@@ -138,7 +157,10 @@ export function reviseInstructions(input: {
     "",
     "## What to return",
     "",
-    "- `summary`: markdown, 80 to 250 words, describing the whole change as it now stands (not only this revision), naming files by repo-relative path in backticks.",
+    "The owner reads the card first. The shipyard refuses an answer over any word limit below, and adds the files, lines, tier and check results to the card itself.",
+    "",
+    cardInstruction("what this revision changed"),
+    `- \`summary\`: your account of this round, markdown, at most ${TEXT_LIMITS.reviserAccountWords} words: only what changed since the previous round and which findings it answers. The accounts of earlier rounds are kept; do not repeat them, and do not describe edits the diff shows.`,
     "- `criteria`: one entry for each acceptance criterion, with its text copied exactly, whether the change meets it, and how.",
     "- `answers`: one entry for each blocking finding, with its title copied from the review, `fixed` or `declined`, and what you changed and where, or the evidence that the finding is wrong. Add an entry for any suggestion you acted on.",
     "- `notes`: anything the next reviewer should know. Empty if none.",
@@ -251,7 +273,10 @@ export function updateReviseInstructions(input: {
     "",
     "## What to return",
     "",
-    "- `summary`: markdown, 80 to 250 words, describing the whole change as it now stands, naming files by repo-relative path in backticks.",
+    "The owner reads the card first. The shipyard refuses an answer over any word limit below, and adds the files, lines, tier and check results to the card itself.",
+    "",
+    cardInstruction("what this revision changed"),
+    `- \`summary\`: your account of this round, markdown, at most ${TEXT_LIMITS.reviserAccountWords} words: only what you changed to bring the change up to date. The accounts of earlier rounds are kept; do not repeat them.`,
     "- `criteria`: one entry for each acceptance criterion, with its text copied exactly, whether the change meets it, and how.",
     `- \`answers\`: one entry for each ${sentBack.reason === "conflict" ? "conflicting file, with its path" : "failing command, with the command"} as \`finding\`, \`fixed\`, and what you did.`,
     "- `notes`: anything the next reviewer should know. Empty if none.",
@@ -262,11 +287,18 @@ export function updateReviseInstructions(input: {
     .join("\n");
 }
 
-/** The new account after a send-back: the whole change, then what was done about the conflict or the checks. */
-export function sentBackAccount(output: ReviseOutput, spec: WorkSpec, sentBack: SentBack): string {
+/** The agent's notes, as a section, or nothing. */
+function notesSection(output: ReviseOutput): string[] {
+  const notes = output.notes.map((note) => note.trim()).filter(Boolean);
+  return notes.length ? ["", "## Notes from the agent", "", ...notes.map((note) => `- ${note}`)] : [];
+}
+
+/**
+ * The details of a round after a send-back: what was done about the conflict or the checks. Earlier
+ * rounds keep their own accounts, so the whole change is not described again.
+ */
+export function sentBackAccount(output: ReviseOutput, _spec: WorkSpec, sentBack: SentBack): string {
   const lines = [
-    changeBody(output, spec),
-    "",
     sentBack.reason === "conflict"
       ? `## Brought up to date with \`${sentBack.target}\`: conflicts resolved`
       : `## Brought up to date with \`${sentBack.target}\`: failing checks fixed`,
@@ -282,12 +314,16 @@ export function sentBackAccount(output: ReviseOutput, spec: WorkSpec, sentBack: 
     if (wanted.includes(answer.finding.trim())) continue;
     lines.push(`- **${answer.action === "fixed" ? "Fixed" : "Declined"}:** ${answer.finding.trim()}. ${answer.explanation.trim()}`);
   }
+  lines.push(...notesSection(output));
   return lines.join("\n");
 }
 
-/** The new account: the whole change, then how each finding of the round was answered. */
-export function revisedAccount(output: ReviseOutput, spec: WorkSpec, review: ReviewRound): string {
-  const lines = [changeBody(output, spec), "", `## Answers to review round ${review.round}`, ""];
+/**
+ * The details of a round after a review: how each finding was answered. Earlier rounds keep their
+ * own accounts, so the whole change is not described again.
+ */
+export function revisedAccount(output: ReviseOutput, _spec: WorkSpec, review: ReviewRound): string {
+  const lines = [`## Answers to review round ${review.round}`, ""];
   const answered = new Map(output.answers.map((answer) => [answer.finding.trim(), answer]));
   const seen = new Set<string>();
   for (const finding of review.findings.filter((entry) => entry.severity === "blocking")) {
@@ -305,6 +341,7 @@ export function revisedAccount(output: ReviseOutput, spec: WorkSpec, review: Rev
     lines.push(`- **${answer.action === "fixed" ? "Fixed" : "Declined"}:** ${answer.finding.trim()}. ${answer.explanation.trim()}`);
   }
   if (lines.at(-1) === "") lines.push("The review had no blocking finding to answer.");
+  lines.push(...notesSection(output));
   return lines.join("\n");
 }
 
@@ -379,15 +416,41 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
         ctx.log("The agent changed no file in this revision. The change goes back to review as it was, with the agent's answers.");
       }
 
-      const account = sentBack ? sentBackAccount(output, spec, sentBack) : revisedAccount(output, spec, review!);
-      const submitted = await ctx.submitChange(workItemId, { account, checks });
+      // This round's account is added after the earlier ones, which stay as they were. When the core
+      // refuses the text as too long, the agent is asked once, read-only, to shorten it.
+      const asked = instructions;
+      let final = output;
+      const submitted = await submitWithShortening(
+        ctx,
+        output,
+        (answer) => {
+          final = answer;
+          return ctx.submitChange(workItemId, {
+            account: answer.summary.trim(),
+            details: sentBack ? sentBackAccount(answer, spec, sentBack) : revisedAccount(answer, spec, review!),
+            ...(answer.card ? { card: answer.card } : {}),
+            checks,
+          });
+        },
+        async (refusal, previous) =>
+          (
+            await runWorkerTask(ctx, {
+              instructions: shortenInstructions(asked, refusal, previous),
+              cwd: workspace.path,
+              schema: reviseOutputSchema,
+              jsonSchema: reviseJsonSchema,
+              maxTurns: 20,
+              what: "a shorter account of the revision",
+            })
+          ).output,
+      );
 
-      const declined = output.answers.filter((answer) => answer.action === "declined").length;
+      const declined = final.answers.filter((answer) => answer.action === "declined").length;
       const after = sentBack
         ? `the shipyard sent it back (${sentBack.reason === "conflict" ? `a conflict with ${sentBack.target}` : `checks failing after merging ${sentBack.target}`})`
         : `review round ${review!.round}`;
       const summary = `Revised "${item.title}" after ${after}: ${plural(
-        output.answers.length - declined,
+        final.answers.length - declined,
         "finding",
       )} fixed${declined ? `, ${declined} declined` : ""}, ${
         checks.length ? `${plural(checks.length, "check")} passed` : "no checks configured"

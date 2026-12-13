@@ -52,6 +52,11 @@ export function fakeRelearnPolicyOutput(instructions: string) {
 export function fakeShapeOutput(instructions: string) {
   const firstArea = /^- `([^`]+)` \(/m.exec(instructions)?.[1];
   return {
+    card: {
+      headline: "Placeholder spec from the fake worker; no model read the request or the code.",
+      attention: ["This spec came from the fake worker, not a model."],
+      notVerified: ["Nothing in the request or the code was read."],
+    },
     spec: "Placeholder spec from the fake worker. It describes no real change, because no model read the request or the code.",
     acceptanceCriteria: ["The behaviour described in the request can be observed.", "The existing tests still pass."],
     areaIds: firstArea ? [firstArea] : [],
@@ -128,8 +133,18 @@ export function fakeBuild(task: WorkerTask) {
   if (refusal) throw new Error(`Fake worker: the write was refused. ${refusal}`);
   mkdirSync(path.dirname(resolved), { recursive: true });
   appendFileSync(resolved, `Placeholder change from the fake worker, written ${new Date().toISOString()}. No model wrote this.\n`);
+  return fakeBuildText(`it added a line to \`${relPosix}\`${deleted ? ` and deleted \`${deleted}\`` : ""}`);
+}
+
+/** The fake worker's answer for a build, with no file written: `what` says what it did. */
+export function fakeBuildText(what = "it changed no file in this run") {
   return {
-    summary: `Placeholder from the fake worker: it added a line to \`${relPosix}\`${deleted ? ` and deleted \`${deleted}\`` : ""} and did not implement the spec. No model read the spec or the code.`,
+    card: {
+      headline: "Placeholder change from the fake worker; it does not implement the spec.",
+      attention: ["This change came from the fake worker, not a model."],
+      notVerified: ["Nothing in the spec or the code was read."],
+    },
+    summary: `Placeholder from the fake worker: ${what} and did not implement the spec. No model read the spec or the code.`,
     criteria: [
       {
         criterion: "The work described in the spec is done.",
@@ -214,9 +229,10 @@ export function fakeOutputFor(task: WorkerTask): unknown {
     // Echo the guides, so tests can see which reached the reviewer.
     return guides.length ? { ...review, summary: `${review.summary} ${fakeGuidesLine(guides)}` } : review;
   }
-  // A revision is a build that also answers the review's findings.
-  if ("criteria" in properties && task.access === "write") {
-    const built = fakeBuild(task);
+  // A revision is a build that also answers the review's findings. Read-only, it only rewrites its
+  // answer (the shipyard asked it to shorten the text) and writes nothing.
+  if ("criteria" in properties) {
+    const built = task.access === "write" ? fakeBuild(task) : fakeBuildText();
     // Echo the guides, so tests can see which reached the building agent.
     const output = guides.length ? { ...built, notes: [...built.notes, fakeGuidesLine(guides)] } : built;
     return "answers" in properties

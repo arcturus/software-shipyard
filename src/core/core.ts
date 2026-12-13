@@ -30,8 +30,11 @@ import {
   RESTRICTIVENESS,
   REVIEW_KINDS,
   ShipyardError,
+  TEXT_LIMITS,
+  TooLongError,
   assumptionQuestion,
   changeTier,
+  countWords,
   guideRoleOf,
   isLoosening,
   reviewPassed,
@@ -49,6 +52,8 @@ import {
   type AutomationSwitch,
   type BudgetPayload,
   type BuildConfig,
+  type ChangeAccount,
+  type ChangeFacts,
   type ChangeHost,
   type ChangePayload,
   type ChangedFile,
@@ -57,6 +62,8 @@ import {
   type CreateProjectInput,
   type CreateWorkItemInput,
   type DecideInput,
+  type DecisionCard,
+  type DecisionCardInput,
   type Guide,
   type GuidePayload,
   type GuideRole,
@@ -116,6 +123,11 @@ export interface CoreOptions {
   handlers: JobHandler[];
   /** Where pull requests live. Without one, changes have no pull request and merge locally. */
   changeHost?: ChangeHost;
+  /**
+   * The address the owner opens the shipyard's web app at, for links in pull requests. Without
+   * one, a pull request names the item's path in the web app instead of linking to it.
+   */
+  publicUrl?: string;
   /** Where guides are read from. Read-only. Without one, guides cannot be added or checked for updates. */
   guideSource?: GuideSource;
   /** For tests. */
@@ -197,6 +209,7 @@ export class Core implements ShipyardCore {
   private readonly now: () => Date;
   private readonly active = new Map<string, { job: Job; controller: AbortController }>();
   private readonly changeHost: ChangeHost | undefined;
+  private readonly publicUrl: string | undefined;
   private readonly guideSource: GuideSource | undefined;
   /** Build jobs that submitted a change in this process, so their cost and the chain go to that change. */
   private readonly submitted = new Set<string>();
@@ -215,6 +228,7 @@ export class Core implements ShipyardCore {
     this.handlers = new Map(options.handlers.map((handler) => [handler.type, handler]));
     this.now = options.now ?? (() => new Date());
     this.changeHost = options.changeHost;
+    this.publicUrl = isText(options.publicUrl) ? options.publicUrl.trim().replace(/\/+$/, "") : undefined;
     this.guideSource = options.guideSource;
   }
 
@@ -638,6 +652,8 @@ export class Core implements ShipyardCore {
       }
       if (input.kind === "spec") {
         let spec = checkSpecPayload(payload);
+        // Whoever proposes it, a spec's text stays within the limits the owner reads at.
+        checkSpecLimits(input.body, spec);
         // Assumptions stay only in specs that stay in tier 1 areas, with the owner's switch on.
         // Whoever proposes the spec, every other assumption goes to the owner as an open question.
         if (spec.assumptions && assumptionsProblem(this.loadProject(projectId), policy, spec) !== undefined) {
@@ -1746,6 +1762,12 @@ export class Core implements ShipyardCore {
 
   private saveChange(projectId: string, change: WorkChange): void {
     change.updatedAt = this.iso();
+    // An escalation always shows on the card, wherever it was decided.
+    if (change.card) {
+      const others = change.card.attention.filter((line) => !line.startsWith(ESCALATED_PREFIX));
+      const attention = change.escalated ? [`${ESCALATED_PREFIX}${oneLine(change.escalated)}`, ...others] : others;
+      change.card = { ...change.card, attention };
+    }
     this.yard.writeYaml(clean({ ...change }), "projects", projectId, "work", change.workItemId, "change.yaml");
   }
 
@@ -1793,14 +1815,24 @@ export class Core implements ShipyardCore {
   private async submitChange(
     job: Job,
     workItemId: string,
-    input: { account: string; checks: CheckResult[] },
+    input: { account: string; details?: string; card?: DecisionCardInput; checks: CheckResult[] },
     actor: Actor,
   ): Promise<WorkChange> {
     this.assertJobFor(job, workItemId, ["build", "revise"], "submit its change");
     if (!input || typeof input !== "object" || typeof input.account !== "string") {
       throw new ShipyardError("invalid", "A change needs the builder's account of what it did.");
     }
+    if (input.details !== undefined && typeof input.details !== "string") {
+      throw new ShipyardError("invalid", "The details of an account must be text.");
+    }
     const checks = checkChecks(input.checks);
+    // The agent's own words stay within the limits; the core's facts and lines are added below.
+    const first = job.type === "build";
+    const account = trimEnd(input.account);
+    checkWords("account", account, first ? TEXT_LIMITS.builderAccountWords : TEXT_LIMITS.reviserAccountWords);
+    const agentCard = input.card === undefined || input.card === null ? undefined : checkCardShape(input.card);
+    if (agentCard) checkCardLimits(agentCard);
+    const details = isText(input.details) ? trimEnd(input.details) : undefined;
     return this.yard.exclusive(async () => {
       const project = this.loadProject(job.projectId);
       if (project.mode.access !== "act") {
@@ -1809,7 +1841,6 @@ export class Core implements ShipyardCore {
       const work = this.loadWork(project.id, workItemId);
       const record = this.buildRecord(project.id, workItemId);
       const existing = this.changeOf(project.id, workItemId);
-      const first = job.type === "build";
       const stateOk = first ? work.status === "building" : work.status === "in-review" && existing?.next === "revise";
       if (!stateOk || !record || !fs.existsSync(record.path)) {
         throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; a ${job.type} job cannot submit a change for it now.`);
@@ -1832,8 +1863,36 @@ export class Core implements ShipyardCore {
       }
       const outsideSpec = this.outsideSpec(project.id, work.id, files);
       const tier = changeTier(files, checks);
-      const account = trimEnd(input.account);
       const ref = { type: "work" as const, id: work.id };
+      const round = first || !existing ? 0 : roundsUsed(existing);
+      const spec = this.specOf(project.id, work.id);
+      const lines = await lineCounts(record.path, baseCommit, headCommit).catch(() => ({ added: 0, removed: 0 }));
+      const card = changeCard(agentCard, {
+        facts: {
+          files: files.length,
+          linesAdded: lines.added,
+          linesRemoved: lines.removed,
+          tier,
+          checksPassed: checks.filter((check) => check.ok).length,
+          checksFailed: checks.filter((check) => !check.ok).length,
+          checksSkipped: skippedChecks(project.build?.checks ?? [], checks).length,
+          outsideSpec,
+          round,
+        },
+        required: requiredAttention({
+          files,
+          checks,
+          configured: project.build?.checks ?? [],
+          outsideSpec,
+          escalated: first ? undefined : existing?.escalated,
+          assumptions: specAssumptions(spec?.assumptions, spec?.assumptionRecords).filter((entry) => entry.state === "kept").length,
+          dependencies: await newDependencies(record.path, baseCommit, headCommit, files).catch(() => []),
+        }),
+        first,
+      });
+      const entry: ChangeAccount = clean({ round, account, details, at: this.iso(), jobId: job.id });
+      // The latest account in full, as older readers expect it.
+      const latest = details ? `${account}\n\n${details}` : account;
       let change: WorkChange;
       if (first || !existing) {
         change = {
@@ -1846,7 +1905,9 @@ export class Core implements ShipyardCore {
           checks,
           outsideSpec,
           reviews: [],
-          account,
+          card,
+          account: latest,
+          accounts: [entry],
           next: this.hostRepo(project) ? "open-pr" : "review",
           budgetUsd: job.budgetUsd,
           spentUsd: 0,
@@ -1867,18 +1928,22 @@ export class Core implements ShipyardCore {
         const after = existing.sentBack
           ? `the shipyard sent it back (${existing.sentBack.reason === "conflict" ? "a conflict with" : "checks failing after merging"} \`${existing.sentBack.target}\`)`
           : `review round ${existing.reviews.length}`;
-        change = { ...existing, baseCommit, headCommit, files, tier, checks, outsideSpec, account, next: "review" };
+        // Earlier accounts are kept as they were written; this round's is added after them.
+        const accounts = [...(existing.accounts ?? []), entry];
+        change = { ...existing, baseCommit, headCommit, files, tier, checks, outsideSpec, card, account: latest, accounts, next: "review" };
         delete change.held;
         // The send-back is answered, and an earlier update no longer describes the head.
         delete change.sentBack;
         delete change.update;
         this.saveChange(project.id, change);
         this.record({ actor, projectId: project.id, action: "change.revised", subject: work.id, ref, detail: `${files.length} file(s), now at ${headCommit.slice(0, 12)}, tier ${tier}` });
+        // The pull request gets the card and a link, not the account.
+        const summary = [cardMarkdown(card), "", itemLink(this.publicUrl, project.id, work.id)].join("\n");
         await this.commentOnPr(
           change,
           moved
-            ? `**Revised** after ${after}. Now at \`${headCommit.slice(0, 12)}\`.\n\n${account}`
-            : `**No revision** after ${after}: the builder changed nothing.\n\n${account}`,
+            ? `**Revised** after ${after}. Now at \`${headCommit.slice(0, 12)}\`.\n\n${summary}`
+            : `**No revision** after ${after}: the builder changed nothing.\n\n${summary}`,
         );
       }
       await this.yard.commit(`change.${first ? "built" : "revised"} ${project.id}/${work.id} by ${describe(actor)}`);
@@ -1985,7 +2050,7 @@ export class Core implements ShipyardCore {
         head: change.branch,
         base: target,
         title: work.title,
-        body: pullRequestBody(work, spec, change, repo),
+        body: pullRequestBody(work, spec, change, repo, this.publicUrl),
       });
       change.next = "review";
       delete change.held;
@@ -2057,7 +2122,7 @@ export class Core implements ShipyardCore {
       projectId: work.projectId,
       kind: "change",
       title: work.title,
-      body: change.account,
+      body: accountsBody(change),
       anchor: { commit: change.headCommit, date: at.slice(0, 10) },
       evidence: [],
       payload: changePayload(change),
@@ -4286,6 +4351,7 @@ function changePayload(change: WorkChange): ChangePayload {
     reviews: change.reviews,
     escalated: change.escalated,
     update: change.update,
+    card: change.card,
   });
 }
 
@@ -4311,12 +4377,21 @@ function oneLine(text: string): string {
 }
 
 /** The description of a change's pull request. Exported for tests. */
-export function pullRequestBody(work: WorkItem, spec: WorkSpec | undefined, change: WorkChange, repo: string): string {
+export function pullRequestBody(
+  work: WorkItem,
+  spec: WorkSpec | undefined,
+  change: WorkChange,
+  repo: string,
+  publicUrl?: string,
+): string {
   const lines: string[] = [];
   lines.push(`Opened by the Software Shipyard for work item \`${work.id}\`.`);
   if (work.source.type === "github-issue" && work.source.repo.toLowerCase() === repo.toLowerCase()) {
     lines.push("", `Closes #${work.source.number}`);
   }
+  // The card first; the agent's full account stays in the shipyard, behind the link.
+  if (change.card) lines.push("", cardMarkdown(change.card));
+  lines.push("", itemLink(publicUrl, work.projectId, work.id));
   lines.push("", "## Acceptance criteria", "");
   const criteria = spec?.acceptanceCriteria ?? [];
   lines.push(...(criteria.length > 0 ? criteria.map((criterion) => `- ${oneLine(criterion)}`) : ["None recorded."]));
@@ -4348,9 +4423,179 @@ export function pullRequestBody(work: WorkItem, spec: WorkSpec | undefined, chan
       ? change.checks.map((check) => `- ${check.ok ? "passed" : "FAILED"}: \`${oneLine(check.command)}\``)
       : ["No checks are configured for this project."]),
   );
-  lines.push("", "## The builder's account", "", change.account || "(none)");
   lines.push("", "An agent review follows as comments. No person has read this change yet.");
   return lines.join("\n");
+}
+
+/** The line that starts the core's attention line for an escalated change. */
+const ESCALATED_PREFIX = "Escalated to a person: ";
+/** How `outsideSpec` names paths in no code area. */
+const NO_AREA = "(no area)";
+
+/** Where a work item is in the shipyard's web app: a link with a public address, otherwise its path. */
+function itemLink(publicUrl: string | undefined, projectId: string, workItemId: string): string {
+  const itemPath = `/projects/${projectId}/work/${workItemId}`;
+  return publicUrl
+    ? `[Open work item \`${workItemId}\` in the Software Shipyard](${publicUrl}${itemPath})`
+    : `In the Software Shipyard: work item \`${workItemId}\`, at \`${itemPath}\` in its web app. The full account is there.`;
+}
+
+/** Up to five entries, then how many more. */
+function shortList(entries: string[]): string {
+  return entries.length <= 5 ? entries.join(", ") : `${entries.slice(0, 5).join(", ")} and ${entries.length - 5} more`;
+}
+
+/** The facts of a change's card as short phrases. */
+function factLines(facts: ChangeFacts): string[] {
+  const checks =
+    facts.checksPassed + facts.checksFailed + facts.checksSkipped === 0
+      ? "no checks configured"
+      : [
+          `${facts.checksPassed} check(s) passed`,
+          ...(facts.checksFailed ? [`${facts.checksFailed} failed`] : []),
+          ...(facts.checksSkipped ? [`${facts.checksSkipped} not run`] : []),
+        ].join(", ");
+  return [
+    `${facts.files} file(s), +${facts.linesAdded} −${facts.linesRemoved} lines`,
+    `tier ${facts.tier}`,
+    checks,
+    facts.outsideSpec.length ? `outside the spec: ${facts.outsideSpec.join(", ")}` : "inside the spec's areas",
+    facts.round === 0 ? "build" : `revision after round ${facts.round}`,
+  ];
+}
+
+/** A card as markdown, for pull requests and their comments. */
+function cardMarkdown(card: DecisionCard): string {
+  const lines = [`**${oneLine(card.headline)}**`];
+  if (card.facts) lines.push("", factLines(card.facts).join(" · "));
+  lines.push("", "**Worth your attention**", "");
+  lines.push(...(card.attention.length ? card.attention.map((line) => `- ${oneLine(line)}`) : ["Nothing unusual."]));
+  lines.push("", "**Not verified**", "");
+  lines.push(...(card.notVerified.length ? card.notVerified.map((line) => `- ${oneLine(line)}`) : ["Nothing listed."]));
+  return lines.join("\n");
+}
+
+/** Configured checks with no result: they did not run. */
+function skippedChecks(configured: readonly string[], checks: readonly CheckResult[]): string[] {
+  const ran = new Set(checks.map((check) => check.command));
+  return configured.filter((command) => !ran.has(command));
+}
+
+/**
+ * The lines the core always puts under "Worth your attention" when they apply, whatever the agent
+ * wrote: failed or skipped checks, areas outside the spec, paths in no area, an escalation, the
+ * shaping agent's assumptions, deleted files and new dependencies.
+ */
+function requiredAttention(input: {
+  files: ChangedFile[];
+  checks: CheckResult[];
+  configured: readonly string[];
+  outsideSpec: string[];
+  escalated: string | undefined;
+  assumptions: number;
+  dependencies: string[];
+}): string[] {
+  const lines: string[] = [];
+  if (input.escalated) lines.push(`${ESCALATED_PREFIX}${oneLine(input.escalated)}`);
+  for (const check of input.checks.filter((entry) => !entry.ok)) lines.push(`Check failed: \`${oneLine(check.command)}\`.`);
+  for (const command of skippedChecks(input.configured, input.checks)) lines.push(`Check not run: \`${oneLine(command)}\`.`);
+  const areas = input.outsideSpec.filter((id) => id !== NO_AREA);
+  if (areas.length) lines.push(`Touches areas the spec did not name: ${areas.join(", ")}.`);
+  const unmapped = input.files.filter((file) => file.areaId === null).map((file) => `\`${file.path}\``);
+  if (unmapped.length) lines.push(`Paths in ${NO_AREA}, governed as tier 3: ${shortList(unmapped)}.`);
+  if (input.assumptions > 0) lines.push(`Built on ${input.assumptions} assumption(s) of the shaping agent.`);
+  const deleted = input.files.filter((file) => file.status === "deleted").map((file) => `\`${file.path}\``);
+  if (deleted.length) lines.push(`Deletes ${shortList(deleted)}.`);
+  if (input.dependencies.length) lines.push(`New dependency: ${shortList(input.dependencies)}.`);
+  return lines;
+}
+
+/**
+ * A change's card: the core's required lines first, then the agent's bullets, and the facts.
+ * Without an agent's card, the core writes a plain headline from the facts.
+ */
+function changeCard(
+  agent: DecisionCardInput | undefined,
+  input: { facts: ChangeFacts; required: string[]; first: boolean },
+): DecisionCard {
+  const { facts } = input;
+  const checks =
+    facts.checksFailed > 0
+      ? `${facts.checksFailed} check(s) failed`
+      : facts.checksPassed > 0
+        ? "checks passed"
+        : "no checks ran";
+  const headline = agent?.headline ?? `${input.first ? "Built" : "Revised"} the change: ${facts.files} file(s); ${checks}.`;
+  return {
+    headline,
+    attention: [...input.required, ...(agent?.attention ?? [])],
+    notVerified: [...(agent?.notVerified ?? [])],
+    facts,
+  };
+}
+
+/** The accounts of a change by round, for its review item. A change without rounds gives its one account. */
+function accountsBody(change: WorkChange): string {
+  if (!change.accounts?.length) return change.account;
+  return change.accounts
+    .map((entry) =>
+      [
+        `### ${entry.round === 0 ? "Build" : `Revision after round ${entry.round}`}`,
+        "",
+        entry.account,
+        ...(entry.details ? ["", entry.details] : []),
+      ].join("\n"),
+    )
+    .join("\n\n");
+}
+
+/** Lines added and removed between two commits. Binary files count as none. */
+async function lineCounts(cwd: string, base: string, head: string): Promise<{ added: number; removed: number }> {
+  const out = await repoGit(cwd, ["diff", "--numstat", "-M", "--no-ext-diff", base, head]);
+  let added = 0;
+  let removed = 0;
+  for (const line of out.split("\n")) {
+    const [plus, minus] = line.split("\t");
+    if (plus && /^\d+$/.test(plus)) added += Number(plus);
+    if (minus && /^\d+$/.test(minus)) removed += Number(minus);
+  }
+  return { added, removed };
+}
+
+const DEPENDENCY_LISTS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] as const;
+
+/**
+ * Packages a change adds to the dependency lists of a `package.json`: a name in one of the lists at
+ * `head` that was in none of them at `base`. Other manifests are not looked at.
+ */
+async function newDependencies(cwd: string, base: string, head: string, files: ChangedFile[]): Promise<string[]> {
+  const found: string[] = [];
+  for (const file of files) {
+    if (file.status === "deleted" || !(file.path === "package.json" || file.path.endsWith("/package.json"))) continue;
+    const after = await jsonAt(cwd, head, file.path);
+    if (!after) continue;
+    const before = await jsonAt(cwd, base, file.path);
+    const known = new Set(DEPENDENCY_LISTS.flatMap((list) => Object.keys(objectOf(before?.[list]))));
+    for (const list of DEPENDENCY_LISTS) {
+      for (const name of Object.keys(objectOf(after[list]))) {
+        if (!known.has(name)) found.push(`\`${name}\` in \`${file.path}\``);
+      }
+    }
+  }
+  return [...new Set(found)];
+}
+
+/** A JSON object stored at `file` in `commit`, or undefined when there is none. */
+async function jsonAt(cwd: string, commit: string, file: string): Promise<Record<string, unknown> | undefined> {
+  try {
+    return objectOf(JSON.parse(await repoGit(cwd, ["show", `${commit}:${file}`])));
+  } catch {
+    return undefined;
+  }
+}
+
+function objectOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
 function reviewComment(round: ReviewRound, wantedCriteria: number, escalated: string | undefined): string {
@@ -4656,6 +4901,7 @@ function checkSpecPayload(payload: unknown): SpecPayload {
     }
     return { question: entry.question.trim(), assumption: entry.assumption.trim(), reason: entry.reason.trim() };
   });
+  const card = candidate.card === undefined || candidate.card === null ? undefined : checkCardShape(candidate.card);
   return {
     workItemId: candidate.workItemId,
     acceptanceCriteria: texts(candidate.acceptanceCriteria, "acceptanceCriteria"),
@@ -4665,7 +4911,61 @@ function checkSpecPayload(payload: unknown): SpecPayload {
     outOfScope: texts(candidate.outOfScope, "outOfScope"),
     memoryRefs,
     ...(assumptions.length > 0 ? { assumptions } : {}),
+    ...(card ? { card } : {}),
   };
+}
+
+/** A card's headline and bullets, trimmed. Only the shape is checked here; `checkCardLimits` checks the lengths. */
+function checkCardShape(value: unknown): DecisionCardInput {
+  const candidate = value as Partial<DecisionCard> | null;
+  if (!candidate || typeof candidate !== "object") {
+    throw new ShipyardError("invalid", "card must be an object with a headline, attention bullets and not-verified bullets.");
+  }
+  if (!isText(candidate.headline)) throw new ShipyardError("invalid", "card.headline: a card needs a headline.");
+  const bullets = (list: unknown, name: string): string[] => {
+    if (list === undefined || list === null) return [];
+    if (!Array.isArray(list) || !list.every((entry) => typeof entry === "string")) {
+      throw new ShipyardError("invalid", `${name} must be a list of text.`);
+    }
+    return list.map((entry: string) => oneLine(entry)).filter(Boolean);
+  };
+  return {
+    headline: oneLine(candidate.headline),
+    attention: bullets(candidate.attention, "card.attention"),
+    notVerified: bullets(candidate.notVerified, "card.notVerified"),
+  };
+}
+
+/** Throws a `TooLongError` naming `field` when `text` has more than `limit` words. */
+function checkWords(field: string, text: string, limit: number): void {
+  const words = countWords(text);
+  if (words > limit) {
+    throw new TooLongError(field, `${field} is ${words} words; the limit is ${limit}. Shorten ${field}.`);
+  }
+}
+
+/** Throws a `TooLongError` naming `field` when `list` has more than `limit` entries. */
+function checkCount(field: string, list: readonly unknown[], limit: number): void {
+  if (list.length > limit) {
+    throw new TooLongError(field, `${field} has ${list.length} entries; the limit is ${limit}. Keep only the ${limit} that matter most in ${field}.`);
+  }
+}
+
+/** The limits of `TEXT_LIMITS` on a card an agent wrote. */
+function checkCardLimits(card: DecisionCardInput): void {
+  checkWords("card.headline", card.headline, TEXT_LIMITS.headlineWords);
+  checkCount("card.attention", card.attention, TEXT_LIMITS.attentionItems);
+  card.attention.forEach((entry, index) => checkWords(`card.attention[${index}]`, entry, TEXT_LIMITS.bulletWords));
+  checkCount("card.notVerified", card.notVerified, TEXT_LIMITS.notVerifiedItems);
+  card.notVerified.forEach((entry, index) => checkWords(`card.notVerified[${index}]`, entry, TEXT_LIMITS.bulletWords));
+}
+
+/** The limits on a proposed spec: its body, each criterion, the reason of each memory reference, and its card. */
+function checkSpecLimits(body: string, spec: SpecPayload): void {
+  checkWords("body", body, TEXT_LIMITS.specBodyWords);
+  spec.acceptanceCriteria.forEach((criterion, index) => checkWords(`acceptanceCriteria[${index}]`, criterion, TEXT_LIMITS.criterionWords));
+  spec.memoryRefs.forEach((ref, index) => checkWords(`memoryRefs[${index}].why`, ref.why, TEXT_LIMITS.memoryRefWhyWords));
+  if (spec.card) checkCardLimits(spec.card);
 }
 
 function checkWorkSource(source: unknown): WorkSource {

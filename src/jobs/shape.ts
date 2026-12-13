@@ -4,6 +4,7 @@ import {
   MEMORY_KINDS,
   RESTRICTIVENESS,
   ShipyardError,
+  TEXT_LIMITS,
   specAssumptions,
   specQuestions,
   type CodeArea,
@@ -18,19 +19,33 @@ import {
   type Tier,
   type WorkItem,
 } from "../core/types.js";
-import { anchorFor, plural, requireCheckout, runWorkerTask, toJsonSchema } from "./common.js";
+import {
+  anchorFor,
+  cardSchema,
+  plural,
+  requireCheckout,
+  runWorkerTask,
+  shortenInstructions,
+  submitWithShortening,
+  toJsonSchema,
+} from "./common.js";
 
 // ------------------------------------------------------------------ output
 
 export const shapeOutputSchema = z.object({
+  card: cardSchema("What will be done.").optional(),
   spec: z
     .string()
     .min(1)
-    .describe("Markdown, 150 to 400 words: what will change and how, written so the owner can review it in a few minutes."),
+    .describe(
+      `Markdown, at most ${TEXT_LIMITS.specBodyWords} words: the approach and the risks only, for a reader who has the request and the acceptance criteria in front of them.`,
+    ),
   acceptanceCriteria: z
     .array(z.string().min(1))
     .min(1)
-    .describe("Statements that can each be checked as true or false once the work is done."),
+    .describe(
+      `Statements that can each be checked as true or false once the work is done, at most ${TEXT_LIMITS.criterionWords} words each.`,
+    ),
   areaIds: z.array(z.string()).describe("Ids of the code areas the work is expected to touch, from the list given."),
   openQuestions: z.array(z.string()).describe("What you could not determine and the owner must answer. Empty if none."),
   assumptions: z
@@ -49,7 +64,10 @@ export const shapeOutputSchema = z.object({
       z.object({
         kind: z.enum(MEMORY_KINDS),
         id: z.string().min(1).describe("The entry's id, exactly as given."),
-        why: z.string().min(1).describe("One sentence on how this entry shaped the spec."),
+        why: z
+          .string()
+          .min(1)
+          .describe(`One sentence, at most ${TEXT_LIMITS.memoryRefWhyWords} words, on how this entry shaped the spec.`),
       }),
     )
     .describe("The memory entries you actually relied on. Empty if none applied."),
@@ -282,8 +300,11 @@ export function buildInstructions(input: {
     "",
     "## What to return",
     "",
-    "- `spec`: markdown, 150 to 400 words. Start with one or two sentences on what changes for the person who asked. Then the approach: which parts change and how, naming files. Then any risk worth knowing. No headings deeper than `###`, and no restating of the request.",
-    "- `acceptanceCriteria`: three to eight statements, each checkable as true or false when the work is done, and each about observable behaviour or a test, not about effort. \"Starting a job with a negative budget returns a 400 error\" is checkable; \"budget validation is improved\" is not.",
+    "The owner reads the card first and opens the rest only when needed. The shipyard refuses an answer over any word limit below.",
+    "",
+    `- \`card\`: the short card the owner decides from. \`headline\`: one sentence, at most ${TEXT_LIMITS.headlineWords} words, on what will be done. \`attention\`: zero to ${TEXT_LIMITS.attentionItems} bullets, at most ${TEXT_LIMITS.bulletWords} words each, only for what is unusual or risky; empty is a valid and common answer. \`notVerified\`: zero to ${TEXT_LIMITS.notVerifiedItems} bullets, at most ${TEXT_LIMITS.bulletWords} words each, on what you could not check.`,
+    `- \`spec\`: markdown, at most ${TEXT_LIMITS.specBodyWords} words: the approach (which parts change and how, naming files) and any risk worth knowing. Nothing that repeats the request or the acceptance criteria. No headings deeper than \`###\`.`,
+    `- \`acceptanceCriteria\`: three to eight statements, at most ${TEXT_LIMITS.criterionWords} words each, each checkable as true or false when the work is done, and each about observable behaviour or a test, not about effort. State each thing once. "Starting a job with a negative budget returns a 400 error" is checkable; "budget validation is improved" is not.`,
     "- `areaIds`: the ids, from the list above, of the areas the work will touch. Only ids from that list.",
     "- `openQuestions`: what you could not determine from the request, the memory or the code, phrased as questions the owner can answer. Prefer a question to a guess. Empty if there are none.",
     ...(assume
@@ -292,7 +313,7 @@ export function buildInstructions(input: {
         ]
       : []),
     "- `outOfScope`: related things this work will deliberately not do, so nobody expects them.",
-    "- `memoryRefs`: the memory entries you actually relied on, with the kind and id exactly as given above and one sentence on why each matters here. Do not list an entry just because it exists.",
+    `- \`memoryRefs\`: the memory entries you actually relied on, with the kind and id exactly as given above and one sentence of at most ${TEXT_LIMITS.memoryRefWhyWords} words on why each matters here. Do not list an entry just because it exists.`,
     "- `evidence`: the repo-relative files you opened that the spec rests on. Do not list a file you did not open.",
     "",
     "## Rules for the writing",
@@ -380,68 +401,86 @@ export const shapeHandler: JobHandler = {
         }${redraft ? `, redrafting ${String(redraftOf)} with ${plural(redraft.questions.filter((q) => q.state !== "open").length + (redraft.assumptions ?? []).filter((a) => a.state === "replaced").length, "settled point")}` : ""}`,
       );
 
-      const { output, result } = await runWorkerTask(ctx, {
-        instructions: buildInstructions({
-          project: ctx.project,
-          item,
-          areas: ctx.policy.codeAreas,
-          memory,
-          rejected,
-          ...(redraft ? { redraft } : {}),
-        }),
-        cwd: repoPath,
-        schema: shapeOutputSchema,
-        jsonSchema: shapeJsonSchema,
-        maxTurns: 120,
-        what: "a spec",
+      const instructions = buildInstructions({
+        project: ctx.project,
+        item,
+        areas: ctx.policy.codeAreas,
+        memory,
+        rejected,
+        ...(redraft ? { redraft } : {}),
       });
-
-      // Keep only areas and memory entries that exist: the spec must not cite what is not there.
-      const areasById = new Map(ctx.policy.codeAreas.map((area) => [area.id, area]));
-      const areaIds: string[] = [];
-      for (const raw of output.areaIds) {
-        const id = raw.trim();
-        if (!areasById.has(id)) {
-          ctx.log(`Left out area "${raw}": it is not a confirmed area of this project.`);
-        } else if (!areaIds.includes(id)) {
-          areaIds.push(id);
-        }
-      }
-      const known = new Set(memory.map((entry) => `${entry.kind}/${entry.id}`));
-      const memoryRefs = output.memoryRefs.filter((ref) => {
-        if (known.has(`${ref.kind}/${ref.id}`)) return true;
-        ctx.log(`Left out a reference to ${ref.kind} "${ref.id}": there is no such memory entry.`);
-        return false;
-      });
-
-      const tier = governingTier(areaIds.map((id) => areasById.get(id)!));
-      // Passed on as returned: the core decides whether the spec may keep them or turns them into open questions.
-      const assumptions = output.assumptions ?? [];
-      const payload: SpecPayload = {
-        workItemId,
-        acceptanceCriteria: output.acceptanceCriteria,
-        areaIds,
-        tier,
-        openQuestions: output.openQuestions,
-        outOfScope: output.outOfScope,
-        memoryRefs,
-        ...(assumptions.length ? { assumptions } : {}),
+      let cost = 0;
+      const ask = async (text: string, what: string): Promise<ShapeOutput> => {
+        const { output, result } = await runWorkerTask(ctx, {
+          instructions: text,
+          cwd: repoPath,
+          schema: shapeOutputSchema,
+          jsonSchema: shapeJsonSchema,
+          maxTurns: 120,
+          what,
+        });
+        cost += result.costUsd;
+        return output;
       };
-      await ctx.propose({
-        kind: "spec",
-        title: `Spec: ${item.title}`,
-        body: output.spec.trim(),
-        anchor,
-        evidence: output.evidence,
-        payload,
-        jobId: ctx.job.id,
-      });
+      const first = await ask(instructions, "a spec");
+
+      const areasById = new Map(ctx.policy.codeAreas.map((area) => [area.id, area]));
+      const known = new Set(memory.map((entry) => `${entry.kind}/${entry.id}`));
+      // Proposes the spec and returns what was proposed, for the summary.
+      const propose = async (
+        output: ShapeOutput,
+      ): Promise<{ output: ShapeOutput; areaIds: string[]; tier: Tier | null; assumptions: number }> => {
+        // Keep only areas and memory entries that exist: the spec must not cite what is not there.
+        const areaIds: string[] = [];
+        for (const raw of output.areaIds) {
+          const id = raw.trim();
+          if (!areasById.has(id)) {
+            ctx.log(`Left out area "${raw}": it is not a confirmed area of this project.`);
+          } else if (!areaIds.includes(id)) {
+            areaIds.push(id);
+          }
+        }
+        const memoryRefs = output.memoryRefs.filter((ref) => {
+          if (known.has(`${ref.kind}/${ref.id}`)) return true;
+          ctx.log(`Left out a reference to ${ref.kind} "${ref.id}": there is no such memory entry.`);
+          return false;
+        });
+
+        const tier = governingTier(areaIds.map((id) => areasById.get(id)!));
+        // Passed on as returned: the core decides whether the spec may keep them or turns them into open questions.
+        const assumptions = output.assumptions ?? [];
+        const payload: SpecPayload = {
+          workItemId,
+          acceptanceCriteria: output.acceptanceCriteria,
+          areaIds,
+          tier,
+          openQuestions: output.openQuestions,
+          outOfScope: output.outOfScope,
+          memoryRefs,
+          ...(assumptions.length ? { assumptions } : {}),
+          ...(output.card ? { card: output.card } : {}),
+        };
+        // The core refuses text over the limits; then the agent is asked once to shorten it.
+        await ctx.propose({
+          kind: "spec",
+          title: `Spec: ${item.title}`,
+          body: output.spec.trim(),
+          anchor,
+          evidence: output.evidence,
+          payload,
+          jobId: ctx.job.id,
+        });
+        return { output, areaIds, tier, assumptions: assumptions.length };
+      };
+      const { output, areaIds, tier, assumptions } = await submitWithShortening(ctx, first, propose, (refusal, previous) =>
+        ask(shortenInstructions(instructions, refusal, previous), "a shorter spec"),
+      );
 
       const summary = `Drafted a spec for "${item.title}" with ${plural(output.acceptanceCriteria.length, "acceptance criterion", "acceptance criteria")} and ${plural(output.openQuestions.length, "open question")}${
-        assumptions.length ? `, proposing ${plural(assumptions.length, "assumption")}` : ""
+        assumptions ? `, proposing ${plural(assumptions, "assumption")}` : ""
       }. It touches ${
         areaIds.length ? `${plural(areaIds.length, "area")} (governing tier ${tier})` : "no confirmed area"
-      }. Cost $${result.costUsd.toFixed(2)}.`;
+      }. Cost $${cost.toFixed(2)}.`;
       ctx.log(summary);
       return { summary };
     } catch (error) {
