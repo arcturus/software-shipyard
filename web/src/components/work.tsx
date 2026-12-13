@@ -1,6 +1,14 @@
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import type { CodeArea, QueueItem, SpecPayload, SpecQuestion, WorkItem, WorkStatus } from "../../../src/core/types";
+import type {
+  CodeArea,
+  QueueItem,
+  SpecAssumptionRecord,
+  SpecPayload,
+  SpecQuestion,
+  WorkItem,
+  WorkStatus,
+} from "../../../src/core/types";
 import { api } from "../api";
 import {
   KIND_LABEL,
@@ -10,6 +18,7 @@ import {
   WORK_STATUS_LABEL,
   formatDate,
   formatDateTime,
+  specAssumptionsOf,
   specQuestionsOf,
 } from "../lib/model";
 import { ActorText, ErrorNote, TierBadge } from "./ui";
@@ -120,6 +129,8 @@ export function SpecDetails({
   hideCriteria = false,
   hideQuestions = false,
   questions,
+  hideAssumptions = false,
+  assumptionRecords,
 }: {
   projectId: string;
   spec: SpecPayload;
@@ -130,6 +141,10 @@ export function SpecDetails({
   hideQuestions?: boolean;
   /** The owner's answers an accepted spec was given with, if any. Shown read-only. */
   questions?: SpecQuestion[];
+  /** When the caller shows the assumptions itself, with their state. */
+  hideAssumptions?: boolean;
+  /** The assumptions as the owner left them on an accepted spec, if any were replaced. Shown read-only. */
+  assumptionRecords?: SpecAssumptionRecord[];
 }) {
   const byId = new Map((areas ?? []).map((a) => [a.id, a]));
   return (
@@ -201,6 +216,17 @@ export function SpecDetails({
               ))}
             </ul>
           )}
+        </section>
+      )}
+
+      {hideAssumptions || !spec.assumptions || spec.assumptions.length === 0 ? null : (
+        <section>
+          <h4>Assumptions</h4>
+          <p className="muted">
+            Open points the shaping agent settled itself, not your word. The builder follows each as direction, and the
+            reviewer holds the change to it; one you replaced was given as your answer.
+          </p>
+          <SpecAssumptionList assumptions={specAssumptionsOf(spec.assumptions, assumptionRecords)} />
         </section>
       )}
 
@@ -419,6 +445,164 @@ function QuestionControls({
           {question.state !== "open" ? (
             <button type="button" className="link-button" onClick={() => void settle({ state: "open" })} disabled={busy}>
               {busy ? "Reopening…" : "Reopen"}
+            </button>
+          ) : null}
+        </div>
+      )}
+      {error ? <ErrorNote error={error} /> : null}
+    </div>
+  );
+}
+
+/** One assumption: the question, what the agent assumed and why, or the owner's answer that replaced it. */
+function AssumptionBody({ entry }: { entry: SpecAssumptionRecord }) {
+  return (
+    <>
+      <div className="question-head">
+        <span>{entry.question}</span>{" "}
+        <span className={`badge status ${entry.state === "replaced" ? "status-accepted" : "kind"}`}>
+          {entry.state === "replaced" ? "Replaced by you" : "Agent's assumption"}
+        </span>
+      </div>
+      <p className={entry.state === "replaced" ? "question-answer muted" : "question-answer"}>
+        <strong>Assumed:</strong> {entry.assumption} <span className="muted">({entry.reason})</span>
+      </p>
+      {entry.state === "replaced" ? (
+        <p className="question-answer">
+          <strong>Your answer:</strong> {entry.answer}
+        </p>
+      ) : null}
+      {entry.settledBy && entry.settledAt ? (
+        <p className="muted question-by">
+          {entry.state === "replaced" ? "Replaced" : "Put back"} by <ActorText actor={entry.settledBy} />,{" "}
+          {formatDateTime(entry.settledAt)}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+/** A spec's assumptions with their state, read-only. */
+export function SpecAssumptionList({ assumptions }: { assumptions: SpecAssumptionRecord[] }) {
+  return (
+    <ol className="spec-questions">
+      {assumptions.map((entry, i) => (
+        <li key={i}>
+          <AssumptionBody entry={entry} />
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/**
+ * The assumptions of a spec in review, apart from its open questions. While the spec is pending and
+ * `editable`, the owner can replace each with their own answer, or put the agent's assumption back.
+ * Renders nothing when the spec has none.
+ */
+export function SpecAssumptions({
+  item,
+  spec,
+  editable,
+  onChanged,
+}: {
+  item: QueueItem;
+  spec: SpecPayload;
+  editable: boolean;
+  onChanged: (item: QueueItem) => void;
+}) {
+  const assumptions = specAssumptionsOf(spec.assumptions, item.assumptionRecords);
+  if (assumptions.length === 0) return null;
+  const replaced = assumptions.filter((entry) => entry.state === "replaced").length;
+  return (
+    <section className="panel">
+      <h3>Assumptions</h3>
+      <p>
+        The shaping agent settled {assumptions.length} open point{assumptions.length === 1 ? "" : "s"} itself
+        {replaced > 0 ? `; you replaced ${replaced}` : ""}.{" "}
+        <span className="muted">
+          These are the agent's assumptions, not your word. The builder follows each as direction and the reviewer holds
+          the change to it. {editable ? "Replace one with your own answer, or leave it." : ""}
+        </span>
+      </p>
+      {editable ? (
+        <ol className="spec-questions">
+          {assumptions.map((entry, i) => (
+            <li key={`${i}-${entry.state}-${entry.settledAt ?? ""}`}>
+              <AssumptionBody entry={entry} />
+              <AssumptionControls item={item} index={i} entry={entry} onChanged={onChanged} />
+            </li>
+          ))}
+        </ol>
+      ) : (
+        <>
+          {item.status !== "pending" ? <p className="muted">Fixed when the spec was {item.status}.</p> : null}
+          <SpecAssumptionList assumptions={assumptions} />
+        </>
+      )}
+    </section>
+  );
+}
+
+function AssumptionControls({
+  item,
+  index,
+  entry,
+  onChanged,
+}: {
+  item: QueueItem;
+  index: number;
+  entry: SpecAssumptionRecord;
+  onChanged: (item: QueueItem) => void;
+}) {
+  const [replacing, setReplacing] = useState(false);
+  const [answer, setAnswer] = useState(entry.answer ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+
+  async function settle(input: Parameters<typeof api.settleAssumption>[3]) {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const updated = await api.settleAssumption(item.projectId, item.id, index, input);
+      setReplacing(false);
+      setBusy(false);
+      onChanged(updated);
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+      setBusy(false);
+    }
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!answer.trim()) return;
+    void settle({ state: "replaced", answer: answer.trim() });
+  }
+
+  return (
+    <div className="question-controls">
+      {replacing ? (
+        <form className="plain" onSubmit={submit}>
+          <label className="field">
+            <span className="field-label">Your answer, in place of the assumption</span>
+            <textarea rows={2} value={answer} onChange={(e) => setAnswer(e.target.value)} />
+          </label>
+          <button type="submit" className="button primary" disabled={busy || !answer.trim()}>
+            {busy ? "Saving…" : "Replace the assumption"}
+          </button>{" "}
+          <button type="button" className="link-button" onClick={() => setReplacing(false)} disabled={busy}>
+            Cancel
+          </button>
+        </form>
+      ) : (
+        <div className="question-buttons">
+          <button type="button" className="button" onClick={() => setReplacing(true)} disabled={busy}>
+            {entry.state === "replaced" ? "Change the answer" : "Replace"}
+          </button>{" "}
+          {entry.state === "replaced" ? (
+            <button type="button" className="link-button" onClick={() => void settle({ state: "kept" })} disabled={busy}>
+              {busy ? "Putting back…" : "Put the assumption back"}
             </button>
           ) : null}
         </div>

@@ -2,6 +2,7 @@ import {
   DEFAULT_KNOWLEDGE_AREAS,
   OWNER_ONLY_KINDS,
   ShipyardError,
+  specAssumptions,
   specQuestions,
   type Activity,
   type Actor,
@@ -327,6 +328,27 @@ export function createStubCore(): StubCore {
         settledAt: NOW,
       };
       item.questions = questions;
+      return item;
+    },
+    async settleSpecAssumption(projectId, itemId, index, input, actor) {
+      record("settleSpecAssumption", projectId, itemId, index, input, actor);
+      const item = needItem(projectId, itemId);
+      ownerOnly(actor);
+      if (item.kind !== "spec") throw new ShipyardError("invalid", "Only a spec has assumptions.");
+      if (item.status !== "pending") throw new ShipyardError("conflict", `This spec was already ${item.status}.`);
+      const records = specAssumptions((item.payload as Partial<SpecPayload> | undefined)?.assumptions, item.assumptionRecords);
+      if (index >= records.length) throw new ShipyardError("not_found", `No assumption ${index + 1}.`);
+      const { question, assumption, reason } = records[index]!;
+      records[index] = {
+        question,
+        assumption,
+        reason,
+        state: input.state,
+        ...(input.state === "replaced" && input.answer ? { answer: input.answer } : {}),
+        settledBy: actor,
+        settledAt: NOW,
+      };
+      item.assumptionRecords = records;
       return item;
     },
     async redraftSpec(projectId, itemId, input, actor) {

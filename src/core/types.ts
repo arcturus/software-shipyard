@@ -113,7 +113,12 @@ export interface AutomationSwitch {
  *   `shape` job for it.
  * - acceptTier1Specs: when a `spec` item is proposed in `act` mode, the shipyard accepts it itself
  *   if it names at least one area, every area it names exists with tier 1 in effect, and it has no
- *   open questions. It starts no job, so its `budgetUsd` is ignored and may be 0.
+ *   open questions. It starts no job, so its `budgetUsd` is ignored and may be 0. A spec whose only
+ *   open points are assumptions (see `SpecAssumption`) has no open questions.
+ * - assumeInTier1: the shaping agent may settle small open points itself, as `assumptions` of the
+ *   spec. The core keeps them only in specs whose named areas all exist with tier 1 in effect; in
+ *   any other spec, or with the switch off, each one is turned into an open question before the
+ *   spec is stored. It starts no job, so its `budgetUsd` is ignored and may be 0.
  * Jobs started this way record `{ kind: "system", id: "automation", via: "job" }` as `startedBy`.
  * When the project has no free slot (see `Project.concurrency`), or the work item already has
  * a job, the start waits and runs when it can.
@@ -122,11 +127,12 @@ export interface AutomationSettings {
   buildOnSpecAccepted?: AutomationSwitch;
   shapeOnArrival?: AutomationSwitch;
   acceptTier1Specs?: AutomationSwitch;
+  assumeInTier1?: AutomationSwitch;
 }
 
-export const AUTOMATION_SETTINGS = ["buildOnSpecAccepted", "shapeOnArrival", "acceptTier1Specs"] as const;
+export const AUTOMATION_SETTINGS = ["buildOnSpecAccepted", "shapeOnArrival", "acceptTier1Specs", "assumeInTier1"] as const;
 /** Settings that start no job, so they need no budget to be on. */
-export const BUDGETLESS_AUTOMATION_SETTINGS: readonly AutomationSetting[] = ["acceptTier1Specs"];
+export const BUDGETLESS_AUTOMATION_SETTINGS: readonly AutomationSetting[] = ["acceptTier1Specs", "assumeInTier1"];
 export type AutomationSetting = (typeof AUTOMATION_SETTINGS)[number];
 
 /** An automatic start waiting for its project to be free. Kept as job state under `.state/`. */
@@ -320,6 +326,65 @@ export interface SpecPayload {
   outOfScope: string[];
   /** Memory entries the spec relied on, and why each matters. */
   memoryRefs: { kind: MemoryKind; id: string; why: string }[];
+  /**
+   * Points the shaping agent was unsure about and decided itself. Absent or empty in most specs:
+   * the core keeps them only when `automation.assumeInTier1` is on and every area the spec names
+   * exists with tier 1 in effect. Otherwise each becomes an open question (see `assumptionQuestion`).
+   */
+  assumptions?: SpecAssumption[];
+}
+
+/** One open point the shaping agent settled itself, with the narrowest reading, easiest to undo. */
+export interface SpecAssumption {
+  /** What the agent could not determine. */
+  question: string;
+  /** What it assumed. */
+  assumption: string;
+  /** Why it chose that reading. */
+  reason: string;
+}
+
+/** The open question an assumption becomes when the core does not let the spec keep it. */
+export function assumptionQuestion(assumption: SpecAssumption): string {
+  return `${assumption.question} (The shaping agent proposed to assume: ${assumption.assumption})`;
+}
+
+/**
+ * Where the owner stands on one assumption of a pending spec.
+ * - kept: the agent's assumption stands (the default, and how a replacement is reversed).
+ * - replaced: the owner's `answer` takes its place, as binding direction.
+ */
+export type SpecAssumptionState = "kept" | "replaced";
+
+export interface SpecAssumptionRecord extends SpecAssumption {
+  state: SpecAssumptionState;
+  answer?: string;
+  /** Who last replaced it or put it back, and when. */
+  settledBy?: Actor;
+  settledAt?: string;
+}
+
+/** What the owner sets on one assumption. `answer` is required for `replaced`. */
+export interface SettleAssumptionInput {
+  state: SpecAssumptionState;
+  answer?: string;
+}
+
+/**
+ * One record per entry of `assumptions`, in the same order. A stored record whose question and
+ * assumption no longer match the entry at its index (or a missing one) counts as kept.
+ */
+export function specAssumptions(
+  assumptions: readonly SpecAssumption[] | undefined,
+  records?: readonly SpecAssumptionRecord[],
+): SpecAssumptionRecord[] {
+  return (assumptions ?? []).map((entry, index): SpecAssumptionRecord => {
+    const record = records?.[index];
+    const base = { question: entry.question, assumption: entry.assumption, reason: entry.reason };
+    return record && record.question === entry.question && record.assumption === entry.assumption
+      ? { ...record, ...base }
+      : { ...base, state: "kept" };
+  });
 }
 
 /**
@@ -579,6 +644,12 @@ export interface QueueItem {
    * owner, in the web app, sets it, and only while the item is pending.
    */
   questions?: SpecQuestion[];
+  /**
+   * spec only: the owner's record of each assumption, one per entry of `payload.assumptions` (see
+   * `specAssumptions`). Absent until the owner replaces one. Only the owner, in the web app, sets
+   * it, and only while the item is pending.
+   */
+  assumptionRecords?: SpecAssumptionRecord[];
   decision?: {
     by: Actor;
     at: string;
@@ -646,7 +717,8 @@ export interface MemoryEntry {
  * relearn-policy: propose a tier for each confirmed code area (worker, needs a checkout).
  * intake: turn open issues from the project's github signals into work items (no worker, no cost).
  * shape: draft a spec for one work item; params: { workItemId, redraftOf? } (worker, needs a checkout).
- *   `redraftOf` names a `replaced` spec item whose settled questions the new draft folds in.
+ *   `redraftOf` names a `replaced` spec item whose settled questions and replaced assumptions the
+ *   new draft folds in.
  * build: implement a ready work item on its own branch; params: { workItemId } (worker, needs a
  *   git checkout and `act` access).
  * open-pr: push the branch and open a pull request (no worker).
@@ -802,6 +874,12 @@ export interface WorkSpec extends SpecPayload {
    * answers as binding direction.
    */
   questions?: SpecQuestion[];
+  /**
+   * The assumptions as the owner left them when the spec was accepted, one per entry of
+   * `assumptions`. Absent when the owner replaced none. A replaced assumption reaches the builder
+   * and the reviewer as the owner's answer; a kept one as the shaping agent's assumption.
+   */
+  assumptionRecords?: SpecAssumptionRecord[];
 }
 
 export interface CreateWorkItemInput {
@@ -1065,7 +1143,20 @@ export interface ShipyardCore {
     actor: Actor,
   ): Promise<QueueItem>;
   /**
-   * Owner in the web app only. Closes a pending `spec` item with at least one settled question as
+   * Owner in the web app only. Replaces the assumption at `index` of a pending `spec` item with the
+   * owner's answer, or puts the agent's assumption back (`kept`). Throws ShipyardError("conflict")
+   * once the spec is decided. Never accepts the spec.
+   */
+  settleSpecAssumption(
+    projectId: string,
+    itemId: string,
+    index: number,
+    input: SettleAssumptionInput,
+    actor: Actor,
+  ): Promise<QueueItem>;
+  /**
+   * Owner in the web app only. Closes a pending `spec` item with at least one settled question or
+   * replaced assumption as
    * `replaced`, moves its work item back to `new` and starts a `shape` job with
    * `params: { workItemId, redraftOf: itemId }` and the given budget.
    */

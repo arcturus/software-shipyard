@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   ShipyardError,
+  specAssumptions,
   specQuestions,
   type ChangePayload,
   type CodeArea,
@@ -11,6 +12,7 @@ import {
   type Project,
   type QueueItem,
   type ReviewFinding,
+  type SpecAssumptionRecord,
   type SpecQuestion,
   type WorkItem,
   type WorkSpec,
@@ -82,6 +84,32 @@ export function answerLines(answered: SpecQuestion[]): string[] {
   return answered.flatMap((question) => [`- **Question:** ${question.text.trim()}`, `  **Answer:** ${(question.answer ?? "").trim()}`]);
 }
 
+/**
+ * The spec's assumptions, split by how the owner left them. A replaced one comes back as an
+ * answered question, so it reaches the agents as the owner's answer.
+ */
+export function assumptionsByState(spec: Pick<WorkSpec, "assumptions" | "assumptionRecords">): {
+  kept: SpecAssumptionRecord[];
+  replaced: SpecQuestion[];
+} {
+  const all = specAssumptions(spec.assumptions, spec.assumptionRecords);
+  return {
+    kept: all.filter((entry) => entry.state === "kept"),
+    replaced: all
+      .filter((entry) => entry.state === "replaced")
+      .map((entry): SpecQuestion => ({ text: entry.question, state: "answered", answer: entry.answer ?? "" })),
+  };
+}
+
+/** Each assumption the shaping agent made, labelled as its own and not the owner's. */
+export function assumptionLines(kept: SpecAssumptionRecord[]): string[] {
+  return kept.flatMap((entry) => [
+    `- **Question:** ${entry.question.trim()}`,
+    `  **The shaping agent assumed:** ${entry.assumption.trim()}`,
+    `  **Its reason:** ${entry.reason.trim()}`,
+  ]);
+}
+
 export function memoryBlock(entry: MemoryEntry, why?: string): string[] {
   return [
     `### ${entry.kind} \`${entry.id}\`: ${entry.title}`,
@@ -110,6 +138,8 @@ export function buildInstructions(input: {
   const citedIds = new Set(cited.map(({ entry }) => `${entry.kind}/${entry.id}`));
   const otherDecisions = decisions.filter((entry) => !citedIds.has(`decision/${entry.id}`));
   const questions = questionsByState(spec);
+  const assumptions = assumptionsByState(spec);
+  const answers = [...questions.answered, ...assumptions.replaced];
 
   return [
     `# Implement one piece of work on "${project.name}"`,
@@ -130,13 +160,23 @@ export function buildInstructions(input: {
     "",
     ...list(spec.outOfScope, "Nothing was listed."),
     "",
-    ...(questions.answered.length
+    ...(answers.length
       ? [
           "### Answers the owner gave",
           "",
           "The owner answered these open questions of the spec before accepting it. Each answer is binding direction, with the same weight as an acceptance criterion: the change must follow it.",
           "",
-          ...answerLines(questions.answered),
+          ...answerLines(answers),
+          "",
+        ]
+      : []),
+    ...(assumptions.kept.length
+      ? [
+          "### Assumptions of the shaping agent",
+          "",
+          "The agent that drafted the spec settled these open points itself. They are the shaping agent's assumptions, not the owner's word. Follow each as direction for the work. If the code shows that an assumption is wrong or cannot be done, do not improvise another reading: do what the rest of the spec allows and report it in `notes`.",
+          "",
+          ...assumptionLines(assumptions.kept),
           "",
         ]
       : []),

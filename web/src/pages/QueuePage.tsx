@@ -28,7 +28,14 @@ import {
   TierBadge,
 } from "../components/ui";
 import { ChangeAlerts, ChangeDetails, ChangeDiffView, PullRequestLink, isChangePayload } from "../components/change";
-import { SpecDetails, SpecQuestions, WorkSourceText, WorkStatusBadge, isSpecPayload } from "../components/work";
+import {
+  SpecAssumptions,
+  SpecDetails,
+  SpecQuestions,
+  WorkSourceText,
+  WorkStatusBadge,
+  isSpecPayload,
+} from "../components/work";
 import {
   ACCEPTANCE_LABEL,
   JOB_TYPE_LABEL,
@@ -41,6 +48,7 @@ import {
   acceptEffect,
   formatDateTime,
   formatUsd,
+  specAssumptionsOf,
   specQuestionsOf,
 } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
@@ -67,6 +75,13 @@ function isBudgetPayload(payload: QueueItem["payload"]): payload is BudgetPayloa
 function isTierPayload(payload: QueueItem["payload"]): payload is TierPayload {
   const p = payload as Partial<TierPayload> | undefined;
   return !!p && typeof p.target === "object" && p.target !== null && typeof p.from === "number" && typeof p.to === "number";
+}
+
+/** For a spec accepted automatically: how many assumptions of the shaping agent it carried. */
+function autoAssumptions(item: QueueItem): string {
+  if (item.kind !== "spec" || item.decision?.mode !== "auto" || !isSpecPayload(item.payload)) return "";
+  const count = item.payload.assumptions?.length ?? 0;
+  return ` · accepted automatically with ${count} assumption${count === 1 ? "" : "s"}`;
 }
 
 export function QueuePage() {
@@ -253,6 +268,7 @@ export function QueuePage() {
                     <span className="queue-link-meta">
                       {KIND_LABEL[item.kind]} · {projectName(item.projectId)}
                       {item.status !== "pending" ? ` · ${item.status}` : ""}
+                      {autoAssumptions(item)}
                     </span>
                   </Link>
                 </li>
@@ -387,7 +403,10 @@ function ItemReviewLoaded({
   const blockedFiles = change ? change.files.filter((f) => f.tier === 0) : [];
   const specQuestions = spec ? specQuestionsOf(spec.openQuestions, item.questions) : [];
   const openCount = specQuestions.filter((q) => q.state === "open").length;
-  const settledCount = specQuestions.length - openCount;
+  const specAssumptions = spec ? specAssumptionsOf(spec.assumptions, item.assumptionRecords) : [];
+  const replacedCount = specAssumptions.filter((a) => a.state === "replaced").length;
+  // A replaced assumption counts as a settled point for a redraft.
+  const settledCount = specQuestions.length - openCount + replacedCount;
 
   const editedPaths = areaPaths
     .split("\n")
@@ -834,12 +853,23 @@ function ItemReviewLoaded({
               </button>
             </div>
           ) : null}
-          <SpecDetails projectId={item.projectId} spec={spec} areas={codeAreas} hideCriteria={editing} hideQuestions />
+          <SpecDetails
+            projectId={item.projectId}
+            spec={spec}
+            areas={codeAreas}
+            hideCriteria={editing}
+            hideQuestions
+            hideAssumptions
+          />
         </section>
       ) : null}
 
       {spec ? (
         <SpecQuestions item={item} spec={spec} editable={canDecide} onChanged={() => onStale()} />
+      ) : null}
+
+      {spec ? (
+        <SpecAssumptions item={item} spec={spec} editable={canDecide} onChanged={() => onStale()} />
       ) : null}
 
       {isChange && item.evidence.length === 0 ? null : (
@@ -898,6 +928,13 @@ function ItemReviewLoaded({
                         </li>
                       </ul>
                     </>
+                  ) : null}
+                  {specAssumptions.length > 0 ? (
+                    <p>
+                      It carries {specAssumptions.length} assumption{specAssumptions.length === 1 ? "" : "s"} of the
+                      shaping agent. Accepting gives each to the builder as the agent's assumption, and each one you
+                      replaced as your answer. Replacing one also lets you redraft with your answer.
+                    </p>
                   ) : null}
                   {editing && editedCriteria.length === 0 ? (
                     <p>There are no acceptance criteria left, so there would be nothing to check the work against.</p>
@@ -1014,7 +1051,7 @@ function ItemReviewLoaded({
                 </button>
                 {invalid ? <span className="field-error">A title{area ? ", a name and at least one path are" : " is"} needed.</span> : null}
               </div>
-              {spec && spec.openQuestions.length > 0 ? (
+              {spec && (spec.openQuestions.length > 0 || specAssumptions.length > 0) ? (
                 <RedraftForm
                   item={item}
                   settled={settledCount}
@@ -1093,7 +1130,7 @@ function RedraftForm({
   onRedrafted,
 }: {
   item: QueueItem;
-  /** How many questions are answered or discarded. A redraft needs at least one. */
+  /** How many questions are answered or discarded, and assumptions replaced. A redraft needs at least one. */
   settled: number;
   disabled: boolean;
   onRedrafted: (item: QueueItem) => Promise<void>;
@@ -1137,7 +1174,9 @@ function RedraftForm({
       <button type="submit" className="button" disabled={disabled || busy || !valid || settled === 0}>
         {busy ? "Starting…" : "Redraft with these answers"}
       </button>
-      {settled === 0 ? <span className="field-hint"> Answer or discard at least one question first.</span> : null}
+      {settled === 0 ? (
+        <span className="field-hint"> Answer or discard at least one question, or replace an assumption, first.</span>
+      ) : null}
       {!valid ? <span className="field-error">Enter an amount above zero.</span> : null}
       {error ? <ErrorNote error={error} /> : null}
     </form>

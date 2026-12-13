@@ -562,6 +562,16 @@ function Definition({ project }: { project: Project }) {
                 </div>
               ) : null}
             </li>
+            <li>
+              Let the agent decide open points itself in tier 1 work:{" "}
+              {project.automation?.assumeInTier1?.enabled ? "on" : "off"}
+              {project.automation?.assumeInTier1?.enabled ? (
+                <div className="muted">
+                  In a spec whose areas are all at tier 1, the shaping agent may record small open points as
+                  assumptions; in any other spec they come back to you as open questions.
+                </div>
+              ) : null}
+            </li>
           </ul>
         </dd>
       </div>

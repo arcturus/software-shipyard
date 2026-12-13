@@ -22,9 +22,14 @@ import {
   type JobContext,
   type JobHandler,
   type ShipyardCore,
+  type SpecPayload,
+  type WorkChange,
+  type WorkItem,
   type WorkSource,
+  type WorkSpec,
   type Worker,
 } from "../src/core/index.js";
+import { pullRequestBody } from "../src/core/core.js";
 
 const owner: Actor = { kind: "human", id: "owner", via: "web" };
 const agent: Actor = { kind: "agent", id: "local-agent", via: "mcp" };
@@ -1798,6 +1803,141 @@ describe("automation", () => {
     });
   });
 
+  describe("assumptions in tier 1 specs", () => {
+    const assumeOn = { assumeInTier1: { enabled: true, budgetUsd: 0 } };
+    const acceptOn = { acceptTier1Specs: { enabled: true, budgetUsd: 0 } };
+    const colour = { question: "Which colour?", assumption: "The existing accent colour.", reason: "It is the easiest to undo." };
+    const width = { question: "How wide?", assumption: "Only the queue page.", reason: "The narrowest reading." };
+    const asQuestion = (entry: typeof colour) => `${entry.question} (The shaping agent proposed to assume: ${entry.assumption})`;
+
+    beforeEach(async () => {
+      for (const [id, tier] of [["docs", 1], ["app", 2]] as const) {
+        const area = await core.propose("mike", { kind: "area", title: id, body: "b", payload: { id, name: id, paths: [id], description: "" } }, system);
+        await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner);
+        await core.setAreaTier("mike", id, tier, undefined, owner);
+      }
+    });
+
+    async function draft(extra: Record<string, unknown>, title = "Restyle") {
+      const work = await core.createWorkItem("mike", { title, intent: "x" }, owner);
+      const payload = specPayload(work.id, { areaIds: ["docs"], tier: 1, openQuestions: [], assumptions: [colour, width], ...extra });
+      const item = await core.propose("mike", { kind: "spec", title: `Spec: ${title}`, body: "The draft.", payload }, system);
+      return { workId: work.id, item };
+    }
+
+    const payloadOf = (item: { payload?: unknown }) => item.payload as SpecPayload;
+
+    it("only the owner in the web app turns the switch on; it is off by default and needs no budget", async () => {
+      expect((await core.getProject("mike")).automation?.assumeInTier1).toBeUndefined();
+      await expectCode(core.updateProject("mike", { automation: assumeOn }, agent), "forbidden");
+      await expectCode(core.updateProject("mike", { automation: assumeOn }, system), "forbidden");
+      expect((await core.getProject("mike")).automation?.assumeInTier1).toBeUndefined();
+      expect((await core.updateProject("mike", { automation: assumeOn }, owner)).automation).toEqual(assumeOn);
+    });
+
+    it("with the switch off, every assumption is stored as an open question carrying the agent's proposal", async () => {
+      const { item } = await draft({ openQuestions: ["Who pays?"] });
+      const stored = payloadOf(await core.getQueueItem("mike", item.id));
+      expect(stored.assumptions).toBeUndefined();
+      expect(stored.openQuestions).toEqual(["Who pays?", asQuestion(colour), asQuestion(width)]);
+
+      await core.updateProject("mike", { automation: { assumeInTier1: { enabled: false, budgetUsd: 0 } } }, owner);
+      const off = await draft({}, "Off");
+      expect(payloadOf(off.item).assumptions).toBeUndefined();
+      expect(payloadOf(off.item).openQuestions).toEqual([asQuestion(colour), asQuestion(width)]);
+    });
+
+    it("with the switch on, a spec whose areas are all at tier 1 keeps its assumptions; any other spec gets them as open questions", async () => {
+      await core.updateProject("mike", { automation: assumeOn }, owner);
+      const kept = await draft({});
+      const stored = payloadOf(await core.getQueueItem("mike", kept.item.id));
+      expect(stored.assumptions).toEqual([colour, width]);
+      expect(stored.openQuestions).toEqual([]);
+
+      const cases: [string, Record<string, unknown>][] = [
+        ["Tier 2 claimed as 1", { areaIds: ["docs", "app"], tier: 1 }],
+        ["No area", { areaIds: [], tier: 1 }],
+        ["Unknown area", { areaIds: ["docs", "nowhere"], tier: 1 }],
+      ];
+      for (const [title, extra] of cases) {
+        const { item } = await draft(extra, title);
+        const payload = payloadOf(await core.getQueueItem("mike", item.id));
+        expect(payload.assumptions, title).toBeUndefined();
+        expect(payload.openQuestions, title).toEqual([asQuestion(colour), asQuestion(width)]);
+      }
+      // The check is the core's: an agent proposing through MCP gets the same treatment.
+      const work = await core.createWorkItem("mike", { title: "By an agent", intent: "x" }, owner);
+      const byAgent = await core.propose(
+        "mike",
+        { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id, { areaIds: ["app"], tier: 1, openQuestions: [], assumptions: [colour] }) },
+        agent,
+      );
+      expect(payloadOf(byAgent).openQuestions).toEqual([asQuestion(colour)]);
+      // An assumption without a reason is refused.
+      const bad = await core.createWorkItem("mike", { title: "Bad", intent: "x" }, owner);
+      await expectCode(
+        core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(bad.id, { assumptions: [{ question: "Q?", assumption: "A" }] }) }, system),
+        "invalid",
+      );
+    });
+
+    it("with both switches on, a tier 1 spec with assumptions and no open questions is accepted; with one open question it waits", async () => {
+      await core.updateProject("mike", { mode: { access: "act" }, automation: { ...assumeOn, ...acceptOn } }, owner);
+      const { workId, item } = await draft({});
+      expect(item).toMatchObject({ status: "accepted", decision: { by: automationActor, mode: "auto" } });
+      expect(item.decision?.note).toContain("2 assumptions");
+      const { item: work, spec } = await core.getWorkItem("mike", workId);
+      expect(work.status).toBe("ready");
+      expect(spec?.assumptions).toEqual([colour, width]);
+
+      const waiting = await draft({ openQuestions: ["Who pays?"] }, "With a question");
+      expect(waiting.item.status).toBe("pending");
+      expect(waiting.item.autoAcceptSkipped).toMatch(/1 open question/);
+      expect(payloadOf(waiting.item).assumptions).toEqual([colour, width]);
+      expect((await core.getWorkItem("mike", waiting.workId)).item.status).toBe("spec-review");
+    });
+
+    it("the owner replaces an assumption and can put it back; an agent or the system cannot; the accepted spec carries the answer", async () => {
+      await core.updateProject("mike", { automation: assumeOn }, owner);
+      const { workId, item } = await draft({});
+      await expectCode(core.settleSpecAssumption("mike", item.id, 0, { state: "replaced", answer: "Blue" }, agent), "forbidden");
+      await expectCode(core.settleSpecAssumption("mike", item.id, 0, { state: "kept" }, system), "forbidden");
+      await expectCode(core.settleSpecAssumption("mike", item.id, 0, { state: "replaced", answer: " " }, owner), "invalid");
+      await expectCode(core.settleSpecAssumption("mike", item.id, 2, { state: "kept" }, owner), "not_found");
+
+      const replaced = await core.settleSpecAssumption("mike", item.id, 0, { state: "replaced", answer: " Blue " }, owner);
+      expect(replaced.assumptionRecords?.[0]).toMatchObject({ ...colour, state: "replaced", answer: "Blue", settledBy: owner });
+      expect(replaced.assumptionRecords?.[1]).toEqual({ ...width, state: "kept" });
+      const back = await core.settleSpecAssumption("mike", item.id, 0, { state: "kept" }, owner);
+      expect(back.assumptionRecords?.[0]).toMatchObject({ state: "kept", settledBy: owner });
+      expect(back.assumptionRecords?.[0]?.answer).toBeUndefined();
+      await core.settleSpecAssumption("mike", item.id, 1, { state: "replaced", answer: "Every page." }, owner);
+      // The spec itself is never rewritten.
+      expect(payloadOf(await core.getQueueItem("mike", item.id)).assumptions).toEqual([colour, width]);
+
+      await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
+      const { spec } = await core.getWorkItem("mike", workId);
+      expect(spec?.assumptionRecords).toMatchObject([
+        { question: "Which colour?", state: "kept" },
+        { question: "How wide?", state: "replaced", answer: "Every page." },
+      ]);
+      await expectCode(core.settleSpecAssumption("mike", item.id, 0, { state: "replaced", answer: "Red" }, owner), "conflict");
+    });
+
+    it("a replaced assumption counts as a settled point for a redraft", async () => {
+      run = async () => ({ summary: "shaped" });
+      await core.updateProject("mike", { automation: assumeOn }, owner);
+      const { workId, item } = await draft({});
+      await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 1 }, owner), "invalid");
+      await core.settleSpecAssumption("mike", item.id, 0, { state: "replaced", answer: "Blue" }, owner);
+      const { item: closed, job } = await core.redraftSpec("mike", item.id, { budgetUsd: 1 }, owner);
+      expect(closed.status).toBe("replaced");
+      expect(closed.assumptionRecords?.[0]).toMatchObject({ state: "replaced", answer: "Blue" });
+      expect(job.params).toEqual({ workItemId: workId, redraftOf: item.id });
+      await waitForJob(job.id);
+    });
+  });
+
   it("shapes work items created by the owner, by an agent through MCP and by intake, each with the default budget", async () => {
     await core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 2 } } }, owner);
     run = async (ctx) => {
@@ -2109,5 +2249,75 @@ describe("schedule", () => {
     for (let m = 1; m <= 30; m++) await minute();
     await sleep(50);
     expect(await core.listJobs()).toEqual([]);
+  });
+});
+
+describe("the pull request description", () => {
+  const work: WorkItem = {
+    id: "w-1",
+    projectId: "mike",
+    title: "Restyle",
+    intent: "x",
+    source: { type: "manual" },
+    status: "in-review",
+    createdAt: "2026-12-05T00:00:00.000Z",
+    createdBy: owner,
+    updatedAt: "2026-12-05T00:00:00.000Z",
+  };
+  const change: WorkChange = {
+    workItemId: "w-1",
+    branch: "shipyard/w-1",
+    baseCommit: "base",
+    headCommit: "head",
+    files: [{ path: "docs/a.md", status: "modified", areaId: "docs", tier: 1 }],
+    tier: 1,
+    checks: [],
+    outsideSpec: [],
+    reviews: [],
+    account: "Done.",
+    next: "review",
+    budgetUsd: 1,
+    spentUsd: 0,
+    updatedAt: "2026-12-05T00:00:00.000Z",
+  };
+  const spec = (extra: Partial<WorkSpec> = {}): WorkSpec => ({
+    workItemId: "w-1",
+    acceptanceCriteria: ["It is blue"],
+    areaIds: ["docs"],
+    tier: 1,
+    openQuestions: [],
+    outOfScope: [],
+    memoryRefs: [],
+    body: "b",
+    anchor: { date: "2026-12-05" },
+    acceptance: { by: owner, at: "2026-12-05T00:00:00.000Z", edited: false },
+    source: { itemId: "q-1" },
+    ...extra,
+  });
+
+  it("lists the assumptions the change was built on, and a replaced one with the owner's answer", () => {
+    const body = pullRequestBody(
+      work,
+      spec({
+        assumptions: [
+          { question: "Which colour?", assumption: "The accent colour.", reason: "Easiest to undo." },
+          { question: "How wide?", assumption: "Only the queue page.", reason: "Narrowest." },
+        ],
+        assumptionRecords: [
+          { question: "Which colour?", assumption: "The accent colour.", reason: "Easiest to undo.", state: "kept" },
+          { question: "How wide?", assumption: "Only the queue page.", reason: "Narrowest.", state: "replaced", answer: "Every page." },
+        ],
+      }),
+      change,
+      "acme/mike",
+    );
+    expect(body).toContain("## Assumptions");
+    expect(body).toContain("- Which colour? Assumed: The accent colour. (Easiest to undo.)");
+    expect(body).toContain("- How wide? Replaced by the owner's answer: Every page.");
+    expect(body.indexOf("## Assumptions")).toBeLessThan(body.indexOf("## Files, by area"));
+  });
+
+  it("has no Assumptions section when the spec has none", () => {
+    expect(pullRequestBody(work, spec(), change, "acme/mike")).not.toContain("## Assumptions");
   });
 });

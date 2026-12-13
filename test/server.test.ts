@@ -230,6 +230,48 @@ describe("a spec's open questions", () => {
   });
 });
 
+describe("a spec's assumptions", () => {
+  const url = "/api/projects/mike/queue/q-spec";
+  beforeEach(() => {
+    const spec = core.items.find((item) => item.id === "q-spec")!;
+    spec.payload = {
+      ...(spec.payload as object),
+      assumptions: [{ question: "Which colour?", assumption: "The existing accent colour.", reason: "Easiest to undo." }],
+    };
+  });
+
+  it("replaces an assumption with the owner's answer, and puts it back", async () => {
+    const res = await call("POST", `${url}/assumptions/0`, { state: "replaced", answer: "Blue" });
+    expect(res.status).toBe(200);
+    expect((await res.json()).item.assumptionRecords[0]).toMatchObject({
+      question: "Which colour?",
+      assumption: "The existing accent colour.",
+      state: "replaced",
+      answer: "Blue",
+      settledBy: OWNER,
+    });
+    expect(lastCall("settleSpecAssumption")!.args).toEqual(["mike", "q-spec", 0, { state: "replaced", answer: "Blue" }, OWNER]);
+
+    const kept = await call("POST", `${url}/assumptions/0`, { state: "kept" });
+    expect(kept.status).toBe(200);
+    expect((await kept.json()).item.assumptionRecords[0]).toMatchObject({ state: "kept" });
+  });
+
+  it("checks the form before calling the core, and maps an unknown assumption to 404", async () => {
+    expect((await call("POST", `${url}/assumptions/0`, { state: "replaced" })).status).toBe(400);
+    expect((await call("POST", `${url}/assumptions/0`, { state: "replaced", answer: " " })).status).toBe(400);
+    expect((await call("POST", `${url}/assumptions/0`, { state: "answered", answer: "Blue" })).status).toBe(400);
+    expect((await call("POST", `${url}/assumptions/x`, { state: "kept" })).status).toBe(400);
+    expect(lastCall("settleSpecAssumption")).toBeUndefined();
+    expect((await call("POST", `${url}/assumptions/3`, { state: "kept" })).status).toBe(404);
+  });
+
+  it("is not reachable with an agent token", async () => {
+    expect((await call("POST", `${url}/assumptions/0`, { state: "replaced", answer: "Blue" }, MANAGER_TOKEN)).status).toBe(401);
+    expect(lastCall("settleSpecAssumption")).toBeUndefined();
+  });
+});
+
 describe("memory", () => {
   it("lists with filters", async () => {
     const all = await (await call("GET", "/api/projects/mike/memory")).json();
@@ -801,6 +843,15 @@ describe("build under tiers", () => {
     }
     expect(lastCall("updateProject")).toBeUndefined();
     const automation = { acceptTier1Specs: { enabled: true, budgetUsd: 0 } };
+    expect((await call("PATCH", "/api/projects/shipyard", { automation })).status).toBe(200);
+    expect(lastCall("updateProject")!.args).toEqual(["shipyard", { automation }, OWNER]);
+  });
+
+  it("takes assumeInTier1 turned on with a budget of 0, only with the owner's token", async () => {
+    expect((await call("PATCH", "/api/projects/shipyard", { automation: { assumeInTier1: { enabled: "yes", budgetUsd: 0 } } })).status).toBe(400);
+    const automation = { assumeInTier1: { enabled: true, budgetUsd: 0 } };
+    expect((await call("PATCH", "/api/projects/shipyard", { automation }, MANAGER_TOKEN)).status).toBe(401);
+    expect(lastCall("updateProject")).toBeUndefined();
     expect((await call("PATCH", "/api/projects/shipyard", { automation })).status).toBe(200);
     expect(lastCall("updateProject")!.args).toEqual(["shipyard", { automation }, OWNER]);
   });

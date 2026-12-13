@@ -28,11 +28,13 @@ import {
   RESTRICTIVENESS,
   REVIEW_KINDS,
   ShipyardError,
+  assumptionQuestion,
   changeTier,
   isLoosening,
   reviewPassed,
   roundsUsed,
   scheduleOffset,
+  specAssumptions,
   specQuestions,
   type Activity,
   type Actor,
@@ -74,9 +76,12 @@ import {
   type ReviewRound,
   type ScheduleSettings,
   type SentBack,
+  type SettleAssumptionInput,
   type SettleQuestionInput,
   type ShipyardCore,
   type Signal,
+  type SpecAssumption,
+  type SpecAssumptionRecord,
   type SpecPayload,
   type SpecQuestion,
   type StartJobInput,
@@ -151,6 +156,7 @@ const AUTOMATION_LABELS: Record<AutomationSetting, string> = {
   buildOnSpecAccepted: "Build when a spec is accepted",
   shapeOnArrival: "Shape new work items as they arrive",
   acceptTier1Specs: "Accept specs that stay in tier 1 areas",
+  assumeInTier1: "Let the agent decide open points itself in tier 1 work",
 };
 /** What the core remembers about a build's workspace while it exists. */
 /** `from` is the branch the build started from: the change is merged back into that one. */
@@ -598,7 +604,12 @@ export class Core implements ShipyardCore {
         throw new ShipyardError("forbidden", "A change item cannot be proposed: the shipyard creates it itself when a built change is ready for a decision.");
       }
       if (input.kind === "spec") {
-        const spec = checkSpecPayload(payload);
+        let spec = checkSpecPayload(payload);
+        // Assumptions stay only in specs that stay in tier 1 areas, with the owner's switch on.
+        // Whoever proposes the spec, every other assumption goes to the owner as an open question.
+        if (spec.assumptions && assumptionsProblem(this.loadProject(projectId), policy, spec) !== undefined) {
+          spec = assumptionsAsQuestions(spec);
+        }
         payload = spec;
         if (!this.workExists(projectId, spec.workItemId)) {
           throw new ShipyardError("invalid", `The spec names a work item that does not exist: "${spec.workItemId}".`);
@@ -667,9 +678,11 @@ export class Core implements ShipyardCore {
       await this.yard.commit(`item.auto-accept-skipped ${project.id}/${item.id}`);
       return item;
     };
-    const problem = autoAcceptProblem(project, policy, work, checkSpecPayload(item.payload));
+    const spec = checkSpecPayload(item.payload);
+    const problem = autoAcceptProblem(project, policy, work, spec);
     if (problem !== undefined) return skip(problem);
 
+    const assumed = spec.assumptions?.length ?? 0;
     const at = this.iso();
     const accepted: QueueItem = {
       ...item,
@@ -679,7 +692,7 @@ export class Core implements ShipyardCore {
         at,
         edited: false,
         mode: "auto",
-        note: `Accepted automatically by the setting "${AUTOMATION_LABELS.acceptTier1Specs}" (automation.acceptTier1Specs): every area it names is at tier 1 in effect and it has no open questions.`,
+        note: `Accepted automatically by the setting "${AUTOMATION_LABELS.acceptTier1Specs}" (automation.acceptTier1Specs): every area it names is at tier 1 in effect and it has no open questions. It carries ${assumed} assumption${assumed === 1 ? "" : "s"} of the shaping agent.`,
       },
     };
     try {
@@ -953,7 +966,68 @@ export class Core implements ShipyardCore {
   }
 
   /**
-   * The owner asks for a new draft of a pending spec that folds in the questions they settled.
+   * The owner replaces one assumption of a pending spec with their own answer, or puts the shaping
+   * agent's assumption back. The spec's body and its `assumptions` stay as they are; the record goes
+   * in `item.assumptionRecords`. Never accepts the spec.
+   */
+  async settleSpecAssumption(
+    projectId: string,
+    itemId: string,
+    index: number,
+    input: SettleAssumptionInput,
+    actor: Actor,
+  ): Promise<QueueItem> {
+    ownerOnly(actor, "replace a spec's assumption");
+    this.loadProject(projectId);
+    if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
+      throw new ShipyardError("invalid", "An assumption is named by its position in the spec's assumptions, counted from 0.");
+    }
+    if (!input || typeof input !== "object") throw new ShipyardError("invalid", "Say what to do with the assumption.");
+    if (input.state !== "kept" && input.state !== "replaced") {
+      throw new ShipyardError("invalid", 'The state must be "kept" or "replaced".');
+    }
+    if (input.answer !== undefined && typeof input.answer !== "string") throw new ShipyardError("invalid", "The answer must be text.");
+    if (input.state === "replaced" && !isText(input.answer)) throw new ShipyardError("invalid", "A replaced assumption needs the owner's answer.");
+
+    return this.yard.exclusive(async () => {
+      const item = this.loadItem(projectId, itemId);
+      if (item.kind !== "spec") {
+        throw new ShipyardError("invalid", `Item ${itemId} is a ${item.kind} item; only a spec has assumptions.`);
+      }
+      if (item.status !== "pending") {
+        throw new ShipyardError("conflict", `Spec ${itemId} was already ${item.status}; its assumptions can no longer change.`);
+      }
+      const spec = checkSpecPayload(item.payload);
+      const records = specAssumptions(spec.assumptions, item.assumptionRecords);
+      if (index >= records.length) {
+        throw new ShipyardError("not_found", `Spec ${itemId} has no assumption ${index + 1}.`);
+      }
+      const { question, assumption, reason } = records[index]!;
+      const at = this.iso();
+      const record: SpecAssumptionRecord =
+        input.state === "replaced"
+          ? { question, assumption, reason, state: "replaced", answer: input.answer!.trim(), settledBy: actor, settledAt: at }
+          : { question, assumption, reason, state: "kept", settledBy: actor, settledAt: at };
+      records[index] = record;
+      item.assumptionRecords = records;
+      this.saveItem(item);
+      const action = input.state === "replaced" ? "item.assumption-replaced" : "item.assumption-kept";
+      this.record({
+        actor,
+        projectId,
+        action,
+        subject: item.id,
+        ref: { type: "item", id: item.id },
+        detail: `assumption ${index + 1}: ${firstLine(question)}`,
+      });
+      await this.yard.commit(`${action} ${projectId}/${item.id} #${index + 1} by ${describe(actor)}`);
+      return item;
+    });
+  }
+
+  /**
+   * The owner asks for a new draft of a pending spec that folds in the questions they settled and
+   * the assumptions they replaced.
    * The item ends as `replaced` (not rejected), the work item goes back to `new`, and a `shape` job
    * starts with `params.redraftOf`. The new draft goes through `propose` like any other.
    */
@@ -973,9 +1047,15 @@ export class Core implements ShipyardCore {
       if (item.status !== "pending") throw new ShipyardError("conflict", `Spec ${itemId} was already ${item.status}.`);
       const spec = checkSpecPayload(item.payload);
       const questions = specQuestions(spec.openQuestions, item.questions);
-      const settled = questions.filter((question) => question.state !== "open").length;
+      const assumptions = specAssumptions(spec.assumptions, item.assumptionRecords);
+      const settled =
+        questions.filter((question) => question.state !== "open").length +
+        assumptions.filter((assumption) => assumption.state === "replaced").length;
       if (settled === 0) {
-        throw new ShipyardError("invalid", "Answer or discard at least one open question before asking for a redraft.");
+        throw new ShipyardError(
+          "invalid",
+          "Answer or discard at least one open question, or replace an assumption, before asking for a redraft.",
+        );
       }
       if (!this.workExists(projectId, spec.workItemId)) {
         throw new ShipyardError("invalid", `The spec names a work item that does not exist: "${spec.workItemId}".`);
@@ -1002,6 +1082,7 @@ export class Core implements ShipyardCore {
       };
       item.status = "replaced";
       item.questions = questions;
+      if (assumptions.length > 0) item.assumptionRecords = assumptions;
       item.decision = decision;
       this.saveItem(item);
       this.record({
@@ -3282,6 +3363,7 @@ export class Core implements ShipyardCore {
       createdAt: item.createdAt,
       autoAcceptSkipped: item.autoAcceptSkipped,
       questions: item.questions,
+      assumptionRecords: item.assumptionRecords,
       decision: item.decision,
     });
     this.yard.writeDoc(meta, item.body, "projects", item.projectId, "queue", `${item.id}.md`);
@@ -3509,6 +3591,8 @@ export class Core implements ShipyardCore {
       }
       // The owner's answers go with the spec, so the builder and the reviewer get them.
       const questions = specQuestions(payload.openQuestions, item.questions);
+      // And the assumptions the owner replaced, which reach them as answers.
+      const assumptionRecords = specAssumptions(payload.assumptions, item.assumptionRecords);
       const spec: WorkSpec = {
         ...payload,
         body: item.body,
@@ -3516,6 +3600,7 @@ export class Core implements ShipyardCore {
         acceptance: clean({ by: decision.by, at: decision.at, edited: decision.edited, mode: decision.mode, setting }),
         source: clean({ itemId: item.id, jobId: item.jobId }),
         ...(questions.some((question) => question.state !== "open") ? { questions } : {}),
+        ...(assumptionRecords.some((record) => record.state === "replaced") ? { assumptionRecords } : {}),
       };
       const { body, ...meta } = spec;
       this.yard.writeDoc({ title: item.title, ...meta }, body, "projects", item.projectId, "work", work.id, "spec.md");
@@ -3709,7 +3794,8 @@ function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-function pullRequestBody(work: WorkItem, spec: WorkSpec | undefined, change: WorkChange, repo: string): string {
+/** The description of a change's pull request. Exported for tests. */
+export function pullRequestBody(work: WorkItem, spec: WorkSpec | undefined, change: WorkChange, repo: string): string {
   const lines: string[] = [];
   lines.push(`Opened by the Software Shipyard for work item \`${work.id}\`.`);
   if (work.source.type === "github-issue" && work.source.repo.toLowerCase() === repo.toLowerCase()) {
@@ -3718,6 +3804,17 @@ function pullRequestBody(work: WorkItem, spec: WorkSpec | undefined, change: Wor
   lines.push("", "## Acceptance criteria", "");
   const criteria = spec?.acceptanceCriteria ?? [];
   lines.push(...(criteria.length > 0 ? criteria.map((criterion) => `- ${oneLine(criterion)}`) : ["None recorded."]));
+  const assumptions = specAssumptions(spec?.assumptions, spec?.assumptionRecords);
+  if (assumptions.length > 0) {
+    lines.push("", "## Assumptions", "", "Open points the shaping agent settled itself; the change was built on them.", "");
+    for (const entry of assumptions) {
+      lines.push(
+        entry.state === "replaced"
+          ? `- ${oneLine(entry.question)} Replaced by the owner's answer: ${oneLine(entry.answer ?? "")}`
+          : `- ${oneLine(entry.question)} Assumed: ${oneLine(entry.assumption)} (${oneLine(entry.reason)})`,
+      );
+    }
+  }
   lines.push("", "## Files, by area", "");
   const areas = new Map<string, ChangedFile[]>();
   for (const file of change.files) {
@@ -3867,6 +3964,27 @@ function autoAcceptProblem(project: Project, policy: Policy, work: WorkItem, spe
   return undefined;
 }
 
+/**
+ * Why a spec may not keep its assumptions, or undefined when it may: `automation.assumeInTier1` must
+ * be on, and the spec must name at least one area, every one existing with tier 1 in effect.
+ * Computed from the project and the policy in effect; the spec's own `tier` field is not trusted.
+ */
+function assumptionsProblem(project: Project, policy: Policy, spec: SpecPayload): string | undefined {
+  if (project.automation?.assumeInTier1?.enabled !== true) return "the setting automation.assumeInTier1 is off";
+  if (spec.areaIds.length === 0) return "the spec names no code area";
+  const areas = spec.areaIds.map((id) => policy.codeAreas.find((area) => area.id === id));
+  if (areas.some((area) => area === undefined)) return "the spec names an area that does not exist";
+  if (areas.some((area) => area!.tierInEffect !== 1)) return "not every area the spec names is at tier 1";
+  return undefined;
+}
+
+/** The spec with each assumption turned into an open question that carries the agent's proposal. */
+function assumptionsAsQuestions(spec: SpecPayload): SpecPayload {
+  const { assumptions, ...rest } = spec;
+  if (!assumptions || assumptions.length === 0) return rest;
+  return { ...rest, openQuestions: [...rest.openQuestions, ...assumptions.map(assumptionQuestion)] };
+}
+
 /** Jobs at a time: a whole number from 1 to 4. */
 function checkConcurrency(value: unknown): number {
   if (typeof value !== "number" || !Number.isInteger(value) || value < MIN_CONCURRENCY || value > MAX_CONCURRENCY) {
@@ -4014,6 +4132,14 @@ function checkSpecPayload(payload: unknown): SpecPayload {
     }
     return { kind: ref.kind, id: ref.id.trim(), why: typeof ref.why === "string" ? ref.why.trim() : "" };
   });
+  const rawAssumptions = candidate.assumptions ?? [];
+  if (!Array.isArray(rawAssumptions)) throw new ShipyardError("invalid", "assumptions must be a list.");
+  const assumptions = rawAssumptions.map((entry: Partial<SpecAssumption> | null): SpecAssumption => {
+    if (!entry || typeof entry !== "object" || !isText(entry.question) || !isText(entry.assumption) || !isText(entry.reason)) {
+      throw new ShipyardError("invalid", "Each assumption needs a question, the assumption and a reason.");
+    }
+    return { question: entry.question.trim(), assumption: entry.assumption.trim(), reason: entry.reason.trim() };
+  });
   return {
     workItemId: candidate.workItemId,
     acceptanceCriteria: texts(candidate.acceptanceCriteria, "acceptanceCriteria"),
@@ -4022,6 +4148,7 @@ function checkSpecPayload(payload: unknown): SpecPayload {
     openQuestions: texts(candidate.openQuestions, "openQuestions"),
     outOfScope: texts(candidate.outOfScope, "outOfScope"),
     memoryRefs,
+    ...(assumptions.length > 0 ? { assumptions } : {}),
   };
 }
 

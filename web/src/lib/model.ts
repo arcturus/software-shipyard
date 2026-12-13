@@ -8,6 +8,8 @@ import type {
   QueueItem,
   QueueStatus,
   ReviewKind,
+  SpecAssumption,
+  SpecAssumptionRecord,
   SpecQuestion,
   SpecQuestionState,
   Tier,
@@ -124,6 +126,24 @@ export function specQuestionsOf(openQuestions: readonly string[], records?: read
   return openQuestions.map((text, index): SpecQuestion => {
     const record = records?.[index];
     return record && record.text === text ? record : { text, state: "open" };
+  });
+}
+
+/**
+ * One record per assumption of a spec, in order. Mirrors the contract's `specAssumptions`: a stored
+ * record whose question and assumption no longer match the entry at its index, or a missing one,
+ * counts as kept.
+ */
+export function specAssumptionsOf(
+  assumptions: readonly SpecAssumption[] | undefined,
+  records?: readonly SpecAssumptionRecord[],
+): SpecAssumptionRecord[] {
+  return (assumptions ?? []).map((entry, index): SpecAssumptionRecord => {
+    const record = records?.[index];
+    const base = { question: entry.question, assumption: entry.assumption, reason: entry.reason };
+    return record && record.question === entry.question && record.assumption === entry.assumption
+      ? { ...record, ...base }
+      : { ...base, state: "kept" };
   });
 }
 
