@@ -1487,6 +1487,126 @@ describe("automation", () => {
     expect(await core.listJobs({ projectId: "mike" })).toEqual([]);
   });
 
+  describe("accepting specs that stay in tier 1 areas", () => {
+    const acceptOn = { acceptTier1Specs: { enabled: true, budgetUsd: 0 } };
+
+    /** Adds a code area as the owner and puts it at the given tier. */
+    async function areaAt(id: string, tier: 0 | 1 | 2 | 3): Promise<void> {
+      const item = await core.propose("mike", { kind: "area", title: id, body: "b", payload: { id, name: id, paths: [id], description: "" } }, system);
+      await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
+      if (tier !== 0) await core.setAreaTier("mike", id, tier, undefined, owner);
+    }
+
+    async function proposeSpec(extra: Record<string, unknown>, title = "Add export") {
+      const work = await core.createWorkItem("mike", { title, intent: "x" }, owner);
+      const item = await core.propose("mike", { kind: "spec", title: `Spec: ${title}`, body: "b", payload: specPayload(work.id, extra) }, system);
+      return { workId: work.id, item };
+    }
+
+    const tier1Spec = { areaIds: ["docs"], openQuestions: [], tier: 1 };
+
+    beforeEach(async () => {
+      await areaAt("vault", 0);
+      await areaAt("docs", 1);
+      await areaAt("app", 2);
+      await areaAt("rules", 3);
+    });
+
+    it("only the owner in the web app turns it on, and it needs no budget", async () => {
+      await expectCode(core.updateProject("mike", { automation: acceptOn }, agent), "forbidden");
+      await expectCode(core.updateProject("mike", { automation: acceptOn }, system), "forbidden");
+      expect((await core.getProject("mike")).automation).toBeUndefined();
+      const updated = await core.updateProject("mike", { automation: acceptOn }, owner);
+      expect(updated.automation).toEqual(acceptOn);
+      await expectCode(core.updateProject("mike", { automation: { acceptTier1Specs: { enabled: true, budgetUsd: -1 } } }, owner), "invalid");
+    });
+
+    it("with the switch absent or off, a spec naming only tier 1 areas waits for the owner", async () => {
+      await core.updateProject("mike", { mode: { access: "act" } }, owner);
+      const absent = await proposeSpec(tier1Spec, "Absent");
+      expect(absent.item).toMatchObject({ status: "pending" });
+      expect(absent.item.autoAcceptSkipped).toBeUndefined();
+      expect((await core.getWorkItem("mike", absent.workId)).item.status).toBe("spec-review");
+
+      await core.updateProject("mike", { automation: { acceptTier1Specs: { enabled: false, budgetUsd: 0 } } }, owner);
+      const off = await proposeSpec(tier1Spec, "Off");
+      expect(off.item).toMatchObject({ status: "pending" });
+      expect(off.item.autoAcceptSkipped).toBeUndefined();
+      expect((await core.getWorkItem("mike", off.workId)).item.status).toBe("spec-review");
+      expect((await core.getWorkItem("mike", off.workId)).spec).toBeUndefined();
+    });
+
+    it("in act mode, a spec naming only tier 1 areas with no open questions is accepted by automation", async () => {
+      await core.updateProject("mike", { mode: { access: "act" }, automation: acceptOn }, owner);
+      const { workId, item } = await proposeSpec(tier1Spec);
+      expect(item).toMatchObject({ status: "accepted", decision: { by: automationActor, mode: "auto", edited: false } });
+      expect(item.decision?.note).toContain("automation.acceptTier1Specs");
+      expect(await core.getQueueItem("mike", item.id)).toMatchObject({ status: "accepted", decision: { by: { id: "automation" }, mode: "auto" } });
+      const { item: work, spec } = await core.getWorkItem("mike", workId);
+      expect(work.status).toBe("ready");
+      expect(spec?.acceptance).toMatchObject({ by: automationActor, mode: "auto", setting: "acceptTier1Specs" });
+      const accepted = (await core.listActivity({ projectId: "mike" })).find((entry) => entry.action === "item.accepted" && entry.subject === item.id);
+      expect(accepted?.actor).toEqual(automationActor);
+      expect(accepted?.detail).toContain("automation.acceptTier1Specs");
+      // The build switch is off, so nothing starts.
+      await sleep(30);
+      expect(await jobsOf(workId)).toEqual([]);
+    });
+
+    it("an automatically accepted spec starts a build only when the build switch is on", async () => {
+      await core.updateProject(
+        "mike",
+        { mode: { access: "act" }, automation: { ...acceptOn, buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } },
+        owner,
+      );
+      const { workId, item } = await proposeSpec(tier1Spec);
+      const [job] = await jobsOf(workId);
+      expect(job).toMatchObject({ type: "build", budgetUsd: 4, startedBy: automationActor });
+      expect(item.decision?.startedJobId).toBe(job!.id);
+      await waitForJob(job!.id);
+    });
+
+    it("a spec naming a tier 0, 2 or 3 area, an unknown area or no area, or with open questions, waits and says why", async () => {
+      await core.updateProject("mike", { mode: { access: "act" }, automation: acceptOn }, owner);
+      const cases: [string, Record<string, unknown>, RegExp][] = [
+        ["Tier 0", { areaIds: ["vault"], openQuestions: [], tier: 1 }, /vault is at tier 0/],
+        ["Tier 2 claimed as 1", { areaIds: ["docs", "app"], openQuestions: [], tier: 1 }, /app is at tier 2/],
+        ["Tier 3", { areaIds: ["rules"], openQuestions: [], tier: 1 }, /rules is at tier 3/],
+        ["Unknown", { areaIds: ["docs", "nowhere"], openQuestions: [], tier: 1 }, /do not exist: nowhere/],
+        ["No area", { areaIds: [], openQuestions: [], tier: 1 }, /names no code area/],
+        ["Questions", { areaIds: ["docs"], openQuestions: ["Which format?"], tier: 1 }, /1 open question/],
+      ];
+      for (const [title, extra, reason] of cases) {
+        const { workId, item } = await proposeSpec(extra, title);
+        expect(item.status, title).toBe("pending");
+        expect(item.decision, title).toBeUndefined();
+        expect(item.autoAcceptSkipped, title).toMatch(reason);
+        expect(item.autoAcceptSkipped, title).not.toContain("\n");
+        // It is stored on the item, and the work item waits for the owner.
+        expect((await core.getQueueItem("mike", item.id)).autoAcceptSkipped, title).toMatch(reason);
+        expect((await core.getWorkItem("mike", workId)).item.status, title).toBe("spec-review");
+        expect((await core.canDecide("mike", item.id, owner)).allowed, title).toBe(true);
+      }
+      expect((await core.listActivity({ projectId: "mike" })).filter((entry) => entry.actor.id === "automation")).toEqual([]);
+    });
+
+    it("a project in observe mode never accepts a spec automatically", async () => {
+      await core.updateProject("mike", { mode: { access: "observe" }, automation: acceptOn }, owner);
+      const { workId, item } = await proposeSpec(tier1Spec);
+      expect(item.status).toBe("pending");
+      expect(item.autoAcceptSkipped).toMatch(/observe mode/);
+      expect((await core.getWorkItem("mike", workId)).item.status).toBe("spec-review");
+    });
+
+    it("specs already waiting when the switch is turned on are left for the owner", async () => {
+      await core.updateProject("mike", { mode: { access: "act" } }, owner);
+      const { workId, item } = await proposeSpec(tier1Spec);
+      await core.updateProject("mike", { automation: acceptOn }, owner);
+      expect((await core.getQueueItem("mike", item.id)).status).toBe("pending");
+      expect((await core.getWorkItem("mike", workId)).item.status).toBe("spec-review");
+    });
+  });
+
   it("shapes work items created by the owner, by an agent through MCP and by intake, each with the default budget", async () => {
     await core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 2 } } }, owner);
     run = async (ctx) => {

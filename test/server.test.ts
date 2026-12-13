@@ -734,6 +734,19 @@ describe("build under tiers", () => {
     expect(lastCall("updateProject")!.args).toEqual(["shipyard", { automation }, OWNER]);
   });
 
+  it("takes acceptTier1Specs turned on with a budget of 0, since it starts no job", async () => {
+    for (const body of [
+      { automation: { acceptTier1Specs: { enabled: true, budgetUsd: -1 } } },
+      { automation: { acceptTier1Specs: { enabled: "yes", budgetUsd: 0 } } },
+    ]) {
+      expect((await call("PATCH", "/api/projects/shipyard", body)).status, JSON.stringify(body)).toBe(400);
+    }
+    expect(lastCall("updateProject")).toBeUndefined();
+    const automation = { acceptTier1Specs: { enabled: true, budgetUsd: 0 } };
+    expect((await call("PATCH", "/api/projects/shipyard", { automation })).status).toBe(200);
+    expect(lastCall("updateProject")!.args).toEqual(["shipyard", { automation }, OWNER]);
+  });
+
   it("refuses jobs at a time outside 1 to 4, before calling the core; only the owner's token may set it", async () => {
     for (const concurrency of [0, 5, -1, 2.5, "2", null]) {
       const res = await call("PATCH", "/api/projects/shipyard", { concurrency });

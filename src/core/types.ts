@@ -111,6 +111,9 @@ export interface AutomationSwitch {
  *   work item. Only in `act` mode.
  * - shapeOnArrival: when a work item is created (by the owner, an agent or intake), start the
  *   `shape` job for it.
+ * - acceptTier1Specs: when a `spec` item is proposed in `act` mode, the shipyard accepts it itself
+ *   if it names at least one area, every area it names exists with tier 1 in effect, and it has no
+ *   open questions. It starts no job, so its `budgetUsd` is ignored and may be 0.
  * Jobs started this way record `{ kind: "system", id: "automation", via: "job" }` as `startedBy`.
  * When the project has no free slot (see `Project.concurrency`), or the work item already has
  * a job, the start waits and runs when it can.
@@ -118,9 +121,12 @@ export interface AutomationSwitch {
 export interface AutomationSettings {
   buildOnSpecAccepted?: AutomationSwitch;
   shapeOnArrival?: AutomationSwitch;
+  acceptTier1Specs?: AutomationSwitch;
 }
 
-export const AUTOMATION_SETTINGS = ["buildOnSpecAccepted", "shapeOnArrival"] as const;
+export const AUTOMATION_SETTINGS = ["buildOnSpecAccepted", "shapeOnArrival", "acceptTier1Specs"] as const;
+/** Settings that start no job, so they need no budget to be on. */
+export const BUDGETLESS_AUTOMATION_SETTINGS: readonly AutomationSetting[] = ["acceptTier1Specs"];
 export type AutomationSetting = (typeof AUTOMATION_SETTINGS)[number];
 
 /** An automatic start waiting for its project to be free. Kept as job state under `.state/`. */
@@ -520,6 +526,11 @@ export interface QueueItem {
   proposedBy: Actor;
   jobId?: string;
   createdAt: string;
+  /**
+   * spec only: why the shipyard did not accept it automatically although
+   * `automation.acceptTier1Specs` was on. One line.
+   */
+  autoAcceptSkipped?: string;
   decision?: {
     by: Actor;
     at: string;
@@ -709,6 +720,11 @@ export interface WorkItem {
   /** Set when the change was merged. */
   mergeCommit?: string;
   dropReason?: string;
+  /**
+   * Set when a change built from an automatically accepted spec was rejected: every later spec
+   * of this work item waits for the owner, whatever `automation.acceptTier1Specs` says.
+   */
+  specNeedsOwner?: boolean;
   createdAt: string;
   createdBy: Actor;
   updatedAt: string;
@@ -719,7 +735,17 @@ export interface WorkSpec extends SpecPayload {
   /** Markdown. */
   body: string;
   anchor: Anchor;
-  acceptance: { by: Actor; at: string; edited: boolean };
+  /**
+   * `mode` and `setting` are absent on specs accepted before they were recorded. `mode: "auto"`
+   * with `setting` means the shipyard accepted it by that automation setting, without a person.
+   */
+  acceptance: {
+    by: Actor;
+    at: string;
+    edited: boolean;
+    mode?: NonNullable<QueueItem["decision"]>["mode"];
+    setting?: AutomationSetting;
+  };
   source: { itemId: string; jobId?: string };
 }
 

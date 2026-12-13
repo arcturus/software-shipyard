@@ -521,6 +521,13 @@ function ItemReviewLoaded({
         ) : null}
       </dl>
 
+      {item.kind === "spec" && item.autoAcceptSkipped ? (
+        <p className="note note-info">
+          The setting "Accept specs that stay in tier 1 areas" is on, but this spec waits for you.{" "}
+          {item.autoAcceptSkipped}
+        </p>
+      ) : null}
+
       {item.kind === "spec" || isChange ? (
         <section className="panel">
           <h3>{isChange ? "Work item this change is for" : "Work item this spec is for"}</h3>

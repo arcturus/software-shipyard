@@ -321,6 +321,10 @@ function createApi(state: MockState) {
         jobId: j.id,
         createdAt: now(),
       };
+      // The mock's spec always has an open question, so the switch never accepts it.
+      if (state.projects.find((x) => x.id === j.projectId)?.automation?.acceptTier1Specs?.enabled) {
+        spec.autoAcceptSkipped = "Not accepted automatically: the spec has 1 open question.";
+      }
       state.queue.unshift(spec);
       j.itemIds.push(spec.id);
       j.spentUsd = 0.71;
@@ -902,7 +906,9 @@ function createApi(state: MockState) {
       }
       if (input.automation !== undefined) {
         // Stored only: the mock does not start jobs by itself.
-        for (const value of Object.values(input.automation)) {
+        for (const [key, value] of Object.entries(input.automation)) {
+          // acceptTier1Specs starts no job, so it needs no budget.
+          if (key === "acceptTier1Specs") continue;
           if (value && value.enabled && !(typeof value.budgetUsd === "number" && value.budgetUsd > 0)) {
             throw new HttpError(400, "invalid", "A switch that is on needs a budget greater than 0.");
           }

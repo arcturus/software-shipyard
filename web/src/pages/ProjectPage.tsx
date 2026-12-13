@@ -537,6 +537,35 @@ function Definition({ project }: { project: Project }) {
         </dd>
       </div>
       <div>
+        <dt>Automatic steps</dt>
+        <dd>
+          <ul className="plain-list">
+            <li>
+              Shape new work items as they arrive:{" "}
+              {project.automation?.shapeOnArrival?.enabled
+                ? `on, budget ${formatUsd(project.automation.shapeOnArrival.budgetUsd)} each`
+                : "off"}
+            </li>
+            <li>
+              Build when a spec is accepted:{" "}
+              {project.automation?.buildOnSpecAccepted?.enabled
+                ? `on, budget ${formatUsd(project.automation.buildOnSpecAccepted.budgetUsd)} each`
+                : "off"}
+            </li>
+            <li>
+              Accept specs that stay in tier 1 areas: {project.automation?.acceptTier1Specs?.enabled ? "on" : "off"}
+              {project.automation?.acceptTier1Specs?.enabled ? (
+                <div className="muted">
+                  {project.mode.access === "act"
+                    ? "A spec naming only tier 1 areas, with no open questions, is accepted without you; any other spec waits for you."
+                    : "No effect while the project is observe-only."}
+                </div>
+              ) : null}
+            </li>
+          </ul>
+        </dd>
+      </div>
+      <div>
         <dt>Created</dt>
         <dd>{formatDateTime(project.createdAt)}</dd>
       </div>

@@ -54,9 +54,12 @@ const automationSwitchSchema = z
     message: "a switch that is on needs a budget greater than 0",
     path: ["budgetUsd"],
   });
+/** A switch that starts no job: it keeps the same shape, but its budget is ignored and may be 0. */
+const budgetlessSwitchSchema = z.strictObject({ enabled: z.boolean(), budgetUsd: z.number().nonnegative() });
 export const automationSchema = z.strictObject({
   buildOnSpecAccepted: automationSwitchSchema.optional(),
   shapeOnArrival: automationSwitchSchema.optional(),
+  acceptTier1Specs: budgetlessSwitchSchema.optional(),
 });
 
 /** Form only; the core checks it again and decides who may set it. Only intake can be scheduled. */

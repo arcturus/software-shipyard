@@ -9,6 +9,7 @@ import { classifyPaths } from "./paths.js";
 import { Yard, trimEnd } from "./store.js";
 import {
   AUTOMATION_SETTINGS,
+  BUDGETLESS_AUTOMATION_SETTINGS,
   BudgetStop,
   CHANGE_TASKS,
   DEFAULT_KNOWLEDGE_AREAS,
@@ -146,6 +147,7 @@ const SCHEDULE_TICK_MS = 60_000;
 const AUTOMATION_LABELS: Record<AutomationSetting, string> = {
   buildOnSpecAccepted: "Build when a spec is accepted",
   shapeOnArrival: "Shape new work items as they arrive",
+  acceptTier1Specs: "Accept specs that stay in tier 1 areas",
 };
 /** What the core remembers about a build's workspace while it exists. */
 /** `from` is the branch the build started from: the change is merged back into that one. */
@@ -642,8 +644,66 @@ export class Core implements ShipyardCore {
         this.moveWork(work, "spec-review", actor);
       }
       await this.yard.commit(`item.proposed ${projectId}/${item.id} by ${describe(actor)}`);
+      if (work) return this.autoAcceptSpec(policy, item, work);
       return item;
     });
+  }
+
+  /**
+   * After a spec was proposed and committed: when `automation.acceptTier1Specs` is on, accepts it
+   * as the `automation` actor if `autoAcceptProblem` finds nothing, or records on the item, in one
+   * line, why not. The check uses the policy in effect, never the tier written in the spec.
+   * Call only while holding the yard's lock.
+   */
+  private async autoAcceptSpec(policy: Policy, item: QueueItem, work: WorkItem): Promise<QueueItem> {
+    const project = this.loadProject(item.projectId);
+    if (project.automation?.acceptTier1Specs?.enabled !== true) return item;
+    const skip = async (reason: string): Promise<QueueItem> => {
+      item.autoAcceptSkipped = reason;
+      this.saveItem(item);
+      await this.yard.commit(`item.auto-accept-skipped ${project.id}/${item.id}`);
+      return item;
+    };
+    const problem = autoAcceptProblem(project, policy, work, checkSpecPayload(item.payload));
+    if (problem !== undefined) return skip(problem);
+
+    const at = this.iso();
+    const accepted: QueueItem = {
+      ...item,
+      status: "accepted",
+      decision: {
+        by: AUTOMATION_ACTOR,
+        at,
+        edited: false,
+        mode: "auto",
+        note: `Accepted automatically by the setting "${AUTOMATION_LABELS.acceptTier1Specs}" (automation.acceptTier1Specs): every area it names is at tier 1 in effect and it has no open questions.`,
+      },
+    };
+    try {
+      this.applyAccepted(policy, accepted, "acceptTier1Specs");
+    } catch (error) {
+      if (!(error instanceof ShipyardError)) throw error;
+      return skip(`Not accepted automatically: ${firstLine(error.message)}`);
+    }
+    this.saveItem(accepted);
+    const ref = { type: "item" as const, id: accepted.id };
+    this.record({
+      actor: AUTOMATION_ACTOR,
+      projectId: project.id,
+      action: "item.accepted",
+      subject: accepted.id,
+      ref,
+      detail: `auto (automation.acceptTier1Specs): ${accepted.title}`,
+    });
+    await this.yard.commit(`item.accepted ${project.id}/${accepted.id} by ${describe(AUTOMATION_ACTOR)} (automation.acceptTier1Specs)`);
+    // As when the owner accepts a spec: the build starts only if its own switch is on.
+    const started = await this.requestAutoStart(project, "build", work.id, "buildOnSpecAccepted");
+    if (started && accepted.decision) {
+      accepted.decision = { ...accepted.decision, startedJobId: started.id };
+      this.saveItem(accepted);
+      await this.yard.commit(`item.started-job ${project.id}/${accepted.id} ${started.id}`);
+    }
+    return accepted;
   }
 
   async listQueue(filter: { projectId?: string; status?: QueueStatus; kind?: ReviewKind } = {}): Promise<QueueItem[]> {
@@ -1335,7 +1395,11 @@ export class Core implements ShipyardCore {
     return (await repoGit(repoPath, ["rev-parse", "HEAD"])).trim();
   }
 
-  /** A rejected change sends its work item back to `ready`, so it can be built again. */
+  /**
+   * A rejected change sends its work item back to `ready`, so it can be built again. When its spec
+   * was accepted automatically, nobody has read that spec: the work item goes back to `new` for a
+   * new spec instead, and every later spec of it waits for the owner (`specNeedsOwner`).
+   */
   private reopenWorkAfterRejectedChange(item: QueueItem, actor: Actor, note: string | undefined): void {
     const workItemId = (item.payload as Partial<ChangePayload> | undefined)?.workItemId;
     if (typeof workItemId !== "string" || !this.workExists(item.projectId, workItemId)) return;
@@ -1354,7 +1418,14 @@ export class Core implements ShipyardCore {
       delete change.held;
       this.saveChange(item.projectId, change);
     }
-    if (work.status === "change-review" && work.changeItemId === item.id) this.moveWork(work, "ready", actor);
+    if (work.status === "change-review" && work.changeItemId === item.id) {
+      if (this.specOf(item.projectId, work.id)?.acceptance.mode === "auto") {
+        work.specNeedsOwner = true;
+        this.moveWork(work, "new", actor);
+      } else {
+        this.moveWork(work, "ready", actor);
+      }
+    }
   }
 
   /** Removes a build's worktree and branch. Best effort: it never throws. */
@@ -1984,10 +2055,23 @@ export class Core implements ShipyardCore {
         last !== undefined && last.passed === true && (last.headCommit === change.headCommit || (await this.coveredByUpdate(project, change, last)));
       // Without a passed review of exactly this commit, or once escalated, a person decides.
       if (tier === 1 && (change.escalated !== undefined || !reviewed)) tier = 2;
+      const outsideSpec = this.outsideSpec(project.id, work.id, now);
+      // A spec nobody read authorises tier 1 work in the areas it names, and nothing more.
+      if (this.specOf(project.id, work.id)?.acceptance.mode === "auto") {
+        const beyond: string[] = [];
+        if (outsideSpec.length > 0) beyond.push(`it touches ${outsideSpec.join(", ")}, which the spec did not name`);
+        const notTier1 = [...new Set(now.filter((file) => file.tier !== 1).map((file) => `${file.areaId ?? "(no area)"} at tier ${file.tier}`))];
+        if (notTier1.length > 0) beyond.push(`it touches paths not at tier 1: ${notTier1.join(", ")}`);
+        if (beyond.length > 0) {
+          if (RESTRICTIVENESS[tier] < RESTRICTIVENESS[2]) tier = 2;
+          const hold = `The spec was accepted automatically (automation.acceptTier1Specs), and this change goes beyond it: ${beyond.join("; ")}. It does not merge without a person.`;
+          if (!change.escalated?.includes(hold)) change.escalated = change.escalated ? `${change.escalated} ${hold}` : hold;
+        }
+      }
       if (blockedNow) tier = 3;
       change.files = now;
       change.tier = tier;
-      change.outsideSpec = this.outsideSpec(project.id, work.id, now);
+      change.outsideSpec = outsideSpec;
       const item = this.newChangeItem(work, change, tier, actor, job.id);
       const ref = { type: "item" as const, id: item.id };
 
@@ -3049,6 +3133,7 @@ export class Core implements ShipyardCore {
       proposedBy: item.proposedBy,
       jobId: item.jobId,
       createdAt: item.createdAt,
+      autoAcceptSkipped: item.autoAcceptSkipped,
       decision: item.decision,
     });
     this.yard.writeDoc(meta, item.body, "projects", item.projectId, "queue", `${item.id}.md`);
@@ -3111,6 +3196,7 @@ export class Core implements ShipyardCore {
       changeItemId: item.changeItemId,
       mergeCommit: item.mergeCommit,
       dropReason: item.dropReason,
+      specNeedsOwner: item.specNeedsOwner,
       createdAt: item.createdAt,
       createdBy: item.createdBy,
       updatedAt: item.updatedAt,
@@ -3190,9 +3276,14 @@ export class Core implements ShipyardCore {
 
   /**
    * Applies what accepting an item means. Throws before writing anything if
-   * the policy refuses. Returns a description when the policy changed.
+   * the policy refuses. Returns a description when the policy changed. `setting` names the
+   * automation setting that accepted the item, when one did.
    */
-  private applyAccepted(policy: Policy, item: QueueItem): { action: string; subject: string; detail: string } | undefined {
+  private applyAccepted(
+    policy: Policy,
+    item: QueueItem,
+    setting?: AutomationSetting,
+  ): { action: string; subject: string; detail: string } | undefined {
     const decision = item.decision;
     if (!decision) throw new Error("applyAccepted needs a decided item");
 
@@ -3272,7 +3363,7 @@ export class Core implements ShipyardCore {
         ...payload,
         body: item.body,
         anchor: item.anchor,
-        acceptance: { by: decision.by, at: decision.at, edited: decision.edited },
+        acceptance: clean({ by: decision.by, at: decision.at, edited: decision.edited, mode: decision.mode, setting }),
         source: clean({ itemId: item.id, jobId: item.jobId }),
       };
       const { body, ...meta } = spec;
@@ -3567,7 +3658,10 @@ function checkBuild(build: unknown): BuildConfig {
   return { setup: commands(candidate.setup, "setup"), checks: commands(candidate.checks, "check") };
 }
 
-/** Every automatic start carries a spending cap, so a switch cannot be on without a budget > 0. */
+/**
+ * Every automatic start carries a spending cap, so a switch that starts jobs cannot be on without
+ * a budget > 0. `acceptTier1Specs` starts no job: its budget is ignored and may be 0.
+ */
 function checkAutomation(automation: unknown): AutomationSettings {
   if (!automation || typeof automation !== "object" || Array.isArray(automation)) {
     throw new ShipyardError("invalid", "The automation settings must be an object.");
@@ -3590,12 +3684,36 @@ function checkAutomation(automation: unknown): AutomationSettings {
     if (typeof budget !== "number" || !Number.isFinite(budget) || budget < 0) {
       throw new ShipyardError("invalid", `The ${key} budget must be a number of US dollars.`);
     }
-    if (entry.enabled && budget <= 0) {
+    // A setting that starts no job has nothing to spend, so it needs no budget.
+    if (entry.enabled && budget <= 0 && !BUDGETLESS_AUTOMATION_SETTINGS.includes(key)) {
       throw new ShipyardError("invalid", `The ${key} setting needs a budget greater than 0 to be turned on.`);
     }
     result[key] = { enabled: entry.enabled, budgetUsd: budget };
   }
   return result;
+}
+
+/**
+ * Why `automation.acceptTier1Specs` may not accept this spec, in one line, or undefined when it may.
+ * Computed from the project and the policy in effect; the spec's own `tier` field is not trusted.
+ */
+function autoAcceptProblem(project: Project, policy: Policy, work: WorkItem, spec: SpecPayload): string | undefined {
+  const not = "Not accepted automatically:";
+  if (project.mode.access !== "act") return `${not} the project is in observe mode.`;
+  if (work.specNeedsOwner === true) {
+    return `${not} a change built from an automatically accepted spec of this work item was rejected, so its specs wait for the owner.`;
+  }
+  if (spec.openQuestions.length > 0) {
+    return `${not} the spec has ${spec.openQuestions.length} open question${spec.openQuestions.length === 1 ? "" : "s"}.`;
+  }
+  if (spec.areaIds.length === 0) return `${not} the spec names no code area.`;
+  const unknown = spec.areaIds.filter((id) => !policy.codeAreas.some((area) => area.id === id));
+  if (unknown.length > 0) return `${not} the spec names areas that do not exist: ${unknown.join(", ")}.`;
+  const other = policy.codeAreas.filter((area) => spec.areaIds.includes(area.id) && area.tierInEffect !== 1);
+  if (other.length > 0) {
+    return `${not} not every area it names is at tier 1 (${other.map((area) => `${area.id} is at tier ${area.tierInEffect}`).join(", ")}).`;
+  }
+  return undefined;
 }
 
 /** Jobs at a time: a whole number from 1 to 4. */
