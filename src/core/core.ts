@@ -888,11 +888,17 @@ export class Core implements ShipyardCore {
         try {
           await this.mergeAndRecord(project, policy, merged, change, actor, "change-review");
         } catch (error) {
-          if (!(error instanceof ShipyardError) || error.code !== "conflict") throw error;
+          if (!(error instanceof ShipyardError) || error.code !== "conflict") {
+            if (recorded !== undefined) change.conflict = recorded;
+            throw error;
+          }
           // The target may have moved since the change reached a person: record the conflict, so the
           // owner can ask an agent to resolve it. The item stays pending.
           const conflict = await this.acceptConflict(project, change);
-          if (!conflict) throw error;
+          if (!conflict) {
+            if (recorded !== undefined) change.conflict = recorded;
+            throw error;
+          }
           // Once a person must resolve these conflicts by hand, the same conflict stays theirs.
           const kept: ChangeConflict = recorded !== undefined && recorded.byHand === true && sameConflict(recorded, conflict) ? recorded : conflict;
           change.conflict = kept;
