@@ -1,6 +1,7 @@
 import type {
   Actor,
   ChangeTask,
+  GuideRole,
   JobStatus,
   JobType,
   KnowledgeKind,
@@ -33,6 +34,7 @@ export const REVIEW_KINDS = [
   "budget",
   "spec",
   "change",
+  "guide",
 ] as const satisfies readonly ReviewKind[];
 
 type Missing<All, Listed> = Exclude<All, Listed>;
@@ -54,7 +56,31 @@ export const KIND_LABEL: Record<ReviewKind, string> = {
   budget: "Budget",
   spec: "Spec",
   change: "Change",
+  guide: "Guide",
 };
+
+/** What each guide role reaches. Mirrors the contract's `guideRoleOf`. */
+export const GUIDE_ROLE_HELP: Record<GuideRole, string> = {
+  build: "Given to the build and revise agents.",
+  review: "Given to the review agent.",
+};
+
+export const GUIDE_ROLES = ["build", "review"] as const satisfies readonly GuideRole[];
+const _allGuideRoles: Missing<GuideRole, (typeof GUIDE_ROLES)[number]> extends never ? true : false = true;
+void _allGuideRoles;
+
+/** The largest guide text, in characters. Mirrors the contract's MAX_GUIDE_CHARS. */
+export const MAX_GUIDE_CHARS = 20_000;
+
+/** The pinned commit of a guide on GitHub. */
+export function guideCommitUrl(repo: string, commit: string): string {
+  return `https://github.com/${repo}/commit/${commit}`;
+}
+
+/** The guide's file at its pinned commit on GitHub. */
+export function guideFileUrl(repo: string, commit: string, path: string): string {
+  return `https://github.com/${repo}/blob/${commit}/${path.split("/").map(encodeURIComponent).join("/")}`;
+}
 
 export const KIND_PLURAL: Record<MemoryKind, string> = {
   "system-map": "System map",
@@ -325,6 +351,8 @@ export function acceptEffect(kind: ReviewKind): string {
       return "Accepting authorises this work: the spec is recorded and the work item becomes ready to build. Rejecting sends the work item back to new, and your note guides the next draft.";
     case "change":
       return "Accepting merges this change: its pull request on GitHub when it has one, otherwise the branch in the project's local checkout. Rejecting discards the branch, closes the pull request and sends the work item back to ready; your note is given to the next build.";
+    case "guide":
+      return "Accepting stores this text and commit as the guide, for jobs started from now on in the projects that use it. Rejecting leaves the guide as it was.";
     default:
       return "";
   }

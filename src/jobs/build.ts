@@ -28,6 +28,7 @@ import {
   shortenInstructions,
   submitWithShortening,
   toJsonSchema,
+  withGuides,
 } from "./common.js";
 import { implementAndCheck, writeGuardFor, type ImplementDeps } from "./implement.js";
 import { createShellRunner } from "./runner.js";
@@ -421,15 +422,20 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
       const { cited, decisions } = await memoryForSpec(ctx, spec);
       const rejected = rejectedChanges(await ctx.listQueue({ status: "rejected", kind: "change" }), workItemId);
 
-      const base = buildInstructions({
-        project: ctx.project,
-        item,
-        spec,
-        areas: ctx.policy.codeAreas,
-        cited,
-        decisions,
-        rejected,
-      });
+      // The guides the owner turned on for build agents come last, after the shipyard's own instructions.
+      const base = withGuides(
+        buildInstructions({
+          project: ctx.project,
+          item,
+          spec,
+          areas: ctx.policy.codeAreas,
+          cited,
+          decisions,
+          rejected,
+        }),
+        ctx.guides,
+        "build",
+      );
 
       const writeGuard = writeGuardFor(ctx, workspace, deps.isIgnored);
 

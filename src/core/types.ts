@@ -82,6 +82,11 @@ export interface Project {
   concurrency?: number;
   /** Jobs the shipyard starts by itself on a timer. Owner only. Absent, or a setting absent, means off. */
   schedule?: ScheduleSettings;
+  /**
+   * The yard's guides this project's agents get, per role, in order (see `Guide`). Owner only.
+   * Absent, or a role absent, means none.
+   */
+  guides?: ProjectGuides;
   /** How the project entered: shape (new) or relearn (existing). */
   entry: "shape" | "relearn";
   createdAt: string;
@@ -243,15 +248,20 @@ export type MemoryKind = (typeof MEMORY_KINDS)[number];
  * - spec: a drafted spec for a work item. Accepting it authorises the work.
  * - change: a change an agent built for a work item, on its own branch. Accepting it merges it.
  *   Its tier is the most restrictive tier among the paths it touches (see `changeTier`).
+ * - guide: a new guide, or a new version of one, fetched from GitHub (see `GuidePayload`). It
+ *   belongs to the yard, not to a project. Accepting it stores the guide's text and commit.
  */
-export const REVIEW_KINDS = [...MEMORY_KINDS, "area", "tier", "drift", "budget", "spec", "change"] as const;
+export const REVIEW_KINDS = [...MEMORY_KINDS, "area", "tier", "drift", "budget", "spec", "change", "guide"] as const;
 export type ReviewKind = (typeof REVIEW_KINDS)[number];
 
 /** Review kinds that change the policy. Always tier 3; cannot be earned. */
 export const POLICY_KINDS: readonly ReviewKind[] = ["area", "tier"];
 
-/** Review kinds fixed at tier 3: policy changes, and specs, because a spec authorises work. */
-export const OWNER_ONLY_KINDS: readonly ReviewKind[] = ["area", "tier", "spec"];
+/**
+ * Review kinds fixed at tier 3: policy changes; specs, because a spec authorises work; and guides,
+ * because a guide's text becomes part of agents' instructions.
+ */
+export const OWNER_ONLY_KINDS: readonly ReviewKind[] = ["area", "tier", "spec", "guide"];
 
 export type KnowledgeKind = MemoryKind | "drift";
 export type KnowledgeTier = 1 | 2 | 3;
@@ -717,6 +727,7 @@ export interface TierPayload {
 
 export interface QueueItem {
   id: string;
+  /** Empty (`""`) for a `guide` item: it belongs to the yard, not to a project. */
   projectId: string;
   kind: ReviewKind;
   title: string;
@@ -728,7 +739,7 @@ export interface QueueItem {
   /** Why the proposer believes this: file paths, observations. */
   evidence: string[];
   /** Structured content for `area` and `tier` items. */
-  payload?: AreaPayload | TierPayload | BudgetPayload | SpecPayload | ChangePayload | Record<string, unknown>;
+  payload?: AreaPayload | TierPayload | BudgetPayload | SpecPayload | ChangePayload | GuidePayload | Record<string, unknown>;
   status: QueueStatus;
   /** The tier that governed this item when it was proposed. */
   tier: Tier;
@@ -812,6 +823,112 @@ export interface MemoryEntry {
   updatedAt: string;
 }
 
+// ------------------------------------------------------------------ guides
+
+/**
+ * Who a guide is for. `build` guides are given to the build and revise agents, `review` guides
+ * to the review agent.
+ */
+export const GUIDE_ROLES = ["build", "review"] as const;
+export type GuideRole = (typeof GUIDE_ROLES)[number];
+
+/** The largest guide text, in characters. A larger file is refused. */
+export const MAX_GUIDE_CHARS = 20_000;
+
+/** One accepted version of a guide. Earlier versions' text stays in the yard's git history. */
+export interface GuideVersion {
+  commit: string;
+  acceptedBy: Actor;
+  acceptedAt: string;
+  /** The `guide` item whose acceptance stored this version. */
+  itemId: string;
+}
+
+/**
+ * Text from one file of a public GitHub repository, pinned to one commit, that the shipyard adds
+ * to the instructions of the agents of its role. It belongs to the yard, not to a project, and is
+ * stored there (`guides/<id>.md`): agents never fetch it. Only the owner, in the web app, adds,
+ * updates or removes one, always through a `guide` item.
+ */
+export interface Guide {
+  /** Slug: lowercase letters, digits and dashes. */
+  id: string;
+  title: string;
+  /** `owner/repo` on GitHub. */
+  repo: string;
+  /** The file's path in the repository. */
+  path: string;
+  /** The full commit the text is pinned to. */
+  commit: string;
+  /** The licence the repository states, as GitHub reports it. Absent when it states none. */
+  licence?: string;
+  role: GuideRole;
+  /** The text, as it was at `commit`. */
+  text: string;
+  /** Who accepted the current version, and when. */
+  acceptedBy: Actor;
+  acceptedAt: string;
+  /** Every version accepted so far, oldest first. The last one is the current version. */
+  versions: GuideVersion[];
+}
+
+/**
+ * Payload of a `guide` item. `add` proposes a new guide; `update` a new version of `guideId`.
+ * The item's body is the whole text for `add`, and the difference from the pinned text for `update`.
+ */
+export interface GuidePayload {
+  action: "add" | "update";
+  guideId: string;
+  title: string;
+  repo: string;
+  path: string;
+  role: GuideRole;
+  /** The full commit the new text was fetched at. */
+  commit: string;
+  licence?: string;
+  /** The whole new text. */
+  text: string;
+  /** update only: the commit the guide is pinned to now. */
+  previousCommit?: string;
+  /** update only: a unified diff from the pinned text to the new one. */
+  diff?: string;
+}
+
+/** What the owner gives to add a guide. Without `commit`, the latest commit that changed the file. */
+export interface AddGuideInput {
+  /** `owner/repo` on GitHub. */
+  repo: string;
+  path: string;
+  role: GuideRole;
+  /** A full or abbreviated commit. */
+  commit?: string;
+}
+
+/** The guides a project's agents use, per role, in order. */
+export interface ProjectGuides {
+  build?: string[];
+  review?: string[];
+}
+
+/** The guide role a job type's agent gets, if any. Guides reach no other agent. */
+export function guideRoleOf(type: JobType): GuideRole | undefined {
+  if (type === "build" || type === "revise") return "build";
+  if (type === "review") return "review";
+  return undefined;
+}
+
+/**
+ * Where guides come from: public GitHub repositories. Read-only. Both methods throw
+ * ShipyardError("not_found") when the file (or the commit) does not exist, and any other error
+ * when the repository cannot be read.
+ */
+export interface GuideSource {
+  /** The file's text at `commit` (full or abbreviated), with the full commit and the repository's licence. */
+  getFile(repo: string, path: string, commit: string): Promise<{ text: string; commit: string; licence?: string }>;
+  /** The full commit of the latest change to `path` on the repository's default branch. */
+  latestCommit(repo: string, path: string): Promise<string>;
+}
+
 // -------------------------------------------------------------------- jobs
 
 /**
@@ -875,6 +992,11 @@ export interface Job {
    * with this flag but no transcript file had its transcript removed by the retention limit.
    */
   hasTranscript?: boolean;
+  /**
+   * The guides the job's agents were given, in order, and the commit of each, as they were when
+   * the job started. Absent when it got none.
+   */
+  guides?: { id: string; commit: string }[];
 }
 
 /** How many transcripts each project keeps: those of its newest jobs that have one. */
@@ -1188,6 +1310,11 @@ export interface JobContext {
   /** Records what the system suggests for a code area. It has no effect on the tier in effect. */
   setProposedTier(areaId: string, tier: Tier, evidence: string[]): Promise<void>;
   signal: AbortSignal;
+  /**
+   * The guides the project turned on for this job's role (see `guideRoleOf`), in order, as they
+   * were when the job started; recorded on `job.guides`. Absent or empty: none.
+   */
+  guides?: Guide[];
 }
 
 export interface Workspace {
@@ -1365,4 +1492,28 @@ export interface ShipyardCore {
   getJobTranscript(jobId: string, options?: { offset?: number; limit?: number }): Promise<JobTranscript>;
 
   listActivity(filter?: ActivityFilter): Promise<Activity[]>;
+
+  /** The yard's guides, by id. None of the guide methods is exposed through MCP. */
+  listGuides(): Promise<Guide[]>;
+  getGuide(guideId: string): Promise<Guide>;
+  /** The yard's `guide` items, newest first. They are not part of any project's queue. */
+  listGuideItems(filter?: { status?: QueueStatus }): Promise<QueueItem[]>;
+  getGuideItem(itemId: string): Promise<QueueItem>;
+  /**
+   * Owner in the web app only. Fetches the file at the commit (default: the latest that changed
+   * it) and creates a pending `guide` item with the whole text. No guide exists until it is accepted.
+   */
+  addGuide(input: AddGuideInput, actor: Actor): Promise<QueueItem>;
+  /**
+   * Owner in the web app only. Looks up the latest commit that changed the guide's file. When it
+   * differs from the pinned one, creates a `guide` item with the difference and both commits;
+   * otherwise creates nothing. `message` says which, for a person.
+   */
+  checkGuideUpdate(guideId: string, actor: Actor): Promise<{ item?: QueueItem; message: string }>;
+  /** Only the owner, in the web app, whatever the policy. Accepting stores the guide's text and commit. */
+  decideGuideItem(itemId: string, input: { decision: "accept" | "reject"; note?: string }, actor: Actor): Promise<QueueItem>;
+  /** Owner in the web app only. Removes the guide from the yard and from every project that used it. */
+  removeGuide(guideId: string, actor: Actor): Promise<void>;
+  /** Owner in the web app only. Sets which guides the project's agents use, per role, in order. */
+  setProjectGuides(projectId: string, guides: ProjectGuides, actor: Actor): Promise<Project>;
 }

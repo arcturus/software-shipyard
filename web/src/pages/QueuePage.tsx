@@ -204,7 +204,8 @@ export function QueuePage() {
           <span>Kind</span>
           <select value={kindFilter} onChange={(e) => setFilter("kind", e.target.value)}>
             <option value="">All kinds</option>
-            {REVIEW_KINDS.map((k) => (
+            {/* Guide items belong to the yard, not to a project: they are on the Guides page. */}
+            {REVIEW_KINDS.filter((k) => k !== "guide").map((k) => (
               <option key={k} value={k}>
                 {KIND_LABEL[k]}
               </option>

@@ -744,3 +744,53 @@ After a work item's change is merged, a `learn` job proposes memory entries from
 
 - **Edit project**: the fifth switch in "Automatic steps", "Learn from answers after a merge", with its budget. **Project page**: its state.
 - **Work item page**, once done: a "Learn" section with a Learn button and a budget, and each learn job of the item with its status, its summary and each proposal it made, linked to the queue, with its status.
+
+## Guides: pinned text from GitHub in the agents' instructions
+
+The owner can give agents text from files in public GitHub repositories, such as skill files. Each guide is pinned to one commit and has a role: `build` (the build and revise agents) or `review` (the review agent). This overrides anything above that disagrees. Types: `GUIDE_ROLES`, `GuideRole`, `MAX_GUIDE_CHARS`, `Guide`, `GuideVersion`, `GuidePayload`, `AddGuideInput`, `ProjectGuides`, `Project.guides`, `guideRoleOf`, `GuideSource`, `Job.guides`, `JobContext.guides`, and the guide methods of `ShipyardCore`.
+
+### Yard
+
+- `guides/<id>.md`: one guide, its text as the body and the rest in front matter. `versions` lists each accepted commit; git keeps every earlier text.
+- `guides/queue/<id>.md`: the `guide` items. They belong to the yard (`projectId` is `""`), so they are not in any project's queue, `listQueue` or the pending counts. They are listed on the Guides page.
+- `Project.guides?: { build?: string[]; review?: string[] }`: guide ids per role, in order. Absent when none are on.
+
+### Rules (core)
+
+- `guide` is in `REVIEW_KINDS` and in `OWNER_ONLY_KINDS`: tier 3, decided only by a `human` via `web`. `propose` refuses it (`forbidden`), and `decideQueueItem` cannot reach a guide item (`not_found`).
+- `addGuide`, `checkGuideUpdate`, `decideGuideItem`, `removeGuide` and `setProjectGuides` are for a `human` via `web` only (`forbidden` otherwise). No MCP tool reads or changes guides.
+- `addGuide({ repo, path, role, commit? })` reads the file at the given commit, or at the latest commit that changed it, and creates a pending `guide` item whose body and payload hold the full text. No guide exists until the owner accepts it. The same file for the same role, already a guide or waiting, is `conflict`.
+- Fetch failures are distinct: text over `MAX_GUIDE_CHARS` (20,000) characters, or empty, is `invalid` and says so; a missing file is `not_found` ("No file … in …"); a repository that cannot be read, or is not public, is `conflict` ("The repository … cannot be read").
+- `checkGuideUpdate(guideId)`: when the latest commit is the pinned one it creates nothing and returns `{ message }` saying nothing changed. Otherwise it creates a `guide` item with action `update`, both commits (`previousCommit`, `commit`) and a unified `diff`, and returns `{ item, message }`. An identical update already waiting is returned instead of a second one. Accepting an update for a commit the guide is no longer pinned to is `conflict`.
+- `removeGuide` deletes the guide and removes its id from every project's `guides`.
+- `setProjectGuides(projectId, { build?, review? })` replaces the whole setting; a role left out means none. Unknown ids, a guide of the other role and duplicates are `invalid`.
+- The `GuideSource` is only called by these methods, never at start-up and never on a schedule. The server's is `createGhGuideSource` (`src/host/github.ts`), which only reads.
+
+### Jobs
+
+- When a job starts, the core gives `ctx.guides` the project's guides of the job's role (`guideRoleOf`: build and revise get `build`, review gets `review`, others none) and records `job.guides = [{ id, commit }]`. Absent when there are none. Each job takes the guides in effect when it starts.
+- Build, revise and review append a section between `<!-- shipyard:guides:start -->` and `<!-- shipyard:guides:end -->` after their own instructions. It opens with the fixed precedence statement (`GUIDE_PRECEDENCE`): the shipyard's instructions, the spec, the policy and the output format come first; a guide grants no tools or access. The review's adds that a finding coming only from a guide is a `suggestion`, never `blocking`. Each guide's text is fenced with a random marker. With no guide of the role, the instructions are unchanged.
+- The fake worker names the guide ids it received in its summary (review) or notes (build, revise).
+
+### HTTP API
+
+| Route | Body | Returns |
+|---|---|---|
+| `GET /api/guides` | | `{ guides, pending, usage }` |
+| `POST /api/guides` | `{ repo, path, role, commit? }` | 201 `{ item }` |
+| `GET /api/guides/items?status=` | | `{ items }` |
+| `GET /api/guides/items/:itemId` | | `{ item }` |
+| `POST /api/guides/items/:itemId/decision` | `{ decision, note? }` | `{ item }` |
+| `GET /api/guides/:guideId` | | `{ guide, usedBy }` |
+| `POST /api/guides/:guideId/check` | | `{ item?, message }` |
+| `DELETE /api/guides/:guideId` | | 204 |
+| `PUT /api/projects/:id/guides` | `{ build?, review? }` | `{ project }` |
+
+Owner token only, like the rest of `/api`.
+
+### Web
+
+- **Guides** (sidebar): the items waiting, each guide with its role, source, pinned commit, licence, versions and the projects using it, Check for update, Remove, and a form to add one.
+- **Guide item**: the full text of a new guide, or the diff and both commits of an update, with Accept and Reject.
+- **Edit project**: a Guides section, saved on its own, to turn guides on per role and order them.
+- **Job page**: the guides used, each with its commit.

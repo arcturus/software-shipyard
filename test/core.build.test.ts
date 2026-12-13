@@ -14,6 +14,8 @@ import {
   type ChangeHost,
   type ChangePayload,
   type CheckResult,
+  type GuidePayload,
+  type GuideSource,
   type Job,
   type JobContext,
   type JobHandler,
@@ -1584,5 +1586,115 @@ describe("the decision card and the accounts of a change", () => {
     expect(change.card).toBeUndefined();
     expect(change.accounts).toBeUndefined();
     expect(change.account).toBe("An old account, written before cards.");
+  });
+});
+
+describe("guides in the chain", () => {
+  const A = "a".repeat(40);
+  const B = "b".repeat(40);
+  const texts: Record<string, string> = {
+    [`build.md@${A}`]: "# Small steps\n\nMake one change at a time.",
+    [`build.md@${B}`]: "# Small steps\n\nMake one change at a time, and test it.",
+    [`review.md@${A}`]: "# Careful review\n\nRead every line.",
+  };
+  let latest: Record<string, string>;
+
+  /** Reopens the yard with a guide source that answers from `texts`: no network. */
+  async function withGuides(): Promise<{ build: string; review: string }> {
+    latest = { "build.md": A, "review.md": A };
+    const source: GuideSource = {
+      async getFile(repo, file, commit) {
+        const text = texts[`${file}@${commit}`];
+        if (text === undefined) throw new ShipyardError("not_found", "Not Found");
+        return { text, commit };
+      },
+      async latestCommit(repo, file) {
+        return latest[file] ?? A;
+      },
+    };
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers, guideSource: source });
+    const ids: Record<string, string> = {};
+    for (const role of ["build", "review"] as const) {
+      const item = await core.addGuide({ repo: "acme/skills", path: `${role}.md`, role }, owner);
+      await core.decideGuideItem(item.id, { decision: "accept" }, owner);
+      ids[role] = (item.payload as GuidePayload).guideId;
+    }
+    return { build: ids["build"]!, review: ids["review"]! };
+  }
+
+  it("gives each job the guides of its role and records each guide and commit it used", async () => {
+    const ids = await withGuides();
+    await core.setProjectGuides("ship", { build: [ids.build], review: [ids.review] }, owner);
+    const workItemId = await readyWork(["docs"]);
+    reviewOf = (round) => (round === 1 ? fail : pass);
+
+    const given: Record<string, string[][]> = { build: [], review: [], revise: [] };
+    const usualReview = reviewHandler.run;
+    const usualRevise = reviseHandler.run;
+    reviewHandler.run = async (ctx) => {
+      given["review"]!.push((ctx.guides ?? []).map((g) => g.id));
+      return usualReview(ctx);
+    };
+    reviseHandler.run = async (ctx) => {
+      given["revise"]!.push((ctx.guides ?? []).map((g) => g.id));
+      return usualRevise(ctx);
+    };
+    try {
+      await build(workItemId, { "docs/readme.md": "# Better\n" }, passed, async (ctx) => {
+        given["build"]!.push((ctx.guides ?? []).map((g) => `${g.id}@${g.commit}:${g.text}`));
+      });
+    } finally {
+      reviewHandler.run = usualReview;
+      reviseHandler.run = usualRevise;
+    }
+
+    expect(await jobTypes()).toEqual(["build", "review", "revise", "review", "merge"]);
+    expect(given["build"]).toEqual([[`${ids.build}@${A}:# Small steps\n\nMake one change at a time.`]]);
+    expect(given["revise"]).toEqual([[ids.build]]);
+    expect(given["review"]).toEqual([[ids.review], [ids.review]]);
+
+    const jobs = (await core.listJobs({ projectId: "ship" })).reverse();
+    const used = jobs.map((job) => [job.type, job.guides] as const);
+    expect(used).toEqual([
+      ["build", [{ id: ids.build, commit: A }]],
+      ["review", [{ id: ids.review, commit: A }]],
+      ["revise", [{ id: ids.build, commit: A }]],
+      ["review", [{ id: ids.review, commit: A }]],
+      ["merge", undefined],
+    ]);
+    // The record is kept on the job file, so the job page can show it later.
+    expect((await core.getJob(jobs[0]!.id)).guides).toEqual([{ id: ids.build, commit: A }]);
+  });
+
+  it("records the commit in effect when each job starts", async () => {
+    const ids = await withGuides();
+    await core.setProjectGuides("ship", { build: [ids.build] }, owner);
+    latest["build.md"] = B;
+    const { item } = await core.checkGuideUpdate(ids.build, owner);
+    await core.decideGuideItem(item!.id, { decision: "accept" }, owner);
+    const workItemId = await readyWork(["docs"]);
+    const { job } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(job.guides).toEqual([{ id: ids.build, commit: B }]);
+  });
+
+  it("records no guides, and gives none, for a project with no guides on", async () => {
+    await withGuides();
+    const workItemId = await readyWork(["docs"]);
+    let seen: unknown = "unset";
+    await build(workItemId, { "docs/readme.md": "# Better\n" }, passed, async (ctx) => {
+      seen = ctx.guides;
+    });
+    expect(seen).toBeUndefined();
+    for (const job of await core.listJobs({ projectId: "ship" })) expect(job.guides, job.type).toBeUndefined();
+  });
+
+  it("drops a removed guide from the project, so later jobs no longer get it", async () => {
+    const ids = await withGuides();
+    await core.setProjectGuides("ship", { build: [ids.build], review: [ids.review] }, owner);
+    await core.removeGuide(ids.build, owner);
+    expect((await core.getProject("ship")).guides).toEqual({ review: [ids.review] });
+    const workItemId = await readyWork(["docs"]);
+    const { job } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(job.guides).toBeUndefined();
   });
 });
