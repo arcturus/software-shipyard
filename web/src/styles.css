@@ -403,20 +403,23 @@ input.mono {
 }
 .badge.tier-0 {
   background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--muted);
 }
 .badge.tier-1 {
+  background: var(--ok-soft);
+  border-color: var(--ok);
+  color: var(--ok);
+}
+.badge.tier-2 {
   background: var(--warn-soft);
   border-color: var(--warn);
   color: var(--warn);
 }
-.badge.tier-2 {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent);
-}
 .badge.tier-3 {
-  background: var(--surface);
-  border-color: var(--text);
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
 }
 .badge.status-accepted,
 .badge.job-succeeded {
