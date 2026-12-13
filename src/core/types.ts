@@ -315,7 +315,8 @@ export interface Anchor {
 
 /**
  * replaced: a `spec` the owner asked to redraft with the answers to its open questions. It was
- * neither accepted nor rejected; a new draft of the same work item takes its place.
+ * neither accepted nor rejected; a new draft of the same work item takes its place. Or a `change`
+ * whose conflicts the owner asked an agent to resolve: the resolved change comes back as a new item.
  */
 export type QueueStatus = "pending" | "accepted" | "rejected" | "replaced";
 
@@ -561,6 +562,12 @@ export interface ChangePayload {
    */
   update?: ChangeUpdate;
   /**
+   * Set when accepting the change failed because its target branch moved after it reached a
+   * person and merging the target into it now conflicts. The owner can then ask an agent to
+   * resolve the conflicts (`resolveChangeConflicts`). Cleared by the revision that resolves them.
+   */
+  conflict?: ChangeConflict;
+  /**
    * The decision card of the latest build or revision: the agent's headline and bullets, the core's
    * required attention lines first, and the facts the core computed. Absent on changes built
    * before cards existed.
@@ -613,6 +620,23 @@ export interface SentBack {
   files: string[];
   /** checks: the setup or check commands that failed, with their output. */
   checks: CheckResult[];
+}
+
+/**
+ * A conflict found when a person accepted a change: merging the tip of the target branch into the
+ * change's head conflicts in `files`. Found with `git merge-tree`; nothing was written.
+ */
+export interface ChangeConflict {
+  /** The target branch and its tip when the conflict was found. */
+  target: string;
+  targetCommit: string;
+  /** The files git could not merge. */
+  files: string[];
+  at: string;
+  /** When the owner asked an agent to resolve the conflicts. Absent until then. */
+  resolveRequestedAt?: string;
+  /** Set when the agent could not resolve them, or the round limit was reached: a person must resolve them by hand. */
+  byHand?: boolean;
 }
 
 export interface PullRequestRef {
@@ -694,7 +718,8 @@ export interface WorkChange extends ChangePayload {
   sentBack?: SentBack;
   /**
    * Every send-back so far, oldest first. Each counts as a round towards `MAX_REVIEW_ROUNDS`,
-   * together with `reviews`.
+   * together with `reviews`. A send-back the owner asked for (`resolveChangeConflicts`) is not
+   * listed: it does not count as a round.
    */
   sendBacks?: SentBack[];
   updatedAt: string;
@@ -1431,6 +1456,16 @@ export interface ShipyardCore {
    * `params: { workItemId, redraftOf: itemId }` and the given budget.
    */
   redraftSpec(projectId: string, itemId: string, input: { budgetUsd: number }, actor: Actor): Promise<{ item: QueueItem; job: Job }>;
+  /**
+   * Owner in the web app only, under the project's merge lock. For a pending `change` item whose
+   * acceptance failed on a recorded conflict (`ChangePayload.conflict`): marks the item `replaced`
+   * and sends the change back to `revise` with `sentBack.reason` "conflict", then starts the revise
+   * task with what is left of the change's budget (or holds the change, saying why). The send-back
+   * does not count towards `MAX_REVIEW_ROUNDS`. When the change has already used them all, the
+   * item stays pending and the change's `escalated` says the conflicts must be resolved by hand.
+   * Throws ShipyardError("conflict") for an item that is not pending or has no recorded conflict.
+   */
+  resolveChangeConflicts(projectId: string, itemId: string, actor: Actor): Promise<{ item: QueueItem; change: WorkChange; job?: Job }>;
 
   listMemory(projectId: string, filter?: { kind?: MemoryKind; areaId?: string }): Promise<MemoryEntry[]>;
   getMemoryEntry(projectId: string, kind: MemoryKind, entryId: string): Promise<MemoryEntry>;

@@ -396,6 +396,39 @@ export function createStubCore(): StubCore {
       jobs.push(job);
       return { item, job };
     },
+    async resolveChangeConflicts(projectId, itemId, actor) {
+      record("resolveChangeConflicts", projectId, itemId, actor);
+      const item = needItem(projectId, itemId);
+      ownerOnly(actor);
+      if (item.kind !== "change") throw new ShipyardError("conflict", "Only a change has conflicts to resolve.");
+      if (item.status !== "pending") throw new ShipyardError("conflict", `This change was already ${item.status}.`);
+      const payload = item.payload as Partial<WorkChange> | undefined;
+      if (!payload?.conflict) throw new ShipyardError("conflict", "This change has no recorded conflict.");
+      const workItemId = payload.workItemId ?? "";
+      const change: WorkChange = {
+        ...(payload as WorkChange),
+        account: "",
+        next: "revise",
+        budgetUsd: 5,
+        spentUsd: 0,
+        sentBack: { reason: "conflict", at: NOW, target: payload.conflict.target, targetCommit: payload.conflict.targetCommit, files: payload.conflict.files, checks: [] },
+        updatedAt: NOW,
+      };
+      changes.set(`${projectId}/${workItemId}`, change);
+      item.status = "replaced";
+      item.decision = { by: actor, at: NOW, edited: false, mode: "human-web" };
+      const target = work.find((w) => w.projectId === projectId && w.id === workItemId);
+      if (target) target.status = "in-review";
+      const job: Job = {
+        ...makeJob(projectId, `job-${jobs.length + 1}`),
+        type: "revise",
+        budgetUsd: 5,
+        params: { workItemId },
+        startedBy: actor,
+      };
+      jobs.push(job);
+      return { item, change, job };
+    },
 
     async listMemory(projectId, filter) {
       record("listMemory", projectId, filter);

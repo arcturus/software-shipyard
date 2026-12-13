@@ -244,6 +244,16 @@ export const api = {
       `/api/projects/${enc(projectId)}/queue/${enc(itemId)}/redraft`,
       input,
     ),
+  /**
+   * Owner only: for a pending change whose acceptance found a conflict, asks an agent to resolve it.
+   * The item is replaced and the change goes back to revise; past the round limit it stays pending,
+   * to be resolved by hand. `job` is the revise job, when it started.
+   */
+  resolveChangeConflicts: (projectId: string, itemId: string) =>
+    request<{ item: QueueItem; change: WorkChange; job?: Job }>(
+      "POST",
+      `/api/projects/${enc(projectId)}/queue/${enc(itemId)}/resolve-conflicts`,
+    ),
 
   listMemory: (projectId: string, filter: { kind?: MemoryKind; areaId?: string; q?: string } = {}) =>
     request<{ entries: MemoryEntry[] }>("GET", `/api/projects/${enc(projectId)}/memory${query(filter)}`).then(

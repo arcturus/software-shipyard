@@ -156,7 +156,21 @@ export function PullRequestLink({ pr }: { pr: PullRequestRef }) {
  * What a reader must see before anything else about a change: that it came to
  * a person for a reason other than its tier.
  */
-export function ChangeAlerts({ change }: { change: Pick<ChangePayload, "escalated" | "reviews"> }) {
+export function ChangeAlerts({ change }: { change: Pick<ChangePayload, "escalated" | "reviews" | "conflict"> }) {
+  if (change.conflict?.byHand && change.escalated) {
+    return (
+      <div className="note note-error" role="alert">
+        <p>
+          <strong>The conflicts must be resolved by hand.</strong> {change.escalated}
+        </p>
+        <p>
+          Merge <code>{change.conflict.target}</code> into the change's branch and resolve{" "}
+          {change.conflict.files.length === 1 ? "the conflicting file" : `the ${change.conflict.files.length} conflicting files`}{" "}
+          yourself, or reject the change.
+        </p>
+      </div>
+    );
+  }
   if (!change.escalated) return null;
   const last = reviewsOf(change).at(-1);
   const blocking = last ? last.findings.filter((f) => f.severity === "blocking").length : 0;

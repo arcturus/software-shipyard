@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import type {
   AreaPayload,
   BudgetPayload,
+  ChangeConflict,
   DecideInput,
   Permission,
   Project,
@@ -149,7 +150,7 @@ export function QueuePage() {
 
   async function afterDecision(decided: QueueItem) {
     window.dispatchEvent(new Event(PENDING_CHANGED_EVENT));
-    const verb = decided.status === "accepted" ? "Accepted" : "Rejected";
+    const verb = decided.status === "accepted" ? "Accepted" : decided.status === "replaced" ? "Replaced" : "Rejected";
     setFlash(`${verb}: ${decided.title}`);
     // A decision that started a job goes to that job.
     const startedJobId = decided.decision?.startedJobId;
@@ -1092,6 +1093,18 @@ function ItemReviewLoaded({
               You can't decide this item here: {permission.reason}
             </p>
           )}
+          {change?.conflict && !change.conflict.byHand ? (
+            <ResolveConflicts
+              item={item}
+              conflict={change.conflict}
+              disabled={busy !== undefined}
+              onStarted={async (after) => {
+                // Past the round limit the item stays pending, now saying to resolve the conflicts by hand.
+                if (after.status !== "pending") await onDecided(after);
+                onStale();
+              }}
+            />
+          ) : null}
         </section>
       ) : (
         <section className="decision">
@@ -1136,13 +1149,77 @@ function ItemReviewLoaded({
             <p className="muted">This item is {item.status}; no decision details were recorded.</p>
           )}
           {item.status === "replaced" && item.decision?.startedJobId ? (
-            <p className="muted">
-              The new draft is being shaped by <Link to={`/jobs/${item.decision.startedJobId}`}>this job</Link>.
-            </p>
+            isChange ? (
+              <p className="muted">
+                An agent is resolving the conflicts in <Link to={`/jobs/${item.decision.startedJobId}`}>this job</Link>. The
+                result comes back to the review queue as a new item after a new agent review.
+              </p>
+            ) : (
+              <p className="muted">
+                The new draft is being shaped by <Link to={`/jobs/${item.decision.startedJobId}`}>this job</Link>.
+              </p>
+            )
           ) : null}
         </section>
       )}
     </article>
+  );
+}
+
+/**
+ * "Resolve conflicts with an agent": shown on a pending change whose acceptance found a conflict with
+ * its moved target branch. The item is replaced and the change goes back to revise; past the round
+ * limit it stays here, and the alert above says the conflicts must be resolved by hand.
+ */
+function ResolveConflicts({
+  item,
+  conflict,
+  disabled,
+  onStarted,
+}: {
+  item: QueueItem;
+  conflict: ChangeConflict;
+  disabled: boolean;
+  onStarted: (item: QueueItem) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+
+  async function start() {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const { item: after } = await api.resolveChangeConflicts(item.projectId, item.id);
+      await onStarted(after);
+      setBusy(false);
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="note note-warn resolve-conflicts">
+      <h4>Conflicts with {conflict.target}</h4>
+      <p>
+        <code>{conflict.target}</code> moved since this change was reviewed, and merging it into the change conflicts in{" "}
+        {conflict.files.length === 1 ? "this file" : `these ${conflict.files.length} files`}:
+      </p>
+      <ul className="plain-list mono">
+        {conflict.files.map((file) => (
+          <li key={file}>{file}</li>
+        ))}
+      </ul>
+      <p>
+        An agent can resolve them. This item is then replaced, the change goes through a revision and a new agent
+        review, and comes back here as a new item. If the agent cannot resolve them, the change comes back to you to
+        resolve by hand.
+      </p>
+      <button type="button" className="button" disabled={disabled || busy} onClick={() => void start()}>
+        {busy ? "Starting…" : "Resolve conflicts with an agent"}
+      </button>
+      {error ? <ErrorNote error={error} /> : null}
+    </div>
   );
 }
 

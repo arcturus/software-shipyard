@@ -348,6 +348,14 @@ export function createApp(options: AppOptions): Hono {
     return c.json(await core.redraftSpec(id, itemId, input, OWNER), 202);
   });
 
+  // Owner only, like the rest of /api. No MCP tool does it: only the owner starts conflict resolution.
+  // No body. 202 when the revise task started, 200 when it did not (held, or past the round limit).
+  api.post("/projects/:id/queue/:itemId/resolve-conflicts", async (c) => {
+    const { id, itemId } = c.req.param();
+    const result = await core.resolveChangeConflicts(id, itemId, OWNER);
+    return c.json(result, result.job ? 202 : 200);
+  });
+
   api.get("/projects/:id/memory", async (c) => {
     const id = c.req.param("id");
     const { kind, areaId, q } = parse(memoryQuerySchema, query(c, "kind", "areaId", "q"));

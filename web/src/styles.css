@@ -1218,6 +1218,9 @@ details summary {
 .redraft {
   margin-top: 1rem;
 }
+.resolve-conflicts {
+  margin-top: 1rem;
+}
 .memory-refs {
   padding-left: 1.2rem;
   margin: 0.3rem 0;
