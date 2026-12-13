@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { createCore, shutdownCore } from "../core/index.js";
-import { createGhChangeHost } from "../host/github.js";
+import { createGhChangeHost, createGhGuideSource } from "../host/github.js";
 import { handlers } from "../jobs/index.js";
 import { createClaudeWorker } from "../worker/claude.js";
 import { createFakeWorker } from "../worker/fake.js";
@@ -62,6 +62,8 @@ async function main(): Promise<void> {
     worker,
     handlers,
     ...(config.githubWrite ? { changeHost: createGhChangeHost() } : {}),
+    // Guides are only read from GitHub, so the source is there whatever SHIPYARD_GITHUB_WRITE says.
+    guideSource: createGhGuideSource(),
   });
   const tokens = await loadOrCreateTokens(config.yardPath);
 

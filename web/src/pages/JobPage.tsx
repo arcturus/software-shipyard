@@ -1,10 +1,42 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, type JobItemSummary } from "../api";
+import { GuideCommit } from "../components/guides";
 import { TranscriptSection } from "../components/transcript";
 import { ActorText, ErrorNote, JobStatusBadge, Loading, PageHeader, StatusBadge } from "../components/ui";
-import { FREE_JOB_TYPES, JOB_TYPE_LABEL, KIND_LABEL, formatDateTime, formatUsd, isJobActive } from "../lib/model";
+import { FREE_JOB_TYPES, JOB_TYPE_LABEL, KIND_LABEL, formatDateTime, formatUsd, isJobActive, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
+
+/** The guides the job's agent was given, each at the commit it used. The guide may have changed or gone since. */
+function GuidesUsed({ guides }: { guides: { id: string; commit: string }[] }) {
+  const yard = useAsync(() => api.listGuides(), []);
+  const byId = new Map((yard.data?.guides ?? []).map((g) => [g.id, g] as const));
+  return (
+    <section className="panel" aria-labelledby="job-guides">
+      <h3 id="job-guides">Guides used ({guides.length})</h3>
+      <ul className="list">
+        {guides.map((used) => {
+          const guide = byId.get(used.id);
+          return (
+            <li key={used.id}>
+              <code>{used.id}</code> at commit{" "}
+              {guide ? <GuideCommit repo={guide.repo} commit={used.commit} /> : <code title={used.commit}>{shortCommit(used.commit)}</code>}
+              {guide ? (
+                <>
+                  {" "}
+                  · {guide.title}
+                  {guide.commit !== used.commit ? <span className="muted"> (the guide is now at a newer commit)</span> : null}
+                </>
+              ) : yard.data ? (
+                <span className="muted"> (no longer in the yard)</span>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
 
 export function JobPage() {
   const { jobId = "" } = useParams();
@@ -150,6 +182,8 @@ export function JobPage() {
           <dd>{j.finishedAt ? formatDateTime(j.finishedAt) : <span className="muted">Not yet</span>}</dd>
         </div>
       </dl>
+
+      {j.guides && j.guides.length > 0 ? <GuidesUsed guides={j.guides} /> : null}
 
       <section>
         <div className="section-head">

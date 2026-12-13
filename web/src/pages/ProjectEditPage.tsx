@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import type { AutomationSettings, CodeArea, Policy, Project, Signal, Tier, UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
+import { ProjectGuidesSection } from "../components/guides";
 import { ErrorNote, Field, Loading, PageHeader } from "../components/ui";
 import {
   DEFAULT_EXCLUDE_LABELS,
@@ -857,6 +858,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           <Link to={`/projects/${project.id}`}>Cancel</Link>
         </div>
       </form>
+      <ProjectGuidesSection project={project} />
     </div>
   );
 }

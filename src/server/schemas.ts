@@ -1,6 +1,6 @@
 import path from "node:path";
 import { z } from "zod";
-import { JOB_TYPES, MAX_CONCURRENCY, MIN_CONCURRENCY, MIN_SCHEDULE_MINUTES, WORK_STATUSES } from "../core/types.js";
+import { GUIDE_ROLES, JOB_TYPES, MAX_CONCURRENCY, MIN_CONCURRENCY, MIN_SCHEDULE_MINUTES, WORK_STATUSES } from "../core/types.js";
 
 /**
  * Input shapes shared by the web API and the MCP layer. They check form only
@@ -147,3 +147,22 @@ export const questionIndexSchema = z.coerce.number().int().min(0);
 export const redraftSpecSchema = z.strictObject({ budgetUsd: z.number().positive() });
 
 export const workQuerySchema = z.object({ status: z.enum(WORK_STATUSES).optional() });
+
+/** Form only: the core checks the repository, the path and the commit again, and decides who may add a guide. */
+export const addGuideSchema = z.strictObject({
+  repo: z.string().trim().regex(GITHUB_REPO_PATTERN, 'must be "owner/repo"'),
+  path: z.string().trim().min(1),
+  role: z.enum(GUIDE_ROLES),
+  commit: z.string().trim().optional(),
+});
+
+/** A project's guides per role, in order. The whole setting is replaced; a role left out means none. */
+export const projectGuidesSchema = z.strictObject({
+  build: z.array(z.string().min(1)).optional(),
+  review: z.array(z.string().min(1)).optional(),
+});
+
+export const guideDecisionSchema = z.strictObject({
+  decision: z.enum(["accept", "reject"]),
+  note: z.string().optional(),
+});

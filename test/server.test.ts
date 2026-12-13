@@ -7,7 +7,7 @@ import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { createApp } from "../src/server/app.js";
 import { createFakeWorker } from "../src/worker/fake.js";
 import { loadOrCreateTokens, tokensPath } from "../src/server/tokens.js";
-import { NOW, MANAGER_TOKEN, OWNER_TOKEN, TOKENS, seedChange, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
+import { NOW, MANAGER_TOKEN, OWNER_TOKEN, TOKENS, seedChange, seedGuide, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
 
 const OWNER = { kind: "human", id: "owner", via: "web" };
 
@@ -1119,5 +1119,100 @@ describe("setting a code area's tier", () => {
     const unknown = await call("POST", "/api/projects/mike/areas/ghost/tier", { to: 2 });
     expect(unknown.status).toBe(400);
     expect((await unknown.json()).error.code).toBe("invalid");
+  });
+});
+
+describe("guides", () => {
+  it("lists the guides, the waiting guide items and which projects use each guide", async () => {
+    seedGuide(core);
+    const res = await call("GET", "/api/guides");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.guides.map((g: { id: string }) => g.id)).toEqual(["ponytail"]);
+    expect(body.pending).toEqual([]);
+    expect(body.usage).toEqual({ ponytail: [{ projectId: "shipyard", name: expect.any(String), role: "build" }] });
+
+    const one = await (await call("GET", "/api/guides/ponytail")).json();
+    expect(one.guide.id).toBe("ponytail");
+    expect(one.usedBy).toEqual([{ projectId: "shipyard", name: expect.any(String), role: "build" }]);
+    expect((await call("GET", "/api/guides/ghost")).status).toBe(404);
+  });
+
+  it("adds a guide as a pending guide item, as the owner", async () => {
+    const res = await call("POST", "/api/guides", { repo: "acme/skills", path: "small/SKILL.md", role: "build" });
+    expect(res.status).toBe(201);
+    const { item } = await res.json();
+    expect(item).toMatchObject({ kind: "guide", status: "pending", projectId: "" });
+    expect(lastCall("addGuide")!.args).toEqual([{ repo: "acme/skills", path: "small/SKILL.md", role: "build" }, OWNER]);
+    expect(core.guides).toEqual([]);
+
+    expect((await call("GET", "/api/guides/items?status=pending")).status).toBe(200);
+    expect((await (await call("GET", "/api/guides/items?status=pending")).json()).items.map((i: { id: string }) => i.id)).toEqual([item.id]);
+    expect((await (await call("GET", `/api/guides/items/${item.id}`)).json()).item.id).toBe(item.id);
+
+    const decided = await call("POST", `/api/guides/items/${item.id}/decision`, { decision: "accept", note: "Read it." });
+    expect(decided.status).toBe(200);
+    expect(lastCall("decideGuideItem")!.args).toEqual([item.id, { decision: "accept", note: "Read it." }, OWNER]);
+  });
+
+  it("refuses a bad body before calling the core", async () => {
+    const before = core.calls.length;
+    for (const body of [
+      { repo: "not a repo", path: "a.md", role: "build" },
+      { repo: "acme/skills", path: "a.md", role: "deploy" },
+      { repo: "acme/skills", role: "build" },
+      { repo: "acme/skills", path: "a.md", role: "build", extra: true },
+    ]) {
+      const res = await call("POST", "/api/guides", body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+    }
+    expect((await call("PUT", "/api/projects/shipyard/guides", { deploy: ["x"] })).status).toBe(400);
+    expect((await call("PUT", "/api/projects/shipyard/guides", { build: "x" })).status).toBe(400);
+    expect((await call("POST", "/api/guides/items/q-1/decision", { decision: "maybe" })).status).toBe(400);
+    expect((await call("GET", "/api/guides/items?status=open")).status).toBe(400);
+    expect(core.calls.length).toBe(before);
+  });
+
+  it("checks for an update, removes a guide and sets a project's guides, as the owner", async () => {
+    seedGuide(core);
+    const checked = await call("POST", "/api/guides/ponytail/check");
+    expect(checked.status).toBe(200);
+    expect((await checked.json()).message).toMatch(/Nothing changed/);
+    expect(lastCall("checkGuideUpdate")!.args).toEqual(["ponytail", OWNER]);
+
+    const set = await call("PUT", "/api/projects/mike/guides", { build: ["ponytail"] });
+    expect(set.status).toBe(200);
+    expect((await set.json()).project.guides).toEqual({ build: ["ponytail"] });
+    expect(lastCall("setProjectGuides")!.args).toEqual(["mike", { build: ["ponytail"] }, OWNER]);
+
+    expect((await call("DELETE", "/api/guides/ponytail")).status).toBe(204);
+    expect(lastCall("removeGuide")!.args).toEqual(["ponytail", OWNER]);
+    expect(core.projects.get("mike")!.guides?.build).toEqual([]);
+    expect(core.projects.get("shipyard")!.guides?.build).toEqual([]);
+  });
+
+  it("refuses an agent token, or none, on every guide route without calling the core", async () => {
+    seedGuide(core);
+    await core.addGuide({ repo: "acme/skills", path: "a.md", role: "review" }, OWNER as never);
+    const before = core.calls.length;
+    for (const token of [MANAGER_TOKEN, null, "nonsense"]) {
+      const routes: [string, string, unknown?][] = [
+        ["GET", "/api/guides"],
+        ["POST", "/api/guides", { repo: "acme/skills", path: "b.md", role: "build" }],
+        ["GET", "/api/guides/items"],
+        ["GET", "/api/guides/items/q-guide-1"],
+        ["POST", "/api/guides/items/q-guide-1/decision", { decision: "accept" }],
+        ["GET", "/api/guides/ponytail"],
+        ["POST", "/api/guides/ponytail/check"],
+        ["DELETE", "/api/guides/ponytail"],
+        ["PUT", "/api/projects/shipyard/guides", { build: [] }],
+      ];
+      for (const [method, url, body] of routes) {
+        expect((await call(method, url, body, token)).status, `${method} ${url}`).toBe(401);
+      }
+    }
+    expect(core.calls.length).toBe(before);
+    expect(core.guides.map((g) => g.id)).toEqual(["ponytail"]);
+    expect(core.guideItems[0]!.status).toBe("pending");
   });
 });

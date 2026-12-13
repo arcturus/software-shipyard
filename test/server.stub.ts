@@ -9,6 +9,8 @@ import {
   type CreateProjectInput,
   type CreateWorkItemInput,
   type DecideInput,
+  type Guide,
+  type GuidePayload,
   type Job,
   type MemoryEntry,
   type MemoryKind,
@@ -55,6 +57,9 @@ export interface StubCore extends ShipyardCore {
   workDiffs: Map<string, string>;
   /** Transcript lines by job id. A job with none and `hasTranscript` lost it to retention. */
   transcripts: Map<string, TranscriptLine[]>;
+  /** The yard's guides, and its `guide` items. */
+  guides: Guide[];
+  guideItems: QueueItem[];
 }
 
 const SYSTEM: Actor = { kind: "system", id: "seed", via: "job" };
@@ -151,8 +156,20 @@ export function createStubCore(): StubCore {
   const changes = new Map<string, WorkChange>();
   const workDiffs = new Map<string, string>();
   const transcripts = new Map<string, TranscriptLine[]>();
+  const guides: Guide[] = [];
+  const guideItems: QueueItem[] = [];
 
   const record = (method: string, ...args: unknown[]) => calls.push({ method, args });
+  const needGuide = (id: string): Guide => {
+    const guide = guides.find((g) => g.id === id);
+    if (!guide) throw new ShipyardError("not_found", `No guide "${id}".`);
+    return guide;
+  };
+  const needGuideItem = (id: string): QueueItem => {
+    const item = guideItems.find((i) => i.id === id);
+    if (!item) throw new ShipyardError("not_found", `No guide item "${id}".`);
+    return item;
+  };
 
   const needProject = (id: string): Project => {
     const project = projects.get(id);
@@ -198,6 +215,8 @@ export function createStubCore(): StubCore {
     changes,
     workDiffs,
     transcripts,
+    guides,
+    guideItems,
 
     async listProjects() {
       record("listProjects");
@@ -575,7 +594,96 @@ export function createStubCore(): StubCore {
       const offset = filter?.offset ?? 0;
       return filter?.limit ? matching.slice(offset, offset + filter.limit) : matching.slice(offset);
     },
+
+    async listGuides() {
+      record("listGuides");
+      return guides;
+    },
+    async getGuide(guideId) {
+      record("getGuide", guideId);
+      return needGuide(guideId);
+    },
+    async listGuideItems(filter) {
+      record("listGuideItems", filter);
+      return guideItems.filter((i) => !filter?.status || i.status === filter.status);
+    },
+    async getGuideItem(itemId) {
+      record("getGuideItem", itemId);
+      return needGuideItem(itemId);
+    },
+    async addGuide(input, actor) {
+      record("addGuide", input, actor);
+      ownerOnly(actor);
+      const payload: GuidePayload = {
+        action: "add",
+        guideId: `guide-${guideItems.length + 1}`,
+        title: input.path,
+        repo: input.repo,
+        path: input.path,
+        role: input.role,
+        commit: "c".repeat(40),
+        text: "Keep it small.",
+      };
+      const item: QueueItem = { ...makeItem("", `q-guide-${guideItems.length + 1}`, "guide", 3), body: payload.text, payload, proposedBy: actor };
+      guideItems.push(item);
+      return item;
+    },
+    async checkGuideUpdate(guideId, actor) {
+      record("checkGuideUpdate", guideId, actor);
+      ownerOnly(actor);
+      needGuide(guideId);
+      return { message: "Nothing changed." };
+    },
+    async decideGuideItem(itemId, input, actor) {
+      record("decideGuideItem", itemId, input, actor);
+      const item = needGuideItem(itemId);
+      if (item.status !== "pending") throw new ShipyardError("conflict", "This item was already decided.");
+      ownerOnly(actor);
+      item.status = input.decision === "accept" ? "accepted" : "rejected";
+      item.decision = { by: actor, at: NOW, edited: false, mode: "human-web", ...(input.note ? { note: input.note } : {}) };
+      return item;
+    },
+    async removeGuide(guideId, actor) {
+      record("removeGuide", guideId, actor);
+      ownerOnly(actor);
+      guides.splice(guides.indexOf(needGuide(guideId)), 1);
+      for (const project of projects.values()) {
+        if (!project.guides) continue;
+        project.guides = {
+          build: (project.guides.build ?? []).filter((id) => id !== guideId),
+          review: (project.guides.review ?? []).filter((id) => id !== guideId),
+        };
+      }
+    },
+    async setProjectGuides(projectId, input, actor) {
+      record("setProjectGuides", projectId, input, actor);
+      const project = needProject(projectId);
+      ownerOnly(actor);
+      project.guides = input;
+      return project;
+    },
   };
+}
+
+/** A build guide in the stub's yard, used by the project "shipyard". */
+export function seedGuide(core: StubCore): Guide {
+  const owner: Actor = { kind: "human", id: "owner", via: "web" };
+  const guide: Guide = {
+    id: "ponytail",
+    title: "Ponytail",
+    repo: "dietrichgebert/ponytail",
+    path: ".agents/rules/ponytail.md",
+    commit: "5cc6136".padEnd(40, "0"),
+    licence: "MIT",
+    role: "build",
+    text: "Keep changes small.",
+    acceptedBy: owner,
+    acceptedAt: NOW,
+    versions: [{ commit: "5cc6136".padEnd(40, "0"), acceptedBy: owner, acceptedAt: NOW, itemId: "q-guide-0" }],
+  };
+  core.guides.push(guide);
+  core.projects.get("shipyard")!.guides = { build: ["ponytail"] };
+  return guide;
 }
 
 export const OWNER_TOKEN = "owner-token-0123456789abcdef";

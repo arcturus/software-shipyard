@@ -1,9 +1,12 @@
 import type {
   Activity,
   Actor,
+  AddGuideInput,
   CreateProjectInput,
   DecideInput,
   ErrorCode,
+  Guide,
+  GuideRole,
   Job,
   JobTranscript,
   JobType,
@@ -13,6 +16,7 @@ import type {
   Permission,
   Policy,
   Project,
+  ProjectGuides,
   QueueItem,
   QueueStatus,
   ReviewKind,
@@ -150,6 +154,19 @@ export interface ChangeDiff {
   available: boolean;
 }
 export type JobItemSummary = Pick<QueueItem, "id" | "title" | "kind" | "status">;
+/** A project that turned a guide on, and for which role. */
+export interface GuideUse {
+  projectId: string;
+  name: string;
+  role: GuideRole;
+}
+export interface GuidesOverview {
+  guides: Guide[];
+  /** `guide` items waiting for the owner. */
+  pending: QueueItem[];
+  /** The projects that use each guide, by guide id. */
+  usage: Record<string, GuideUse[]>;
+}
 
 export const api = {
   me: () => request<{ actor: Actor }>("GET", "/api/me"),
@@ -275,4 +292,24 @@ export const api = {
         hideQuiet: filter.hideQuiet ? "true" : undefined,
       })}`,
     ).then((r) => r.activity),
+
+  /** The yard's guides, the `guide` items waiting for the owner, and which projects use each guide. */
+  listGuides: () => request<GuidesOverview>("GET", "/api/guides"),
+  getGuide: (guideId: string) => request<{ guide: Guide; usedBy: GuideUse[] }>("GET", `/api/guides/${enc(guideId)}`),
+  /** Fetches the file and creates a `guide` item. Nothing is stored as a guide until the owner accepts it. */
+  addGuide: (input: AddGuideInput) => request<{ item: QueueItem }>("POST", "/api/guides", input).then((r) => r.item),
+  listGuideItems: (filter: { status?: "pending" | "accepted" | "rejected" } = {}) =>
+    request<{ items: QueueItem[] }>("GET", `/api/guides/items${query(filter)}`).then((r) => r.items),
+  getGuideItem: (itemId: string) =>
+    request<{ item: QueueItem }>("GET", `/api/guides/items/${enc(itemId)}`).then((r) => r.item),
+  decideGuideItem: (itemId: string, input: { decision: "accept" | "reject"; note?: string }) =>
+    request<{ item: QueueItem }>("POST", `/api/guides/items/${enc(itemId)}/decision`, input).then((r) => r.item),
+  /** Looks for a newer commit of the guide's file. `item` is set when one was found. */
+  checkGuideUpdate: (guideId: string) =>
+    request<{ item?: QueueItem; message: string }>("POST", `/api/guides/${enc(guideId)}/check`),
+  /** Removes the guide from the yard and from every project that used it. */
+  removeGuide: (guideId: string) => request<void>("DELETE", `/api/guides/${enc(guideId)}`),
+  /** Replaces the project's guides: per role, in order. A role left out means none. */
+  setProjectGuides: (projectId: string, guides: ProjectGuides) =>
+    request<{ project: Project }>("PUT", `/api/projects/${enc(projectId)}/guides`, guides).then((r) => r.project),
 };
