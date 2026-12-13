@@ -184,8 +184,8 @@ async function build(workItemId: string, files: Record<string, string> = { "src/
 }
 
 /** Builds the work item and has the owner accept (merge) its change. */
-async function merge(workItemId: string): Promise<void> {
-  const item = await build(workItemId);
+async function merge(workItemId: string, files?: Record<string, string>): Promise<void> {
+  const item = await build(workItemId, files);
   await core.decideQueueItem("ship", item.id, { decision: "accept" }, owner);
   expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("done");
 }
@@ -288,7 +288,8 @@ describe("the learn-after-merge switch", () => {
     await merge(first);
     await core.updateProject("ship", { automation: { learnAfterMerge: { enabled: false, budgetUsd: 1 } } }, owner);
     const second = await readyWork({ "Should the greeting be formal?": ANSWER }, "Add another greeting");
-    await merge(second);
+    // The second build writes a different file: the first one is already on main, so writing it again would change nothing.
+    await merge(second, { "src/goodbye.ts": "export const goodbye = 1;\n" });
     expect(await learnJobsAfterMerge()).toEqual([]);
     await settle();
     expect(await learnJobs()).toEqual([]);
