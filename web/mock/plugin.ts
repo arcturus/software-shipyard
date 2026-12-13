@@ -32,7 +32,9 @@ import type {
   Project,
   QueueItem,
   ReviewRound,
+  SettleQuestionInput,
   SpecPayload,
+  SpecQuestion,
   Tier,
   TierPayload,
   TranscriptLine,
@@ -814,12 +816,14 @@ function createApi(state: MockState) {
         const p = i.payload as SpecPayload;
         const w = workItem(i.projectId, p.workItemId);
         if (w.status !== "spec-review") throw new HttpError(409, "conflict", "This work item is not waiting for a spec review.");
+        const questions = questionsOf(i);
         state.specs[w.id] = {
           ...p,
           body: i.body,
           anchor: i.anchor,
           acceptance: { by: OWNER, at: now(), edited },
           source: i.jobId ? { itemId: i.id, jobId: i.jobId } : { itemId: i.id },
+          ...(questions.some((x) => x.state !== "open") ? { questions } : {}),
         };
         setWorkStatus(w, "ready", OWNER);
       }
@@ -833,6 +837,67 @@ function createApi(state: MockState) {
     if (started) i.decision.startedJobId = started.id;
     log({ actor: OWNER, projectId: i.projectId, action: `item.${i.status}`, subject: i.id, detail: i.title, ref: { type: "item", id: i.id } });
     return i;
+  }
+
+  /** The open questions of a spec item, one record each, as the core keeps them. */
+  function questionsOf(i: QueueItem): SpecQuestion[] {
+    const open = (i.payload as Partial<SpecPayload> | undefined)?.openQuestions ?? [];
+    return open.map((text, n): SpecQuestion => {
+      const record = i.questions?.[n];
+      return record && record.text === text ? record : { text, state: "open" };
+    });
+  }
+
+  function settleQuestion(i: QueueItem, index: number, input: SettleQuestionInput): QueueItem {
+    if (i.kind !== "spec") throw new HttpError(400, "invalid", "Only a spec has open questions to settle.");
+    if (i.status !== "pending") throw new HttpError(409, "conflict", `This spec was already ${i.status}; its questions can no longer change.`);
+    const questions = questionsOf(i);
+    if (!Number.isInteger(index) || index < 0) throw new HttpError(400, "invalid", "The question's position must be a whole number from 0.");
+    if (index >= questions.length) throw notFound(`Open question ${index + 1}`);
+    if (input?.state !== "open" && input?.state !== "answered" && input?.state !== "discarded") {
+      throw new HttpError(400, "invalid", 'The state must be "open", "answered" or "discarded".');
+    }
+    if (input.state === "answered" && !input.answer?.trim()) throw new HttpError(400, "invalid", "An answered question needs an answer.");
+    const text = questions[index]!.text;
+    const record: SpecQuestion = { text, state: input.state, settledBy: OWNER, settledAt: now() };
+    if (input.state === "answered") record.answer = input.answer!.trim();
+    if (input.state === "discarded" && input.reason?.trim()) record.reason = input.reason.trim();
+    questions[index] = record;
+    i.questions = questions;
+    const action = input.state === "answered" ? "item.question-answered" : input.state === "discarded" ? "item.question-discarded" : "item.question-reopened";
+    log({ actor: OWNER, projectId: i.projectId, action, subject: i.id, detail: `question ${index + 1}: ${text}`, ref: { type: "item", id: i.id } });
+    return i;
+  }
+
+  function redraft(i: QueueItem, input: { budgetUsd?: number }): { item: QueueItem; job: Job } {
+    if (i.kind !== "spec") throw new HttpError(400, "invalid", "Only a spec can be redrafted.");
+    if (i.status !== "pending") throw new HttpError(409, "conflict", `This spec was already ${i.status}.`);
+    const questions = questionsOf(i);
+    if (!questions.some((x) => x.state !== "open")) {
+      throw new HttpError(400, "invalid", "Answer or discard at least one open question before asking for a redraft.");
+    }
+    const w = workItem(i.projectId, (i.payload as SpecPayload).workItemId);
+    if (w.status !== "spec-review") throw new HttpError(409, "conflict", "This work item is not waiting for a spec review.");
+    setWorkStatus(w, "new", OWNER);
+    let job: Job;
+    try {
+      job = startJob(i.projectId, "shape", input?.budgetUsd, { workItemId: w.id, redraftOf: i.id });
+    } catch (error) {
+      setWorkStatus(w, "spec-review", OWNER);
+      throw error;
+    }
+    i.status = "replaced";
+    i.questions = questions;
+    i.decision = {
+      by: OWNER,
+      at: now(),
+      edited: false,
+      mode: "human-web",
+      note: "Replaced by a new draft that folds in the owner's answers to its open questions.",
+      startedJobId: job.id,
+    };
+    log({ actor: OWNER, projectId: i.projectId, action: "item.replaced", subject: i.id, detail: i.title, ref: { type: "item", id: i.id } });
+    return { item: i, job };
   }
 
   /** Returns [status, body]. */
@@ -1079,6 +1144,10 @@ function createApi(state: MockState) {
         return [200, diff === undefined ? { diff: "", truncated: false, available: false } : { diff, truncated: false, available: true }];
       }
       if (method === "POST" && e === "decision") return [200, { item: decide(i, body as DecideInput) }];
+      if (method === "POST" && e === "questions" && parts[5] !== undefined && !parts[6]) {
+        return [200, { item: settleQuestion(i, Number(parts[5]), body as SettleQuestionInput) }];
+      }
+      if (method === "POST" && e === "redraft") return [202, redraft(i, (body ?? {}) as { budgetUsd?: number })];
     }
 
     if (a === "projects" && b && c === "memory" && d && e && (method === "PATCH" || method === "DELETE")) {

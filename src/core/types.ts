@@ -287,7 +287,11 @@ export interface Anchor {
   date: string;
 }
 
-export type QueueStatus = "pending" | "accepted" | "rejected";
+/**
+ * replaced: a `spec` the owner asked to redraft with the answers to its open questions. It was
+ * neither accepted nor rejected; a new draft of the same work item takes its place.
+ */
+export type QueueStatus = "pending" | "accepted" | "rejected" | "replaced";
 
 /** Payload of an `area` item. */
 export interface AreaPayload {
@@ -316,6 +320,44 @@ export interface SpecPayload {
   outOfScope: string[];
   /** Memory entries the spec relied on, and why each matters. */
   memoryRefs: { kind: MemoryKind; id: string; why: string }[];
+}
+
+/**
+ * Where the owner stands on one open question of a spec. A question is identified by its index
+ * in `SpecPayload.openQuestions`, whose list and wording are never rewritten.
+ * - open: not settled; the builder takes the narrowest reading and reports it.
+ * - answered: `answer` is binding direction, with the weight of an acceptance criterion.
+ * - discarded: the owner said it needs no answer; `reason` is optional.
+ */
+export type SpecQuestionState = "open" | "answered" | "discarded";
+
+export interface SpecQuestion {
+  /** The question's wording, as in `openQuestions`. */
+  text: string;
+  state: SpecQuestionState;
+  answer?: string;
+  reason?: string;
+  /** Who last settled or reopened it, and when. */
+  settledBy?: Actor;
+  settledAt?: string;
+}
+
+/** What the owner sets on one open question. `answer` is required for `answered`. */
+export interface SettleQuestionInput {
+  state: SpecQuestionState;
+  answer?: string;
+  reason?: string;
+}
+
+/**
+ * One record per entry of `openQuestions`, in the same order. A stored record whose text no longer
+ * matches the question at its index (or a missing one) counts as open.
+ */
+export function specQuestions(openQuestions: readonly string[], records?: readonly SpecQuestion[]): SpecQuestion[] {
+  return openQuestions.map((text, index): SpecQuestion => {
+    const record = records?.[index];
+    return record && record.text === text ? { ...record } : { text, state: "open" };
+  });
 }
 
 /** One path a change touches, with the area and tier that govern it. */
@@ -531,6 +573,12 @@ export interface QueueItem {
    * `automation.acceptTier1Specs` was on. One line.
    */
   autoAcceptSkipped?: string;
+  /**
+   * spec only: the owner's answers to the open questions, one record per entry of
+   * `payload.openQuestions` (see `specQuestions`). Absent until the owner settles one. Only the
+   * owner, in the web app, sets it, and only while the item is pending.
+   */
+  questions?: SpecQuestion[];
   decision?: {
     by: Actor;
     at: string;
@@ -597,7 +645,8 @@ export interface MemoryEntry {
  * relearn-map: propose code areas and a system map (worker, needs a checkout).
  * relearn-policy: propose a tier for each confirmed code area (worker, needs a checkout).
  * intake: turn open issues from the project's github signals into work items (no worker, no cost).
- * shape: draft a spec for one work item; params: { workItemId } (worker, needs a checkout).
+ * shape: draft a spec for one work item; params: { workItemId, redraftOf? } (worker, needs a checkout).
+ *   `redraftOf` names a `replaced` spec item whose settled questions the new draft folds in.
  * build: implement a ready work item on its own branch; params: { workItemId } (worker, needs a
  *   git checkout and `act` access).
  * open-pr: push the branch and open a pull request (no worker).
@@ -747,6 +796,12 @@ export interface WorkSpec extends SpecPayload {
     setting?: AutomationSetting;
   };
   source: { itemId: string; jobId?: string };
+  /**
+   * The open questions as the owner left them when the spec was accepted, one per entry of
+   * `openQuestions`. Absent when the owner settled none. The builder and the reviewer get the
+   * answers as binding direction.
+   */
+  questions?: SpecQuestion[];
 }
 
 export interface CreateWorkItemInput {
@@ -997,6 +1052,24 @@ export interface ShipyardCore {
   canDecide(projectId: string, itemId: string, actor: Actor): Promise<Permission>;
   /** Throws ShipyardError("forbidden") when the policy does not let this actor decide. */
   decideQueueItem(projectId: string, itemId: string, input: DecideInput, actor: Actor): Promise<QueueItem>;
+  /**
+   * Owner in the web app only. Answers, discards or reopens the open question at `index` of a
+   * pending `spec` item. Throws ShipyardError("conflict") once the spec is decided. Never accepts
+   * the spec: the owner accepts it or asks for a redraft.
+   */
+  settleSpecQuestion(
+    projectId: string,
+    itemId: string,
+    index: number,
+    input: SettleQuestionInput,
+    actor: Actor,
+  ): Promise<QueueItem>;
+  /**
+   * Owner in the web app only. Closes a pending `spec` item with at least one settled question as
+   * `replaced`, moves its work item back to `new` and starts a `shape` job with
+   * `params: { workItemId, redraftOf: itemId }` and the given budget.
+   */
+  redraftSpec(projectId: string, itemId: string, input: { budgetUsd: number }, actor: Actor): Promise<{ item: QueueItem; job: Job }>;
 
   listMemory(projectId: string, filter?: { kind?: MemoryKind; areaId?: string }): Promise<MemoryEntry[]>;
   getMemoryEntry(projectId: string, kind: MemoryKind, entryId: string): Promise<MemoryEntry>;

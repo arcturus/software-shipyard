@@ -1607,6 +1607,197 @@ describe("automation", () => {
     });
   });
 
+  describe("settling a spec's open questions", () => {
+    const acceptOn = { acceptTier1Specs: { enabled: true, budgetUsd: 0 } };
+    const questionsOf = (extra: Record<string, unknown> = {}) => ({ areaIds: ["docs"], tier: 1, openQuestions: ["Which format?", "Who pays?"], ...extra });
+
+    beforeEach(async () => {
+      const area = await core.propose("mike", { kind: "area", title: "docs", body: "b", payload: { id: "docs", name: "docs", paths: ["docs"], description: "" } }, system);
+      await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner);
+      await core.setAreaTier("mike", "docs", 1, undefined, owner);
+    });
+
+    async function draft(extra: Record<string, unknown> = {}, title = "Add export") {
+      const work = await core.createWorkItem("mike", { title, intent: "x" }, owner);
+      const item = await core.propose("mike", { kind: "spec", title: `Spec: ${title}`, body: "The draft.", payload: specPayload(work.id, questionsOf(extra)) }, system);
+      return { workId: work.id, item };
+    }
+
+    /** Asks for a redraft, waiting out the moment in which an ended job still holds the project's slot. */
+    async function redraftWhenFree(itemId: string): Promise<Awaited<ReturnType<ShipyardCore["redraftSpec"]>>> {
+      for (let i = 0; ; i++) {
+        try {
+          return await core.redraftSpec("mike", itemId, { budgetUsd: 1 }, owner);
+        } catch (error) {
+          if (i > 200 || !(error instanceof ShipyardError) || !/already has a job/.test(error.message)) throw error;
+          await sleep(10);
+        }
+      }
+    }
+
+    /** A shape job that proposes the given spec payload for its work item, as the real one does. */
+    function shapeProposing(extra: Record<string, unknown>): void {
+      run = async (ctx) => {
+        const workItemId = String(ctx.job.params?.workItemId);
+        await ctx.setWorkStatus(workItemId, "shaping");
+        await ctx.propose({ kind: "spec", title: "Spec: redrafted", body: "The redraft.", payload: specPayload(workItemId, extra), jobId: ctx.job.id });
+        return { summary: "shaped" };
+      };
+    }
+
+    it("the owner answers, discards, changes and reopens questions on a pending spec, each recorded with who and when", async () => {
+      const { workId, item } = await draft();
+      const commits = commitCount();
+
+      const answered = await core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: " CSV " }, owner);
+      expect(answered.questions?.[0]).toMatchObject({ text: "Which format?", state: "answered", answer: "CSV", settledBy: owner });
+      expect(answered.questions?.[0]?.settledAt).toMatch(/^\d{4}-/);
+      expect(answered.questions?.[1]).toEqual({ text: "Who pays?", state: "open" });
+      await core.settleSpecQuestion("mike", item.id, 1, { state: "discarded", reason: "Not our concern" }, owner);
+
+      const stored = await core.getQueueItem("mike", item.id);
+      expect(stored.questions).toMatchObject([
+        { text: "Which format?", state: "answered", answer: "CSV", settledBy: owner },
+        { text: "Who pays?", state: "discarded", reason: "Not our concern", settledBy: owner },
+      ]);
+      // The spec itself and its list of questions are never rewritten.
+      expect(stored.body).toBe("The draft.");
+      expect((stored.payload as { openQuestions: string[] }).openQuestions).toEqual(["Which format?", "Who pays?"]);
+      expect(stored.status).toBe("pending");
+
+      // Changed and reopened while the spec waits.
+      await core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: "JSON" }, owner);
+      const reopened = await core.settleSpecQuestion("mike", item.id, 1, { state: "open" }, owner);
+      expect(reopened.questions?.[0]).toMatchObject({ state: "answered", answer: "JSON" });
+      expect(reopened.questions?.[1]).toMatchObject({ text: "Who pays?", state: "open", settledBy: owner });
+      expect(reopened.questions?.[1]?.reason).toBeUndefined();
+
+      expect(commitCount()).toBe(commits + 4);
+      const actions = (await core.listActivity({ projectId: "mike" }))
+        .filter((entry) => entry.subject === item.id && entry.action.startsWith("item.question-"))
+        .map((entry) => entry.action)
+        .sort();
+      expect(actions).toEqual(["item.question-answered", "item.question-answered", "item.question-discarded", "item.question-reopened"]);
+      expect((await core.getWorkItem("mike", workId)).item.status).toBe("spec-review");
+
+      await expectCode(core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: " " }, owner), "invalid");
+      await expectCode(core.settleSpecQuestion("mike", item.id, 2, { state: "discarded" }, owner), "not_found");
+      await expectCode(core.settleSpecQuestion("mike", item.id, -1, { state: "discarded" }, owner), "invalid");
+      const memory = await core.propose("mike", { kind: "hotspot", title: "Hot", body: "b" }, system);
+      await expectCode(core.settleSpecQuestion("mike", memory.id, 0, { state: "discarded" }, owner), "invalid");
+    });
+
+    it("an agent through MCP, or the system, can neither settle a question nor ask for a redraft", async () => {
+      const { item } = await draft();
+      await expectCode(core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: "CSV" }, agent), "forbidden");
+      await expectCode(core.settleSpecQuestion("mike", item.id, 0, { state: "discarded" }, system), "forbidden");
+      await core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: "CSV" }, owner);
+      await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 1 }, agent), "forbidden");
+      await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 1 }, system), "forbidden");
+      const stored = await core.getQueueItem("mike", item.id);
+      expect(stored.status).toBe("pending");
+      expect(stored.questions?.[0]?.settledBy).toEqual(owner);
+    });
+
+    it("questions are fixed once the spec is accepted, rejected or replaced; the accepted spec carries the answers", async () => {
+      run = async () => ({ summary: "shaped" });
+      const accepted = await draft({}, "Accepted");
+      await core.settleSpecQuestion("mike", accepted.item.id, 0, { state: "answered", answer: "CSV" }, owner);
+      await core.settleSpecQuestion("mike", accepted.item.id, 1, { state: "discarded" }, owner);
+      await core.decideQueueItem("mike", accepted.item.id, { decision: "accept" }, owner);
+      const { spec } = await core.getWorkItem("mike", accepted.workId);
+      expect(spec?.questions).toMatchObject([
+        { text: "Which format?", state: "answered", answer: "CSV" },
+        { text: "Who pays?", state: "discarded" },
+      ]);
+      expect(spec?.openQuestions).toEqual(["Which format?", "Who pays?"]);
+
+      const rejected = await draft({}, "Rejected");
+      await core.decideQueueItem("mike", rejected.item.id, { decision: "reject", note: "Only CSV, please." }, owner);
+      // Rejecting with a note works as before.
+      expect(await core.getQueueItem("mike", rejected.item.id)).toMatchObject({ status: "rejected", decision: { note: "Only CSV, please." } });
+      expect((await core.getWorkItem("mike", rejected.workId)).item.status).toBe("new");
+
+      const replaced = await draft({}, "Replaced");
+      await core.settleSpecQuestion("mike", replaced.item.id, 0, { state: "answered", answer: "CSV" }, owner);
+      const { job } = await core.redraftSpec("mike", replaced.item.id, { budgetUsd: 1 }, owner);
+      await waitForJob(job.id);
+
+      for (const { item } of [accepted, rejected, replaced]) {
+        await expectCode(core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: "Other" }, owner), "conflict");
+        await expectCode(core.settleSpecQuestion("mike", item.id, 1, { state: "open" }, owner), "conflict");
+      }
+      expect((await core.getQueueItem("mike", accepted.item.id)).questions?.[0]).toMatchObject({ state: "answered", answer: "CSV" });
+    });
+
+    it("a redraft needs a settled question, closes the item as replaced and starts a shape job with redraftOf", async () => {
+      const seen: unknown[] = [];
+      run = async (ctx) => {
+        seen.push(ctx.job.params);
+        return { summary: "shaped" };
+      };
+      const { workId, item } = await draft();
+      await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 2 }, owner), "invalid");
+      await core.settleSpecQuestion("mike", item.id, 1, { state: "discarded", reason: "Not ours" }, owner);
+      // A job that cannot start changes nothing.
+      await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 0 }, owner), "invalid");
+      expect((await core.getQueueItem("mike", item.id)).status).toBe("pending");
+      expect((await core.getWorkItem("mike", workId)).item.status).toBe("spec-review");
+
+      const { item: closed, job } = await core.redraftSpec("mike", item.id, { budgetUsd: 2 }, owner);
+      expect(closed).toMatchObject({ status: "replaced", decision: { by: owner, mode: "human-web", startedJobId: job.id } });
+      expect(job).toMatchObject({ type: "shape", budgetUsd: 2, startedBy: owner, params: { workItemId: workId, redraftOf: item.id } });
+      expect((await core.getQueueItem("mike", item.id)).status).toBe("replaced");
+      expect((await core.getWorkItem("mike", workId)).item.status).toBe("new");
+      await waitForJob(job.id);
+      expect(seen).toEqual([{ workItemId: workId, redraftOf: item.id }]);
+
+      expect((await core.listQueue({ projectId: "mike", status: "rejected" })).map((entry) => entry.id)).not.toContain(item.id);
+      expect((await core.listQueue({ projectId: "mike", status: "replaced" })).map((entry) => entry.id)).toEqual([item.id]);
+      const activity = (await core.listActivity({ projectId: "mike" })).filter((entry) => entry.subject === item.id);
+      expect(activity.map((entry) => entry.action)).toContain("item.replaced");
+      expect(activity.map((entry) => entry.action)).not.toContain("item.rejected");
+      await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 2 }, owner), "conflict");
+    });
+
+    it("a first draft with open questions stays pending whatever is settled; its redraft is accepted automatically only with the setting on", async () => {
+      await core.updateProject("mike", { mode: { access: "act" }, automation: acceptOn }, owner);
+      const { workId, item } = await draft();
+      expect(item.status).toBe("pending");
+      expect(item.autoAcceptSkipped).toMatch(/2 open questions/);
+      await core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: "CSV" }, owner);
+      await core.settleSpecQuestion("mike", item.id, 1, { state: "discarded" }, owner);
+      const settled = await core.getQueueItem("mike", item.id);
+      expect(settled.status).toBe("pending");
+      expect(settled.autoAcceptSkipped).toMatch(/2 open questions/);
+      expect((await core.getWorkItem("mike", workId)).item.status).toBe("spec-review");
+
+      // The redraft has no open questions and names only a tier 1 area.
+      shapeProposing({ areaIds: ["docs"], tier: 1, openQuestions: [] });
+      const { job } = await core.redraftSpec("mike", item.id, { budgetUsd: 1 }, owner);
+      await waitForJob(job.id);
+      const { item: work, spec } = await core.getWorkItem("mike", workId);
+      expect(work.status).toBe("ready");
+      expect(spec?.acceptance).toMatchObject({ by: automationActor, mode: "auto", setting: "acceptTier1Specs" });
+      expect(spec?.source.itemId).not.toBe(item.id);
+      expect((await core.getQueueItem("mike", item.id)).status).toBe("replaced");
+
+      // With the setting off, the same redraft waits for the owner.
+      await core.updateProject("mike", { automation: { acceptTier1Specs: { enabled: false, budgetUsd: 0 } } }, owner);
+      const second = await draft({}, "Second");
+      await core.settleSpecQuestion("mike", second.item.id, 0, { state: "answered", answer: "CSV" }, owner);
+      const redraft = await redraftWhenFree(second.item.id);
+      await waitForJob(redraft.job.id);
+      const after = await core.getWorkItem("mike", second.workId);
+      expect(after.item.status).toBe("spec-review");
+      expect(after.spec).toBeUndefined();
+      const newDraft = await core.getQueueItem("mike", after.item.specItemId!);
+      expect(newDraft.id).not.toBe(second.item.id);
+      expect(newDraft.status).toBe("pending");
+      expect(newDraft.autoAcceptSkipped).toBeUndefined();
+    });
+  });
+
   it("shapes work items created by the owner, by an agent through MCP and by intake, each with the default budget", async () => {
     await core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 2 } } }, owner);
     run = async (ctx) => {

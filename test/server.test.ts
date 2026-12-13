@@ -172,6 +172,64 @@ describe("queue", () => {
   });
 });
 
+describe("a spec's open questions", () => {
+  const url = "/api/projects/mike/queue/q-spec";
+  beforeEach(() => {
+    const spec = core.items.find((item) => item.id === "q-spec")!;
+    spec.payload = { ...(spec.payload as object), openQuestions: ["Which format?", "Who pays?"] };
+  });
+
+  it("answers, discards and reopens a question as the owner", async () => {
+    const res = await call("POST", `${url}/questions/0`, { state: "answered", answer: "CSV" });
+    expect(res.status).toBe(200);
+    expect((await res.json()).item.questions[0]).toMatchObject({ text: "Which format?", state: "answered", answer: "CSV", settledBy: OWNER });
+    expect(lastCall("settleSpecQuestion")!.args).toEqual(["mike", "q-spec", 0, { state: "answered", answer: "CSV" }, OWNER]);
+
+    const discarded = await call("POST", `${url}/questions/1`, { state: "discarded" });
+    expect((await discarded.json()).item.questions[1]).toMatchObject({ state: "discarded" });
+    expect(lastCall("settleSpecQuestion")!.args[3]).toEqual({ state: "discarded" });
+    expect((await call("POST", `${url}/questions/1`, { state: "open" })).status).toBe(200);
+  });
+
+  it("checks the form before calling the core", async () => {
+    expect((await call("POST", `${url}/questions/0`, { state: "answered" })).status).toBe(400);
+    expect((await call("POST", `${url}/questions/0`, { state: "answered", answer: "  " })).status).toBe(400);
+    expect((await call("POST", `${url}/questions/0`, { state: "maybe" })).status).toBe(400);
+    expect((await call("POST", `${url}/questions/x`, { state: "open" })).status).toBe(400);
+    expect((await call("POST", `${url}/questions/-1`, { state: "open" })).status).toBe(400);
+    expect((await call("POST", `${url}/redraft`, {})).status).toBe(400);
+    expect((await call("POST", `${url}/redraft`, { budgetUsd: 0 })).status).toBe(400);
+    expect(lastCall("settleSpecQuestion")).toBeUndefined();
+    expect(lastCall("redraftSpec")).toBeUndefined();
+  });
+
+  it("maps a decided spec to 409 and an unknown question to 404", async () => {
+    expect((await call("POST", `${url}/questions/5`, { state: "open" })).status).toBe(404);
+    await call("POST", `${url}/decision`, { decision: "accept" });
+    const res = await call("POST", `${url}/questions/0`, { state: "answered", answer: "CSV" });
+    expect(res.status).toBe(409);
+    expect((await res.json()).error.code).toBe("conflict");
+  });
+
+  it("asks for a redraft as the owner, and starts the shape job", async () => {
+    await call("POST", `${url}/questions/0`, { state: "answered", answer: "CSV" });
+    const res = await call("POST", `${url}/redraft`, { budgetUsd: 2 });
+    expect(res.status).toBe(202);
+    const body = await res.json();
+    expect(body.item.status).toBe("replaced");
+    expect(body.job).toMatchObject({ type: "shape", budgetUsd: 2, params: { workItemId: "w-review", redraftOf: "q-spec" } });
+    expect(lastCall("redraftSpec")!.args).toEqual(["mike", "q-spec", { budgetUsd: 2 }, OWNER]);
+    expect((await call("GET", "/api/queue?status=replaced")).status).toBe(200);
+    expect(lastCall("listQueue")!.args[0]).toEqual({ status: "replaced" });
+  });
+
+  it("is not reachable with an agent token", async () => {
+    expect((await call("POST", `${url}/questions/0`, { state: "answered", answer: "CSV" }, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("POST", `${url}/redraft`, { budgetUsd: 2 }, MANAGER_TOKEN)).status).toBe(401);
+    expect(lastCall("settleSpecQuestion")).toBeUndefined();
+  });
+});
+
 describe("memory", () => {
   it("lists with filters", async () => {
     const all = await (await call("GET", "/api/projects/mike/memory")).json();

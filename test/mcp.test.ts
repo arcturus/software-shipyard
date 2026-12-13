@@ -144,6 +144,16 @@ describe("tool listing", () => {
     expect(core.calls.filter((c) => c.method === "updateProject").length).toBe(before);
   });
 
+  it("offers no tool to answer, discard or reopen a spec's question, or to redraft a spec", async () => {
+    const { tools } = await (await connect(MANAGER_TOKEN)).listTools();
+    for (const tool of tools) {
+      expect(tool.name, tool.name).not.toMatch(/question|redraft|settle/);
+      expect(JSON.stringify(tool.inputSchema), tool.name).not.toMatch(/redraftOf|"answer"/);
+    }
+    expect(lastCall("settleSpecQuestion")).toBeUndefined();
+    expect(lastCall("redraftSpec")).toBeUndefined();
+  });
+
   it("tells the agent when it may call decide_queue_item", async () => {
     const { tools } = await (await connect(MANAGER_TOKEN)).listTools();
     const decide = tools.find((t) => t.name === "decide_queue_item")!;

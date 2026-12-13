@@ -466,7 +466,7 @@ export function WorkItemPage() {
           <div className="body-box">
             <Markdown text={spec.body} />
           </div>
-          <SpecDetails projectId={projectId} spec={spec} areas={areas} />
+          <SpecDetails projectId={projectId} spec={spec} areas={areas} questions={spec.questions} />
         </section>
       ) : null}
 
@@ -679,6 +679,12 @@ function NextStepNew({
             is given the rejection note.
           </p>
         </div>
+      ) : lastSpec && lastSpec.status === "replaced" ? (
+        <p className="note note-info">
+          You asked for the last draft to be redrafted with your answers to its open questions.{" "}
+          <Link to={`/queue/${item.projectId}/${lastSpec.id}?status=all`}>See that draft</Link>. The Shape run that
+          request started was given those answers; a Shape run started here is not.
+        </p>
       ) : null}
       {lastShapeJob && lastShapeJob.status === "failed" ? (
         <p className="note note-error">

@@ -2,6 +2,7 @@ import {
   DEFAULT_KNOWLEDGE_AREAS,
   OWNER_ONLY_KINDS,
   ShipyardError,
+  specQuestions,
   type Activity,
   type Actor,
   type CreateProjectInput,
@@ -16,6 +17,7 @@ import {
   type ProposeInput,
   type QueueItem,
   type ShipyardCore,
+  type SpecPayload,
   type StartJobInput,
   type Tier,
   type TranscriptLine,
@@ -306,6 +308,52 @@ export function createStubCore(): StubCore {
         mode: actor.kind === "agent" ? "agent-on-instruction" : "human-web",
       };
       return item;
+    },
+    async settleSpecQuestion(projectId, itemId, index, input, actor) {
+      record("settleSpecQuestion", projectId, itemId, index, input, actor);
+      const item = needItem(projectId, itemId);
+      ownerOnly(actor);
+      if (item.kind !== "spec") throw new ShipyardError("invalid", "Only a spec has open questions.");
+      if (item.status !== "pending") throw new ShipyardError("conflict", `This spec was already ${item.status}.`);
+      const openQuestions = (item.payload as Partial<SpecPayload> | undefined)?.openQuestions ?? [];
+      if (index >= openQuestions.length) throw new ShipyardError("not_found", `No open question ${index + 1}.`);
+      const questions = specQuestions(openQuestions, item.questions);
+      questions[index] = {
+        text: questions[index]!.text,
+        state: input.state,
+        ...(input.state === "answered" && input.answer ? { answer: input.answer } : {}),
+        ...(input.state === "discarded" && input.reason ? { reason: input.reason } : {}),
+        settledBy: actor,
+        settledAt: NOW,
+      };
+      item.questions = questions;
+      return item;
+    },
+    async redraftSpec(projectId, itemId, input, actor) {
+      record("redraftSpec", projectId, itemId, input, actor);
+      const item = needItem(projectId, itemId);
+      ownerOnly(actor);
+      if (item.kind !== "spec") throw new ShipyardError("invalid", "Only a spec can be redrafted.");
+      if (item.status !== "pending") throw new ShipyardError("conflict", `This spec was already ${item.status}.`);
+      const payload = item.payload as Partial<SpecPayload> | undefined;
+      const questions = specQuestions(payload?.openQuestions ?? [], item.questions);
+      if (!questions.some((question) => question.state !== "open")) {
+        throw new ShipyardError("invalid", "Answer or discard at least one open question first.");
+      }
+      item.status = "replaced";
+      item.decision = { by: actor, at: NOW, edited: false, mode: "human-web" };
+      const workItemId = payload?.workItemId ?? "";
+      const target = work.find((w) => w.projectId === projectId && w.id === workItemId);
+      if (target) target.status = "new";
+      const job: Job = {
+        ...makeJob(projectId, `job-${jobs.length + 1}`),
+        type: "shape",
+        budgetUsd: input.budgetUsd,
+        params: { workItemId, redraftOf: itemId },
+        startedBy: actor,
+      };
+      jobs.push(job);
+      return { item, job };
     },
 
     async listMemory(projectId, filter) {

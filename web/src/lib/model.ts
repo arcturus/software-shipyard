@@ -8,6 +8,8 @@ import type {
   QueueItem,
   QueueStatus,
   ReviewKind,
+  SpecQuestion,
+  SpecQuestionState,
   Tier,
   WorkItem,
   WorkStatus,
@@ -104,7 +106,26 @@ export const STATUS_LABEL: Record<QueueStatus, string> = {
   pending: "Pending",
   accepted: "Accepted",
   rejected: "Rejected",
+  replaced: "Replaced by a redraft",
 };
+
+export const QUESTION_STATE_LABEL: Record<SpecQuestionState, string> = {
+  open: "Open",
+  answered: "Answered",
+  discarded: "Discarded",
+};
+
+/**
+ * One record per open question of a spec, in order. Mirrors the contract's `specQuestions` (the
+ * contract file is imported for types only): a stored record whose text no longer matches the
+ * question at its index, or a missing one, counts as open.
+ */
+export function specQuestionsOf(openQuestions: readonly string[], records?: readonly SpecQuestion[]): SpecQuestion[] {
+  return openQuestions.map((text, index): SpecQuestion => {
+    const record = records?.[index];
+    return record && record.text === text ? record : { text, state: "open" };
+  });
+}
 
 export const JOB_TYPE_LABEL: Record<JobType, string> = {
   "relearn-map": "Relearn: map pass",

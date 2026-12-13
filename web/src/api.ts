@@ -16,6 +16,7 @@ import type {
   QueueItem,
   QueueStatus,
   ReviewKind,
+  SettleQuestionInput,
   Tier,
   UpdateProjectInput,
   WorkChange,
@@ -204,6 +205,20 @@ export const api = {
       `/api/projects/${enc(projectId)}/queue/${enc(itemId)}/decision`,
       input,
     ).then((r) => r.item),
+  /** Owner only: answers, discards or reopens one open question of a pending spec, by its position. */
+  settleQuestion: (projectId: string, itemId: string, index: number, input: SettleQuestionInput) =>
+    request<{ item: QueueItem }>(
+      "POST",
+      `/api/projects/${enc(projectId)}/queue/${enc(itemId)}/questions/${index}`,
+      input,
+    ).then((r) => r.item),
+  /** Owner only: closes a pending spec as replaced and starts a shape job that folds in the answers. */
+  redraftSpec: (projectId: string, itemId: string, input: { budgetUsd: number }) =>
+    request<{ item: QueueItem; job: Job }>(
+      "POST",
+      `/api/projects/${enc(projectId)}/queue/${enc(itemId)}/redraft`,
+      input,
+    ),
 
   listMemory: (projectId: string, filter: { kind?: MemoryKind; areaId?: string; q?: string } = {}) =>
     request<{ entries: MemoryEntry[] }>("GET", `/api/projects/${enc(projectId)}/memory${query(filter)}`).then(

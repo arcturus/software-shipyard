@@ -19,7 +19,7 @@ import {
   type WorkItem,
   type WorkSpec,
 } from "../core/types.js";
-import { findingLine, list, memoryBlock, memoryForSpec } from "./build.js";
+import { answerLines, findingLine, list, memoryBlock, memoryForSpec, questionsByState } from "./build.js";
 import { nextStep, plural, requireCheckout, requireWorkItemId, runWorkerTask, toJsonSchema } from "./common.js";
 import { wrapUntrusted } from "./shape.js";
 
@@ -104,6 +104,7 @@ export function reviewInstructions(input: {
   const otherDecisions = input.decisions.filter((entry) => !citedIds.has(`decision/${entry.id}`));
   const cut = input.diff.diff.length > REVIEW_DIFF_CHARS;
   const diffText = cut ? input.diff.diff.slice(0, REVIEW_DIFF_CHARS) : input.diff.diff;
+  const questions = questionsByState(spec);
 
   return [
     `# Review one change to "${project.name}"`,
@@ -126,10 +127,33 @@ export function reviewInstructions(input: {
     "",
     ...list(spec.outOfScope, "Nothing was listed."),
     "",
+    ...(questions.answered.length
+      ? [
+          "### Answers the owner gave",
+          "",
+          "The owner answered these open questions of the spec before accepting it. Each answer is binding direction, with the same weight as an acceptance criterion. A change that goes against one is a blocking finding.",
+          "",
+          ...answerLines(questions.answered),
+          "",
+        ]
+      : []),
     "### Open questions the owner accepted as open",
     "",
-    ...list(spec.openQuestions, "None."),
+    ...list(
+      questions.open.map((question) => question.text),
+      "None.",
+    ),
     "",
+    ...(questions.discarded.length
+      ? [
+          "### Questions the owner discarded",
+          "",
+          "The owner said these need no answer. Do not hold the change to any particular reading of them.",
+          "",
+          ...questions.discarded.map((question) => `- ${question.text}`),
+          "",
+        ]
+      : []),
     "## The change",
     "",
     `The change is everything that differs from commit \`${input.baseCommit.slice(0, 12)}\`. It touches ${plural(files.length, "file")}:`,

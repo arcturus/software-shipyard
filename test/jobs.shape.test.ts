@@ -212,6 +212,76 @@ describe("shape handler", () => {
     expect(noRepo.statusMoves).toEqual([]);
   });
 
+  it("a redraft gets the previous draft and each question with its answer, or the fact that it was discarded", async () => {
+    let task: WorkerTask | undefined;
+    const worker = createFakeWorker((seen) => {
+      task = seen;
+      return { output: output({ openQuestions: [] }), costUsd: 0.3 };
+    });
+    const owner = { kind: "human" as const, id: "owner", via: "web" as const };
+    const replaced: Partial<QueueItem> = {
+      id: "q-old",
+      kind: "spec",
+      status: "replaced",
+      body: "PREVIOUS-DRAFT-BODY",
+      payload: {
+        workItemId: "w-1",
+        acceptanceCriteria: ["OLD-CRITERION"],
+        areaIds: [],
+        tier: null,
+        openQuestions: ["Which format?", "Who pays?", "Is zero allowed?"],
+        outOfScope: [],
+        memoryRefs: [],
+      },
+      questions: [
+        { text: "Which format?", state: "answered", answer: "CSV only.", settledBy: owner, settledAt: "2026-12-05T10:00:00.000Z" },
+        { text: "Who pays?", state: "discarded", reason: "Not our concern.", settledBy: owner, settledAt: "2026-12-05T10:00:00.000Z" },
+      ],
+      decision: { by: owner, at: "2026-12-05T11:00:00.000Z", edited: false, mode: "human-web" },
+    };
+    const { ctx, proposed, statusMoves } = stubContext(worker, {
+      type: "shape",
+      repoPath: repo,
+      params: { workItemId: "w-1", redraftOf: "q-old" },
+      workItems: [workItem("w-1")],
+      queue: [replaced],
+    });
+
+    await shapeHandler.run(ctx);
+
+    const prompt = task!.instructions;
+    expect(prompt).toContain("The previous draft and the owner's answers");
+    expect(prompt).toContain("PREVIOUS-DRAFT-BODY");
+    expect(prompt).toContain("- OLD-CRITERION");
+    expect(prompt).toContain("- **Question:** Which format?\n  **The owner's answer:** CSV only.");
+    expect(prompt).toContain("- **Question:** Who pays?\n  **Discarded by the owner:** it needs no answer. Their reason: Not our concern.");
+    expect(prompt).toContain("- **Question:** Is zero allowed?\n  **Still open:**");
+    expect(prompt).toContain("fold");
+    expect(prompt).toContain("Do not ask an answered or discarded question again in `openQuestions`.");
+    // A replaced draft is not a rejected one.
+    expect(prompt).not.toContain("Earlier drafts the owner rejected");
+    expect(statusMoves).toEqual(["new->shaping"]);
+    expect(proposed).toHaveLength(1);
+  });
+
+  it("ignores a redraftOf that is not a replaced spec of this work item", async () => {
+    let task: WorkerTask | undefined;
+    const worker = createFakeWorker((seen) => {
+      task = seen;
+      return { output: output(), costUsd: 0.1 };
+    });
+    const { ctx, logs } = stubContext(worker, {
+      type: "shape",
+      repoPath: repo,
+      params: { workItemId: "w-1", redraftOf: "q-other" },
+      workItems: [workItem("w-1")],
+      queue: [{ id: "q-other", kind: "spec", status: "replaced", body: "OTHER-BODY", payload: { workItemId: "w-2" } as SpecPayload }],
+    });
+    await shapeHandler.run(ctx);
+    expect(task!.instructions).not.toContain("OTHER-BODY");
+    expect(logs.some((line) => line.includes("q-other"))).toBe(true);
+  });
+
   it("works with the fake worker's own shape output", async () => {
     const { ctx, proposed } = stubContext(createFakeWorker(), {
       type: "shape",

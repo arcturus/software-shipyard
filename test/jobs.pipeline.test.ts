@@ -277,6 +277,29 @@ describe("review instructions", () => {
     });
   };
 
+  it("lists the owner's answers as binding, and keeps discarded and open questions apart", () => {
+    const text = base({
+      spec: spec({
+        openQuestions: ["Which format?", "Who pays?", "Is zero allowed?"],
+        questions: [
+          { text: "Which format?", state: "answered", answer: "CSV only.", settledBy: OWNER, settledAt: "2026-12-05T00:00:00.000Z" },
+          { text: "Who pays?", state: "discarded", reason: "Not ours.", settledBy: OWNER, settledAt: "2026-12-05T00:00:00.000Z" },
+        ],
+      }),
+    });
+    const answers = text.indexOf("### Answers the owner gave");
+    const open = text.indexOf("### Open questions the owner accepted as open");
+    const discarded = text.indexOf("### Questions the owner discarded");
+    expect(answers).toBeGreaterThan(-1);
+    expect(text.slice(answers, open)).toContain("binding direction");
+    expect(text.slice(answers, open)).toContain("- **Question:** Which format?\n  **Answer:** CSV only.");
+    expect(text.slice(answers, open)).toContain("blocking finding");
+    expect(text.slice(open, discarded)).toContain("- Is zero allowed?");
+    expect(text.slice(open, discarded)).not.toContain("Who pays?");
+    expect(text.slice(discarded)).toContain("- Who pays?");
+    expect(base()).not.toContain("### Answers the owner gave");
+  });
+
   it("marks the diff as material that cannot close its own block", () => {
     const text = base();
     const start = text.indexOf("<<<DIFF MARK");

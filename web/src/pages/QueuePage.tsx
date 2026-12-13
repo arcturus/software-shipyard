@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type {
   AreaPayload,
@@ -28,7 +28,7 @@ import {
   TierBadge,
 } from "../components/ui";
 import { ChangeAlerts, ChangeDetails, ChangeDiffView, PullRequestLink, isChangePayload } from "../components/change";
-import { SpecDetails, WorkSourceText, WorkStatusBadge, isSpecPayload } from "../components/work";
+import { SpecDetails, SpecQuestions, WorkSourceText, WorkStatusBadge, isSpecPayload } from "../components/work";
 import {
   ACCEPTANCE_LABEL,
   JOB_TYPE_LABEL,
@@ -41,6 +41,7 @@ import {
   acceptEffect,
   formatDateTime,
   formatUsd,
+  specQuestionsOf,
 } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
@@ -49,6 +50,7 @@ const STATUS_FILTERS: { value: StatusFilter; label: string }[] = [
   { value: "pending", label: "Pending" },
   { value: "accepted", label: "Accepted" },
   { value: "rejected", label: "Rejected" },
+  { value: "replaced", label: "Replaced" },
   { value: "all", label: "All" },
 ];
 
@@ -383,6 +385,9 @@ function ItemReviewLoaded({
   // What was built is accepted or rejected as it is; a change cannot be edited here.
   const canEdit = canDecide && !isChange;
   const blockedFiles = change ? change.files.filter((f) => f.tier === 0) : [];
+  const specQuestions = spec ? specQuestionsOf(spec.openQuestions, item.questions) : [];
+  const openCount = specQuestions.filter((q) => q.state === "open").length;
+  const settledCount = specQuestions.length - openCount;
 
   const editedPaths = areaPaths
     .split("\n")
@@ -829,8 +834,12 @@ function ItemReviewLoaded({
               </button>
             </div>
           ) : null}
-          <SpecDetails projectId={item.projectId} spec={spec} areas={codeAreas} hideCriteria={editing} />
+          <SpecDetails projectId={item.projectId} spec={spec} areas={codeAreas} hideCriteria={editing} hideQuestions />
         </section>
+      ) : null}
+
+      {spec ? (
+        <SpecQuestions item={item} spec={spec} editable={canDecide} onChanged={() => onStale()} />
       ) : null}
 
       {isChange && item.evidence.length === 0 ? null : (
@@ -865,6 +874,31 @@ function ItemReviewLoaded({
                     The spec is recorded as accepted by you and the work item becomes ready to build. Rejecting it
                     sends the work item back to new, and your note is given to the next draft.
                   </p>
+                  {spec.openQuestions.length > 0 ? (
+                    <>
+                      <p>
+                        {openCount === 0
+                          ? "Every open question of this spec is settled."
+                          : `${openCount} of ${spec.openQuestions.length} open question${spec.openQuestions.length === 1 ? " is" : "s are"} not settled yet.`}{" "}
+                        Once you have answered or discarded at least one, there are two ways forward:
+                      </p>
+                      <ul>
+                        <li>
+                          <strong>Accept the spec.</strong> The builder and the reviewer are given every question with
+                          its state. An answer is binding direction, with the weight of an acceptance criterion. A
+                          discarded question is not the builder's concern and is not reported back. A question still
+                          open is read in the narrowest way and reported in the builder's notes.
+                        </li>
+                        <li>
+                          <strong>Redraft with these answers.</strong> This draft is closed as replaced, not rejected,
+                          and the work item goes back to new. Shape drafts the spec again with your answers folded into
+                          its criteria and does not ask those questions again. The new draft comes back here, or is
+                          accepted automatically if "Accept specs that stay in tier 1 areas" is on and it meets every
+                          condition of that setting.
+                        </li>
+                      </ul>
+                    </>
+                  ) : null}
                   {editing && editedCriteria.length === 0 ? (
                     <p>There are no acceptance criteria left, so there would be nothing to check the work against.</p>
                   ) : null}
@@ -980,6 +1014,17 @@ function ItemReviewLoaded({
                 </button>
                 {invalid ? <span className="field-error">A title{area ? ", a name and at least one path are" : " is"} needed.</span> : null}
               </div>
+              {spec && spec.openQuestions.length > 0 ? (
+                <RedraftForm
+                  item={item}
+                  settled={settledCount}
+                  disabled={busy !== undefined}
+                  onRedrafted={async (replaced) => {
+                    await onDecided(replaced);
+                    onStale();
+                  }}
+                />
+              ) : null}
             </>
           ) : (
             <p className="note note-warn" role="status">
@@ -1029,8 +1074,72 @@ function ItemReviewLoaded({
           ) : (
             <p className="muted">This item is {item.status}; no decision details were recorded.</p>
           )}
+          {item.status === "replaced" && item.decision?.startedJobId ? (
+            <p className="muted">
+              The new draft is being shaped by <Link to={`/jobs/${item.decision.startedJobId}`}>this job</Link>.
+            </p>
+          ) : null}
         </section>
       )}
     </article>
+  );
+}
+
+/** "Redraft with these answers": closes the spec as replaced and starts Shape with the owner's answers. */
+function RedraftForm({
+  item,
+  settled,
+  disabled,
+  onRedrafted,
+}: {
+  item: QueueItem;
+  /** How many questions are answered or discarded. A redraft needs at least one. */
+  settled: number;
+  disabled: boolean;
+  onRedrafted: (item: QueueItem) => Promise<void>;
+}) {
+  const [budget, setBudget] = useState("2");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  const amount = Number(budget);
+  const valid = budget.trim() !== "" && Number.isFinite(amount) && amount > 0;
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!valid || settled === 0) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const { item: replaced } = await api.redraftSpec(item.projectId, item.id, { budgetUsd: amount });
+      await onRedrafted(replaced);
+      setBusy(false);
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="start-job plain redraft" onSubmit={submit}>
+      <h4>Redraft with these answers</h4>
+      <label className="field">
+        <span className="field-label">Shape budget (US dollars)</span>
+        <input
+          type="number"
+          min="0.5"
+          step="0.5"
+          inputMode="decimal"
+          value={budget}
+          onChange={(e) => setBudget(e.target.value)}
+        />
+        <span className="field-hint">The Shape job that writes the new draft stops when it reaches this amount.</span>
+      </label>
+      <button type="submit" className="button" disabled={disabled || busy || !valid || settled === 0}>
+        {busy ? "Starting…" : "Redraft with these answers"}
+      </button>
+      {settled === 0 ? <span className="field-hint"> Answer or discard at least one question first.</span> : null}
+      {!valid ? <span className="field-error">Enter an amount above zero.</span> : null}
+      {error ? <ErrorNote error={error} /> : null}
+    </form>
   );
 }
