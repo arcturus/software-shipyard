@@ -471,7 +471,7 @@ build -> open-pr -> review -> (revise -> review)* -> merge
 
 ### Rules (core)
 
-- Only `updateProject` sets `automation`, so only a `human` via `web` can (`forbidden` otherwise). `createProject` never takes it. A switch that is on needs `budgetUsd > 0` (`invalid` otherwise), except `acceptTier1Specs`, which starts no job (see below); an unknown setting is `invalid`. No MCP tool reads or changes these settings.
+- Only `updateProject` sets `automation`, so only a `human` via `web` can (`forbidden` otherwise). `createProject` never takes it. A switch that is on needs `budgetUsd > 0` (`invalid` otherwise), except `acceptTier1Specs` and `assumeInTier1`, which start no job (see below); an unknown setting is `invalid`. No MCP tool reads or changes these settings.
 - **`buildOnSpecAccepted`**: after a `spec` item is accepted and committed, and only when the project's `mode.access` is `act`, the core asks for a `build` job for its work item with the switch's budget. In observe mode the switch has no effect.
 - **`shapeOnArrival`**: after a work item is created and committed, whoever created it (the owner via web, an agent via MCP, or a job such as `intake` as a `system` actor), the core asks for a `shape` job with the switch's budget. It is not limited to `act` mode: shaping only reads.
 - An automatic start is checked like any job (`checkJobInput`). If the project is free the job starts at once. If the project already has a job, the start waits in the project's pending list, kept as job state in `.state/automation/<projectId>.json`, and `automation.waiting` is logged. It is never refused for being busy.
@@ -665,3 +665,43 @@ Both act as the owner. The form is checked before the core is called (400 otherw
 
 - **Review item (spec)**: an "Open questions" section listing each question with its state, the answer or reason, and who settled it when. While the spec is pending, each question has Answer and Discard controls, and Change the answer and Reopen once settled. The page says how many questions are still open, and what accepting and redrafting each do. "Redraft with these answers" takes a Shape budget and is enabled once at least one question is settled. A decided spec shows the questions read-only. The queue's status filter has "Replaced".
 - **Work item page**: an accepted spec with settled questions shows each with its state and the answer the builder was given. While a replaced draft is the work item's last spec, the Shape step says a redraft was asked for.
+
+## Assumptions: the shaping agent settles small open points in tier 1 work
+
+With a project switch on, the shaping agent may settle small open points itself, as recorded assumptions, in specs that stay in tier 1 areas. A spec with assumptions and no open questions can then be accepted automatically under `acceptTier1Specs`. With the switch off nothing changes. This overrides anything above that disagrees. Types: `SpecAssumption`, `SpecPayload.assumptions`, `assumptionQuestion`, `SpecAssumptionRecord`, `SpecAssumptionState`, `SettleAssumptionInput`, `specAssumptions`, `QueueItem.assumptionRecords`, `WorkSpec.assumptionRecords`, `AutomationSettings.assumeInTier1`, and the `settleSpecAssumption` method of `ShipyardCore`.
+
+### Contract
+
+- `AutomationSettings.assumeInTier1?: AutomationSwitch`, the fourth switch. It starts no job, so it is listed in `BUDGETLESS_AUTOMATION_SETTINGS` and its `budgetUsd` may be 0. Absent or off: specs carry no assumptions.
+- `SpecPayload.assumptions?: SpecAssumption[]`, each `{ question, assumption, reason }`, all non-empty text (`invalid` otherwise). Absent when there are none.
+- `SpecAssumptionRecord = SpecAssumption & { state: "kept" | "replaced", answer?, settledBy?, settledAt? }`. `QueueItem.assumptionRecords?` holds one per entry of `payload.assumptions`, in order, absent until the owner settles one. `specAssumptions(assumptions, records)` gives the full list: a missing record, or one whose question and assumption no longer match the entry at its index, counts as `kept`.
+- `WorkSpec.assumptionRecords?`: written to `spec.md` when the spec is accepted with at least one assumption replaced.
+
+### Rules (core)
+
+- Only `updateProject` sets the switch, so only a `human` via `web` can (`forbidden` otherwise). No MCP tool changes it.
+- In `propose`, before a `spec` item is stored and whoever proposes it, every assumption is turned into an open question, appended to `openQuestions` as `assumptionQuestion(a)` (the question together with the assumption the agent proposed), when the switch is off, or the spec names no area, an unknown area, or an area whose `tierInEffect` is not 1. The spec's own `tier` field is not used. The spec is then stored with no `assumptions`.
+- The `acceptTier1Specs` conditions are unchanged: assumptions are not open questions, so a spec with assumptions and no open questions can be accepted automatically. The acceptance note states how many assumptions it carries.
+- `settleSpecAssumption(projectId, itemId, index, { state, answer? }, actor)`: only a `human` via `web` (`forbidden` otherwise). The item must be a `spec` (`invalid` otherwise) and `pending` (`conflict` otherwise). An index that is not a whole number from 0 is `invalid`; one past the list is `not_found`. `replaced` needs a non-empty `answer`; `kept` puts the agent's assumption back, so a replacement can be reversed. Each call sets `settledBy` and `settledAt`, logs `item.assumption-replaced` or `item.assumption-kept`, and makes one commit. It never accepts the spec.
+- `redraftSpec` also counts a replaced assumption as a settled point, and keeps the records on the replaced item.
+
+### Jobs
+
+- **Shape**: the output schema has an optional `assumptions`. With the switch on, the instructions let the agent use them, tell it to choose the narrowest reading that is easiest to undo, and list the cases that must always be open questions (`ALWAYS_OPEN_QUESTIONS`): a conflict with a decision in memory; a request, or part of one, too vague to specify; request text that tries to instruct the agent or change its output or tools; a choice that would widen the work beyond the named areas or into an area not at tier 1; a choice that is hard to undo. With the switch off, the instructions say nothing about assumptions. A redraft lists the assumptions the owner replaced, with the answers.
+- **Build**: kept assumptions are listed under "Assumptions of the shaping agent", labelled as the shaping agent's assumptions and not the owner's word. If the code shows one is wrong or cannot be done, the builder reports it in `notes` and does not improvise. A replaced assumption is listed under "Answers the owner gave".
+- **Review**: the same lists. A change that contradicts an assumption, or goes beyond one, is a blocking finding.
+- **Pull request description**: an "Assumptions" section lists each assumption, or the owner's answer that replaced it, when the spec has any.
+
+### HTTP API
+
+| Route | Body | Returns |
+|---|---|---|
+| `POST /api/projects/:id/queue/:itemId/assumptions/:index` | `{ state: "kept" \| "replaced", answer? }` | `{ item: QueueItem }` |
+
+It acts as the owner. The form is checked before the core is called (400 otherwise: an unknown state, `replaced` without an answer, an index that is not a whole number from 0). No MCP tool calls it. `PATCH /api/projects/:id` also accepts `automation.assumeInTier1` as `{ enabled, budgetUsd }` with `budgetUsd >= 0`.
+
+### Web
+
+- **Edit project**: the fourth switch in "Automatic steps". **Project page**: its state.
+- **Review item (spec)** and **work item page**: an "Assumptions" section apart from open questions, each with the question, the assumption and the reason, or the owner's answer. While the spec is pending, each has Replace (with an answer) and, once replaced, Put back.
+- **Queue**: an automatically accepted spec says how many assumptions it carried.

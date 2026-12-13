@@ -19,6 +19,7 @@ import {
   dropWorkItemSchema,
   questionIndexSchema,
   redraftSpecSchema,
+  settleAssumptionSchema,
   settleQuestionSchema,
   startJobSchema,
   updateProjectSchema,
@@ -316,6 +317,14 @@ export function createApp(options: AppOptions): Hono {
     const position = parse(questionIndexSchema, index);
     const input = parse(settleQuestionSchema, await jsonBody(c));
     return c.json({ item: await core.settleSpecQuestion(id, itemId, position, compact(input), OWNER) });
+  });
+
+  // Owner only, like the rest of /api. No MCP tool does it: an agent cannot replace an assumption.
+  api.post("/projects/:id/queue/:itemId/assumptions/:index", async (c) => {
+    const { id, itemId, index } = c.req.param();
+    const position = parse(questionIndexSchema, index);
+    const input = parse(settleAssumptionSchema, await jsonBody(c));
+    return c.json({ item: await core.settleSpecAssumption(id, itemId, position, compact(input), OWNER) });
   });
 
   api.post("/projects/:id/queue/:itemId/redraft", async (c) => {

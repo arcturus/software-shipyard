@@ -300,6 +300,30 @@ describe("review instructions", () => {
     expect(base()).not.toContain("### Answers the owner gave");
   });
 
+  it("lists the shaping agent's assumptions, makes going against one blocking, and gives a replaced one as an answer", () => {
+    const text = base({
+      spec: spec({
+        assumptions: [
+          { question: "Which colour?", assumption: "The accent colour.", reason: "Easiest to undo." },
+          { question: "How wide?", assumption: "Only the queue page.", reason: "Narrowest." },
+        ],
+        assumptionRecords: [
+          { question: "Which colour?", assumption: "The accent colour.", reason: "Easiest to undo.", state: "kept" },
+          { question: "How wide?", assumption: "Only the queue page.", reason: "Narrowest.", state: "replaced", answer: "Every page." },
+        ],
+      }),
+    });
+    const start = text.indexOf("### Assumptions of the shaping agent");
+    expect(start).toBeGreaterThan(-1);
+    const section = text.slice(start, text.indexOf("### Open questions the owner accepted as open"));
+    expect(section).toContain("the shaping agent's assumptions, not the owner's word");
+    expect(section).toContain("contradicts an assumption, or goes beyond one, is a blocking finding");
+    expect(section).toContain("**The shaping agent assumed:** The accent colour.");
+    expect(section).not.toContain("How wide?");
+    expect(text.slice(text.indexOf("### Answers the owner gave"), start)).toContain("- **Question:** How wide?\n  **Answer:** Every page.");
+    expect(base()).not.toContain("Assumptions of the shaping agent");
+  });
+
   it("marks the diff as material that cannot close its own block", () => {
     const text = base();
     const start = text.indexOf("<<<DIFF MARK");

@@ -6,7 +6,7 @@ import { api, type WorkDetail } from "../api";
 import { ChangeAlerts, ChangeDetails, ChangeDiffView, PullRequestLink, reviewsOf } from "../components/change";
 import { ChangePipeline } from "../components/pipeline";
 import { ActorText, AnchorText, ErrorNote, Loading, Markdown, PageHeader, TierBadge } from "../components/ui";
-import { SpecDetails, WorkPath, WorkSourceText, WorkStatusBadge } from "../components/work";
+import { SpecAssumptions, SpecDetails, WorkPath, WorkSourceText, WorkStatusBadge, isSpecPayload } from "../components/work";
 import { MAX_REVIEW_ROUNDS, formatDateTime, formatUsd, isJobActive, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
@@ -194,6 +194,18 @@ export function WorkItemPage() {
             <p className="note note-warn">The review item for this spec could not be found.</p>
           )}
         </section>
+      ) : null}
+
+      {item.status === "spec-review" &&
+      specItem &&
+      specItem.id === item.specItemId &&
+      isSpecPayload(specItem.payload) ? (
+        <SpecAssumptions
+          item={specItem}
+          spec={specItem.payload}
+          editable={specItem.status === "pending"}
+          onChanged={() => void work.reload()}
+        />
       ) : null}
 
       {item.status === "ready" ? (
@@ -466,7 +478,13 @@ export function WorkItemPage() {
           <div className="body-box">
             <Markdown text={spec.body} />
           </div>
-          <SpecDetails projectId={projectId} spec={spec} areas={areas} questions={spec.questions} />
+          <SpecDetails
+            projectId={projectId}
+            spec={spec}
+            areas={areas}
+            questions={spec.questions}
+            assumptionRecords={spec.assumptionRecords}
+          />
         </section>
       ) : null}
 
@@ -490,6 +508,7 @@ const AUTOMATION_SETTING_LABEL: Record<PendingAutoStart["setting"], string> = {
   buildOnSpecAccepted: "Build when a spec is accepted",
   shapeOnArrival: "Shape new work items as they arrive",
   acceptTier1Specs: "Accept specs that stay in tier 1 areas",
+  assumeInTier1: "Let the agent decide open points itself in tier 1 work",
 };
 const STEP_LABEL: Record<string, string> = { shape: "Shaping", build: "Building" };
 

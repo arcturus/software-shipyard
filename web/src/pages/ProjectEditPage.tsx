@@ -123,6 +123,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const [autoShape, setAutoShape] = useState(project.automation?.shapeOnArrival?.enabled ?? false);
   const [autoShapeBudget, setAutoShapeBudget] = useState(budgetText(project.automation?.shapeOnArrival?.budgetUsd));
   const [autoAccept, setAutoAccept] = useState(project.automation?.acceptTier1Specs?.enabled ?? false);
+  const [autoAssume, setAutoAssume] = useState(project.automation?.assumeInTier1?.enabled ?? false);
   const [concurrency, setConcurrency] = useState(project.concurrency ?? 1);
   const [scheduleOn, setScheduleOn] = useState(project.schedule?.intake?.enabled ?? false);
   const [scheduleMinutes, setScheduleMinutes] = useState(
@@ -164,8 +165,9 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     shapeOnArrival: { enabled: autoShape, budgetUsd: autoShapeUsd ?? 0 },
     // It starts no job, so it has no budget.
     acceptTier1Specs: { enabled: autoAccept, budgetUsd: 0 },
+    assumeInTier1: { enabled: autoAssume, budgetUsd: 0 },
   };
-  const automationChanged = (["buildOnSpecAccepted", "shapeOnArrival", "acceptTier1Specs"] as const).some((key) => {
+  const automationChanged = (["buildOnSpecAccepted", "shapeOnArrival", "acceptTier1Specs", "assumeInTier1"] as const).some((key) => {
     const before = project.automation?.[key] ?? { enabled: false, budgetUsd: 0 };
     const after = nextAutomation[key]!;
     return before.enabled !== after.enabled || (after.enabled && before.budgetUsd !== after.budgetUsd);
@@ -785,6 +787,25 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
                 </p>
               ) : null}
             </>
+          ) : null}
+          <label className="radio">
+            <input type="checkbox" checked={autoAssume} onChange={(e) => setAutoAssume(e.target.checked)} />
+            <span>
+              <strong>Let the agent decide open points itself in tier 1 work</strong>
+              <span className="field-hint">
+                The shaping agent may settle small open points itself, as assumptions it records in the spec with its
+                reasons, instead of asking you. The shipyard keeps them only in specs whose areas are all at tier 1;
+                in any other spec they come back to you as open questions. Conflicts with a decision, vague requests,
+                anything hard to undo and anything that widens the work always stay questions for you.
+              </span>
+            </span>
+          </label>
+          {autoAssume ? (
+            <p className="note note-warn">
+              Together with Accept specs that stay in tier 1 areas, a spec whose only open points are assumptions is
+              accepted with nobody asked. The agent decides what counts as an assumption and can get it wrong; you can
+              still replace an assumption while a spec waits. It starts no job and needs no budget.
+            </p>
           ) : null}
         </fieldset>
 

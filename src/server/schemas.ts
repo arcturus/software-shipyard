@@ -60,6 +60,7 @@ export const automationSchema = z.strictObject({
   buildOnSpecAccepted: automationSwitchSchema.optional(),
   shapeOnArrival: automationSwitchSchema.optional(),
   acceptTier1Specs: budgetlessSwitchSchema.optional(),
+  assumeInTier1: budgetlessSwitchSchema.optional(),
 });
 
 /** Form only; the core checks it again and decides who may set it. Only intake can be scheduled. */
@@ -128,7 +129,18 @@ export const settleQuestionSchema = z
     path: ["answer"],
   });
 
-/** The position of a question in the spec's open questions, counted from 0. */
+/** Form only: the core decides who may replace an assumption, and when. An answer is needed to replace one. */
+export const settleAssumptionSchema = z
+  .strictObject({
+    state: z.enum(["kept", "replaced"]),
+    answer: z.string().optional(),
+  })
+  .refine((value) => value.state !== "replaced" || (value.answer ?? "").trim() !== "", {
+    message: "a replaced assumption needs an answer",
+    path: ["answer"],
+  });
+
+/** The position of a question (or an assumption) in the spec's list, counted from 0. */
 export const questionIndexSchema = z.coerce.number().int().min(0);
 
 /** The budget of the shape job a redraft starts. The core checks it again. */

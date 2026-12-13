@@ -19,7 +19,16 @@ import {
   type WorkItem,
   type WorkSpec,
 } from "../core/types.js";
-import { answerLines, findingLine, list, memoryBlock, memoryForSpec, questionsByState } from "./build.js";
+import {
+  answerLines,
+  assumptionLines,
+  assumptionsByState,
+  findingLine,
+  list,
+  memoryBlock,
+  memoryForSpec,
+  questionsByState,
+} from "./build.js";
 import { nextStep, plural, requireCheckout, requireWorkItemId, runWorkerTask, toJsonSchema } from "./common.js";
 import { wrapUntrusted } from "./shape.js";
 
@@ -105,6 +114,8 @@ export function reviewInstructions(input: {
   const cut = input.diff.diff.length > REVIEW_DIFF_CHARS;
   const diffText = cut ? input.diff.diff.slice(0, REVIEW_DIFF_CHARS) : input.diff.diff;
   const questions = questionsByState(spec);
+  const assumptions = assumptionsByState(spec);
+  const answers = [...questions.answered, ...assumptions.replaced];
 
   return [
     `# Review one change to "${project.name}"`,
@@ -127,13 +138,23 @@ export function reviewInstructions(input: {
     "",
     ...list(spec.outOfScope, "Nothing was listed."),
     "",
-    ...(questions.answered.length
+    ...(answers.length
       ? [
           "### Answers the owner gave",
           "",
           "The owner answered these open questions of the spec before accepting it. Each answer is binding direction, with the same weight as an acceptance criterion. A change that goes against one is a blocking finding.",
           "",
-          ...answerLines(questions.answered),
+          ...answerLines(answers),
+          "",
+        ]
+      : []),
+    ...(assumptions.kept.length
+      ? [
+          "### Assumptions of the shaping agent",
+          "",
+          "The agent that drafted the spec settled these open points itself. They are the shaping agent's assumptions, not the owner's word, and the change was built on them. Check the change against each one: a change that contradicts an assumption, or goes beyond one, is a blocking finding.",
+          "",
+          ...assumptionLines(assumptions.kept),
           "",
         ]
       : []),

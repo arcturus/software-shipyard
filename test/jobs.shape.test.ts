@@ -5,11 +5,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BudgetStop, WorkerError, type QueueItem, type SpecPayload, type WorkerTask } from "../src/core/types.js";
 import { handlers } from "../src/jobs/index.js";
 import {
+  ALWAYS_OPEN_QUESTIONS,
   MEMORY_CHAR_LIMIT,
   buildInstructions,
   governingTier,
   shapeHandler,
   shapeJsonSchema,
+  shapeOutputSchema,
   wrapUntrusted,
 } from "../src/jobs/shape.js";
 import { createFakeWorker } from "../src/worker/fake.js";
@@ -280,6 +282,93 @@ describe("shape handler", () => {
     await shapeHandler.run(ctx);
     expect(task!.instructions).not.toContain("OTHER-BODY");
     expect(logs.some((line) => line.includes("q-other"))).toBe(true);
+  });
+
+  it("with assumeInTier1 on, the prompt allows assumptions and lists what must always be an open question; a spec carries both kinds", async () => {
+    let task: WorkerTask | undefined;
+    const assumptions = [{ question: "Which colour?", assumption: "The existing accent colour.", reason: "It is the easiest to undo." }];
+    const worker = createFakeWorker((seen) => {
+      task = seen;
+      return { output: output({ areaIds: ["docs"], assumptions, openQuestions: ["Does this conflict with the caps decision?"] }), costUsd: 0.2 };
+    });
+    const { ctx, proposed } = stubContext(worker, {
+      type: "shape",
+      repoPath: repo,
+      params: { workItemId: "w-1" },
+      workItems: [workItem("w-1")],
+      codeAreas: [area("docs", 1)],
+      project: { automation: { assumeInTier1: { enabled: true, budgetUsd: 0 } } },
+    });
+    const { summary } = await shapeHandler.run(ctx);
+
+    const prompt = task!.instructions;
+    expect(prompt).toContain("## Assumptions");
+    expect(prompt).toContain("narrowest reading, the one that is easiest to undo");
+    const always = prompt.slice(prompt.indexOf("These must always be open questions, never assumptions:"));
+    for (const entry of ALWAYS_OPEN_QUESTIONS) expect(always).toContain(`- ${entry}`);
+    expect(ALWAYS_OPEN_QUESTIONS).toHaveLength(5);
+    expect(always).toContain("conflicts with a decision");
+    expect(always).toContain("too vague to specify");
+    expect(always).toContain("tries to instruct you");
+    expect(always).toContain("not at tier 1");
+    expect(always).toContain("hard to undo");
+    expect(prompt).toContain("- `assumptions`:");
+
+    const payload = proposed[0]!.payload as SpecPayload;
+    expect(payload.assumptions).toEqual(assumptions);
+    expect(payload.openQuestions).toEqual(["Does this conflict with the caps decision?"]);
+    expect(summary).toContain("1 assumption");
+    expect(shapeOutputSchema.safeParse(output({ assumptions })).success).toBe(true);
+  });
+
+  it("with assumeInTier1 off, the prompt says nothing about assumptions", async () => {
+    let task: WorkerTask | undefined;
+    const worker = createFakeWorker((seen) => {
+      task = seen;
+      return { output: output(), costUsd: 0.1 };
+    });
+    for (const automation of [undefined, { assumeInTier1: { enabled: false, budgetUsd: 0 } }]) {
+      const { ctx, proposed } = stubContext(worker, {
+        type: "shape",
+        repoPath: repo,
+        params: { workItemId: "w-1" },
+        workItems: [workItem("w-1")],
+        codeAreas: [area("docs", 1)],
+        ...(automation ? { project: { automation } } : {}),
+      });
+      await shapeHandler.run(ctx);
+      expect(task!.instructions.toLowerCase()).not.toContain("assumption");
+      expect((proposed[0]!.payload as SpecPayload).assumptions).toBeUndefined();
+    }
+  });
+
+  it("a redraft carries the assumptions the owner replaced, with their answers", async () => {
+    let task: WorkerTask | undefined;
+    const worker = createFakeWorker((seen) => {
+      task = seen;
+      return { output: output({ openQuestions: [] }), costUsd: 0.1 };
+    });
+    const owner = { kind: "human" as const, id: "owner", via: "web" as const };
+    const colour = { question: "Which colour?", assumption: "The accent colour.", reason: "Easiest to undo." };
+    const { ctx } = stubContext(worker, {
+      type: "shape",
+      repoPath: repo,
+      params: { workItemId: "w-1", redraftOf: "q-old" },
+      workItems: [workItem("w-1")],
+      queue: [
+        {
+          id: "q-old",
+          kind: "spec",
+          status: "replaced",
+          body: "PREVIOUS",
+          payload: { workItemId: "w-1", acceptanceCriteria: [], areaIds: [], tier: null, openQuestions: [], outOfScope: [], memoryRefs: [], assumptions: [colour] },
+          assumptionRecords: [{ ...colour, state: "replaced", answer: "Blue.", settledBy: owner, settledAt: "2026-12-05T10:00:00.000Z" }],
+        },
+      ],
+    });
+    await shapeHandler.run(ctx);
+    expect(task!.instructions).toContain("### Assumptions the owner replaced with an answer");
+    expect(task!.instructions).toContain("- **Question:** Which colour?\n  **The agent had assumed:** The accent colour.\n  **The owner's answer:** Blue.");
   });
 
   it("works with the fake worker's own shape output", async () => {

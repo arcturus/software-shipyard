@@ -16,6 +16,7 @@ import type {
   QueueItem,
   QueueStatus,
   ReviewKind,
+  SettleAssumptionInput,
   SettleQuestionInput,
   Tier,
   UpdateProjectInput,
@@ -210,6 +211,13 @@ export const api = {
     request<{ item: QueueItem }>(
       "POST",
       `/api/projects/${enc(projectId)}/queue/${enc(itemId)}/questions/${index}`,
+      input,
+    ).then((r) => r.item),
+  /** Owner only: replaces one assumption of a pending spec with an answer, or puts it back, by its position. */
+  settleAssumption: (projectId: string, itemId: string, index: number, input: SettleAssumptionInput) =>
+    request<{ item: QueueItem }>(
+      "POST",
+      `/api/projects/${enc(projectId)}/queue/${enc(itemId)}/assumptions/${index}`,
       input,
     ).then((r) => r.item),
   /** Owner only: closes a pending spec as replaced and starts a shape job that folds in the answers. */

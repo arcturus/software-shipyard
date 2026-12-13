@@ -32,7 +32,9 @@ import type {
   Project,
   QueueItem,
   ReviewRound,
+  SettleAssumptionInput,
   SettleQuestionInput,
+  SpecAssumptionRecord,
   SpecPayload,
   SpecQuestion,
   Tier,
@@ -869,12 +871,44 @@ function createApi(state: MockState) {
     return i;
   }
 
+  /** The assumptions of a spec item, one record each, as the core keeps them. */
+  function assumptionsOf(i: QueueItem): SpecAssumptionRecord[] {
+    const list = (i.payload as Partial<SpecPayload> | undefined)?.assumptions ?? [];
+    return list.map((entry, n): SpecAssumptionRecord => {
+      const record = i.assumptionRecords?.[n];
+      const base = { question: entry.question, assumption: entry.assumption, reason: entry.reason };
+      return record && record.question === entry.question && record.assumption === entry.assumption
+        ? { ...record, ...base }
+        : { ...base, state: "kept" };
+    });
+  }
+
+  function settleAssumption(i: QueueItem, index: number, input: SettleAssumptionInput): QueueItem {
+    if (i.kind !== "spec") throw new HttpError(400, "invalid", "Only a spec has assumptions.");
+    if (i.status !== "pending") throw new HttpError(409, "conflict", `This spec was already ${i.status}; its assumptions can no longer change.`);
+    const records = assumptionsOf(i);
+    if (!Number.isInteger(index) || index < 0) throw new HttpError(400, "invalid", "The assumption's position must be a whole number from 0.");
+    if (index >= records.length) throw notFound(`Assumption ${index + 1}`);
+    if (input?.state !== "kept" && input?.state !== "replaced") {
+      throw new HttpError(400, "invalid", 'The state must be "kept" or "replaced".');
+    }
+    if (input.state === "replaced" && !input.answer?.trim()) throw new HttpError(400, "invalid", "A replaced assumption needs an answer.");
+    const { question, assumption, reason } = records[index]!;
+    const record: SpecAssumptionRecord = { question, assumption, reason, state: input.state, settledBy: OWNER, settledAt: now() };
+    if (input.state === "replaced") record.answer = input.answer!.trim();
+    records[index] = record;
+    i.assumptionRecords = records;
+    const action = input.state === "replaced" ? "item.assumption-replaced" : "item.assumption-kept";
+    log({ actor: OWNER, projectId: i.projectId, action, subject: i.id, detail: `assumption ${index + 1}: ${question}`, ref: { type: "item", id: i.id } });
+    return i;
+  }
+
   function redraft(i: QueueItem, input: { budgetUsd?: number }): { item: QueueItem; job: Job } {
     if (i.kind !== "spec") throw new HttpError(400, "invalid", "Only a spec can be redrafted.");
     if (i.status !== "pending") throw new HttpError(409, "conflict", `This spec was already ${i.status}.`);
     const questions = questionsOf(i);
-    if (!questions.some((x) => x.state !== "open")) {
-      throw new HttpError(400, "invalid", "Answer or discard at least one open question before asking for a redraft.");
+    if (!questions.some((x) => x.state !== "open") && !assumptionsOf(i).some((x) => x.state === "replaced")) {
+      throw new HttpError(400, "invalid", "Answer or discard at least one open question, or replace an assumption, before asking for a redraft.");
     }
     const w = workItem(i.projectId, (i.payload as SpecPayload).workItemId);
     if (w.status !== "spec-review") throw new HttpError(409, "conflict", "This work item is not waiting for a spec review.");
@@ -972,8 +1006,8 @@ function createApi(state: MockState) {
       if (input.automation !== undefined) {
         // Stored only: the mock does not start jobs by itself.
         for (const [key, value] of Object.entries(input.automation)) {
-          // acceptTier1Specs starts no job, so it needs no budget.
-          if (key === "acceptTier1Specs") continue;
+          // acceptTier1Specs and assumeInTier1 start no job, so they need no budget.
+          if (key === "acceptTier1Specs" || key === "assumeInTier1") continue;
           if (value && value.enabled && !(typeof value.budgetUsd === "number" && value.budgetUsd > 0)) {
             throw new HttpError(400, "invalid", "A switch that is on needs a budget greater than 0.");
           }
@@ -1146,6 +1180,9 @@ function createApi(state: MockState) {
       if (method === "POST" && e === "decision") return [200, { item: decide(i, body as DecideInput) }];
       if (method === "POST" && e === "questions" && parts[5] !== undefined && !parts[6]) {
         return [200, { item: settleQuestion(i, Number(parts[5]), body as SettleQuestionInput) }];
+      }
+      if (method === "POST" && e === "assumptions" && parts[5] !== undefined && !parts[6]) {
+        return [200, { item: settleAssumption(i, Number(parts[5]), body as SettleAssumptionInput) }];
       }
       if (method === "POST" && e === "redraft") return [202, redraft(i, (body ?? {}) as { budgetUsd?: number })];
     }

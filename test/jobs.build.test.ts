@@ -462,6 +462,38 @@ describe("build instructions", () => {
     expect(plain).not.toContain("### Questions the owner discarded");
   });
 
+  it("gives each assumption as the shaping agent's, not the owner's, and a replaced one as an answer", () => {
+    const stub = setup(createFakeWorker());
+    const text = buildInstructions({
+      project: stub.project,
+      item: workItem("w-1"),
+      spec: spec({
+        assumptions: [
+          { question: "Which colour?", assumption: "The accent colour.", reason: "Easiest to undo." },
+          { question: "How wide?", assumption: "Only the queue page.", reason: "Narrowest." },
+        ],
+        assumptionRecords: [
+          { question: "Which colour?", assumption: "The accent colour.", reason: "Easiest to undo.", state: "kept" },
+          { question: "How wide?", assumption: "Only the queue page.", reason: "Narrowest.", state: "replaced", answer: "Every page." },
+        ],
+      }),
+      areas: [],
+      cited: [],
+      decisions: [],
+      rejected: [],
+    });
+    const start = text.indexOf("### Assumptions of the shaping agent");
+    expect(start).toBeGreaterThan(-1);
+    const section = text.slice(start, text.indexOf("### Open questions the spec left"));
+    expect(section).toContain("the shaping agent's assumptions, not the owner's word");
+    expect(section).toContain("- **Question:** Which colour?\n  **The shaping agent assumed:** The accent colour.\n  **Its reason:** Easiest to undo.");
+    expect(section).toContain("report it in `notes`");
+    expect(section).toContain("do not improvise");
+    expect(section).not.toContain("How wide?");
+    expect(text.slice(text.indexOf("### Answers the owner gave"), start)).toContain("- **Question:** How wide?\n  **Answer:** Every page.");
+    expect(base()).not.toContain("Assumptions of the shaping agent");
+  });
+
   it("marks the requester's text as data that cannot close its own block", () => {
     const text = base();
     const start = text.indexOf("<<<REQUEST MARK");
