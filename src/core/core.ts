@@ -905,8 +905,8 @@ export class Core implements ShipyardCore {
           throw new ShipyardError(
             "conflict",
             kept.byHand
-              ? `${why} The change was not merged. The conflicts must be resolved by hand, or the change rejected.`
-              : `${why} The change was not merged. Resolve the conflicts with an agent, or reject the change.`,
+              ? `${why} The change was not merged and the checkout was left as it was. The conflicts must be resolved by hand, or the change rejected.`
+              : `${why} The change was not merged and the checkout was left as it was. Resolve the conflicts with an agent, or reject the change.`,
           );
         }
         await this.yard.commit(`item.accepted ${projectId}/${merged.id} by ${describe(actor)}`);
