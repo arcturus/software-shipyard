@@ -116,4 +116,22 @@ export const createWorkItemSchema = z.strictObject({
 
 export const dropWorkItemSchema = z.object({ reason: z.string().trim().min(1) });
 
+/** Form only: the core decides who may settle a question, and when. An answer is needed to answer. */
+export const settleQuestionSchema = z
+  .strictObject({
+    state: z.enum(["open", "answered", "discarded"]),
+    answer: z.string().optional(),
+    reason: z.string().optional(),
+  })
+  .refine((value) => value.state !== "answered" || (value.answer ?? "").trim() !== "", {
+    message: "an answered question needs an answer",
+    path: ["answer"],
+  });
+
+/** The position of a question in the spec's open questions, counted from 0. */
+export const questionIndexSchema = z.coerce.number().int().min(0);
+
+/** The budget of the shape job a redraft starts. The core checks it again. */
+export const redraftSpecSchema = z.strictObject({ budgetUsd: z.number().positive() });
+
 export const workQuerySchema = z.object({ status: z.enum(WORK_STATUSES).optional() });

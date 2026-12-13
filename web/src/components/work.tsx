@@ -1,7 +1,18 @@
+import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import type { CodeArea, SpecPayload, WorkItem, WorkStatus } from "../../../src/core/types";
-import { KIND_LABEL, WORK_PATH, WORK_STATUS_HELP, WORK_STATUS_LABEL, formatDate } from "../lib/model";
-import { TierBadge } from "./ui";
+import type { CodeArea, QueueItem, SpecPayload, SpecQuestion, WorkItem, WorkStatus } from "../../../src/core/types";
+import { api } from "../api";
+import {
+  KIND_LABEL,
+  QUESTION_STATE_LABEL,
+  WORK_PATH,
+  WORK_STATUS_HELP,
+  WORK_STATUS_LABEL,
+  formatDate,
+  formatDateTime,
+  specQuestionsOf,
+} from "../lib/model";
+import { ActorText, ErrorNote, TierBadge } from "./ui";
 
 export function WorkStatusBadge({ status }: { status: WorkStatus }) {
   return (
@@ -107,12 +118,18 @@ export function SpecDetails({
   spec,
   areas,
   hideCriteria = false,
+  hideQuestions = false,
+  questions,
 }: {
   projectId: string;
   spec: SpecPayload;
   areas: CodeArea[] | undefined;
   /** When the caller shows its own (editable) list of criteria. */
   hideCriteria?: boolean;
+  /** When the caller shows the open questions itself, with their state. */
+  hideQuestions?: boolean;
+  /** The owner's answers an accepted spec was given with, if any. Shown read-only. */
+  questions?: SpecQuestion[];
 }) {
   const byId = new Map((areas ?? []).map((a) => [a.id, a]));
   return (
@@ -164,18 +181,28 @@ export function SpecDetails({
         </p>
       </section>
 
-      <section>
-        <h4>Open questions</h4>
-        {spec.openQuestions.length === 0 ? (
-          <p className="muted">None raised.</p>
-        ) : (
-          <ul>
-            {spec.openQuestions.map((q, i) => (
-              <li key={i}>{q}</li>
-            ))}
-          </ul>
-        )}
-      </section>
+      {hideQuestions ? null : (
+        <section>
+          <h4>Open questions</h4>
+          {spec.openQuestions.length === 0 ? (
+            <p className="muted">None raised.</p>
+          ) : questions && questions.some((q) => q.state !== "open") ? (
+            <>
+              <p className="muted">
+                As you left them when the spec was accepted. The builder and the reviewer were given each answer as
+                binding direction; a discarded question was left out of their concern.
+              </p>
+              <SpecQuestionList questions={specQuestionsOf(spec.openQuestions, questions)} />
+            </>
+          ) : (
+            <ul>
+              {spec.openQuestions.map((q, i) => (
+                <li key={i}>{q}</li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       <section>
         <h4>Out of scope</h4>
@@ -206,6 +233,197 @@ export function SpecDetails({
           </ul>
         )}
       </section>
+    </div>
+  );
+}
+
+function QuestionStateBadge({ state }: { state: SpecQuestion["state"] }) {
+  const tone = state === "answered" ? "status-accepted" : state === "discarded" ? "kind" : "status-pending";
+  return <span className={`badge status ${tone}`}>{QUESTION_STATE_LABEL[state]}</span>;
+}
+
+/** What the owner said about one question, and who settled it when. */
+function QuestionOutcome({ question }: { question: SpecQuestion }) {
+  return (
+    <>
+      {question.state === "answered" ? (
+        <p className="question-answer">
+          <strong>Answer:</strong> {question.answer}
+        </p>
+      ) : question.state === "discarded" ? (
+        <p className="question-answer muted">
+          Needs no answer{question.reason ? <>: {question.reason}</> : "."}
+        </p>
+      ) : null}
+      {question.settledBy && question.settledAt ? (
+        <p className="muted question-by">
+          {question.state === "open" ? "Reopened" : question.state === "answered" ? "Answered" : "Discarded"} by{" "}
+          <ActorText actor={question.settledBy} />, {formatDateTime(question.settledAt)}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+/** A spec's open questions with their final state, read-only. */
+export function SpecQuestionList({ questions }: { questions: SpecQuestion[] }) {
+  return (
+    <ol className="spec-questions">
+      {questions.map((question, i) => (
+        <li key={i}>
+          <div className="question-head">
+            <span>{question.text}</span> <QuestionStateBadge state={question.state} />
+          </div>
+          <QuestionOutcome question={question} />
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/**
+ * The open questions of a spec in review. While the spec is pending and `editable`, the owner can
+ * answer, discard, change or reopen each one; otherwise they are shown with their final state.
+ */
+export function SpecQuestions({
+  item,
+  spec,
+  editable,
+  onChanged,
+}: {
+  item: QueueItem;
+  spec: SpecPayload;
+  editable: boolean;
+  onChanged: (item: QueueItem) => void;
+}) {
+  const questions = specQuestionsOf(spec.openQuestions, item.questions);
+  const open = questions.filter((q) => q.state === "open").length;
+  return (
+    <section className="panel">
+      <h3>Open questions</h3>
+      {questions.length === 0 ? (
+        <p className="muted">The agent raised none.</p>
+      ) : editable ? (
+        <>
+          <p>
+            {open === 0
+              ? `All ${questions.length} questions are settled.`
+              : `${open} of ${questions.length} question${questions.length === 1 ? "" : "s"} still open.`}{" "}
+            <span className="muted">
+              Answer a question, or discard it if it needs no answer. The spec's text and its questions stay as they
+              are; you can change or reopen an answer until the spec is decided.
+            </span>
+          </p>
+          <ol className="spec-questions">
+            {questions.map((question, i) => (
+              <li key={`${i}-${question.state}-${question.settledAt ?? ""}`}>
+                <div className="question-head">
+                  <span>{question.text}</span> <QuestionStateBadge state={question.state} />
+                </div>
+                <QuestionOutcome question={question} />
+                <QuestionControls item={item} index={i} question={question} onChanged={onChanged} />
+              </li>
+            ))}
+          </ol>
+        </>
+      ) : (
+        <>
+          {item.status !== "pending" ? <p className="muted">Fixed when the spec was {item.status}.</p> : null}
+          <SpecQuestionList questions={questions} />
+        </>
+      )}
+    </section>
+  );
+}
+
+function QuestionControls({
+  item,
+  index,
+  question,
+  onChanged,
+}: {
+  item: QueueItem;
+  index: number;
+  question: SpecQuestion;
+  onChanged: (item: QueueItem) => void;
+}) {
+  const [mode, setMode] = useState<"idle" | "answer" | "discard">("idle");
+  const [answer, setAnswer] = useState(question.answer ?? "");
+  const [reason, setReason] = useState(question.reason ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+
+  async function settle(input: Parameters<typeof api.settleQuestion>[3]) {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const updated = await api.settleQuestion(item.projectId, item.id, index, input);
+      setMode("idle");
+      setBusy(false);
+      onChanged(updated);
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+      setBusy(false);
+    }
+  }
+
+  function submitAnswer(event: FormEvent) {
+    event.preventDefault();
+    if (!answer.trim()) return;
+    void settle({ state: "answered", answer: answer.trim() });
+  }
+
+  function submitDiscard(event: FormEvent) {
+    event.preventDefault();
+    void settle(reason.trim() ? { state: "discarded", reason: reason.trim() } : { state: "discarded" });
+  }
+
+  return (
+    <div className="question-controls">
+      {mode === "answer" ? (
+        <form className="plain" onSubmit={submitAnswer}>
+          <label className="field">
+            <span className="field-label">Your answer</span>
+            <textarea rows={2} value={answer} onChange={(e) => setAnswer(e.target.value)} />
+          </label>
+          <button type="submit" className="button primary" disabled={busy || !answer.trim()}>
+            {busy ? "Saving…" : "Save the answer"}
+          </button>{" "}
+          <button type="button" className="link-button" onClick={() => setMode("idle")} disabled={busy}>
+            Cancel
+          </button>
+        </form>
+      ) : mode === "discard" ? (
+        <form className="plain" onSubmit={submitDiscard}>
+          <label className="field">
+            <span className="field-label">Why it needs no answer (optional)</span>
+            <input type="text" value={reason} onChange={(e) => setReason(e.target.value)} />
+          </label>
+          <button type="submit" className="button" disabled={busy}>
+            {busy ? "Saving…" : "Discard the question"}
+          </button>{" "}
+          <button type="button" className="link-button" onClick={() => setMode("idle")} disabled={busy}>
+            Cancel
+          </button>
+        </form>
+      ) : (
+        <div className="question-buttons">
+          <button type="button" className="button" onClick={() => setMode("answer")} disabled={busy}>
+            {question.state === "answered" ? "Change the answer" : "Answer"}
+          </button>{" "}
+          {question.state !== "discarded" ? (
+            <button type="button" className="button" onClick={() => setMode("discard")} disabled={busy}>
+              Discard
+            </button>
+          ) : null}{" "}
+          {question.state !== "open" ? (
+            <button type="button" className="link-button" onClick={() => void settle({ state: "open" })} disabled={busy}>
+              {busy ? "Reopening…" : "Reopen"}
+            </button>
+          ) : null}
+        </div>
+      )}
+      {error ? <ErrorNote error={error} /> : null}
     </div>
   );
 }

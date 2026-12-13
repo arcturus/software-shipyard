@@ -17,6 +17,9 @@ import {
   createProjectSchema,
   createWorkItemSchema,
   dropWorkItemSchema,
+  questionIndexSchema,
+  redraftSpecSchema,
+  settleQuestionSchema,
   startJobSchema,
   updateProjectSchema,
   workQuerySchema,
@@ -99,7 +102,7 @@ const setAreaTierSchema = z.object({
 });
 
 const queueQuerySchema = z.object({
-  status: z.enum(["pending", "accepted", "rejected"]).optional(),
+  status: z.enum(["pending", "accepted", "rejected", "replaced"]).optional(),
   projectId: z.string().min(1).optional(),
   kind: z.enum(REVIEW_KINDS).optional(),
 });
@@ -305,6 +308,20 @@ export function createApp(options: AppOptions): Hono {
     const { id, itemId } = c.req.param();
     const input = parse(decideSchema, await jsonBody(c));
     return c.json({ item: await core.decideQueueItem(id, itemId, compact(input), OWNER) });
+  });
+
+  // Owner only, like the rest of /api. No MCP tool does either: an agent cannot settle a question.
+  api.post("/projects/:id/queue/:itemId/questions/:index", async (c) => {
+    const { id, itemId, index } = c.req.param();
+    const position = parse(questionIndexSchema, index);
+    const input = parse(settleQuestionSchema, await jsonBody(c));
+    return c.json({ item: await core.settleSpecQuestion(id, itemId, position, compact(input), OWNER) });
+  });
+
+  api.post("/projects/:id/queue/:itemId/redraft", async (c) => {
+    const { id, itemId } = c.req.param();
+    const input = parse(redraftSpecSchema, await jsonBody(c));
+    return c.json(await core.redraftSpec(id, itemId, input, OWNER), 202);
   });
 
   api.get("/projects/:id/memory", async (c) => {

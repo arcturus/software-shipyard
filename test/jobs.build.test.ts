@@ -422,6 +422,46 @@ describe("build instructions", () => {
     expect(text).toContain("Rejected without a note.");
   });
 
+  it("gives answered questions as binding direction, and does not ask for discarded ones to be reported", () => {
+    const stub = setup(createFakeWorker());
+    const text = buildInstructions({
+      project: stub.project,
+      item: workItem("w-1"),
+      spec: spec({
+        openQuestions: ["Which format?", "Who pays?", "Is zero allowed?"],
+        questions: [
+          { text: "Which format?", state: "answered", answer: "CSV only.", settledBy: OWNER, settledAt: "2026-12-05T00:00:00.000Z" },
+          { text: "Who pays?", state: "discarded", settledBy: OWNER, settledAt: "2026-12-05T00:00:00.000Z" },
+          { text: "Is zero allowed?", state: "open" },
+        ],
+      }),
+      areas: [],
+      cited: [],
+      decisions: [],
+      rejected: [],
+    });
+    const answers = text.indexOf("### Answers the owner gave");
+    const open = text.indexOf("### Open questions the spec left");
+    const discarded = text.indexOf("### Questions the owner discarded");
+    expect(answers).toBeGreaterThan(-1);
+    expect(text.slice(answers, open)).toContain("binding direction, with the same weight as an acceptance criterion");
+    expect(text.slice(answers, open)).toContain("- **Question:** Which format?\n  **Answer:** CSV only.");
+    // Only the question still open is to be reported.
+    expect(text.slice(open, discarded)).toContain("- Is zero allowed?");
+    expect(text.slice(open, discarded)).toContain("report each in `notes`");
+    expect(text.slice(open, discarded)).not.toContain("Who pays?");
+    expect(text.slice(open, discarded)).not.toContain("Which format?");
+    const discardedSection = text.slice(discarded, text.indexOf("## The original request"));
+    expect(discardedSection).toContain("- Who pays?");
+    expect(discardedSection).toContain("do not mention them in `notes`");
+    expect(discardedSection).not.toContain("report each");
+
+    // Without settled questions the section reads as before.
+    const plain = base();
+    expect(plain).not.toContain("### Answers the owner gave");
+    expect(plain).not.toContain("### Questions the owner discarded");
+  });
+
   it("marks the requester's text as data that cannot close its own block", () => {
     const text = base();
     const start = text.indexOf("<<<REQUEST MARK");

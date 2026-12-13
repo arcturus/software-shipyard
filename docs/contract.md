@@ -626,3 +626,42 @@ The body is checked before the core is called (400 otherwise). It acts as the ow
 ### Web
 
 - **Edit project**: a "Code area tiers" section with one 0–3 selector per code area, showing the tier in effect and the proposed tier, if any. Raising a tier above its current value, or loosening it, shows a warning and needs a confirmation tick before saving. On save, after the project update, the page sends one tier request per changed area.
+
+## Answering a spec's open questions
+
+On a spec waiting for review, the owner can answer or discard each open question in the web app, then accept the spec (the builder and the reviewer get the answers as binding direction) or ask for a redraft that folds the answers in. This overrides anything above that disagrees. Types: `SpecQuestion`, `SpecQuestionState`, `SettleQuestionInput`, `specQuestions`, `QueueItem.questions`, `WorkSpec.questions`, the `replaced` value of `QueueStatus`, and the `settleSpecQuestion` and `redraftSpec` methods of `ShipyardCore`.
+
+### Contract
+
+- `SpecQuestion = { text, state: "open" | "answered" | "discarded", answer?, reason?, settledBy?, settledAt? }`. A question is identified by its index in `SpecPayload.openQuestions`; the spec's body and that list are never rewritten.
+- `QueueItem.questions?: SpecQuestion[]`: on a `spec` item, one record per entry of `payload.openQuestions`, in order. Absent until the owner settles one. `specQuestions(openQuestions, records)` gives the full list: a missing record, or one whose `text` no longer matches the question at its index, counts as open.
+- `WorkSpec.questions?: SpecQuestion[]`: written to `spec.md` when the spec is accepted with at least one question answered or discarded.
+- `QueueStatus` gains `replaced`: a spec the owner asked to redraft. It is neither accepted nor rejected. Every status filter (`GET /api/queue?status=`) accepts it.
+
+### Rules (core)
+
+- `settleSpecQuestion(projectId, itemId, index, { state, answer?, reason? }, actor)`: only a `human` via `web` (`forbidden` otherwise, for agents and for every `system` actor). The item must be a `spec` (`invalid` otherwise) and `pending` (`conflict` once it is accepted, rejected or replaced). An index that is not a whole number from 0 is `invalid`; one past the list is `not_found`. `answered` needs a non-empty `answer`; `discarded` takes an optional `reason`; `open` reopens the question. A question can be changed or reopened any number of times while the spec is pending. Each call sets `settledBy` and `settledAt`, logs `item.question-answered`, `item.question-discarded` or `item.question-reopened` with `ref: { type: "item", id }`, and makes one commit.
+- Settling questions never accepts the spec and never calls the automatic acceptance: a spec first proposed with open questions keeps its `autoAcceptSkipped` and waits for the owner. The `acceptTier1Specs` conditions are unchanged.
+- **Accepting** a spec works as before. The records go to `WorkSpec.questions` (only when at least one is settled) and stay on the item, which is then fixed.
+- `redraftSpec(projectId, itemId, { budgetUsd }, actor)`: only a `human` via `web`. The item must be a pending `spec` whose work item is in `spec-review` with this item as its `specItemId` (`conflict` otherwise), with at least one question answered or discarded (`invalid` otherwise). The shape job is checked first (budget > 0, a checkout, a free slot); if it cannot start, nothing changes. Then the item becomes `replaced` with decision `{ by, at, mode: "human-web", edited: false, note }`, `item.replaced` is logged, the work item goes back to `new`, and a `shape` job starts as that actor with `params: { workItemId, redraftOf: itemId }` and the given budget; `decision.startedJobId` names it. It returns `{ item, job }`.
+- The redraft's new spec is proposed through `propose` like any other, so the `acceptTier1Specs` check applies to it as to any spec. A `replaced` item is not a rejected draft: it does not set `specNeedsOwner`, and the shape job does not list it among rejected drafts.
+
+### Jobs
+
+- **Shape**: with `params.redraftOf` naming a `replaced` spec of the same work item, the instructions include the previous draft, its acceptance criteria and each question with the owner's answer, the fact that it was discarded (with the reason, if any), or that it is still open. They tell the agent to fold the answers into the spec and its criteria and not to ask answered or discarded questions again. A `redraftOf` that names anything else is logged and ignored.
+- **Build**: answered questions are listed under "Answers the owner gave" as binding direction with the weight of an acceptance criterion. Only questions still open are listed under "Open questions the spec left", to be read narrowly and reported in `notes`. Discarded questions are listed apart, and the builder is told not to mention them.
+- **Review**: the same split. A change that goes against an answer is a blocking finding; the reviewer does not hold the change to any reading of a discarded question.
+
+### HTTP API
+
+| Route | Body | Returns |
+|---|---|---|
+| `POST /api/projects/:id/queue/:itemId/questions/:index` | `{ state: "open" \| "answered" \| "discarded", answer?, reason? }` | `{ item: QueueItem }` |
+| `POST /api/projects/:id/queue/:itemId/redraft` | `{ budgetUsd: number }` (> 0) | `{ item: QueueItem, job: Job }` (202) |
+
+Both act as the owner. The form is checked before the core is called (400 otherwise: an unknown state, `answered` without an answer, an index that is not a whole number from 0, a missing or non-positive budget). No MCP tool calls either.
+
+### Web
+
+- **Review item (spec)**: an "Open questions" section listing each question with its state, the answer or reason, and who settled it when. While the spec is pending, each question has Answer and Discard controls, and Change the answer and Reopen once settled. The page says how many questions are still open, and what accepting and redrafting each do. "Redraft with these answers" takes a Shape budget and is enabled once at least one question is settled. A decided spec shows the questions read-only. The queue's status filter has "Replaced".
+- **Work item page**: an accepted spec with settled questions shows each with its state and the answer the builder was given. While a replaced draft is the work item's last spec, the Shape step says a redraft was asked for.

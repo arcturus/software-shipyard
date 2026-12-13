@@ -33,6 +33,7 @@ import {
   reviewPassed,
   roundsUsed,
   scheduleOffset,
+  specQuestions,
   type Activity,
   type Actor,
   type AreaPayload,
@@ -73,9 +74,11 @@ import {
   type ReviewRound,
   type ScheduleSettings,
   type SentBack,
+  type SettleQuestionInput,
   type ShipyardCore,
   type Signal,
   type SpecPayload,
+  type SpecQuestion,
   type StartJobInput,
   type Tier,
   type TierPayload,
@@ -883,6 +886,143 @@ export class Core implements ShipyardCore {
       }
       return accepted;
     });
+  }
+
+  /**
+   * The owner answers, discards or reopens one open question of a pending spec. The spec's body and
+   * its `openQuestions` stay as they are; the record goes in `item.questions`. Never accepts the
+   * spec, whatever `automation.acceptTier1Specs` says.
+   */
+  async settleSpecQuestion(
+    projectId: string,
+    itemId: string,
+    index: number,
+    input: SettleQuestionInput,
+    actor: Actor,
+  ): Promise<QueueItem> {
+    ownerOnly(actor, "answer or discard a spec's open question");
+    this.loadProject(projectId);
+    if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
+      throw new ShipyardError("invalid", "A question is named by its position in the spec's open questions, counted from 0.");
+    }
+    if (!input || typeof input !== "object") throw new ShipyardError("invalid", "Say what to do with the question.");
+    if (input.state !== "open" && input.state !== "answered" && input.state !== "discarded") {
+      throw new ShipyardError("invalid", 'The state must be "open", "answered" or "discarded".');
+    }
+    if (input.answer !== undefined && typeof input.answer !== "string") throw new ShipyardError("invalid", "The answer must be text.");
+    if (input.reason !== undefined && typeof input.reason !== "string") throw new ShipyardError("invalid", "The reason must be text.");
+    if (input.state === "answered" && !isText(input.answer)) throw new ShipyardError("invalid", "An answered question needs an answer.");
+
+    return this.yard.exclusive(async () => {
+      const item = this.loadItem(projectId, itemId);
+      if (item.kind !== "spec") {
+        throw new ShipyardError("invalid", `Item ${itemId} is a ${item.kind} item; only a spec has open questions to settle.`);
+      }
+      if (item.status !== "pending") {
+        throw new ShipyardError("conflict", `Spec ${itemId} was already ${item.status}; its questions can no longer change.`);
+      }
+      const spec = checkSpecPayload(item.payload);
+      if (index >= spec.openQuestions.length) {
+        throw new ShipyardError("not_found", `Spec ${itemId} has no open question ${index + 1}.`);
+      }
+      const questions = specQuestions(spec.openQuestions, item.questions);
+      const text = questions[index]!.text;
+      const at = this.iso();
+      const record: SpecQuestion =
+        input.state === "answered"
+          ? { text, state: "answered", answer: input.answer!.trim(), settledBy: actor, settledAt: at }
+          : input.state === "discarded"
+            ? clean({ text, state: "discarded" as const, reason: isText(input.reason) ? input.reason.trim() : undefined, settledBy: actor, settledAt: at })
+            : { text, state: "open", settledBy: actor, settledAt: at };
+      questions[index] = record;
+      item.questions = questions;
+      this.saveItem(item);
+      const action =
+        input.state === "answered" ? "item.question-answered" : input.state === "discarded" ? "item.question-discarded" : "item.question-reopened";
+      this.record({
+        actor,
+        projectId,
+        action,
+        subject: item.id,
+        ref: { type: "item", id: item.id },
+        detail: `question ${index + 1}: ${firstLine(text)}`,
+      });
+      await this.yard.commit(`${action} ${projectId}/${item.id} #${index + 1} by ${describe(actor)}`);
+      return item;
+    });
+  }
+
+  /**
+   * The owner asks for a new draft of a pending spec that folds in the questions they settled.
+   * The item ends as `replaced` (not rejected), the work item goes back to `new`, and a `shape` job
+   * starts with `params.redraftOf`. The new draft goes through `propose` like any other.
+   */
+  async redraftSpec(
+    projectId: string,
+    itemId: string,
+    input: { budgetUsd: number },
+    actor: Actor,
+  ): Promise<{ item: QueueItem; job: Job }> {
+    ownerOnly(actor, "ask for a spec to be redrafted");
+    this.loadProject(projectId);
+    if (!input || typeof input !== "object") throw new ShipyardError("invalid", "Give the budget of the shape job.");
+
+    const started = await this.yard.exclusive(async () => {
+      const item = this.loadItem(projectId, itemId);
+      if (item.kind !== "spec") throw new ShipyardError("invalid", `Item ${itemId} is a ${item.kind} item; only a spec can be redrafted.`);
+      if (item.status !== "pending") throw new ShipyardError("conflict", `Spec ${itemId} was already ${item.status}.`);
+      const spec = checkSpecPayload(item.payload);
+      const questions = specQuestions(spec.openQuestions, item.questions);
+      const settled = questions.filter((question) => question.state !== "open").length;
+      if (settled === 0) {
+        throw new ShipyardError("invalid", "Answer or discard at least one open question before asking for a redraft.");
+      }
+      if (!this.workExists(projectId, spec.workItemId)) {
+        throw new ShipyardError("invalid", `The spec names a work item that does not exist: "${spec.workItemId}".`);
+      }
+      const work = this.readWork(projectId, spec.workItemId);
+      if (work.status !== "spec-review" || work.specItemId !== item.id) {
+        throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; this spec is no longer the one under review.`);
+      }
+      // The shape job must be able to start before anything changes.
+      const checked = this.checkJobInput(
+        { projectId, type: "shape", budgetUsd: input.budgetUsd, params: { workItemId: work.id, redraftOf: item.id } },
+        { shapeFrom: "spec-review" },
+      );
+      this.assertProjectFree(projectId, checked.input);
+
+      const at = this.iso();
+      const ref = { type: "item" as const, id: item.id };
+      const decision: NonNullable<QueueItem["decision"]> = {
+        by: actor,
+        at,
+        edited: false,
+        mode: "human-web",
+        note: "Replaced by a new draft that folds in the owner's answers to its open questions.",
+      };
+      item.status = "replaced";
+      item.questions = questions;
+      item.decision = decision;
+      this.saveItem(item);
+      this.record({
+        actor,
+        projectId,
+        action: "item.replaced",
+        subject: item.id,
+        ref,
+        detail: `${item.title}: redraft with ${settled} settled question${settled === 1 ? "" : "s"}`,
+      });
+      this.moveWork(work, "new", actor);
+      await this.yard.commit(`item.replaced ${projectId}/${item.id} by ${describe(actor)}`);
+      const job = await this.createJob(checked.project, checked.input, actor, { detail: `redraft of ${item.id}` });
+      item.decision = { ...decision, startedJobId: job.id };
+      this.saveItem(item);
+      await this.yard.commit(`item.started-job ${projectId}/${item.id} ${job.id}`);
+      return { item, job, project: checked.project, handler: checked.handler };
+    });
+    const snapshot = structuredClone(started.job);
+    this.schedule(started.job, started.project, started.handler);
+    return { item: started.item, job: snapshot };
   }
 
   // ----------------------------------------------------------------- memory
@@ -2443,8 +2583,15 @@ export class Core implements ShipyardCore {
     return snapshot;
   }
 
-  /** Validates a job request without starting anything, and settles its budget. */
-  private checkJobInput(input: StartJobInput): { project: Project; handler: JobHandler; input: CheckedJobInput } {
+  /**
+   * Validates a job request without starting anything, and settles its budget. `shapeFrom` is the
+   * status a shape job's work item must be in: `new`, except for a redraft, which checks it while
+   * the item is still in `spec-review` and moves it to `new` itself.
+   */
+  private checkJobInput(
+    input: StartJobInput,
+    options: { shapeFrom?: WorkStatus } = {},
+  ): { project: Project; handler: JobHandler; input: CheckedJobInput } {
     if (!input || typeof input !== "object") throw new ShipyardError("invalid", "A job definition is required.");
     const project = this.loadProject(input.projectId);
     const handler = this.handlers.get(input.type);
@@ -2471,7 +2618,7 @@ export class Core implements ShipyardCore {
         throw new ShipyardError("invalid", "A shape job needs params.workItemId naming a work item of this project.");
       }
       const work = this.readWork(project.id, workItemId);
-      if (work.status !== "new") {
+      if (work.status !== (options.shapeFrom ?? "new")) {
         throw new ShipyardError("conflict", `Work item ${workItemId} is ${work.status}; only a new work item can be shaped.`);
       }
     }
@@ -3134,6 +3281,7 @@ export class Core implements ShipyardCore {
       jobId: item.jobId,
       createdAt: item.createdAt,
       autoAcceptSkipped: item.autoAcceptSkipped,
+      questions: item.questions,
       decision: item.decision,
     });
     this.yard.writeDoc(meta, item.body, "projects", item.projectId, "queue", `${item.id}.md`);
@@ -3359,12 +3507,15 @@ export class Core implements ShipyardCore {
       if (work.status !== "spec-review" || work.specItemId !== item.id) {
         throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; this spec is no longer the one under review.`);
       }
+      // The owner's answers go with the spec, so the builder and the reviewer get them.
+      const questions = specQuestions(payload.openQuestions, item.questions);
       const spec: WorkSpec = {
         ...payload,
         body: item.body,
         anchor: item.anchor,
         acceptance: clean({ by: decision.by, at: decision.at, edited: decision.edited, mode: decision.mode, setting }),
         source: clean({ itemId: item.id, jobId: item.jobId }),
+        ...(questions.some((question) => question.state !== "open") ? { questions } : {}),
       };
       const { body, ...meta } = spec;
       this.yard.writeDoc({ title: item.title, ...meta }, body, "projects", item.projectId, "work", work.id, "spec.md");
