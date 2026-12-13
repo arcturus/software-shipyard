@@ -18,6 +18,8 @@ const ACTION_LABEL: Record<string, string> = {
   "change.pr-opened": "Opened a pull request",
   "change.reviewed": "An agent reviewed a change",
   "change.held": "A change's chain stopped; it waits for the owner",
+  "change.over-limit": "A change's account was stored over the length limit, marked",
+  "item.over-limit": "An item was stored over the length limit, marked",
   "change.merged-outside": "A change's pull request was merged on GitHub, outside the shipyard",
   "change.closed-outside": "A change's pull request was closed on GitHub, outside the shipyard",
   "policy.tier-proposed": "Proposed a tier for a code area",

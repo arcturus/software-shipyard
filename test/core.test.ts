@@ -11,12 +11,15 @@ import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { createFakeWorker } from "../src/worker/fake.js";
 import {
   BudgetStop,
+  LENGTH_MARGIN,
   MAX_REVIEW_ROUNDS,
+  SHORTEN_ROUNDS,
   ShipyardError,
   TEXT_LIMITS,
   TooLongError,
   WorkerError,
   createCore,
+  lengthCeiling,
   nextScheduledTurn,
   scheduleOffset,
   shutdownCore,
@@ -1246,19 +1249,20 @@ describe("work items", () => {
     expect(await core.listQueue({ projectId: "mike" })).toHaveLength(0);
   });
 
-  it("refuses a spec over any limit with a TooLongError naming the field, and stores nothing", async () => {
+  it("refuses a spec past the margin of any limit with a TooLongError naming the field, and stores nothing", async () => {
     const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
     const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(" ");
+    const over = (limit: number) => lengthCeiling(limit) + 1;
     const card = (extra: Record<string, unknown> = {}) => ({ headline: "Add an export.", attention: [], notVerified: [], ...extra });
     const cases: { body?: string; extra: Record<string, unknown>; field: string }[] = [
-      { body: words(TEXT_LIMITS.specBodyWords + 1), extra: {}, field: "body" },
-      { extra: { acceptanceCriteria: ["Short.", words(TEXT_LIMITS.criterionWords + 1)] }, field: "acceptanceCriteria[1]" },
-      { extra: { memoryRefs: [{ kind: "decision", id: "d", why: words(TEXT_LIMITS.memoryRefWhyWords + 1) }] }, field: "memoryRefs[0].why" },
-      { extra: { card: card({ headline: words(TEXT_LIMITS.headlineWords + 1) }) }, field: "card.headline" },
-      { extra: { card: card({ attention: Array(TEXT_LIMITS.attentionItems + 1).fill("A risk.") }) }, field: "card.attention" },
-      { extra: { card: card({ attention: [words(TEXT_LIMITS.bulletWords + 1)] }) }, field: "card.attention[0]" },
-      { extra: { card: card({ notVerified: Array(TEXT_LIMITS.notVerifiedItems + 1).fill("A gap.") }) }, field: "card.notVerified" },
-      { extra: { card: card({ notVerified: ["ok", words(TEXT_LIMITS.bulletWords + 1)] }) }, field: "card.notVerified[1]" },
+      { body: words(over(TEXT_LIMITS.specBodyWords)), extra: {}, field: "body" },
+      { extra: { acceptanceCriteria: ["Short.", words(over(TEXT_LIMITS.criterionWords))] }, field: "acceptanceCriteria[1]" },
+      { extra: { memoryRefs: [{ kind: "decision", id: "d", why: words(over(TEXT_LIMITS.memoryRefWhyWords)) }] }, field: "memoryRefs[0].why" },
+      { extra: { card: card({ headline: words(over(TEXT_LIMITS.headlineWords)) }) }, field: "card.headline" },
+      { extra: { card: card({ attention: Array(over(TEXT_LIMITS.attentionItems)).fill("A risk.") }) }, field: "card.attention" },
+      { extra: { card: card({ attention: [words(over(TEXT_LIMITS.bulletWords))] }) }, field: "card.attention[0]" },
+      { extra: { card: card({ notVerified: Array(over(TEXT_LIMITS.notVerifiedItems)).fill("A gap.") }) }, field: "card.notVerified" },
+      { extra: { card: card({ notVerified: ["ok", words(over(TEXT_LIMITS.bulletWords))] }) }, field: "card.notVerified[1]" },
     ];
     for (const entry of cases) {
       const error = await core
@@ -1270,16 +1274,113 @@ describe("work items", () => {
       expect(error, entry.field).toBeInstanceOf(TooLongError);
       expect((error as TooLongError).code).toBe("invalid");
       expect((error as TooLongError).field).toBe(entry.field);
+      expect((error as TooLongError).overruns.map((overrun) => overrun.field)).toEqual([entry.field]);
       expect((error as TooLongError).message).toContain(entry.field);
     }
     expect((await core.getWorkItem("mike", work.id)).item.status).toBe("new");
     expect(await core.listQueue({ projectId: "mike" })).toHaveLength(0);
-    // At the limits exactly, the spec is taken.
-    const atLimit = specPayload(work.id, {
-      acceptanceCriteria: [words(TEXT_LIMITS.criterionWords)],
-      card: card({ headline: words(TEXT_LIMITS.headlineWords), attention: Array(TEXT_LIMITS.attentionItems).fill(words(TEXT_LIMITS.bulletWords)) }),
+    // Within the margin, at ceil(limit * 1.2), the spec is taken with no mark.
+    const atCeiling = specPayload(work.id, {
+      acceptanceCriteria: [words(lengthCeiling(TEXT_LIMITS.criterionWords))],
+      memoryRefs: [{ kind: "decision", id: "d", why: words(lengthCeiling(TEXT_LIMITS.memoryRefWhyWords)) }],
+      card: card({
+        headline: words(lengthCeiling(TEXT_LIMITS.headlineWords)),
+        attention: Array(lengthCeiling(TEXT_LIMITS.attentionItems)).fill(words(lengthCeiling(TEXT_LIMITS.bulletWords))),
+        notVerified: Array(lengthCeiling(TEXT_LIMITS.notVerifiedItems)).fill("A gap."),
+      }),
     });
-    await core.propose("mike", { kind: "spec", title: "S", body: words(TEXT_LIMITS.specBodyWords), payload: atLimit }, system);
+    const item = await core.propose("mike", { kind: "spec", title: "S", body: words(lengthCeiling(TEXT_LIMITS.specBodyWords)), payload: atCeiling }, system);
+    expect((item.payload as SpecPayload).lengthOverruns).toBeUndefined();
+    expect((await core.listActivity({ projectId: "mike" })).some((entry) => entry.action === "item.over-limit")).toBe(false);
+  });
+
+  it("puts the margin at ceil(limit * 1.2), for word and entry-count limits alike", () => {
+    expect(LENGTH_MARGIN).toBe(0.2);
+    expect(SHORTEN_ROUNDS).toBe(2);
+    expect(lengthCeiling(TEXT_LIMITS.headlineWords)).toBe(30);
+    expect(lengthCeiling(TEXT_LIMITS.specBodyWords)).toBe(300);
+    expect(lengthCeiling(TEXT_LIMITS.reviserAccountWords)).toBe(144);
+    expect(lengthCeiling(TEXT_LIMITS.attentionItems)).toBe(5);
+    expect(lengthCeiling(TEXT_LIMITS.notVerifiedItems)).toBe(4);
+    for (const limit of Object.values(TEXT_LIMITS)) expect(lengthCeiling(limit)).toBe(Math.ceil((limit * 12) / 10));
+  });
+
+  it("refuses a spec with two fields past the margin with one TooLongError that names both", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(" ");
+    const body = words(lengthCeiling(TEXT_LIMITS.specBodyWords) + 1);
+    const headline = words(lengthCeiling(TEXT_LIMITS.headlineWords) + 1);
+    const error = await core
+      .propose("mike", { kind: "spec", title: "S", body, payload: specPayload(work.id, { card: { headline, attention: [], notVerified: [] } }) }, system)
+      .then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+    expect(error).toBeInstanceOf(TooLongError);
+    const tooLong = error as TooLongError;
+    expect(tooLong.overruns).toEqual([
+      { field: "body", count: lengthCeiling(TEXT_LIMITS.specBodyWords) + 1, limit: TEXT_LIMITS.specBodyWords, unit: "words" },
+      { field: "card.headline", count: lengthCeiling(TEXT_LIMITS.headlineWords) + 1, limit: TEXT_LIMITS.headlineWords, unit: "words" },
+    ]);
+    expect(tooLong.message).toContain(`body is ${lengthCeiling(TEXT_LIMITS.specBodyWords) + 1} words; the limit is ${TEXT_LIMITS.specBodyWords}`);
+    expect(tooLong.message).toContain(`card.headline is ${lengthCeiling(TEXT_LIMITS.headlineWords) + 1} words; the limit is ${TEXT_LIMITS.headlineWords}`);
+    expect(await core.listQueue({ projectId: "mike" })).toHaveLength(0);
+  });
+
+  it("a job may hand over a spec still over a limit: stored as written, marked on the payload and in the activity, never at tier 1", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(" ");
+    const body = `${words(lengthCeiling(TEXT_LIMITS.specBodyWords) + 5)}\n\nThe end.`;
+    const criterion = words(lengthCeiling(TEXT_LIMITS.criterionWords) + 2);
+    const refused: unknown[] = [];
+    run = async (ctx) => {
+      const id = ctx.job.params?.workItemId as string;
+      await ctx.setWorkStatus(id, "shaping");
+      const input = { kind: "spec" as const, title: "Spec", body, payload: specPayload(id, { acceptanceCriteria: [criterion] }) };
+      // Without the option, a job is refused like anyone else.
+      await ctx.propose(input).catch((error: unknown) => refused.push(error));
+      await ctx.propose(input, { acceptOverLimit: true });
+      return { summary: "shaped" };
+    };
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+    expect(job.status).toBe("succeeded");
+    expect(refused[0]).toBeInstanceOf(TooLongError);
+    const [item] = await core.listQueue({ projectId: "mike", kind: "spec" });
+    expect(item!.body).toBe(body);
+    expect((item!.payload as SpecPayload).acceptanceCriteria).toEqual([criterion]);
+    const overruns = [
+      { field: "body", count: lengthCeiling(TEXT_LIMITS.specBodyWords) + 5 + 2, limit: TEXT_LIMITS.specBodyWords, unit: "words" },
+      { field: "acceptanceCriteria[0]", count: lengthCeiling(TEXT_LIMITS.criterionWords) + 2, limit: TEXT_LIMITS.criterionWords, unit: "words" },
+    ];
+    expect((item!.payload as SpecPayload).lengthOverruns).toEqual(overruns);
+    expect(item!.tier).not.toBe(1);
+    const marked = (await core.listActivity({ projectId: "mike" })).find((entry) => entry.action === "item.over-limit");
+    expect(marked?.subject).toBe(item!.id);
+    expect(marked?.detail).toContain(`body: ${overruns[0]!.count - TEXT_LIMITS.specBodyWords} words over its limit of ${TEXT_LIMITS.specBodyWords}`);
+    expect(marked?.detail).toContain("acceptanceCriteria[0]: 8 words over its limit of 30");
+    // The mark stays with the spec the owner accepts as it is.
+    await core.decideQueueItem("mike", item!.id, { decision: "accept" }, owner);
+    expect((await core.getWorkItem("mike", work.id)).spec?.lengthOverruns).toEqual(overruns);
+  });
+
+  it("the propose that the owner's API and MCP call never stores text over a limit, nor takes a mark from the caller", async () => {
+    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(" ");
+    const long = words(lengthCeiling(TEXT_LIMITS.specBodyWords) + 1);
+    // Extra arguments and fields are ignored: the option exists only on the job's context.
+    const propose = core.propose.bind(core) as unknown as (...args: unknown[]) => Promise<unknown>;
+    const attempts = [
+      propose("mike", { kind: "spec", title: "S", body: long, payload: specPayload(work.id) }, system, { acceptOverLimit: true }),
+      propose("mike", { kind: "spec", title: "S", body: long, payload: specPayload(work.id), acceptOverLimit: true }, system),
+    ];
+    for (const attempt of attempts) {
+      expect(await attempt.then(() => undefined, (caught: unknown) => caught)).toBeInstanceOf(TooLongError);
+    }
+    expect(await core.listQueue({ projectId: "mike" })).toHaveLength(0);
+    // A mark the caller writes into the payload is dropped.
+    const marked = specPayload(work.id, { lengthOverruns: [{ field: "body", count: 999, limit: 250, unit: "words" }] });
+    const item = await core.propose("mike", { kind: "spec", title: "S", body: "Short.", payload: marked }, system);
+    expect((item.payload as SpecPayload).lengthOverruns).toBeUndefined();
   });
 
   it("keeps a spec's card through acceptance, and a spec without a card loads as before", async () => {
@@ -1703,6 +1804,24 @@ describe("automation", () => {
       // The build switch is off, so nothing starts.
       await sleep(30);
       expect(await jobsOf(workId)).toEqual([]);
+    });
+
+    it("a spec a job stored over the length limit is kept from automatic acceptance and waits for the owner", async () => {
+      await core.updateProject("mike", { mode: { access: "act" }, automation: acceptOn }, owner);
+      const work = await core.createWorkItem("mike", { title: "Long", intent: "x" }, owner);
+      const headline = Array.from({ length: lengthCeiling(TEXT_LIMITS.headlineWords) + 1 }, (_, i) => `w${i}`).join(" ");
+      run = async (ctx) => {
+        await ctx.setWorkStatus(work.id, "shaping");
+        const payload = specPayload(work.id, { ...tier1Spec, card: { headline, attention: [], notVerified: [] } });
+        await ctx.propose({ kind: "spec", title: "Spec: Long", body: "b", payload }, { acceptOverLimit: true });
+        return { summary: "shaped" };
+      };
+      const job = await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+      expect(job.status).toBe("succeeded");
+      const [item] = await core.listQueue({ projectId: "mike", kind: "spec" });
+      expect(item).toMatchObject({ status: "pending" });
+      expect(item!.autoAcceptSkipped).toMatch(/over the length limit \(card\.headline\)/);
+      expect((await core.getWorkItem("mike", work.id)).item.status).toBe("spec-review");
     });
 
     it("an automatically accepted spec starts a build only when the build switch is on", async () => {

@@ -16,10 +16,12 @@ import {
   type SpecAssumptionRecord,
   type SpecPayload,
   type SpecQuestion,
+  type SubmitOptions,
   type Tier,
   type WorkItem,
 } from "../core/types.js";
 import {
+  LENGTH_RULE,
   anchorFor,
   cardSchema,
   plural,
@@ -300,7 +302,7 @@ export function buildInstructions(input: {
     "",
     "## What to return",
     "",
-    "The owner reads the card first and opens the rest only when needed. The shipyard refuses an answer over any word limit below.",
+    `The owner reads the card first and opens the rest only when needed. ${LENGTH_RULE}`,
     "",
     `- \`card\`: the short card the owner decides from. \`headline\`: one sentence, at most ${TEXT_LIMITS.headlineWords} words, on what will be done. \`attention\`: zero to ${TEXT_LIMITS.attentionItems} bullets, at most ${TEXT_LIMITS.bulletWords} words each, only for what is unusual or risky; empty is a valid and common answer. \`notVerified\`: zero to ${TEXT_LIMITS.notVerifiedItems} bullets, at most ${TEXT_LIMITS.bulletWords} words each, on what you could not check.`,
     `- \`spec\`: markdown, at most ${TEXT_LIMITS.specBodyWords} words: the approach (which parts change and how, naming files) and any risk worth knowing. Nothing that repeats the request or the acceptance criteria. No headings deeper than \`###\`.`,
@@ -429,6 +431,7 @@ export const shapeHandler: JobHandler = {
       // Proposes the spec and returns what was proposed, for the summary.
       const propose = async (
         output: ShapeOutput,
+        options?: SubmitOptions,
       ): Promise<{ output: ShapeOutput; areaIds: string[]; tier: Tier | null; assumptions: number }> => {
         // Keep only areas and memory entries that exist: the spec must not cite what is not there.
         const areaIds: string[] = [];
@@ -460,20 +463,24 @@ export const shapeHandler: JobHandler = {
           ...(assumptions.length ? { assumptions } : {}),
           ...(output.card ? { card: output.card } : {}),
         };
-        // The core refuses text over the limits; then the agent is asked once to shorten it.
-        await ctx.propose({
-          kind: "spec",
-          title: `Spec: ${item.title}`,
-          body: output.spec.trim(),
-          anchor,
-          evidence: output.evidence,
-          payload,
-          jobId: ctx.job.id,
-        });
+        // The core refuses text over the limits; then the agent is asked to shorten it, read-only.
+        // After the last shorten round the spec is stored as written, marked as over the limit.
+        await ctx.propose(
+          {
+            kind: "spec",
+            title: `Spec: ${item.title}`,
+            body: output.spec.trim(),
+            anchor,
+            evidence: output.evidence,
+            payload,
+            jobId: ctx.job.id,
+          },
+          options,
+        );
         return { output, areaIds, tier, assumptions: assumptions.length };
       };
-      const { output, areaIds, tier, assumptions } = await submitWithShortening(ctx, first, propose, (refusal, previous) =>
-        ask(shortenInstructions(instructions, refusal, previous), "a shorter spec"),
+      const { output, areaIds, tier, assumptions } = await submitWithShortening(ctx, first, propose, (overruns, previous) =>
+        ask(shortenInstructions(instructions, overruns, previous), "a shorter spec"),
       );
 
       const summary = `Drafted a spec for "${item.title}" with ${plural(output.acceptanceCriteria.length, "acceptance criterion", "acceptance criteria")} and ${plural(output.openQuestions.length, "open question")}${

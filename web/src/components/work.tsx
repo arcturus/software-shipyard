@@ -21,6 +21,7 @@ import {
   specAssumptionsOf,
   specQuestionsOf,
 } from "../lib/model";
+import { OverLimitMark, overrunsOf } from "./change";
 import { ActorText, ErrorNote, TierBadge } from "./ui";
 
 export function WorkStatusBadge({ status }: { status: WorkStatus }) {
@@ -147,6 +148,7 @@ export function SpecDetails({
   assumptionRecords?: SpecAssumptionRecord[];
 }) {
   const byId = new Map((areas ?? []).map((a) => [a.id, a]));
+  const overruns = overrunsOf(spec);
   return (
     <div className="spec-details">
       {hideCriteria ? null : (
@@ -157,7 +159,9 @@ export function SpecDetails({
           ) : (
             <ol className="criteria">
               {spec.acceptanceCriteria.map((c, i) => (
-                <li key={i}>{c}</li>
+                <li key={i}>
+                  {c} <OverLimitMark overruns={overruns} field={`acceptanceCriteria[${i}]`} />
+                </li>
               ))}
             </ol>
           )}
@@ -253,7 +257,9 @@ export function SpecDetails({
               <li key={i}>
                 <Link to={`/projects/${projectId}/memory/${ref.kind}/${ref.id}`}>{ref.id}</Link>{" "}
                 <span className="muted">{KIND_LABEL[ref.kind]}</span>
-                <div>{ref.why}</div>
+                <div>
+                  {ref.why} <OverLimitMark overruns={overruns} field={`memoryRefs[${i}].why`} />
+                </div>
               </li>
             ))}
           </ul>

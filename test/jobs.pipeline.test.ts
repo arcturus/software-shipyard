@@ -1,16 +1,19 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   BudgetStop,
   MAX_REVIEW_ROUNDS,
+  SHORTEN_ROUNDS,
   ShipyardError,
+  TooLongError,
   WorkerError,
   type CheckResult,
   type QueueItem,
   type ReviewRound,
   type WorkSpec,
+  type Worker,
   type WorkerTask,
 } from "../src/core/types.js";
 import { buildInstructions, createBuildHandler } from "../src/jobs/build.js";
@@ -112,6 +115,20 @@ const reviseOutput = (extra: Record<string, unknown> = {}) => ({
   answers: [{ finding: "Zero is refused too (round 1)", action: "fixed", explanation: "Changed <= to <." }],
   ...extra,
 });
+
+/** Every file under `dir` with its content, in a stable order, to compare a worktree before and after. */
+function snapshot(dir: string): string {
+  const lines: string[] = [];
+  const walk = (rel: string): void => {
+    for (const entry of readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+      const child = path.join(rel, entry.name);
+      if (entry.isDirectory()) walk(child);
+      else lines.push(`${child}\n${readFileSync(path.join(dir, child), "utf8")}`);
+    }
+  };
+  walk("");
+  return lines.sort().join("\n---\n");
+}
 
 /** A worker that writes files through the guard on each run. */
 function writingWorker(rounds: { files?: Record<string, string>; output?: unknown; costUsd?: number }[], seen: WorkerTask[] = []) {
@@ -405,6 +422,60 @@ describe("revise handler", () => {
     expect(stub.change()!.headCommit).toBe("head1");
     expect(result.summary).toMatch(/1 finding fixed, 1 check passed/);
     expect(result.summary).toContain("Next: the agent review.");
+    stub.cleanup();
+  });
+
+  it("with the fake worker, stores an account still over a limit after two read-only shorten rounds, marked, and succeeds", async () => {
+    const seen: WorkerTask[] = [];
+    const fake = createFakeWorker();
+    let last: { summary: string } | undefined;
+    const worker: Worker = {
+      name: fake.name,
+      run: async (task) => {
+        seen.push(task);
+        const result = await fake.run(task);
+        last = result.output as { summary: string };
+        return result;
+      },
+    };
+    const overruns = [
+      { field: "account", count: 150, limit: 120, unit: "words" as const },
+      { field: "card.notVerified", count: 5, limit: 3, unit: "entries" as const },
+    ];
+    let before = "";
+    const { runner, calls } = fakeRunner();
+    const stub = setup(worker, {
+      type: "revise",
+      change: reviewed(),
+      submitCheck: (_input, n) => {
+        // The worktree as the revision left it, before any shorten round.
+        if (n === 1) before = snapshot(stub.workspace()!);
+        throw new TooLongError(overruns);
+      },
+    });
+    const result = await handler(runner).run(stub.ctx);
+
+    expect(seen).toHaveLength(1 + SHORTEN_ROUNDS);
+    expect(seen[0]!.access).toBe("write");
+    for (const task of seen.slice(1)) {
+      expect(task.access).toBe("read-only");
+      expect(task.instructions).toContain("- account is 150 words; the limit is 120.");
+      expect(task.instructions).toContain("- card.notVerified has 5 entries; the limit is 3.");
+    }
+    // The shorten rounds wrote nothing: the worktree is as the revision left it, and nothing more was committed or checked.
+    expect(before).not.toBe("");
+    expect(snapshot(stub.workspace()!)).toBe(before);
+    expect(stub.commits).toHaveLength(1);
+    expect(calls).toEqual(["npm ci", "npm test"]);
+    expect(stub.submitOptions).toEqual([...Array(1 + SHORTEN_ROUNDS).fill(undefined), { acceptOverLimit: true }]);
+    // Stored exactly as the agent last wrote it, with the fields over marked.
+    expect(stub.submitted).toHaveLength(1);
+    expect(stub.submitted[0]!.account).toBe(last!.summary.trim());
+    expect(stub.change()!.lengthOverruns).toEqual(overruns);
+    const log = stub.logs.join("\n");
+    expect(log).toContain("account: 30 words over its limit of 120");
+    expect(log).toContain("card.notVerified: 2 entries over its limit of 3");
+    expect(result.summary).toContain("Revised");
     stub.cleanup();
   });
 

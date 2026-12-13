@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   BudgetStop,
+  SHORTEN_ROUNDS,
   ShipyardError,
   TooLongError,
   WorkerError,
@@ -12,6 +13,7 @@ import {
   type CheckResult,
   type QueueItem,
   type WorkSpec,
+  type Worker,
   type WorkerTask,
 } from "../src/core/types.js";
 import {
@@ -75,6 +77,20 @@ function writingWorker(rounds: { files?: Record<string, string>; output?: unknow
     }
     return { output: round.output ?? output(), costUsd: round.costUsd ?? 0.1 };
   });
+}
+
+/** Every file under `dir` with its content, in a stable order, to compare a worktree before and after. */
+function snapshot(dir: string): string {
+  const lines: string[] = [];
+  const walk = (rel: string): void => {
+    for (const entry of readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+      const child = path.join(rel, entry.name);
+      if (entry.isDirectory()) walk(child);
+      else lines.push(`${child}\n${readFileSync(path.join(dir, child), "utf8")}`);
+    }
+  };
+  walk("");
+  return lines.sort().join("\n---\n");
 }
 
 /** A runner that answers from a script: for each command, the results of successive runs (the last repeats). */
@@ -355,10 +371,13 @@ describe("build handler", () => {
       seen,
     );
     const { runner, calls } = fakeRunner();
-    const refusal = "account is 250 words; the limit is 200. Shorten account.";
+    const refusal = new TooLongError([
+      { field: "account", count: 250, limit: 200, unit: "words" },
+      { field: "card.attention", count: 6, limit: 4, unit: "entries" },
+    ]);
     const stub = setup(worker, {
       submitCheck: (input) => {
-        if (input.account === "Long account.") throw new TooLongError("account", refusal);
+        if (input.account === "Long account.") throw refusal;
       },
     });
     await handler(runner).run(stub.ctx);
@@ -367,27 +386,63 @@ describe("build handler", () => {
     expect(seen[1]!.access).toBe("read-only");
     expect(seen[1]!.cwd).toBe(stub.workspace());
     expect(seen[1]!.instructions).toContain("## Your answer was too long");
-    expect(seen[1]!.instructions).toContain(refusal);
+    expect(seen[1]!.instructions).toContain("- account is 250 words; the limit is 200.");
+    expect(seen[1]!.instructions).toContain("- card.attention has 6 entries; the limit is 4.");
     expect(seen[1]!.instructions).toContain("Long account.");
     // Nothing was committed or checked again for the shorter text.
     expect(stub.commits).toHaveLength(1);
     expect(calls.map((call) => call.command)).toEqual(["npm ci", "npm run typecheck", "npm test"]);
     expect(stub.submitted).toHaveLength(1);
     expect(stub.submitted[0]).toMatchObject({ account: "Short account.", card });
-    expect(stub.logs.join("\n")).toContain(refusal);
+    expect(stub.logs.join("\n")).toContain(refusal.message);
   });
 
-  it("fails with the core's message when the shortened account is still too long", async () => {
+  it("with the fake worker, stores an account still over a limit after two read-only shorten rounds, marked, and succeeds", async () => {
     const seen: WorkerTask[] = [];
-    const refusal = "card.headline is 40 words; the limit is 25. Shorten card.headline.";
-    const stub = setup(writingWorker([{ files: { "src/api/a.ts": "x" } }], seen), {
-      submitCheck: () => {
-        throw new TooLongError("card.headline", refusal);
+    const fake = createFakeWorker();
+    let last: { summary: string } | undefined;
+    const worker: Worker = {
+      name: fake.name,
+      run: async (task) => {
+        seen.push(task);
+        const result = await fake.run(task);
+        last = result.output as { summary: string };
+        return result;
+      },
+    };
+    const overruns = [{ field: "card.headline", count: 40, limit: 25, unit: "words" as const }];
+    let before = "";
+    const { runner, calls } = fakeRunner();
+    const stub = setup(worker, {
+      submitCheck: (_input, n) => {
+        // The worktree as the build left it, before any shorten round.
+        if (n === 1) before = snapshot(stub.workspace()!);
+        throw new TooLongError(overruns);
       },
     });
-    await expect(handler(fakeRunner().runner).run(stub.ctx)).rejects.toThrow(refusal);
-    expect(seen).toHaveLength(2);
-    expect(stub.submitted).toEqual([]);
+    const { summary } = await handler(runner).run(stub.ctx);
+
+    expect(seen).toHaveLength(1 + SHORTEN_ROUNDS);
+    expect(seen[0]!.access).toBe("write");
+    for (const task of seen.slice(1)) {
+      expect(task.access).toBe("read-only");
+      expect(task.instructions).toContain("- card.headline is 40 words; the limit is 25.");
+    }
+    // The shorten rounds wrote nothing: the worktree is as the build left it, and nothing more was committed or checked.
+    expect(before).not.toBe("");
+    expect(snapshot(stub.workspace()!)).toBe(before);
+    expect(stub.commits).toHaveLength(1);
+    expect(calls.map((call) => call.command)).toEqual(["npm ci", "npm run typecheck", "npm test"]);
+    // Refused after the build and after each shorten round, then handed over as it was.
+    expect(stub.submitOptions).toEqual([...Array(1 + SHORTEN_ROUNDS).fill(undefined), { acceptOverLimit: true }]);
+    // Stored exactly as the agent last wrote it, with the fields over marked.
+    expect(stub.submitted).toHaveLength(1);
+    expect(stub.submitted[0]!.account).toBe(last!.summary.trim());
+    expect(stub.change()!.account).toBe(last!.summary.trim());
+    expect(stub.change()!.lengthOverruns).toEqual(overruns);
+    expect(stub.logs.join("\n")).toContain("card.headline: 15 words over its limit of 25");
+    expect(summary).toContain("Built");
+    stub.cleanup();
   });
 
   it("needs a work item id, a spec and whatever openWorkspace demands", async () => {

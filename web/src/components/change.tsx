@@ -6,6 +6,7 @@ import type {
   CheckResult,
   CodeArea,
   DecisionCard,
+  LengthOverrun,
   PullRequestRef,
   ReviewFinding,
   ReviewRound,
@@ -16,6 +17,39 @@ import { api } from "../api";
 import { MAX_REVIEW_ROUNDS, TIER_CHANGE_HELP, formatDateTime, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 import { ErrorNote, Loading, Markdown, TierBadge } from "./ui";
+
+// ---------------------------------------------------------- length limits
+
+/** The fields of a spec or change payload that the shipyard stored over their length limit. Empty for most. */
+export function overrunsOf(payload: unknown): LengthOverrun[] {
+  const list = (payload as { lengthOverruns?: unknown } | undefined)?.lengthOverruns;
+  if (!Array.isArray(list)) return [];
+  return list.filter(
+    (entry): entry is LengthOverrun =>
+      !!entry && typeof entry.field === "string" && typeof entry.count === "number" && typeof entry.limit === "number",
+  );
+}
+
+/** One overrun in words, for the mark's tooltip: "body: 281 words; the limit is 250". */
+function overrunText(overrun: LengthOverrun): string {
+  return `${overrun.field}: ${overrun.count} ${overrun.unit === "entries" ? "entries" : "words"}; the limit is ${overrun.limit}`;
+}
+
+/**
+ * A small mark beside a field stored over its length limit, or nothing. `field` names it as the
+ * shipyard does ("body", "account", "acceptanceCriteria[2]"); a list name such as "card.attention"
+ * also matches its entries ("card.attention[1]").
+ */
+export function OverLimitMark({ overruns, field }: { overruns: readonly LengthOverrun[] | undefined; field: string }) {
+  const matching = (overruns ?? []).filter((overrun) => overrun.field === field || overrun.field.startsWith(`${field}[`));
+  if (matching.length === 0) return null;
+  const title = `${matching.map(overrunText).join(". ")}. The agent's text was kept as written after the shorten rounds.`;
+  return (
+    <span className="badge over-limit" title={title}>
+      over the length limit
+    </span>
+  );
+}
 
 // ---------------------------------------------------------- decision card
 
@@ -52,14 +86,17 @@ function factPhrases(facts: ChangeFacts): string[] {
  * attention and what was not verified. On a change, the facts and the first attention lines come
  * from the shipyard, not the agent.
  */
-export function DecisionCardView({ card }: { card: DecisionCard }) {
+export function DecisionCardView({ card, overruns }: { card: DecisionCard; overruns?: readonly LengthOverrun[] }) {
   return (
     <section className="panel decision-card" aria-label="Decision card">
       <p className="decision-card-headline">
-        <strong>{card.headline}</strong>
+        <strong>{card.headline}</strong> <OverLimitMark overruns={overruns} field="card.headline" />
       </p>
       {card.facts ? <p className="muted decision-card-facts">{factPhrases(card.facts).join(" · ")}</p> : null}
-      <h4>Worth your attention</h4>
+      {/* On a change the shipyard's own lines come first, so a mark goes on the list, not on one bullet. */}
+      <h4>
+        Worth your attention <OverLimitMark overruns={overruns} field="card.attention" />
+      </h4>
       {card.attention.length === 0 ? (
         <p className="muted">Nothing unusual</p>
       ) : (
@@ -69,7 +106,9 @@ export function DecisionCardView({ card }: { card: DecisionCard }) {
           ))}
         </ul>
       )}
-      <h4>Not verified</h4>
+      <h4>
+        Not verified <OverLimitMark overruns={overruns} field="card.notVerified" />
+      </h4>
       {card.notVerified.length === 0 ? (
         <p className="muted">Nothing listed</p>
       ) : (
