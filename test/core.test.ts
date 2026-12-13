@@ -5,6 +5,8 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { runWorkerTask } from "../src/jobs/common.js";
+import type { Issue, IssueSource } from "../src/jobs/github.js";
+import { createIntakeHandler } from "../src/jobs/intake.js";
 import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { createFakeWorker } from "../src/worker/fake.js";
 import {
@@ -455,6 +457,94 @@ describe("records", () => {
     expect(activity[0]?.action).toBe("policy.tightened");
     expect(activity.at(-1)).toMatchObject({ action: "project.created", actor: owner });
     expect(await core.listActivity({ projectId: "mike", limit: 2 })).toHaveLength(2);
+  });
+});
+
+describe("quiet jobs in the activity list", () => {
+  let openIssues: Issue[];
+
+  /** The real intake handler, reading `openIssues` instead of GitHub. */
+  beforeEach(async () => {
+    openIssues = [];
+    await shutdownCore(core);
+    const issues: IssueSource = { listOpenIssues: async () => openIssues };
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: [handler, createIntakeHandler({ issues })] });
+    await core.createProject(
+      {
+        id: "mike",
+        name: "Mike",
+        owner: { name: "Francisco" },
+        entry: "relearn",
+        repo: { path: repoPath },
+        signals: [{ kind: "github", ref: "acme/mike" }],
+      },
+      owner,
+    );
+  });
+
+  const fileLines = (): Activity[] =>
+    fs
+      .readFileSync(path.join(yardPath, "activity.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Activity);
+  const ofJob = (entries: Activity[], jobId: string) => entries.filter((entry) => entry.ref?.type === "job" && entry.ref.id === jobId);
+
+  it("hides an intake run that created nothing only when asked, and still writes both its lines with quiet on the success", async () => {
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "intake" }, owner)).id);
+    expect(job.status).toBe("succeeded");
+
+    expect(ofJob(await core.listActivity(), job.id).map((entry) => entry.action)).toEqual(["job.succeeded", "job.started"]);
+    expect(ofJob(await core.listActivity({ projectId: "mike" }), job.id)).toHaveLength(2);
+    expect(ofJob(await core.listActivity({ hideQuiet: true }), job.id)).toEqual([]);
+    expect(ofJob(await core.listActivity({ projectId: "mike", hideQuiet: true }), job.id)).toEqual([]);
+    // Other lines are still listed.
+    expect((await core.listActivity({ hideQuiet: true })).some((entry) => entry.action === "project.created")).toBe(true);
+
+    const written = ofJob(fileLines(), job.id);
+    expect(written.map((entry) => entry.action)).toEqual(["job.started", "job.succeeded"]);
+    expect(written[0]?.quiet).toBeUndefined();
+    expect(written[1]?.quiet).toBe(true);
+    const raw = fs.readFileSync(path.join(yardPath, "activity.jsonl"), "utf8").split("\n");
+    expect(raw.find((line) => line.includes('"action":"job.succeeded"') && line.includes(job.id))).toContain('"quiet":true');
+  });
+
+  it("still lists an intake run that created a work item", async () => {
+    openIssues = [{ number: 4, title: "Crash", body: "It crashes", url: "https://github.com/acme/mike/issues/4", labels: [] }];
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "intake" }, owner)).id);
+    expect(job.status).toBe("succeeded");
+    expect(await core.listWorkItems("mike")).toHaveLength(1);
+
+    expect(ofJob(await core.listActivity({ hideQuiet: true }), job.id).map((entry) => entry.action)).toEqual(["job.succeeded", "job.started"]);
+    expect(ofJob(fileLines(), job.id).every((entry) => entry.quiet === undefined)).toBe(true);
+  });
+
+  it("still lists an intake run that left issues for people, or found no GitHub signal", async () => {
+    openIssues = [{ number: 5, title: "Hard", body: "b", url: "https://github.com/acme/mike/issues/5", labels: ["human-needed"] }];
+    const labelled = await waitForJob((await core.startJob({ projectId: "mike", type: "intake" }, owner)).id);
+    expect(labelled.summary).toContain("1 issue left for people");
+    expect(ofJob(await core.listActivity({ hideQuiet: true }), labelled.id)).toHaveLength(2);
+
+    await core.updateProject("mike", { signals: [] }, owner);
+    const bare = await waitForJob((await core.startJob({ projectId: "mike", type: "intake" }, owner)).id);
+    expect(bare.summary).toMatch(/no GitHub signal/);
+    expect(ofJob(await core.listActivity({ hideQuiet: true }), bare.id)).toHaveLength(2);
+  });
+
+  it("skips `offset` matching entries, newest first, after filtering", async () => {
+    for (const title of ["one", "two", "three", "four"]) await core.createWorkItem("mike", { title, intent: "x" }, owner);
+    const all = await core.listActivity();
+    expect(all.length).toBeGreaterThanOrEqual(5);
+    const page = await core.listActivity({ offset: 2, limit: 2 });
+    expect(page).toHaveLength(2);
+    expect(page).toEqual(all.slice(2, 4));
+    expect(await core.listActivity({ offset: all.length })).toEqual([]);
+
+    // The offset counts only entries that pass the filters.
+    const quiet = await waitForJob((await core.startJob({ projectId: "mike", type: "intake" }, owner)).id);
+    expect(ofJob(await core.listActivity({ limit: 2 }), quiet.id)).toHaveLength(2);
+    expect(await core.listActivity({ hideQuiet: true, offset: 2, limit: 2 })).toEqual(all.slice(2, 4));
   });
 });
 

@@ -264,6 +264,15 @@ export const api = {
       (r) => r.transcript,
     ),
 
-  listActivity: (filter: { projectId?: string; limit?: number } = {}) =>
-    request<{ activity: Activity[] }>("GET", `/api/activity${query(filter)}`).then((r) => r.activity),
+  /** `hideQuiet` leaves out jobs that found nothing; `offset` skips that many matching entries, newest first. */
+  listActivity: (filter: { projectId?: string; limit?: number; offset?: number; hideQuiet?: boolean } = {}) =>
+    request<{ activity: Activity[] }>(
+      "GET",
+      `/api/activity${query({
+        projectId: filter.projectId,
+        limit: filter.limit,
+        offset: filter.offset || undefined,
+        hideQuiet: filter.hideQuiet ? "true" : undefined,
+      })}`,
+    ).then((r) => r.activity),
 };

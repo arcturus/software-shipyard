@@ -117,6 +117,12 @@ const memoryQuerySchema = z.object({
 const activityQuerySchema = z.object({
   projectId: z.string().min(1).optional(),
   limit: z.coerce.number().int().positive().max(1000).optional(),
+  /** A flag: `true` hides jobs that found nothing; `false` or absent shows everything. */
+  hideQuiet: z
+    .enum(["true", "false"])
+    .transform((value) => (value === "true" ? true : undefined))
+    .optional(),
+  offset: z.coerce.number().int().min(0).optional(),
 });
 
 const transcriptQuerySchema = z.object({
@@ -402,7 +408,7 @@ export function createApp(options: AppOptions): Hono {
   api.post("/jobs/:jobId/cancel", async (c) => c.json({ job: await core.cancelJob(c.req.param("jobId"), OWNER) }));
 
   api.get("/activity", async (c) => {
-    const filter = parse(activityQuerySchema, query(c, "projectId", "limit"));
+    const filter = parse(activityQuerySchema, query(c, "projectId", "limit", "hideQuiet", "offset"));
     return c.json({ activity: await core.listActivity(compact(filter)) });
   });
 

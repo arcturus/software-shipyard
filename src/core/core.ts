@@ -37,6 +37,7 @@ import {
   specAssumptions,
   specQuestions,
   type Activity,
+  type ActivityFilter,
   type Actor,
   type AreaPayload,
   type AutomationSetting,
@@ -3059,8 +3060,9 @@ export class Core implements ShipyardCore {
 
   // --------------------------------------------------------------- activity
 
-  async listActivity(filter: { projectId?: string; limit?: number } = {}): Promise<Activity[]> {
+  async listActivity(filter: ActivityFilter = {}): Promise<Activity[]> {
     const limit = filter.limit && filter.limit > 0 ? Math.floor(filter.limit) : DEFAULT_ACTIVITY_LIMIT;
+    const offset = filter.offset && filter.offset > 0 ? Math.floor(filter.offset) : 0;
     const all: Activity[] = [];
     for (const line of this.yard.readLines("activity.jsonl")) {
       try {
@@ -3069,8 +3071,19 @@ export class Core implements ShipyardCore {
         // A damaged line must not hide the rest of the log.
       }
     }
-    const filtered = filter.projectId ? all.filter((entry) => entry.projectId === filter.projectId) : all;
-    return filtered.reverse().slice(0, limit);
+    let filtered = filter.projectId ? all.filter((entry) => entry.projectId === filter.projectId) : all;
+    if (filter.hideQuiet) {
+      // A quiet job hides both its lines: the start and the quiet success.
+      const quietJobs = new Set<string>();
+      for (const entry of filtered) {
+        if (entry.quiet === true && entry.action === "job.succeeded" && entry.ref?.type === "job") quietJobs.add(entry.ref.id);
+      }
+      filtered = filtered.filter((entry) => {
+        if (entry.ref?.type !== "job" || !quietJobs.has(entry.ref.id)) return true;
+        return entry.action !== "job.started" && entry.action !== "job.succeeded";
+      });
+    }
+    return filtered.reverse().slice(offset, offset + limit);
   }
 
   // ------------------------------------------------------------ job runner
@@ -3168,10 +3181,10 @@ export class Core implements ShipyardCore {
         signal: controller.signal,
       };
 
-      let outcome: { status: JobStatus; summary?: string; error?: string };
+      let outcome: { status: JobStatus; summary?: string; error?: string; quiet?: boolean };
       try {
-        const { summary } = await handler.run(ctx);
-        outcome = { status: "succeeded", summary };
+        const { summary, quiet } = await handler.run(ctx);
+        outcome = { status: "succeeded", summary, ...(quiet === true ? { quiet: true } : {}) };
       } catch (error) {
         outcome = { status: isBudgetStop(error) ? "stopped-budget" : "failed", error: errorText(error) };
       }
@@ -3273,7 +3286,7 @@ export class Core implements ShipyardCore {
     }
   }
 
-  private async finishJob(job: Job, status: JobStatus, result: { summary?: string; error?: string }): Promise<void> {
+  private async finishJob(job: Job, status: JobStatus, result: { summary?: string; error?: string; quiet?: boolean }): Promise<void> {
     await this.yard.exclusive(async () => {
       if (TERMINAL.includes(job.status)) return; // cancelled while it ran
       // Log and commit first, so a caller that sees the final status also sees the record.
@@ -3284,6 +3297,8 @@ export class Core implements ShipyardCore {
         subject: job.id,
         ref: { type: "job", id: job.id },
         detail: result.summary ?? result.error,
+        // Only a successful job can be quiet: a failure is always worth showing.
+        ...(status === "succeeded" && result.quiet === true ? { quiet: true } : {}),
       });
       await this.yard.commit(`job.${status} ${job.projectId}/${job.id}`);
       job.status = status;

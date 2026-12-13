@@ -1283,7 +1283,23 @@ function createApi(state: MockState) {
     if (a === "activity" && !b && method === "GET") {
       const projectId = q.get("projectId");
       const limit = Number(q.get("limit")) || 50;
-      return [200, { activity: state.activity.filter((x) => !projectId || x.projectId === projectId).slice(0, limit) }];
+      const offset = Math.max(0, Math.floor(Number(q.get("offset")) || 0));
+      const hideQuiet = q.get("hideQuiet") === "true";
+      // As in the core: a quiet job hides its start line and its quiet success line.
+      const quietJobs = new Set(
+        state.activity.filter((x) => x.quiet && x.action === "job.succeeded" && x.ref?.type === "job").map((x) => x.ref!.id),
+      );
+      const matching = state.activity.filter(
+        (x) =>
+          (!projectId || x.projectId === projectId) &&
+          !(
+            hideQuiet &&
+            x.ref?.type === "job" &&
+            quietJobs.has(x.ref.id) &&
+            (x.action === "job.started" || x.action === "job.succeeded")
+          ),
+      );
+      return [200, { activity: matching.slice(offset, offset + limit) }];
     }
 
     throw notFound(`${method} ${url.pathname}`);
