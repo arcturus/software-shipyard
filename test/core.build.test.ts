@@ -114,7 +114,7 @@ class FakeHost implements ChangeHost {
   comments: string[] = [];
   remote = new Map<string, string>();
   prs = new Map<number, { head: string; base: string; state: "open" | "merged" | "closed"; mergeCommit?: string; body: string; title: string }>();
-  refuse: { push?: string; merge?: string; close?: string } = {};
+  refuse: { push?: string; merge?: string; close?: string; deleteBranch?: string } = {};
   private ref(pr: PullRequestRef) {
     const found = this.prs.get(pr.number);
     if (!found) throw new ShipyardError("conflict", "no such pull request");
@@ -163,13 +163,18 @@ class FakeHost implements ChangeHost {
     if (this.refuse.merge) throw new ShipyardError("conflict", this.refuse.merge);
     return { mergeCommit: this.mergeOnRemote(pr.number) };
   }
-  async close(pr: PullRequestRef, comment: string): Promise<void> {
-    this.calls.push(`close ${pr.number}`);
+  async close(pr: PullRequestRef, comment: string, options: { keepBranch?: boolean } = {}): Promise<void> {
+    this.calls.push(`close ${pr.number}${options.keepBranch ? " keeping the branch" : ""}`);
     if (this.refuse.close) throw new ShipyardError("conflict", this.refuse.close);
     const found = this.ref(pr);
     found.state = "closed";
-    this.remote.delete(found.head);
+    if (!options.keepBranch) this.remote.delete(found.head);
     this.comments.push(comment);
+  }
+  async deleteBranch(repo: string, branch: string): Promise<void> {
+    this.calls.push(`delete ${branch}`);
+    if (this.refuse.deleteBranch) throw new ShipyardError("conflict", this.refuse.deleteBranch);
+    this.remote.delete(branch);
   }
 }
 
@@ -1405,6 +1410,103 @@ describe("the chain with a pull request", () => {
     expect((await changeOf(workItemId)).next).toBeNull();
     expect(branches()).toBe("");
     expect(fs.existsSync(worktreeOf(workItemId))).toBe(false);
+  });
+});
+
+describe("rejecting a change and keeping its branch", () => {
+  it("closes the pull request with the note, keeps the branches and the worktree, and a rebuild continues from them", async () => {
+    const gh = await withHost();
+    const base = git(["rev-parse", "main"]);
+    const workItemId = await readyWork(["app"]);
+    const branch = `shipyard/${workItemId}`;
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    const earlier = git(["rev-parse", branch]);
+
+    const rejected = await core.decideQueueItem("ship", item!.id, { decision: "reject", note: "nearly there", keepBranch: true }, owner);
+    expect(rejected).toMatchObject({ status: "rejected", decision: { note: "nearly there" } });
+    expect(gh.calls).toContain("close 1 keeping the branch");
+    expect(gh.prs.get(1)!.state).toBe("closed");
+    expect(gh.comments.at(-1)).toContain("nearly there");
+    expect(gh.remote.get(branch)).toBe(earlier);
+    expect(branches()).toContain(workItemId);
+    expect(fs.existsSync(worktreeOf(workItemId))).toBe(true);
+    const { item: work } = await core.getWorkItem("ship", workItemId);
+    expect(work.status).toBe("ready");
+    expect(work.keptBranch).toMatchObject({ branch, path: worktreeOf(workItemId), prUrl: "https://github.com/acme/ship/pull/1", baseCommit: base });
+    const log = await core.listActivity({ projectId: "ship", limit: 10 });
+    expect(log.find((entry) => entry.action === "change.branch-kept")).toMatchObject({ subject: workItemId });
+
+    // Building again starts on the kept branch: the new change contains the earlier commit.
+    const again = await build(workItemId, { "src/more.ts": "y\n" });
+    expect(again.item).toMatchObject({ status: "pending" });
+    expect(again.change!.baseCommit).toBe(base);
+    expect(git(["merge-base", "--is-ancestor", earlier, again.change!.headCommit])).toBe("");
+    expect(again.change!.files.map((file) => file.path).sort()).toEqual(["src/hello.ts", "src/more.ts"]);
+    expect(gh.prs.get(2)).toMatchObject({ head: branch, state: "open" });
+
+    // Done: the branch goes locally, with its worktree, and on GitHub; nothing is kept any more.
+    await core.decideQueueItem("ship", again.item!.id, { decision: "accept" }, owner);
+    expect(await status(workItemId)).toBe("done");
+    expect((await core.getWorkItem("ship", workItemId)).item.keptBranch).toBeUndefined();
+    expect(branches()).toBe("");
+    expect(fs.existsSync(worktreeOf(workItemId))).toBe(false);
+    expect(gh.remote.has(branch)).toBe(false);
+  });
+
+  it("dropping the work item removes the kept branch and its worktree", async () => {
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    await core.decideQueueItem("ship", item!.id, { decision: "reject", keepBranch: true }, owner);
+    expect(branches()).toContain(workItemId);
+    expect(fs.existsSync(worktreeOf(workItemId))).toBe(true);
+
+    const dropped = await core.dropWorkItem("ship", workItemId, { reason: "not needed" }, owner);
+    expect(dropped.status).toBe("dropped");
+    expect(dropped.keptBranch).toBeUndefined();
+    expect((await core.getWorkItem("ship", workItemId)).item.keptBranch).toBeUndefined();
+    expect(branches()).toBe("");
+    expect(fs.existsSync(worktreeOf(workItemId))).toBe(false);
+    expect(git(["worktree", "list"]).split("\n")).toHaveLength(1);
+  });
+
+  it("dropping deletes the remote branch too; GitHub refusing is logged and the drop stands", async () => {
+    const gh = await withHost();
+    const one = await readyWork(["app"]);
+    const first = await build(one, { "src/hello.ts": "x\n" });
+    await core.decideQueueItem("ship", first.item!.id, { decision: "reject", keepBranch: true }, owner);
+    expect(gh.remote.has(`shipyard/${one}`)).toBe(true);
+    await core.dropWorkItem("ship", one, { reason: "not needed" }, owner);
+    expect(gh.calls).toContain(`delete shipyard/${one}`);
+    expect(gh.remote.has(`shipyard/${one}`)).toBe(false);
+
+    const two = await readyWork(["app"]);
+    const second = await build(two, { "src/other.ts": "y\n" });
+    await core.decideQueueItem("ship", second.item!.id, { decision: "reject", keepBranch: true }, owner);
+    gh.refuse.deleteBranch = "not allowed";
+    await core.dropWorkItem("ship", two, { reason: "not needed either" }, owner);
+    expect(await status(two)).toBe("dropped");
+    expect((await core.getWorkItem("ship", two)).item.keptBranch).toBeUndefined();
+    expect(branches()).toBe("");
+    const log = await core.listActivity({ projectId: "ship", limit: 10 });
+    expect(log.find((entry) => entry.action === "change.branch-held")?.detail).toContain("not allowed");
+  });
+
+  it("an agent cannot keep a branch: forbidden, and nothing is closed or deleted", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    expect((await core.canDecide("ship", item!.id, agent)).allowed).toBe(true);
+    await expectCode(core.decideQueueItem("ship", item!.id, { decision: "reject", keepBranch: true }, agent), "forbidden");
+    expect((await core.getQueueItem("ship", item!.id)).status).toBe("pending");
+    expect(gh.prs.get(1)!.state).toBe("open");
+    expect(gh.calls.some((call) => call.startsWith("close") || call.startsWith("delete"))).toBe(false);
+    expect(gh.remote.has(`shipyard/${workItemId}`)).toBe(true);
+    expect(branches()).toContain(workItemId);
+    expect(fs.existsSync(worktreeOf(workItemId))).toBe(true);
+    expect((await core.getWorkItem("ship", workItemId)).item.keptBranch).toBeUndefined();
+    // Only a reject keeps a branch.
+    await expectCode(core.decideQueueItem("ship", item!.id, { decision: "accept", keepBranch: true }, owner), "invalid");
+    expect((await core.getQueueItem("ship", item!.id)).status).toBe("pending");
   });
 });
 

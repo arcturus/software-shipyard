@@ -199,6 +199,24 @@ describe("gh change host", () => {
     await conflict(createGhChangeHost({ exec: merged.exec }).close(pr, "No."), /could not close pull request #7.*already merged/);
   });
 
+  it("closes without deleting the remote branch when asked to keep it", async () => {
+    const { exec, calls } = recorder((call) => (call.args[1] === "view" ? view("OPEN") : ""));
+    await createGhChangeHost({ exec }).close(pr, "Rejected, branch kept.", { keepBranch: true });
+    expect(calls.at(-1)!.args).toEqual(["pr", "close", "7", "--repo", "acme/demo"]);
+  });
+
+  it("deletes only the shipyard's own branches on GitHub, and reports a refusal", async () => {
+    const { exec, calls } = recorder();
+    const host = createGhChangeHost({ exec });
+    await host.deleteBranch("acme/demo", "shipyard/w-1");
+    expect(calls).toEqual([{ file: "gh", args: ["api", "-X", "DELETE", "repos/acme/demo/git/refs/heads/shipyard/w-1"], options: { cwd: tmpdir() } }]);
+    await expect(host.deleteBranch("acme/demo", "main")).rejects.toThrow(/only deletes its own branches/);
+    await expect(host.deleteBranch("acme/demo", "shipyard/../main")).rejects.toThrow(ShipyardError);
+    expect(calls).toHaveLength(1);
+    const failing = createGhChangeHost({ exec: recorder(() => new Error("HTTP 422: Reference does not exist")).exec });
+    await conflict(failing.deleteBranch("acme/demo", "shipyard/w-1"), /could not delete the branch shipyard\/w-1 of acme\/demo\. HTTP 422/);
+  });
+
   it("refuses bad names before running anything", async () => {
     const { exec, calls } = recorder();
     const host = createGhChangeHost({ exec });

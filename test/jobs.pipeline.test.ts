@@ -717,4 +717,16 @@ describe("a rebuild after a rejected change", () => {
     expect(text).toContain("- No.");
     expect(text).not.toContain("reviewing agent had found");
   });
+
+  it("says the build continues from a kept branch, and keeps the rejection notes", () => {
+    const stub = setup(createFakeWorker());
+    const kept = { branch: "shipyard/w-1", path: "/yard/.state/worktrees/p/w-1", baseCommit: "a".repeat(40), at: "2026-12-13T00:00:00.000Z" };
+    const input = { project: stub.project, spec: spec(), areas: [], cited: [], decisions: [], rejected: [{ note: "Keep going." }] };
+    const continued = buildInstructions({ ...input, item: { ...workItem("w-1"), keptBranch: kept } });
+    expect(continued).toContain("You are continuing on that branch (`shipyard/w-1`)");
+    expect(continued).not.toContain("clean copy");
+    expect(continued).toContain("- Keep going.");
+    const fresh = buildInstructions({ ...input, item: workItem("w-1") });
+    expect(fresh).toContain("You are starting again from a clean copy.");
+  });
 });

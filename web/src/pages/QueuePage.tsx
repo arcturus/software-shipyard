@@ -39,6 +39,7 @@ import {
   cardOf,
   isChangePayload,
   overrunsOf,
+  reviewsOf,
 } from "../components/change";
 import {
   SpecAssumptions,
@@ -415,8 +416,12 @@ function ItemReviewLoaded({
   const [busy, setBusy] = useState<"accept" | "reject" | undefined>(undefined);
   const [error, setError] = useState<Error | undefined>(undefined);
   const [decideFailed, setDecideFailed] = useState<DecideInput["decision"] | undefined>(undefined);
+  const [confirmReject, setConfirmReject] = useState(false);
 
   const pending = item.status === "pending";
+  // Work worth keeping: a change whose last agent review passed, or one blocked only because its target moved.
+  const lastReviewPassed = change ? reviewsOf(change).at(-1)?.passed === true : false;
+  const rejectNeedsConfirm = !!change && (lastReviewPassed || !!change.conflict);
   const canDecide = pending && permission.allowed;
   // What was built is accepted or rejected as it is; a change cannot be edited here.
   const canEdit = canDecide && !isChange;
@@ -460,11 +465,13 @@ function ItemReviewLoaded({
     setEditing(false);
   }
 
-  async function decide(decision: DecideInput["decision"]) {
+  async function decide(decision: DecideInput["decision"], options: { keepBranch?: boolean } = {}) {
     setBusy(decision);
     setError(undefined);
+    setConfirmReject(false);
     const input: DecideInput = { decision };
     if (note.trim()) input.note = note.trim();
+    if (decision === "reject" && options.keepBranch) input.keepBranch = true;
     if (decision === "accept" && editing) {
       if (titleChanged) input.editedTitle = title.trim();
       if (bodyChanged) input.editedBody = body;
@@ -1074,13 +1081,60 @@ function ItemReviewLoaded({
                 <button
                   type="button"
                   className="button danger"
-                  disabled={busy !== undefined}
-                  onClick={() => void decide("reject")}
+                  disabled={busy !== undefined || confirmReject}
+                  onClick={() => (rejectNeedsConfirm ? setConfirmReject(true) : void decide("reject"))}
                 >
                   {busy === "reject" ? "Rejecting…" : change ? "Reject and discard the branch" : "Reject"}
                 </button>
                 {invalid ? <span className="field-error">A title{area ? ", a name and at least one path are" : " is"} needed.</span> : null}
               </div>
+              {confirmReject && change ? (
+                <div className="note note-warn" role="alertdialog" aria-label="Confirm the rejection">
+                  <p>
+                    <strong>
+                      {lastReviewPassed
+                        ? "This change passed its last agent review."
+                        : `This change is blocked only because ${change.conflict?.target ? `"${change.conflict.target}"` : "the default branch"} moved.`}
+                    </strong>{" "}
+                    Rejecting it{" "}
+                    {change.pr ? (
+                      <>
+                        closes the pull request{" "}
+                        <a href={change.pr.url} target="_blank" rel="noreferrer noopener">
+                          {change.pr.url}
+                        </a>{" "}
+                        and deletes
+                      </>
+                    ) : (
+                      "deletes"
+                    )}{" "}
+                    the branch <code>{change.branch}</code>
+                    {change.pr ? ", locally and on GitHub" : ""}, with its worktree.
+                  </p>
+                  <p>
+                    <strong>Reject and keep the branch</strong> records the rejection
+                    {change.pr ? " and closes the pull request with your note" : ""}, but keeps the branch
+                    {change.pr ? " (locally and on GitHub)" : ""} and its worktree. Building the work item again
+                    continues from that branch. The branch is removed when the work item is done or dropped.
+                  </p>
+                  <div className="decision-buttons">
+                    <button type="button" className="button danger" disabled={busy !== undefined} onClick={() => void decide("reject")}>
+                      Reject
+                    </button>
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={busy !== undefined}
+                      onClick={() => void decide("reject", { keepBranch: true })}
+                    >
+                      Reject and keep the branch
+                    </button>
+                    <button type="button" className="link-button" disabled={busy !== undefined} onClick={() => setConfirmReject(false)}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : null}
               {spec && (spec.openQuestions.length > 0 || specAssumptions.length > 0) ? (
                 <RedraftForm
                   item={item}

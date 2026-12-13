@@ -995,6 +995,15 @@ describe("build under tiers", () => {
     expect((await refused.json()).error).toEqual({ code: "conflict", message });
   });
 
+  it("passes keepBranch on a reject to the core, as the owner", async () => {
+    seedChange(core, 3);
+    const url = "/api/projects/shipyard/queue/q-change/decision";
+    const res = await call("POST", url, { decision: "reject", note: "Nearly.", keepBranch: true });
+    expect(res.status).toBe(200);
+    expect(lastCall("decideQueueItem")!.args).toEqual(["shipyard", "q-change", { decision: "reject", note: "Nearly.", keepBranch: true }, OWNER]);
+    expect((await call("POST", url, { decision: "reject", keepBranch: "yes" })).status).toBe(400);
+  });
+
   it("never lets an agent token read a diff, set build commands or start a build", async () => {
     seedChange(core);
     expect((await call("GET", "/api/projects/shipyard/queue/q-change/diff", undefined, MANAGER_TOKEN)).status).toBe(401);

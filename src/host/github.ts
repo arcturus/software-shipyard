@@ -195,9 +195,19 @@ export function mergeArgs(pr: PullRequestRef, title: string): string[] {
   ];
 }
 
-export function closeArgs(pr: PullRequestRef): string[] {
+export function closeArgs(pr: PullRequestRef, options: { keepBranch?: boolean } = {}): string[] {
   assertPr(pr);
-  return ["pr", "close", String(pr.number), "--repo", pr.repo, "--delete-branch"];
+  return ["pr", "close", String(pr.number), "--repo", pr.repo, ...(options.keepBranch ? [] : ["--delete-branch"])];
+}
+
+/** Deletes a branch on GitHub. Only the shipyard's own branches, as for a push. */
+export function deleteBranchArgs(repo: string, branch: string): string[] {
+  assertRepo(repo);
+  assertBranch(branch);
+  if (!branch.startsWith(SHIPYARD_BRANCH_PREFIX)) {
+    throw new ShipyardError("invalid", `The shipyard only deletes its own branches (${SHIPYARD_BRANCH_PREFIX}...), not "${branch}".`);
+  }
+  return ["api", "-X", "DELETE", `repos/${repo}/git/refs/heads/${branch}`];
 }
 
 // ------------------------------------------------------------------- host
@@ -318,8 +328,8 @@ export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
       );
     },
 
-    async close(pr, comment) {
-      const args = closeArgs(pr);
+    async close(pr, comment, options = {}) {
+      const args = closeArgs(pr, options);
       try {
         const before = await view(pr.repo, String(pr.number));
         if (before.state === "merged") throw new Error("It was already merged.");
@@ -327,6 +337,15 @@ export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
         if (before.state === "open") await gh(args);
       } catch (error) {
         throw refused(`close pull request #${pr.number} of ${pr.repo}`, error);
+      }
+    },
+
+    async deleteBranch(repo, branch) {
+      const args = deleteBranchArgs(repo, branch);
+      try {
+        await gh(args);
+      } catch (error) {
+        throw refused(`delete the branch ${branch} of ${repo}`, error);
       }
     },
   };
