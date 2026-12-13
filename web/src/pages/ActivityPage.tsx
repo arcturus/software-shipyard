@@ -65,28 +65,61 @@ function refLink(a: Activity): string | undefined {
   }
 }
 
-const LIMITS = [50, 200, 1000];
+const PAGE_SIZES = [10, 20, 50];
+const DEFAULT_PAGE_SIZE = 10;
 
 export function ActivityPage() {
   const [search, setSearch] = useSearchParams();
   const projectId = search.get("project") ?? "";
-  const limitParam = Number(search.get("limit"));
-  const limit = LIMITS.includes(limitParam) ? limitParam : 50;
+  const sizeParam = Number(search.get("size"));
+  const size = PAGE_SIZES.includes(sizeParam) ? sizeParam : DEFAULT_PAGE_SIZE;
+  const pageParam = Number(search.get("page"));
+  const page = Number.isInteger(pageParam) && pageParam > 1 ? pageParam : 1;
+  const showAll = search.get("all") === "1";
 
   const projects = useAsync(() => api.listProjects(), []);
+  // One row more than the page shows, to know whether there is a next page.
   const activity = useAsync(
-    () => api.listActivity({ projectId: projectId || undefined, limit }),
-    [projectId, limit],
+    () =>
+      api.listActivity({
+        projectId: projectId || undefined,
+        limit: size + 1,
+        offset: (page - 1) * size,
+        hideQuiet: !showAll,
+      }),
+    [projectId, size, page, showAll],
   );
+  const rows = activity.data?.slice(0, size);
+  const hasNext = (activity.data?.length ?? 0) > size;
 
+  /** Sets one URL parameter. Changing anything but the page goes back to the first page. */
   function setParam(key: string, value: string) {
     const next = new URLSearchParams(search);
     if (value) next.set(key, value);
     else next.delete(key);
+    if (key !== "page") next.delete("page");
     setSearch(next, { replace: true });
   }
 
   const projectName = (id: string) => projects.data?.find((p) => p.id === id)?.name ?? id;
+  const pager = (
+    <div className="pager">
+      <span className="muted">Page {page}</span>
+      <div className="pager-buttons">
+        <button
+          type="button"
+          className="button"
+          disabled={page <= 1}
+          onClick={() => setParam("page", page - 1 > 1 ? String(page - 1) : "")}
+        >
+          Previous
+        </button>
+        <button type="button" className="button" disabled={!hasNext} onClick={() => setParam("page", String(page + 1))}>
+          Next
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <div className="page">
@@ -112,25 +145,40 @@ export function ActivityPage() {
           </select>
         </label>
         <label>
-          <span>Show</span>
-          <select value={limit} onChange={(e) => setParam("limit", e.target.value === "50" ? "" : e.target.value)}>
-            {LIMITS.map((n) => (
+          <span>Per page</span>
+          <select
+            value={size}
+            onChange={(e) => setParam("size", e.target.value === String(DEFAULT_PAGE_SIZE) ? "" : e.target.value)}
+          >
+            {PAGE_SIZES.map((n) => (
               <option key={n} value={n}>
-                Latest {n}
+                {n}
               </option>
             ))}
           </select>
+        </label>
+        <label className="filters-check">
+          <input type="checkbox" checked={showAll} onChange={(e) => setParam("all", e.target.checked ? "1" : "")} />
+          <span>Show all, including checks that found nothing</span>
         </label>
       </div>
 
       {activity.error ? <ErrorNote error={activity.error} onRetry={() => void activity.reload()} /> : null}
       {activity.loading && !activity.data ? <Loading what="Loading activity" /> : null}
-      {activity.data && activity.data.length === 0 ? (
+      {rows && rows.length === 0 && page === 1 ? (
         <Empty title="Nothing has happened yet">
-          <p>Actions appear here once a project is added.</p>
+          <p>
+            Actions appear here once a project is added.
+            {showAll ? null : " Scheduled checks that found nothing are hidden; tick Show all to see them."}
+          </p>
         </Empty>
       ) : null}
-      {activity.data && activity.data.length > 0 ? (
+      {rows && rows.length === 0 && page > 1 ? (
+        <Empty title="No more activity">
+          <p>This page is past the end of the list.</p>
+        </Empty>
+      ) : null}
+      {rows && rows.length > 0 ? (
         <div className="table-wrap">
           <table>
             <thead>
@@ -142,7 +190,7 @@ export function ActivityPage() {
               </tr>
             </thead>
             <tbody>
-              {activity.data.map((a, i) => (
+              {rows.map((a, i) => (
                 <tr key={`${a.at}-${i}`} className={ATTENTION.has(a.action) ? "row-attention" : undefined}>
                   <td className="nowrap">{formatDateTime(a.at)}</td>
                   <td>
@@ -177,6 +225,7 @@ export function ActivityPage() {
           </table>
         </div>
       ) : null}
+      {rows && (rows.length > 0 || page > 1) ? pager : null}
     </div>
   );
 }

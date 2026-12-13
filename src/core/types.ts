@@ -823,6 +823,20 @@ export interface Activity {
   /** What the action was about, so interfaces can link to it. */
   ref?: { type: "project" | "item" | "job" | "memory" | "work"; id: string; kind?: MemoryKind };
   detail?: string;
+  /**
+   * Set on the `job.succeeded` line of a job that found nothing (for example an intake run that
+   * created no work item). The Activity page hides such jobs unless asked to show all.
+   */
+  quiet?: boolean;
+}
+
+export interface ActivityFilter {
+  projectId?: string;
+  limit?: number;
+  /** Drops quiet `job.succeeded` lines and the `job.started` line of the same job. */
+  hideQuiet?: boolean;
+  /** Skips this many matching entries, newest first, after the other filters. */
+  offset?: number;
 }
 
 // ------------------------------------------------------------------ errors
@@ -1013,8 +1027,11 @@ export interface JobHandler {
   usesWorker?: boolean;
   /** Default true. When true the project must have a checkout at `repo.path`. */
   needsCheckout?: boolean;
-  /** Returns a one-paragraph summary. Throw `BudgetStop` to end as stopped-budget. */
-  run(ctx: JobContext): Promise<{ summary: string }>;
+  /**
+   * Returns a one-paragraph summary. Set `quiet` when the run found nothing worth showing by
+   * default; the job is still logged. Throw `BudgetStop` to end as stopped-budget.
+   */
+  run(ctx: JobContext): Promise<{ summary: string; quiet?: boolean }>;
 }
 
 export class BudgetStop extends Error {
@@ -1130,5 +1147,5 @@ export interface ShipyardCore {
    */
   getJobTranscript(jobId: string, options?: { offset?: number; limit?: number }): Promise<JobTranscript>;
 
-  listActivity(filter?: { projectId?: string; limit?: number }): Promise<Activity[]>;
+  listActivity(filter?: ActivityFilter): Promise<Activity[]>;
 }

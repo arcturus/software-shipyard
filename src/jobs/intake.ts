@@ -17,8 +17,9 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
     usesWorker: false,
     needsCheckout: false,
 
-    async run(ctx: JobContext): Promise<{ summary: string }> {
+    async run(ctx: JobContext): Promise<{ summary: string; quiet?: boolean }> {
       // Pull requests the shipyard opened: were any merged or closed on GitHub, outside the shipyard?
+      // Any text here (a recorded change or a read error) makes the run worth showing.
       let pullRequests = "";
       try {
         const synced = await ctx.syncPullRequests();
@@ -116,7 +117,10 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
         ...notes,
       ].join(" ") + pullRequests;
       ctx.log(summary);
-      return { summary };
+      // Quiet: nothing created, no issue left for people, no pull request change, no error or note.
+      // The job is still logged in full; only the Activity page hides it by default.
+      const quiet = created === 0 && skippedForLabel === 0 && pullRequests === "" && notes.length === 0;
+      return quiet ? { summary, quiet: true } : { summary };
     },
   };
 }

@@ -329,6 +329,19 @@ describe("activity", () => {
     expect(lastCall("listActivity")!.args[0]).toEqual({ projectId: "mike", limit: 5 });
     expect((await call("GET", "/api/activity?limit=lots")).status).toBe(400);
   });
+
+  it("passes hideQuiet and offset to the core", async () => {
+    const res = await call("GET", "/api/activity?hideQuiet=true&offset=10&limit=20");
+    expect(res.status).toBe(200);
+    expect(lastCall("listActivity")!.args[0]).toEqual({ hideQuiet: true, offset: 10, limit: 20 });
+
+    await call("GET", "/api/activity?hideQuiet=false");
+    expect(lastCall("listActivity")!.args[0]).toEqual({});
+
+    expect((await call("GET", "/api/activity?offset=-1")).status).toBe(400);
+    expect((await call("GET", "/api/activity?offset=1.5")).status).toBe(400);
+    expect((await call("GET", "/api/activity?hideQuiet=maybe")).status).toBe(400);
+  });
 });
 
 describe("unexpected failures", () => {

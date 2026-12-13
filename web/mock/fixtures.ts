@@ -1565,6 +1565,9 @@ export function seed(empty: boolean): MockState {
   jobs.sort((x, y) => y.createdAt.localeCompare(x.createdAt));
 
   activity.unshift(
+    // A scheduled check that found nothing: hidden on the Activity page unless "Show all" is ticked.
+    { at: "2026-12-06T09:05:00.000Z", actor: { kind: "system", id: "schedule", via: "job" }, projectId: "lantern", action: "job.started", subject: "job-20261206-int001", detail: "intake, no cost, started by the schedule (schedule.intake, every 5 minutes)", ref: { type: "job", id: "job-20261206-int001" } },
+    { at: "2026-12-06T09:05:01.000Z", actor: { kind: "system", id: "intake", via: "job", jobId: "job-20261206-int001" }, projectId: "lantern", action: "job.succeeded", subject: "job-20261206-int001", detail: "Checked acme/lantern: 0 work items created, 0 issues left for people because of a label, 0 already known.", ref: { type: "job", id: "job-20261206-int001" }, quiet: true },
     { at: "2026-12-06T09:12:00.000Z", actor: PIPELINE, projectId: "beacon", action: "job.started", subject: "job-20261206-rev081", detail: "review for w-20261206-feed01", ref: { type: "job", id: "job-20261206-rev081" } },
     { at: "2026-12-05T13:20:00.000Z", actor: PIPELINE, projectId: "skiff", action: "change.held", subject: SEARCH, detail: "Out of budget before revise: $0.04 of $2.00 left.", ref: { type: "work", id: SEARCH } },
     { at: "2026-12-05T12:32:00.000Z", actor: { kind: "system", id: "merge", via: "job", jobId: "job-20261205-mrg021" }, projectId: "lantern", action: "item.proposed", subject: "q-20261205-chg002", detail: "Change: Export a reading list as a text file (escalated after 3 review rounds)", ref: { type: "item", id: "q-20261205-chg002" } },

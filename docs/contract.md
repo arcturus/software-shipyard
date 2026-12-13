@@ -119,9 +119,16 @@ All routes under `/api` need `Authorization: Bearer <ownerToken>`. JSON in and o
 | `GET /api/jobs/:jobId` | | `{ job: Job }` |
 | `GET /api/jobs/:jobId/transcript?offset=&limit=` | | `{ transcript: JobTranscript }` (see "Job transcripts") |
 | `POST /api/jobs/:jobId/cancel` | | `{ job: Job }` |
-| `GET /api/activity?projectId=&limit=` | | `{ activity: Activity[] }` |
+| `GET /api/activity?projectId=&limit=&offset=&hideQuiet=` | | `{ activity: Activity[] }` (see "Quiet jobs in the activity list") |
 
 The server also serves `web/dist` at `/` (falling back to `index.html` for unknown non-API paths) when that folder exists.
+
+### Quiet jobs in the activity list
+
+- A job handler may return `{ summary, quiet: true }` when its run found nothing worth showing. `finishJob` then writes `"quiet": true` on that job's `job.succeeded` line. Only a successful job can be quiet. Every job is still written to `activity.jsonl` in full; nothing is removed or backfilled, so older lines carry no flag and stay visible.
+- Intake is quiet when the run created no work item, left no issue for people because of a label, recorded no pull request merged or closed on GitHub, could read the pull requests, and had no note (such as the issue limit). A project with no GitHub signal is never quiet. `schedule.skipped` lines are never hidden.
+- `listActivity` (and `GET /api/activity`) take `hideQuiet` and `offset`. `hideQuiet` (`true` or `false`; only `true` filters) drops quiet `job.succeeded` lines and the `job.started` line of the same job, matched by `ref.id`. While such a job is still running its `job.started` line is listed. `offset` (an integer of 0 or more, otherwise 400) skips that many matching entries, newest first, after every filter; `limit` still defaults to 200 and is at most 1000. With neither set the result is as before, so MCP `list_activity` is unchanged.
+- The Activity page asks for `hideQuiet=true` unless "Show all, including checks that found nothing" is ticked, pages at 10 (default), 20 or 50 entries, and asks for one row more than it shows to know whether a next page exists. It keeps `size`, `page` and `all` in the address.
 
 ### Job transcripts
 

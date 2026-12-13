@@ -547,8 +547,11 @@ export function createStubCore(): StubCore {
 
     async listActivity(filter) {
       record("listActivity", filter);
-      const matching = activity.filter((a) => !filter?.projectId || a.projectId === filter.projectId);
-      return filter?.limit ? matching.slice(0, filter.limit) : matching;
+      const matching = activity.filter(
+        (a) => (!filter?.projectId || a.projectId === filter.projectId) && !(filter?.hideQuiet && a.quiet),
+      );
+      const offset = filter?.offset ?? 0;
+      return filter?.limit ? matching.slice(offset, offset + filter.limit) : matching.slice(offset);
     },
   };
 }
