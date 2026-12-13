@@ -29,7 +29,7 @@ import {
   memoryForSpec,
   questionsByState,
 } from "./build.js";
-import { nextStep, plural, requireCheckout, requireWorkItemId, runWorkerTask, toJsonSchema } from "./common.js";
+import { nextStep, plural, requireCheckout, requireWorkItemId, runWorkerTask, toJsonSchema, withGuides } from "./common.js";
 import { wrapUntrusted } from "./shape.js";
 
 // ------------------------------------------------------------------ output
@@ -306,20 +306,25 @@ export const reviewHandler: JobHandler = {
     ctx.log(`Review round ${round} of "${item.title}" at ${change.headCommit.slice(0, 12)}, ${plural(change.files.length, "file")}`);
 
     const { output } = await runWorkerTask(ctx, {
-      instructions: reviewInstructions({
-        project: ctx.project,
-        item,
-        spec,
-        areas: ctx.policy.codeAreas,
-        files: change.files,
-        outsideSpec: change.outsideSpec,
-        checks: change.checks,
-        diff,
-        cited,
-        decisions,
-        earlier: change.reviews,
-        baseCommit: change.baseCommit,
-      }),
+      // The guides the owner turned on for the reviewer come last, after the shipyard's own instructions.
+      instructions: withGuides(
+        reviewInstructions({
+          project: ctx.project,
+          item,
+          spec,
+          areas: ctx.policy.codeAreas,
+          files: change.files,
+          outsideSpec: change.outsideSpec,
+          checks: change.checks,
+          diff,
+          cited,
+          decisions,
+          earlier: change.reviews,
+          baseCommit: change.baseCommit,
+        }),
+        ctx.guides,
+        "review",
+      ),
       cwd: workspace.path,
       schema: reviewOutputSchema,
       jsonSchema: reviewJsonSchema,

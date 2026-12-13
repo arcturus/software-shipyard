@@ -16,7 +16,7 @@ import {
   type WorkSpec,
 } from "../core/types.js";
 import { buildOutputSchema, changeBody, findingLine, list, memoryBlock, memoryForSpec, type BuildDeps } from "./build.js";
-import { nextStep, plural, requireCheckout, requireWorkItemId, runWorkerTask, toJsonSchema } from "./common.js";
+import { nextStep, plural, requireCheckout, requireWorkItemId, runWorkerTask, toJsonSchema, withGuides } from "./common.js";
 import { implementAndCheck, writeGuardFor } from "./implement.js";
 import { createShellRunner } from "./runner.js";
 import { wrapUntrusted } from "./shape.js";
@@ -344,6 +344,8 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
         ctx.log(`Revising "${item.title}" after review round ${review!.round}: ${plural(blocking, "blocking finding")}`);
         instructions = reviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, review: review!, cited, decisions });
       }
+      // The revising agent is a build agent: it gets the build guides, after the shipyard's own instructions.
+      instructions = withGuides(instructions, ctx.guides, "build");
       const writeGuard = writeGuardFor(ctx, workspace, deps.isIgnored);
 
       const runAgent = async (text: string, repairRound?: number): Promise<ReviseOutput> => {

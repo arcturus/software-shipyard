@@ -185,18 +185,43 @@ export function fakeReview(instructions: string) {
   };
 }
 
+/**
+ * The ids of the guides in the instructions' marked guides section, in order, read from their
+ * headings ("### Guide `id`: Title"). Empty when the instructions have no guides section.
+ */
+export function guidesIn(instructions: string): string[] {
+  const start = instructions.indexOf("<!-- shipyard:guides:start -->");
+  if (start < 0) return [];
+  const end = instructions.indexOf("<!-- shipyard:guides:end -->", start);
+  const section = instructions.slice(start, end < 0 ? undefined : end);
+  return [...section.matchAll(/^### Guide `([^`]+)`/gm)].map((match) => match[1]!);
+}
+
+/** The line the fake worker adds to its answer when it was given guides. */
+export function fakeGuidesLine(ids: string[]): string {
+  return `Fake worker: received the guides ${ids.map((id) => `\`${id}\``).join(", ")}. It did not follow them.`;
+}
+
 /** Picks the canned output that fits the task, by the shape of the output it asks for. */
 export function fakeOutputFor(task: WorkerTask): unknown {
   const properties = (task.outputSchema.properties ?? {}) as Record<string, unknown>;
+  const guides = guidesIn(task.instructions);
   if ("assessments" in properties) return fakeRelearnPolicyOutput(task.instructions);
   if ("proposals" in properties) return fakeLearnOutput(task.instructions);
   if ("acceptanceCriteria" in properties) return fakeShapeOutput(task.instructions);
-  if ("findings" in properties && "criteria" in properties) return fakeReview(task.instructions);
+  if ("findings" in properties && "criteria" in properties) {
+    const review = fakeReview(task.instructions);
+    // Echo the guides, so tests can see which reached the reviewer.
+    return guides.length ? { ...review, summary: `${review.summary} ${fakeGuidesLine(guides)}` } : review;
+  }
   // A revision is a build that also answers the review's findings.
   if ("criteria" in properties && task.access === "write") {
+    const built = fakeBuild(task);
+    // Echo the guides, so tests can see which reached the building agent.
+    const output = guides.length ? { ...built, notes: [...built.notes, fakeGuidesLine(guides)] } : built;
     return "answers" in properties
       ? {
-          ...fakeBuild(task),
+          ...output,
           answers: [
             {
               finding: "Placeholder finding from the fake reviewer",
@@ -205,7 +230,7 @@ export function fakeOutputFor(task: WorkerTask): unknown {
             },
           ],
         }
-      : fakeBuild(task);
+      : output;
   }
   return structuredClone(FAKE_RELEARN_MAP_OUTPUT);
 }

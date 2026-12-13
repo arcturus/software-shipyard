@@ -3,20 +3,25 @@ import path from "node:path";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
+  GUIDE_ROLES,
   MAX_TRANSCRIPT_PAGE,
   MEMORY_KINDS,
   REVIEW_KINDS,
   ShipyardError,
   type Actor,
   type ErrorCode,
+  type GuideRole,
   type MemoryKind,
   type ShipyardCore,
 } from "../core/types.js";
 import { handleMcpRequest } from "../mcp/server.js";
 import {
+  addGuideSchema,
   createProjectSchema,
   createWorkItemSchema,
   dropWorkItemSchema,
+  guideDecisionSchema,
+  projectGuidesSchema,
   questionIndexSchema,
   redraftSpecSchema,
   settleAssumptionSchema,
@@ -106,6 +111,10 @@ const queueQuerySchema = z.object({
   status: z.enum(["pending", "accepted", "rejected", "replaced"]).optional(),
   projectId: z.string().min(1).optional(),
   kind: z.enum(REVIEW_KINDS).optional(),
+});
+
+const guideItemQuerySchema = z.object({
+  status: z.enum(["pending", "accepted", "rejected"]).optional(),
 });
 
 const memoryQuerySchema = z.object({
@@ -410,6 +419,59 @@ export function createApp(options: AppOptions): Hono {
   api.get("/activity", async (c) => {
     const filter = parse(activityQuerySchema, query(c, "projectId", "limit", "hideQuiet", "offset"));
     return c.json({ activity: await core.listActivity(compact(filter)) });
+  });
+
+  // ---------------------------------------------------------------- guides
+  // Owner only, like the rest of /api. No MCP tool reads or changes guides.
+
+  /** Which projects use each guide, and for which role. */
+  const guideUsage = async (): Promise<Record<string, { projectId: string; name: string; role: GuideRole }[]>> => {
+    const usage: Record<string, { projectId: string; name: string; role: GuideRole }[]> = {};
+    for (const project of await core.listProjects()) {
+      for (const role of GUIDE_ROLES) {
+        for (const id of project.guides?.[role] ?? []) (usage[id] ??= []).push({ projectId: project.id, name: project.name, role });
+      }
+    }
+    return usage;
+  };
+
+  api.get("/guides", async (c) => {
+    const [guides, pending, usage] = await Promise.all([core.listGuides(), core.listGuideItems({ status: "pending" }), guideUsage()]);
+    return c.json({ guides, pending, usage });
+  });
+
+  api.post("/guides", async (c) => {
+    const input = parse(addGuideSchema, await jsonBody(c));
+    return c.json({ item: await core.addGuide(compact(input), OWNER) }, 201);
+  });
+
+  api.get("/guides/items", async (c) => {
+    const filter = parse(guideItemQuerySchema, query(c, "status"));
+    return c.json({ items: await core.listGuideItems(compact(filter)) });
+  });
+
+  api.get("/guides/items/:itemId", async (c) => c.json({ item: await core.getGuideItem(c.req.param("itemId")) }));
+
+  api.post("/guides/items/:itemId/decision", async (c) => {
+    const input = parse(guideDecisionSchema, await jsonBody(c));
+    return c.json({ item: await core.decideGuideItem(c.req.param("itemId"), compact(input), OWNER) });
+  });
+
+  api.get("/guides/:guideId", async (c) => {
+    const guide = await core.getGuide(c.req.param("guideId"));
+    return c.json({ guide, usedBy: (await guideUsage())[guide.id] ?? [] });
+  });
+
+  api.post("/guides/:guideId/check", async (c) => c.json(await core.checkGuideUpdate(c.req.param("guideId"), OWNER)));
+
+  api.delete("/guides/:guideId", async (c) => {
+    await core.removeGuide(c.req.param("guideId"), OWNER);
+    return c.body(null, 204);
+  });
+
+  api.put("/projects/:id/guides", async (c) => {
+    const input = parse(projectGuidesSchema, await jsonBody(c));
+    return c.json({ project: await core.setProjectGuides(c.req.param("id"), compact(input), OWNER) });
   });
 
   api.all("*", (c) => errorResponse(c, "not_found", `No such API route: ${c.req.method} ${c.req.path}`));

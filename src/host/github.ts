@@ -5,11 +5,14 @@
  * Every command is run with an argument array, never a shell string. Repository and branch
  * names are checked against strict patterns before they reach a command line, and long text
  * (pull request bodies, comments) is sent on standard input, never as an argument.
+ *
+ * It is also where guides are read from (`createGhGuideSource`). That part only reads, so it is
+ * used whatever SHIPYARD_GITHUB_WRITE says.
  */
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { z } from "zod";
-import { ShipyardError, type ChangeHost, type PullRequestRef } from "../core/types.js";
+import { ShipyardError, type ChangeHost, type GuideSource, type PullRequestRef } from "../core/types.js";
 
 // ------------------------------------------------------------- validation
 
@@ -325,6 +328,147 @@ export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
       } catch (error) {
         throw refused(`close pull request #${pr.number} of ${pr.repo}`, error);
       }
+    },
+  };
+}
+
+// ----------------------------------------------------------------- guides
+
+/** A file path inside a repository: plain segments, no `..`, no leading slash. */
+const FILE_PATH_PATTERN = /^[A-Za-z0-9._@+-][A-Za-z0-9._@+ -]*(?:\/[A-Za-z0-9._@+-][A-Za-z0-9._@+ -]*)*$/;
+const COMMIT_PATTERN = /^[0-9a-fA-F]{7,40}$/;
+/** GitHub's contents API gives a file's text only up to this size. */
+const MAX_FILE_BYTES = 1024 * 1024;
+
+export function assertFilePath(file: string): void {
+  const bad =
+    typeof file !== "string" ||
+    !FILE_PATH_PATTERN.test(file) ||
+    file.length > 300 ||
+    file.split("/").some((part) => part === "." || part === "..");
+  if (bad) throw new ShipyardError("invalid", `"${String(file)}" is not a file path the shipyard will read.`);
+}
+
+export function assertCommit(commit: string): void {
+  if (typeof commit !== "string" || !COMMIT_PATTERN.test(commit)) {
+    throw new ShipyardError("invalid", `"${String(commit)}" is not a commit hash.`);
+  }
+}
+
+export function repoInfoArgs(repo: string): string[] {
+  assertRepo(repo);
+  return ["api", "-X", "GET", `repos/${repo}`];
+}
+
+export function commitArgs(repo: string, commit: string): string[] {
+  assertRepo(repo);
+  assertCommit(commit);
+  return ["api", "-X", "GET", `repos/${repo}/commits/${commit}`];
+}
+
+export function contentsArgs(repo: string, file: string, commit: string): string[] {
+  assertRepo(repo);
+  assertFilePath(file);
+  assertCommit(commit);
+  const encoded = file.split("/").map(encodeURIComponent).join("/");
+  return ["api", "-X", "GET", `repos/${repo}/contents/${encoded}`, "-f", `ref=${commit}`];
+}
+
+/** The latest commit on the default branch that changed the file. */
+export function latestCommitArgs(repo: string, file: string): string[] {
+  assertRepo(repo);
+  assertFilePath(file);
+  return ["api", "-X", "GET", `repos/${repo}/commits`, "-f", `path=${file}`, "-f", "per_page=1"];
+}
+
+const repoInfoSchema = z.object({
+  private: z.boolean().optional(),
+  visibility: z.string().optional(),
+  license: z.object({ spdx_id: z.string().nullish(), name: z.string().nullish() }).nullish(),
+});
+const commitSchema = z.object({ sha: z.string().regex(/^[0-9a-f]{40,64}$/) });
+const contentsSchema = z.object({
+  type: z.string(),
+  size: z.number().optional(),
+  encoding: z.string().optional(),
+  content: z.string().optional(),
+});
+
+function isNotFound(error: unknown): boolean {
+  return /HTTP 404|Not Found/i.test(message(error));
+}
+
+/**
+ * Guides from public GitHub repositories, through `gh api`. It only reads. A missing file or
+ * commit is ShipyardError("not_found"); a repository that cannot be read, or is not public, is
+ * ShipyardError("conflict"); a file too large to fetch is ShipyardError("invalid").
+ */
+export function createGhGuideSource(options: { exec?: Exec } = {}): GuideSource {
+  const exec = options.exec ?? execCommand;
+  // As for pull requests: gh runs outside any checkout.
+  const ghJson = async (args: string[]): Promise<unknown> => JSON.parse((await exec("gh", args, { cwd: tmpdir() })).stdout) as unknown;
+
+  /** Checks that the repository can be read and is public; returns the licence it states. */
+  const repository = async (repo: string): Promise<{ licence?: string }> => {
+    const args = repoInfoArgs(repo);
+    let info: z.infer<typeof repoInfoSchema>;
+    try {
+      info = repoInfoSchema.parse(await ghJson(args));
+    } catch (error) {
+      throw refused(`read the repository ${repo}`, error);
+    }
+    if (info.private === true || (info.visibility !== undefined && info.visibility !== "public")) {
+      throw new ShipyardError("conflict", `GitHub: ${repo} is not a public repository.`);
+    }
+    const spdx = info.license?.spdx_id;
+    const licence = spdx && spdx !== "NOASSERTION" ? spdx : info.license?.name || undefined;
+    return licence ? { licence } : {};
+  };
+
+  return {
+    async getFile(repo, file, commit) {
+      contentsArgs(repo, file, commit); // checks every argument before anything runs
+      const { licence } = await repository(repo);
+      let full: string;
+      try {
+        full = commitSchema.parse(await ghJson(commitArgs(repo, commit))).sha;
+      } catch (error) {
+        if (isNotFound(error) || /No commit found/i.test(message(error))) {
+          throw new ShipyardError("not_found", `GitHub: ${repo} has no commit ${commit}.`);
+        }
+        throw refused(`read commit ${commit} of ${repo}`, error);
+      }
+      let raw: unknown;
+      try {
+        raw = await ghJson(contentsArgs(repo, file, full));
+      } catch (error) {
+        if (isNotFound(error)) throw new ShipyardError("not_found", `GitHub: ${repo} has no file ${file} at ${commit}.`);
+        throw refused(`read ${file} from ${repo}`, error);
+      }
+      const parsed = Array.isArray(raw) ? undefined : contentsSchema.safeParse(raw);
+      if (!parsed?.success || parsed.data.type !== "file") {
+        throw new ShipyardError("not_found", `GitHub: ${file} in ${repo} is not a file.`);
+      }
+      const found = parsed.data;
+      if ((found.size ?? 0) > MAX_FILE_BYTES || found.encoding !== "base64" || found.content === undefined) {
+        throw new ShipyardError("invalid", `GitHub: ${file} in ${repo} is too large to be a guide (${found.size ?? "unknown"} bytes).`);
+      }
+      const text = Buffer.from(found.content, "base64").toString("utf8");
+      return { text, commit: full, ...(licence ? { licence } : {}) };
+    },
+
+    async latestCommit(repo, file) {
+      const args = latestCommitArgs(repo, file);
+      await repository(repo);
+      let list: z.infer<typeof commitSchema>[];
+      try {
+        list = z.array(commitSchema).parse(await ghJson(args));
+      } catch (error) {
+        throw refused(`list the commits of ${file} in ${repo}`, error);
+      }
+      const latest = list[0]?.sha;
+      if (!latest) throw new ShipyardError("not_found", `GitHub: no commit on the default branch of ${repo} changed ${file}.`);
+      return latest;
     },
   };
 }

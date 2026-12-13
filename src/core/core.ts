@@ -14,8 +14,10 @@ import {
   CHANGE_TASKS,
   DEFAULT_KNOWLEDGE_AREAS,
   DEFAULT_TRANSCRIPT_PAGE,
+  GUIDE_ROLES,
   JOB_TYPES,
   MAX_CONCURRENCY,
+  MAX_GUIDE_CHARS,
   MAX_REVIEW_ROUNDS,
   MAX_TRANSCRIPT_PAGE,
   TRANSCRIPT_KEEP,
@@ -30,6 +32,7 @@ import {
   ShipyardError,
   assumptionQuestion,
   changeTier,
+  guideRoleOf,
   isLoosening,
   reviewPassed,
   roundsUsed,
@@ -39,6 +42,7 @@ import {
   type Activity,
   type ActivityFilter,
   type Actor,
+  type AddGuideInput,
   type AreaPayload,
   type AutomationSetting,
   type AutomationSettings,
@@ -53,6 +57,11 @@ import {
   type CreateProjectInput,
   type CreateWorkItemInput,
   type DecideInput,
+  type Guide,
+  type GuidePayload,
+  type GuideRole,
+  type GuideSource,
+  type GuideVersion,
   type Job,
   type JobContext,
   type JobHandler,
@@ -68,6 +77,7 @@ import {
   type Permission,
   type Policy,
   type Project,
+  type ProjectGuides,
   type ProposeInput,
   type QueueItem,
   type QueueStatus,
@@ -106,6 +116,8 @@ export interface CoreOptions {
   handlers: JobHandler[];
   /** Where pull requests live. Without one, changes have no pull request and merge locally. */
   changeHost?: ChangeHost;
+  /** Where guides are read from. Read-only. Without one, guides cannot be added or checked for updates. */
+  guideSource?: GuideSource;
   /** For tests. */
   now?: () => Date;
 }
@@ -160,6 +172,20 @@ const AUTOMATION_LABELS: Record<AutomationSetting, string> = {
   assumeInTier1: "Let the agent decide open points itself in tier 1 work",
   learnAfterMerge: "Learn from answers after a merge",
 };
+/**
+ * The policy a yard-level item is judged by. It has no areas, so only the kind's fixed tier counts:
+ * a `guide` item is an owner-only kind, at tier 3.
+ */
+const YARD_POLICY: Policy = { projectId: "", codeAreas: [], knowledgeAreas: [], updatedAt: "" };
+/** `owner/repo`, each part starting with a letter or digit. */
+const GUIDE_REPO = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+/** A file path inside a repository: plain segments, no `..`, no leading slash. */
+const GUIDE_PATH = /^[A-Za-z0-9._@+-][A-Za-z0-9._@+ -]*(?:\/[A-Za-z0-9._@+-][A-Za-z0-9._@+ -]*)*$/;
+/**
+ * Above this many pairs of changed lines, the guide diff stops looking for lines the two texts
+ * share and shows the old part as removed and the new part as added.
+ */
+const MAX_DIFF_CELLS = 4_000_000;
 /** What the core remembers about a build's workspace while it exists. */
 /** `from` is the branch the build started from: the change is merged back into that one. */
 type BuildRecord = { branch: string; baseCommit: string; path: string; from?: string };
@@ -171,6 +197,7 @@ export class Core implements ShipyardCore {
   private readonly now: () => Date;
   private readonly active = new Map<string, { job: Job; controller: AbortController }>();
   private readonly changeHost: ChangeHost | undefined;
+  private readonly guideSource: GuideSource | undefined;
   /** Build jobs that submitted a change in this process, so their cost and the chain go to that change. */
   private readonly submitted = new Set<string>();
   /** One merge at a time per project: the tail of each project's chain of merges. */
@@ -188,6 +215,7 @@ export class Core implements ShipyardCore {
     this.handlers = new Map(options.handlers.map((handler) => [handler.type, handler]));
     this.now = options.now ?? (() => new Date());
     this.changeHost = options.changeHost;
+    this.guideSource = options.guideSource;
   }
 
   async init(): Promise<void> {
@@ -604,6 +632,9 @@ export class Core implements ShipyardCore {
       let work: WorkItem | undefined;
       if (input.kind === "change") {
         throw new ShipyardError("forbidden", "A change item cannot be proposed: the shipyard creates it itself when a built change is ready for a decision.");
+      }
+      if (input.kind === "guide") {
+        throw new ShipyardError("forbidden", "A guide item cannot be proposed: only the owner adds or updates a guide, on the Guides page of the web app.");
       }
       if (input.kind === "spec") {
         let spec = checkSpecPayload(payload);
@@ -3146,6 +3177,408 @@ export class Core implements ShipyardCore {
     return filtered.reverse().slice(offset, offset + limit);
   }
 
+  // ----------------------------------------------------------------- guides
+  //
+  // Guides belong to the yard: `guides/<id>.md` (the text, with the rest in front matter) and
+  // their review items in `guides/queue/`. Every change goes through a `guide` item that only the
+  // owner can decide in the web app, and git keeps every earlier version.
+
+  async listGuides(): Promise<Guide[]> {
+    return this.yard
+      .list("guides")
+      .filter((file) => file.endsWith(".md") && SAFE_ID.test(file.slice(0, -3)))
+      .map((file) => this.readGuide(file.slice(0, -3)));
+  }
+
+  async getGuide(guideId: string): Promise<Guide> {
+    return this.loadGuide(guideId);
+  }
+
+  async listGuideItems(filter: { status?: QueueStatus } = {}): Promise<QueueItem[]> {
+    const items: QueueItem[] = [];
+    for (const file of this.yard.list("guides", "queue")) {
+      if (!file.endsWith(".md")) continue;
+      const item = this.readGuideItem(file.slice(0, -3));
+      if (filter.status && item.status !== filter.status) continue;
+      items.push(item);
+    }
+    return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+  }
+
+  async getGuideItem(itemId: string): Promise<QueueItem> {
+    return this.loadGuideItem(itemId);
+  }
+
+  async addGuide(input: AddGuideInput, actor: Actor): Promise<QueueItem> {
+    ownerOnly(actor, "add a guide");
+    if (!input || typeof input !== "object") throw new ShipyardError("invalid", "Give the repository, the file and the role of the guide.");
+    const repo = checkGuideRepo(input.repo);
+    const file = checkGuidePath(input.path);
+    const role = checkGuideRole(input.role);
+    const requested = input.commit === undefined || input.commit === "" ? undefined : checkGuideCommit(input.commit);
+    const source = this.requireGuideSource();
+    // The network is read before taking the yard's lock, so a slow GitHub never blocks anything else.
+    let commit = requested;
+    if (commit === undefined) {
+      try {
+        commit = await source.latestCommit(repo, file);
+      } catch (error) {
+        throw guideSourceError(error, repo, file);
+      }
+    }
+    const fetched = await this.fetchGuide(source, repo, file, commit);
+
+    return this.yard.exclusive(async () => {
+      const guides = await this.listGuides();
+      const same = guides.find((guide) => sameFile(guide, repo, file) && guide.role === role);
+      if (same) {
+        throw new ShipyardError("conflict", `${repo}/${file} is already the ${role} guide "${same.id}". Check it for an update instead.`);
+      }
+      const pending = (await this.listGuideItems({ status: "pending" })).map((item) => item.payload as GuidePayload);
+      if (pending.some((payload) => payload.action === "add" && sameFile(payload, repo, file) && payload.role === role)) {
+        throw new ShipyardError("conflict", `A ${role} guide from ${repo}/${file} is already waiting for your review.`);
+      }
+      const taken = new Set([...guides.map((guide) => guide.id), ...pending.map((payload) => payload.guideId)]);
+      const title = guideTitle(fetched.text, file);
+      const base = slug(title);
+      let id = base;
+      for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
+      const payload: GuidePayload = clean({
+        action: "add" as const,
+        guideId: id,
+        title,
+        repo,
+        path: file,
+        role,
+        commit: fetched.commit,
+        licence: fetched.licence,
+        text: fetched.text,
+      });
+      return this.proposeGuideItem(payload, `Add the ${role} guide "${title}"`, fetched.text, actor);
+    });
+  }
+
+  async checkGuideUpdate(guideId: string, actor: Actor): Promise<{ item?: QueueItem; message: string }> {
+    ownerOnly(actor, "check a guide for an update");
+    const pinned = this.loadGuide(guideId);
+    const source = this.requireGuideSource();
+    let latest: string;
+    try {
+      latest = await source.latestCommit(pinned.repo, pinned.path);
+    } catch (error) {
+      throw guideSourceError(error, pinned.repo, pinned.path);
+    }
+    const unchanged = (guide: Guide) => ({
+      message: `Nothing changed: the latest commit that changed ${guide.path} in ${guide.repo} is the pinned one, ${shortSha(guide.commit)}. No item was created.`,
+    });
+    if (latest === pinned.commit) return unchanged(pinned);
+    const fetched = await this.fetchGuide(source, pinned.repo, pinned.path, latest);
+
+    return this.yard.exclusive(async () => {
+      // Read again under the lock: the owner may have accepted another version meanwhile.
+      const guide = this.loadGuide(guideId);
+      if (fetched.commit === guide.commit) return unchanged(guide);
+      const waiting = (await this.listGuideItems({ status: "pending" })).find((item) => {
+        const payload = item.payload as GuidePayload;
+        return payload.action === "update" && payload.guideId === guide.id && payload.commit === fetched.commit;
+      });
+      if (waiting) {
+        return { item: waiting, message: `An update of "${guide.title}" to commit ${shortSha(fetched.commit)} is already waiting for your review.` };
+      }
+      const diff = textDiff(guide.path, guide.text, fetched.text);
+      const payload: GuidePayload = clean({
+        action: "update" as const,
+        guideId: guide.id,
+        title: guide.title,
+        repo: guide.repo,
+        path: guide.path,
+        role: guide.role,
+        commit: fetched.commit,
+        licence: fetched.licence,
+        text: fetched.text,
+        previousCommit: guide.commit,
+        diff,
+      });
+      const fence = codeFence(diff);
+      const body = [
+        `The pinned text is at commit \`${guide.commit}\`. The latest commit that changed \`${guide.path}\` is \`${fetched.commit}\`. The difference:`,
+        "",
+        `${fence}diff`,
+        diff,
+        fence,
+      ].join("\n");
+      const item = await this.proposeGuideItem(payload, `Update the ${guide.role} guide "${guide.title}"`, body, actor);
+      return {
+        item,
+        message: `${guide.path} changed: commit ${shortSha(fetched.commit)} is newer than the pinned ${shortSha(guide.commit)}. The new version waits for your review.`,
+      };
+    });
+  }
+
+  async decideGuideItem(
+    itemId: string,
+    input: { decision: "accept" | "reject"; note?: string },
+    actor: Actor,
+  ): Promise<QueueItem> {
+    if (!input || (input.decision !== "accept" && input.decision !== "reject")) {
+      throw new ShipyardError("invalid", 'The decision must be "accept" or "reject".');
+    }
+    return this.yard.exclusive(async () => {
+      const item = this.loadGuideItem(itemId);
+      if (item.status !== "pending") throw new ShipyardError("conflict", `Item ${itemId} was already ${item.status}.`);
+      // A guide item is at tier 3 whatever the policy says: only the owner, in the web app.
+      const permission = this.permission(YARD_POLICY, item, actor);
+      if (!permission.allowed) throw new ShipyardError("forbidden", permission.reason);
+
+      const at = this.iso();
+      const note = isText(input.note) ? input.note.trim() : undefined;
+      const decision = clean({ by: actor, at, note, edited: false, mode: "human-web" as const });
+      if (input.decision === "reject") {
+        item.status = "rejected";
+        item.decision = decision;
+        this.saveItem(item);
+        this.record({ actor, action: "item.rejected", subject: item.id, detail: item.title });
+        await this.yard.commit(`item.rejected guides/${item.id} by ${describe(actor)}`);
+        return item;
+      }
+
+      const payload = checkGuidePayload(item.payload);
+      const version: GuideVersion = { commit: payload.commit, acceptedBy: actor, acceptedAt: at, itemId: item.id };
+      let guide: Guide;
+      if (payload.action === "add") {
+        if (this.guideExists(payload.guideId)) {
+          throw new ShipyardError("conflict", `A guide "${payload.guideId}" already exists. This item can only be rejected.`);
+        }
+        guide = clean({
+          id: payload.guideId,
+          title: payload.title,
+          repo: payload.repo,
+          path: payload.path,
+          commit: payload.commit,
+          licence: payload.licence,
+          role: payload.role,
+          text: payload.text,
+          acceptedBy: actor,
+          acceptedAt: at,
+          versions: [version],
+        });
+      } else {
+        if (!this.guideExists(payload.guideId)) {
+          throw new ShipyardError("conflict", `The guide "${payload.guideId}" was removed. This update can only be rejected.`);
+        }
+        const current = this.readGuide(payload.guideId);
+        if (current.commit !== payload.previousCommit) {
+          throw new ShipyardError(
+            "conflict",
+            `The guide "${current.id}" is no longer pinned to ${shortSha(payload.previousCommit ?? "")}. This update can only be rejected; check for an update again.`,
+          );
+        }
+        const { licence: _old, ...rest } = current;
+        guide = clean({
+          ...rest,
+          commit: payload.commit,
+          licence: payload.licence,
+          text: payload.text,
+          acceptedBy: actor,
+          acceptedAt: at,
+          versions: [...current.versions, version],
+        });
+      }
+      this.saveGuide(guide);
+      item.status = "accepted";
+      item.decision = decision;
+      this.saveItem(item);
+      this.record({ actor, action: "item.accepted", subject: item.id, detail: item.title });
+      this.record({
+        actor,
+        action: payload.action === "add" ? "guide.added" : "guide.updated",
+        subject: guide.id,
+        detail: `${guide.title}: ${guide.repo}/${guide.path} at ${shortSha(guide.commit)}`,
+      });
+      await this.yard.commit(`guide.${payload.action === "add" ? "added" : "updated"} ${guide.id} by ${describe(actor)}`);
+      return item;
+    });
+  }
+
+  async removeGuide(guideId: string, actor: Actor): Promise<void> {
+    ownerOnly(actor, "remove a guide");
+    await this.yard.exclusive(async () => {
+      const guide = this.loadGuide(guideId);
+      this.yard.remove("guides", `${guide.id}.md`);
+      const from: string[] = [];
+      for (const project of await this.listProjects()) {
+        const before = project.guides;
+        if (!before || !GUIDE_ROLES.some((role) => before[role]?.includes(guide.id))) continue;
+        const stripped: ProjectGuides = {};
+        for (const role of GUIDE_ROLES) stripped[role] = (before[role] ?? []).filter((id) => id !== guide.id);
+        const next = cleanGuides(stripped);
+        if (next) project.guides = next;
+        else delete project.guides;
+        this.yard.writeYaml(project, "projects", project.id, "project.yaml");
+        from.push(project.id);
+        this.record({
+          actor,
+          projectId: project.id,
+          action: "project.updated",
+          subject: project.id,
+          ref: { type: "project", id: project.id },
+          detail: `guides: "${guide.id}" removed with the guide`,
+        });
+      }
+      this.record({
+        actor,
+        action: "guide.removed",
+        subject: guide.id,
+        detail: `${guide.title}${from.length ? `; also removed from ${from.join(", ")}` : ""}`,
+      });
+      await this.yard.commit(`guide.removed ${guide.id} by ${describe(actor)}`);
+    });
+  }
+
+  async setProjectGuides(projectId: string, guides: ProjectGuides, actor: Actor): Promise<Project> {
+    ownerOnly(actor, "choose a project's guides");
+    this.loadProject(projectId);
+    if (!guides || typeof guides !== "object" || Array.isArray(guides)) {
+      throw new ShipyardError("invalid", "Give the project's guides per role: build and review.");
+    }
+    for (const key of Object.keys(guides)) {
+      if (!(GUIDE_ROLES as readonly string[]).includes(key)) {
+        throw new ShipyardError("invalid", `"${key}" is not a guide role. Use build or review.`);
+      }
+    }
+    return this.yard.exclusive(async () => {
+      const chosen: ProjectGuides = {};
+      for (const role of GUIDE_ROLES) {
+        const ids: unknown = guides[role];
+        if (ids === undefined) continue;
+        if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string")) {
+          throw new ShipyardError("invalid", `The ${role} guides must be a list of guide ids.`);
+        }
+        if (new Set(ids).size !== ids.length) throw new ShipyardError("invalid", `A ${role} guide is named twice.`);
+        for (const id of ids as string[]) {
+          if (!this.guideExists(id)) throw new ShipyardError("invalid", `No guide "${id}" in the yard.`);
+          const guide = this.readGuide(id);
+          if (guide.role !== role) {
+            throw new ShipyardError("invalid", `"${id}" is a ${guide.role} guide; it cannot be turned on for ${role} agents.`);
+          }
+        }
+        chosen[role] = [...(ids as string[])];
+      }
+      const next = cleanGuides(chosen);
+      const project = this.loadProject(projectId);
+      if (JSON.stringify(next ?? null) === JSON.stringify(project.guides ?? null)) return project;
+      if (next) project.guides = next;
+      else delete project.guides;
+      this.yard.writeYaml(project, "projects", projectId, "project.yaml");
+      this.record({
+        actor,
+        projectId,
+        action: "project.updated",
+        subject: projectId,
+        ref: { type: "project", id: projectId },
+        detail: `guides: ${GUIDE_ROLES.map((role) => `${role}: ${next?.[role]?.join(", ") || "none"}`).join("; ")}`,
+      });
+      await this.yard.commit(`project.updated ${projectId} by ${describe(actor)}`);
+      return project;
+    });
+  }
+
+  /** The guides the project turned on for this job type's role, in order. Missing guides are skipped. */
+  private guidesFor(projectId: string, type: JobType): Guide[] {
+    const role = guideRoleOf(type);
+    if (!role) return [];
+    const ids = this.loadProject(projectId).guides?.[role] ?? [];
+    return ids
+      .filter((id) => this.guideExists(id))
+      .map((id) => this.readGuide(id))
+      .filter((guide) => guide.role === role);
+  }
+
+  private requireGuideSource(): GuideSource {
+    if (!this.guideSource) throw new ShipyardError("invalid", "This shipyard has no way to read GitHub, so guides cannot be fetched.");
+    return this.guideSource;
+  }
+
+  /** Reads the file and checks its text. Call without holding the yard's lock. */
+  private async fetchGuide(
+    source: GuideSource,
+    repo: string,
+    file: string,
+    commit: string,
+  ): Promise<{ text: string; commit: string; licence?: string }> {
+    let fetched: { text: string; commit: string; licence?: string };
+    try {
+      fetched = await source.getFile(repo, file, commit);
+    } catch (error) {
+      throw guideSourceError(error, repo, file, commit);
+    }
+    const at = isCommit(fetched?.commit) ? fetched.commit : commit;
+    const text = trimEnd(String(fetched?.text ?? "").replace(/\r\n/g, "\n"));
+    if (text.trim() === "") throw new ShipyardError("invalid", `${file} in ${repo} at commit ${shortSha(at)} is empty, so it cannot be a guide.`);
+    if (text.length > MAX_GUIDE_CHARS) {
+      throw new ShipyardError(
+        "invalid",
+        `${file} in ${repo} at commit ${shortSha(at)} is too large: ${text.length.toLocaleString("en")} characters, over the limit of ${MAX_GUIDE_CHARS.toLocaleString("en")} for a guide's text.`,
+      );
+    }
+    const licence = typeof fetched.licence === "string" && fetched.licence.trim() ? fetched.licence.trim() : undefined;
+    return { text, commit: at, ...(licence ? { licence } : {}) };
+  }
+
+  /** Creates a pending `guide` item. Call only while holding the yard's lock. */
+  private async proposeGuideItem(payload: GuidePayload, title: string, body: string, actor: Actor): Promise<QueueItem> {
+    const at = this.iso();
+    const item: QueueItem = {
+      id: this.newId("q", (id) => this.yard.exists("guides", "queue", `${id}.md`)),
+      projectId: "",
+      kind: "guide",
+      title,
+      body,
+      anchor: { commit: payload.commit, date: at.slice(0, 10) },
+      evidence: [githubFileUrl(payload.repo, payload.commit, payload.path)],
+      payload,
+      status: "pending",
+      tier: tierFor(YARD_POLICY, "guide"),
+      proposedBy: actor,
+      createdAt: at,
+    };
+    this.saveItem(item);
+    this.record({ actor, action: "item.proposed", subject: item.id, detail: `guide: ${item.title}` });
+    await this.yard.commit(`item.proposed guides/${item.id} by ${describe(actor)}`);
+    return item;
+  }
+
+  private guideExists(guideId: string): boolean {
+    return typeof guideId === "string" && SAFE_ID.test(guideId) && this.yard.exists("guides", `${guideId}.md`);
+  }
+
+  private loadGuide(guideId: string): Guide {
+    if (!this.guideExists(guideId)) throw new ShipyardError("not_found", `No guide "${String(guideId)}" in the yard.`);
+    return this.readGuide(guideId);
+  }
+
+  private readGuide(guideId: string): Guide {
+    const { meta, body } = this.yard.readDoc<Omit<Guide, "text">>("guides", `${guideId}.md`);
+    return { ...meta, versions: meta.versions ?? [], text: body };
+  }
+
+  private saveGuide(guide: Guide): void {
+    const { text, ...meta } = guide;
+    this.yard.writeDoc(clean({ ...meta }), text, "guides", `${guide.id}.md`);
+  }
+
+  private loadGuideItem(itemId: string): QueueItem {
+    if (typeof itemId !== "string" || !SAFE_ID.test(itemId) || !this.yard.exists("guides", "queue", `${itemId}.md`)) {
+      throw new ShipyardError("not_found", `No guide item "${String(itemId)}".`);
+    }
+    return this.readGuideItem(itemId);
+  }
+
+  private readGuideItem(itemId: string): QueueItem {
+    const { meta, body } = this.yard.readDoc<QueueMeta>("guides", "queue", `${itemId}.md`);
+    return { ...meta, projectId: "", evidence: meta.evidence ?? [], body };
+  }
+
   // ------------------------------------------------------------ job runner
 
   /**
@@ -3161,6 +3594,9 @@ export class Core implements ShipyardCore {
       const { controller } = running;
       job.status = "running";
       job.startedAt = this.iso();
+      // The guides this job's agents get, as they are now: a change made later reaches only later jobs.
+      const guides = this.guidesFor(project.id, job.type);
+      if (guides.length > 0) job.guides = guides.map((guide) => ({ id: guide.id, commit: guide.commit }));
       this.saveJob(job);
 
       const actor: Actor = { kind: "system", id: job.type, via: "job", jobId: job.id };
@@ -3239,6 +3675,7 @@ export class Core implements ShipyardCore {
         },
         syncPullRequests: () => this.syncPullRequests(job),
         signal: controller.signal,
+        ...(guides.length > 0 ? { guides } : {}),
       };
 
       let outcome: { status: JobStatus; summary?: string; error?: string; quiet?: boolean };
@@ -3441,7 +3878,9 @@ export class Core implements ShipyardCore {
       assumptionRecords: item.assumptionRecords,
       decision: item.decision,
     });
-    this.yard.writeDoc(meta, item.body, "projects", item.projectId, "queue", `${item.id}.md`);
+    // A guide item belongs to the yard, not to a project.
+    const folder = item.kind === "guide" ? ["guides", "queue"] : ["projects", item.projectId, "queue"];
+    this.yard.writeDoc(meta, item.body, ...folder, `${item.id}.md`);
   }
 
   private readEntry(projectId: string, kind: MemoryKind, entryId: string): MemoryEntry {
@@ -3573,9 +4012,11 @@ export class Core implements ShipyardCore {
       ? "it changes the policy"
       : item.kind === "spec"
         ? "accepting a spec authorises the work"
-        : item.kind === "change"
-          ? `it touches paths governed by tier ${tier}`
-          : `${item.kind} items are at tier ${tier}`;
+        : item.kind === "guide"
+          ? "a guide's text becomes part of agents' instructions"
+          : item.kind === "change"
+            ? `it touches paths governed by tier ${tier}`
+            : `${item.kind} items are at tier ${tier}`;
     return { allowed: false, reason: `Only the owner can decide this, in the web app: ${why}.` };
   }
 
@@ -4365,4 +4806,173 @@ function errorText(error: unknown): string {
 /** The yard-relative parts of a job's transcript file. Under `.state/`, so never committed. */
 function transcriptFile(jobId: string): string[] {
   return [".state", "jobs", `${jobId}.transcript.jsonl`];
+}
+
+// ------------------------------------------------------------------ guides
+
+function checkGuideRepo(repo: unknown): string {
+  const text = typeof repo === "string" ? repo.trim() : "";
+  if (!GUIDE_REPO.test(text) || text.split("/").some((part) => part === "." || part === "..")) {
+    throw new ShipyardError("invalid", `"${String(repo)}" is not a GitHub repository. Give it as owner/repo.`);
+  }
+  return text;
+}
+
+function checkGuidePath(file: unknown): string {
+  const text = typeof file === "string" ? file.trim().replace(/^\.\//, "") : "";
+  if (!GUIDE_PATH.test(text) || text.length > 300 || text.split("/").some((part) => part === "." || part === "..")) {
+    throw new ShipyardError("invalid", `"${String(file)}" is not a file path in a repository, such as docs/rules.md.`);
+  }
+  return text;
+}
+
+function checkGuideRole(role: unknown): GuideRole {
+  if (!(GUIDE_ROLES as readonly unknown[]).includes(role)) {
+    throw new ShipyardError("invalid", 'A guide\'s role must be "build" or "review".');
+  }
+  return role as GuideRole;
+}
+
+function checkGuideCommit(commit: unknown): string {
+  const text = typeof commit === "string" ? commit.trim().toLowerCase() : "";
+  if (!/^[0-9a-f]{7,40}$/.test(text)) {
+    throw new ShipyardError("invalid", `"${String(commit)}" is not a commit. Give its hash, at least 7 characters.`);
+  }
+  return text;
+}
+
+function checkGuidePayload(payload: unknown): GuidePayload {
+  const candidate = payload as Partial<GuidePayload> | undefined;
+  if (
+    !candidate ||
+    (candidate.action !== "add" && candidate.action !== "update") ||
+    typeof candidate.guideId !== "string" ||
+    !SAFE_ID.test(candidate.guideId) ||
+    typeof candidate.text !== "string" ||
+    !isCommit(candidate.commit)
+  ) {
+    throw new ShipyardError("invalid", "This guide item's payload is damaged; it can only be rejected.");
+  }
+  return {
+    ...(candidate as GuidePayload),
+    repo: checkGuideRepo(candidate.repo),
+    path: checkGuidePath(candidate.path),
+    role: checkGuideRole(candidate.role),
+    title: isText(candidate.title) ? candidate.title.trim() : candidate.guideId,
+  };
+}
+
+/** A project's guides with empty roles dropped, or undefined when none is left. */
+function cleanGuides(guides: ProjectGuides): ProjectGuides | undefined {
+  const out: ProjectGuides = {};
+  for (const role of GUIDE_ROLES) {
+    const ids = guides[role];
+    if (ids && ids.length > 0) out[role] = ids;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sameFile(guide: Pick<Guide, "repo" | "path">, repo: string, file: string): boolean {
+  return guide.repo.toLowerCase() === repo.toLowerCase() && guide.path === file;
+}
+
+/** The text's own name: a `name:` in its front matter, else its first heading, else the file's name. */
+function guideTitle(text: string, file: string): string {
+  const frontMatter = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(text)?.[1];
+  const named = frontMatter ? /^name:\s*["']?(.+?)["']?\s*$/m.exec(frontMatter)?.[1] : undefined;
+  const heading = /^#{1,3}\s+(.+?)\s*#*\s*$/m.exec(text)?.[1];
+  const title = (named ?? heading ?? file.split("/").pop() ?? file).trim();
+  return title.length > 120 ? `${title.slice(0, 119)}…` : title;
+}
+
+function shortSha(commit: string): string {
+  return commit.slice(0, 7);
+}
+
+export function githubFileUrl(repo: string, commit: string, file: string): string {
+  return `https://github.com/${repo}/blob/${commit}/${file.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+/**
+ * Turns what the guide source threw into a refusal that says why: no such file, or an unreadable
+ * repository. A refusal of the request itself ("invalid", such as a file too large to fetch) stays as it is.
+ */
+function guideSourceError(error: unknown, repo: string, file: string, commit?: string): ShipyardError {
+  if (error instanceof ShipyardError && error.code === "invalid") return error;
+  if (error instanceof ShipyardError && error.code === "not_found") {
+    return new ShipyardError(
+      "not_found",
+      commit
+        ? `No file ${file} in ${repo} at commit ${commit}. Check the path and the commit.`
+        : `No file ${file} on the default branch of ${repo}. Check the path.`,
+    );
+  }
+  return new ShipyardError(
+    "conflict",
+    `The repository ${repo} cannot be read: ${firstLine(errorText(error))} Only a public GitHub repository can be a guide's source.`,
+  );
+}
+
+/** A code fence longer than any run of backticks in the text. */
+function codeFence(text: string): string {
+  const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((match) => match[0].length));
+  return "`".repeat(longest + 1);
+}
+
+/**
+ * A unified diff from one text to another, in one hunk with every line as context, in the form
+ * `git diff` uses, so the web app can show it as it shows a change.
+ */
+export function textDiff(file: string, before: string, after: string): string {
+  const a = before === "" ? [] : before.split("\n");
+  const b = after === "" ? [] : after.split("\n");
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  const midA = a.slice(start, endA);
+  const midB = b.slice(start, endB);
+  const middle: string[] = [];
+  if (midA.length * midB.length > MAX_DIFF_CELLS) {
+    middle.push(...midA.map((line) => `-${line}`), ...midB.map((line) => `+${line}`));
+  } else {
+    // Longest common subsequence of the changed middle, then a walk through it.
+    const n = midA.length;
+    const m = midB.length;
+    const table = new Uint32Array((n + 1) * (m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        table[i * (m + 1) + j] =
+          midA[i] === midB[j] ? table[(i + 1) * (m + 1) + j + 1]! + 1 : Math.max(table[(i + 1) * (m + 1) + j]!, table[i * (m + 1) + j + 1]!);
+      }
+    }
+    // On a tie, removed lines come before the added lines that replace them.
+    let i = 0;
+    let j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && midA[i] === midB[j]) {
+        middle.push(` ${midA[i]}`);
+        i++;
+        j++;
+      } else if (j < m && (i === n || table[i * (m + 1) + j + 1]! > table[(i + 1) * (m + 1) + j]!)) {
+        middle.push(`+${midB[j]}`);
+        j++;
+      } else {
+        middle.push(`-${midA[i]}`);
+        i++;
+      }
+    }
+  }
+  const lines = [...a.slice(0, start).map((line) => ` ${line}`), ...middle, ...a.slice(endA).map((line) => ` ${line}`)];
+  return [
+    `diff --git a/${file} b/${file}`,
+    `--- a/${file}`,
+    `+++ b/${file}`,
+    `@@ -${a.length === 0 ? 0 : 1},${a.length} +${b.length === 0 ? 0 : 1},${b.length} @@`,
+    ...lines,
+  ].join("\n");
 }

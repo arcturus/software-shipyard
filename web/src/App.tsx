@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { NavLink, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { UNAUTHORIZED_EVENT, api, clearToken, getToken, setToken } from "./api";
 import { ActivityPage } from "./pages/ActivityPage";
+import { GuideItemPage } from "./pages/GuideItemPage";
+import { GuidesPage } from "./pages/GuidesPage";
 import { JobPage } from "./pages/JobPage";
 import { MemoryEntryPage } from "./pages/MemoryEntryPage";
 import { MemoryPage } from "./pages/MemoryPage";
@@ -51,6 +53,8 @@ export function App() {
           <Route path="/projects/:projectId/memory/:kind/:entryId" element={<MemoryEntryPage />} />
           <Route path="/jobs/:jobId" element={<JobPage />} />
           <Route path="/activity" element={<ActivityPage />} />
+          <Route path="/guides" element={<GuidesPage />} />
+          <Route path="/guides/items/:itemId" element={<GuideItemPage />} />
           <Route
             path="*"
             element={
@@ -71,12 +75,18 @@ export function App() {
 function Sidebar({ onSignOut }: { onSignOut: () => void }) {
   const [pending, setPending] = useState<number | undefined>(undefined);
   const [work, setWork] = useState<number | undefined>(undefined);
+  const [guides, setGuides] = useState<number | undefined>(undefined);
   const location = useLocation();
 
   const refresh = useCallback(() => {
     api
       .listQueue({ status: "pending" })
       .then((items) => setPending(items.length))
+      .catch(() => undefined);
+    // Guide items are the yard's, not a project's: they wait on the Guides page.
+    api
+      .listGuideItems({ status: "pending" })
+      .then((items) => setGuides(items.length))
       .catch(() => undefined);
     // Open work items across projects, from the counts the project list carries.
     api
@@ -127,6 +137,16 @@ function Sidebar({ onSignOut }: { onSignOut: () => void }) {
         </li>
         <li>
           <NavLink to="/projects">Projects</NavLink>
+        </li>
+        <li>
+          <NavLink to="/guides">
+            Guides
+            {guides !== undefined && guides > 0 ? (
+              <span className="count" aria-label={`${guides} waiting`}>
+                {guides}
+              </span>
+            ) : null}
+          </NavLink>
         </li>
         <li>
           <NavLink to="/activity">Activity</NavLink>
