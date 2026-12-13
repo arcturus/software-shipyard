@@ -1481,7 +1481,7 @@ describe("the decision card and the accounts of a change", () => {
     expect(card.attention.at(-1)).toBe("The agent's own point.");
     expect(card.notVerified).toEqual(["Nothing ran."]);
     expect(card.facts).toMatchObject({ files: 4, tier: 3, checksPassed: 0, checksFailed: 1, checksSkipped: 1, round: 0 });
-    expect(card.facts!.outsideSpec.sort()).toEqual(["(no area)", "docs"]);
+    expect([...card.facts!.outsideSpec].sort()).toEqual(["(no area)", "docs"]);
     expect(card.facts!.linesAdded).toBeGreaterThan(0);
     // The change waiting for a person carries the same card.
     const item = await core.getQueueItem("ship", change.itemId!);
