@@ -183,6 +183,7 @@ export const JOB_TYPE_LABEL: Record<JobType, string> = {
   review: "Review: a second agent reads the change",
   revise: "Revise: apply the review's findings",
   merge: "Merge, or hand the change to a person",
+  learn: "Learn: propose memory from your answers",
 };
 
 /** Jobs that call no agent and so cost nothing. */

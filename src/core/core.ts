@@ -170,6 +170,7 @@ const AUTOMATION_LABELS: Record<AutomationSetting, string> = {
   shapeOnArrival: "Shape new work items as they arrive",
   acceptTier1Specs: "Accept specs that stay in tier 1 areas",
   assumeInTier1: "Let the agent decide open points itself in tier 1 work",
+  learnAfterMerge: "Learn from answers after a merge",
 };
 /**
  * The policy a yard-level item is judged by. It has no areas, so only the kind's fixed tier counts:
@@ -867,6 +868,7 @@ export class Core implements ShipyardCore {
         await this.mergeAndRecord(project, policy, merged, change, actor, "change-review");
         await this.yard.commit(`item.accepted ${projectId}/${merged.id} by ${describe(actor)}`);
         await this.removeWorkspace(project, change.workItemId);
+        await this.requestLearn(projectId, change.workItemId);
         return merged;
       }
 
@@ -2342,6 +2344,8 @@ export class Core implements ShipyardCore {
           await this.mergeAndRecord(project, policy, { ...item, status: "accepted", decision }, change, system, "in-review");
           await this.yard.commit(`item.accepted ${project.id}/${item.id} by ${describe(system)} (auto)`);
           await this.removeWorkspace(project, work.id);
+          // The merge job still holds this work item, so the learn job waits for it to end.
+          await this.requestLearn(project.id, work.id);
           return { merged: true, change };
         } catch (error) {
           if (!(error instanceof ShipyardError)) throw error;
@@ -2591,6 +2595,7 @@ export class Core implements ShipyardCore {
           });
           await this.yard.commit(`change.merged-outside ${projectId}/${work.id}`);
           await this.removeWorkspace(project, work.id);
+          await this.requestLearn(projectId, work.id);
           result.merged.push(work.id);
           return;
         }
@@ -2742,6 +2747,14 @@ export class Core implements ShipyardCore {
       }
       this.assertBuildable(project, workItemId);
     }
+    if (input.type === "learn") {
+      const workItemId = input.params?.workItemId;
+      if (typeof workItemId !== "string" || !this.workExists(project.id, workItemId)) {
+        throw new ShipyardError("invalid", "A learn job needs params.workItemId naming a work item of this project.");
+      }
+      const problem = this.learnProblem(project.id, this.readWork(project.id, workItemId));
+      if (problem) throw new ShipyardError("conflict", problem);
+    }
     if ((CHANGE_TASKS as readonly string[]).includes(input.type)) {
       const workItemId = input.params?.workItemId;
       if (typeof workItemId !== "string" || !this.workExists(project.id, workItemId)) {
@@ -2762,6 +2775,53 @@ export class Core implements ShipyardCore {
       }
     }
     return { project, handler, input: clean({ projectId: project.id, type: input.type, budgetUsd, params: input.params }) };
+  }
+
+  /**
+   * Why a learn job cannot run for this work item, or undefined when it can. It needs a merged
+   * change and something the owner said while settling the work: an answered or discarded open
+   * question or a replaced assumption of the accepted spec, or a note on a rejected spec or change.
+   */
+  private learnProblem(projectId: string, work: WorkItem): string | undefined {
+    if (work.status !== "done" || !work.mergeCommit) {
+      return `Work item ${work.id} is ${work.status}${work.status === "done" ? " without a recorded merge" : ""}; only a work item whose change was merged can be learned from.`;
+    }
+    const spec = this.specOf(projectId, work.id);
+    if (!spec) return `Work item ${work.id} has no accepted spec to learn from.`;
+    const settled = specQuestions(spec.openQuestions ?? [], spec.questions).some(
+      (question) => question.state === "answered" || question.state === "discarded",
+    );
+    const replaced = specAssumptions(spec.assumptions, spec.assumptionRecords).some((record) => record.state === "replaced");
+    if (settled || replaced || this.rejectionNotes(projectId, work.id).length > 0) return undefined;
+    return `Work item ${work.id} has nothing the owner said to learn from: its accepted spec has no answered or discarded question and no replaced assumption, and no rejected spec or change of it carries a note.`;
+  }
+
+  /** The notes people left when they rejected a spec or a change of this work item, oldest first. */
+  private rejectionNotes(projectId: string, workItemId: string): QueueItem[] {
+    const found: QueueItem[] = [];
+    for (const file of this.yard.list("projects", projectId, "queue")) {
+      if (!file.endsWith(".md")) continue;
+      const item = this.readItem(projectId, file.slice(0, -3));
+      if (item.status !== "rejected" || (item.kind !== "spec" && item.kind !== "change")) continue;
+      if ((item.payload as { workItemId?: unknown } | undefined)?.workItemId !== workItemId) continue;
+      if (item.decision?.by.kind !== "human" || !isText(item.decision.note)) continue;
+      found.push(item);
+    }
+    return found.sort((a, b) => (a.decision?.at ?? "").localeCompare(b.decision?.at ?? ""));
+  }
+
+  /**
+   * After a merge was recorded and committed: asks for the learn job when `automation.learnAfterMerge`
+   * is on. A work item with nothing to learn from starts nothing (logged as skipped). Never throws.
+   */
+  private async requestLearn(projectId: string, workItemId: string): Promise<void> {
+    try {
+      const project = this.loadProject(projectId);
+      if (!project.automation?.learnAfterMerge?.enabled) return;
+      await this.requestAutoStart(project, "learn", workItemId, "learnAfterMerge");
+    } catch (error) {
+      console.warn(`shipyard: could not ask for the learn job of ${workItemId}: ${errorText(error)}`);
+    }
   }
 
   /**
@@ -2816,7 +2876,7 @@ export class Core implements ShipyardCore {
    */
   private async requestAutoStart(
     project: Project,
-    type: "build" | "shape",
+    type: "build" | "shape" | "learn",
     workItemId: string,
     setting: AutomationSetting,
   ): Promise<Job | undefined> {

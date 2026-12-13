@@ -143,7 +143,7 @@ function createApi(state: MockState) {
       ? { allowed: false, reason: `this item is already ${i.status}.` }
       : { allowed: true, reason: i.tier === 3 ? "Tier 3: the owner decides in the web app." : "Tier 2: the owner may decide." };
 
-  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape", "build", "open-pr", "review", "revise", "merge"];
+  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape", "build", "open-pr", "review", "revise", "merge", "learn"];
   /** The tasks of a built change. Each runs only when it is the change's `next`. */
   const CHAIN: JobType[] = ["open-pr", "review", "revise", "merge"];
   const FREE: JobType[] = ["intake", "open-pr", "merge"];

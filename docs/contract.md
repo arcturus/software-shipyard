@@ -474,7 +474,7 @@ build -> open-pr -> review -> (revise -> review)* -> merge
 ### Contract
 
 - `Project.automation?: AutomationSettings` = `{ buildOnSpecAccepted?: AutomationSwitch, shapeOnArrival?: AutomationSwitch }`, with `AutomationSwitch = { enabled: boolean, budgetUsd: number }`. A missing field or switch means off, so an existing `project.yaml` loads unchanged with both switches off. `UpdateProjectInput.automation` takes the same shape; each switch given replaces the stored one, and a switch not given is left as it is.
-- `getWorkItem` also returns `autoStart?: PendingAutoStart` (`{ projectId, workItemId, type: "build" | "shape", setting, budgetUsd, requestedAt, workCreatedAt }`) while an automatic start of that item is waiting for the project to be free.
+- `getWorkItem` also returns `autoStart?: PendingAutoStart` (`{ projectId, workItemId, type: "build" | "shape" | "learn", setting, budgetUsd, requestedAt, workCreatedAt }`) while an automatic start of that item is waiting for the project to be free.
 
 ### Rules (core)
 
@@ -712,6 +712,38 @@ It acts as the owner. The form is checked before the core is called (400 otherwi
 - **Edit project**: the fourth switch in "Automatic steps". **Project page**: its state.
 - **Review item (spec)** and **work item page**: an "Assumptions" section apart from open questions, each with the question, the assumption and the reason, or the owner's answer. While the spec is pending, each has Replace (with an answer) and, once replaced, Put back.
 - **Queue**: an automatically accepted spec says how many assumptions it carried.
+
+## Learn after merge: memory proposals from the owner's answers
+
+After a work item's change is merged, a `learn` job proposes memory entries from what the owner said while settling it, so the next shape job does not ask the same thing again. Nothing is written to memory except through the review queue. This overrides anything above that disagrees. Types: `JOB_TYPES` (`learn`), `AutomationSettings.learnAfterMerge`, `PendingAutoStart.type`.
+
+### Contract
+
+- `AutomationSettings.learnAfterMerge?: AutomationSwitch`, the fifth switch. It starts a job, so it needs `budgetUsd > 0` to be on. Absent or off: no learn job starts by itself.
+- The `learn` job type, `params: { workItemId }`. It uses a worker and needs a checkout; the worker gets read-only access.
+
+### Rules (core)
+
+- `checkJobInput` accepts `learn` only for a work item that is `done`, has a `mergeCommit` and an accepted spec, and has something the owner said: an `answered` or `discarded` record in the spec's `questions`, a `replaced` record in its `assumptionRecords`, or a note a `human` left when rejecting a `spec` or `change` item of the work item. Anything else is `conflict`; a missing or unknown `workItemId` is `invalid`. This holds for a start by hand and for an automatic one.
+- After a merge is recorded and committed, the core asks for a `learn` job with the switch's budget when `learnAfterMerge` is on. This covers a change the owner (or an agent on instruction) accepted, a tier 1 change the `merge` job merged by itself, and a pull request merged on GitHub that `intake` noticed. The usual automatic start rules apply: a busy project makes it wait, and a work item with nothing to learn from starts nothing and logs `automation.skipped`.
+- Only `updateProject` sets the switch, so only a `human` via `web` can (`forbidden` otherwise). No MCP tool changes it.
+
+### The `learn` job
+
+- Input to the worker: the accepted spec, each open question with its state and the owner's answer or reason, the assumptions the owner replaced, the notes on rejected specs and changes of the work item, the files of the merged change, the memory entries in the spec's `memoryRefs` in full, and every memory entry by title.
+- Output: `proposals`, zero or more, each `{ kind, title, body, sourceQuote, whyRecurs }`. `kind` is `decision` or `system-map` only, because shape jobs read only those two kinds. There is no update proposal: the agent is told to propose nothing for a point an existing entry already covers.
+- The handler drops a proposal whose `sourceQuote` is not found (ignoring case, spacing and surrounding quotes) in something the owner said on this work item, and one whose kind and title repeat a memory entry or a pending item. Each kept proposal is proposed with `ctx.propose`: its body ends with a line naming the work item, its `anchor.commit` is the `mergeCommit`, its `evidence` quotes the source and says why it will matter again and names the work item, and its `payload` is `{ workItemId, source, quote, whyRecurs }`. The core gives it the tier the policy gives that kind.
+- A run with no proposal succeeds with no `itemIds`; its summary starts "Nothing was worth keeping".
+
+### HTTP API
+
+- `PATCH /api/projects/:id` also accepts `automation.learnAfterMerge` as `{ enabled, budgetUsd }`, with `budgetUsd > 0` when `enabled` (400 otherwise).
+- `POST /api/projects/:id/jobs` accepts `type: "learn"` with `params: { workItemId }`.
+
+### Web
+
+- **Edit project**: the fifth switch in "Automatic steps", "Learn from answers after a merge", with its budget. **Project page**: its state.
+- **Work item page**, once done: a "Learn" section with a Learn button and a budget, and each learn job of the item with its status, its summary and each proposal it made, linked to the queue, with its status.
 
 ## Guides: pinned text from GitHub in the agents' instructions
 

@@ -572,6 +572,12 @@ function Definition({ project }: { project: Project }) {
                 </div>
               ) : null}
             </li>
+            <li>
+              Learn from answers after a merge:{" "}
+              {project.automation?.learnAfterMerge?.enabled
+                ? `on, budget ${formatUsd(project.automation.learnAfterMerge.budgetUsd)} each`
+                : "off"}
+            </li>
           </ul>
         </dd>
       </div>

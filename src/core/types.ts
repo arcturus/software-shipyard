@@ -124,6 +124,9 @@ export interface AutomationSwitch {
  *   spec. The core keeps them only in specs whose named areas all exist with tier 1 in effect; in
  *   any other spec, or with the switch off, each one is turned into an open question before the
  *   spec is stored. It starts no job, so its `budgetUsd` is ignored and may be 0.
+ * - learnAfterMerge: when a work item's change is merged (through the shipyard, or on GitHub and
+ *   noticed by intake), start the `learn` job for it, if the owner said something to learn from
+ *   (see the `learn` job type). Proposals still go through the review queue.
  * Jobs started this way record `{ kind: "system", id: "automation", via: "job" }` as `startedBy`.
  * When the project has no free slot (see `Project.concurrency`), or the work item already has
  * a job, the start waits and runs when it can.
@@ -133,9 +136,16 @@ export interface AutomationSettings {
   shapeOnArrival?: AutomationSwitch;
   acceptTier1Specs?: AutomationSwitch;
   assumeInTier1?: AutomationSwitch;
+  learnAfterMerge?: AutomationSwitch;
 }
 
-export const AUTOMATION_SETTINGS = ["buildOnSpecAccepted", "shapeOnArrival", "acceptTier1Specs", "assumeInTier1"] as const;
+export const AUTOMATION_SETTINGS = [
+  "buildOnSpecAccepted",
+  "shapeOnArrival",
+  "acceptTier1Specs",
+  "assumeInTier1",
+  "learnAfterMerge",
+] as const;
 /** Settings that start no job, so they need no budget to be on. */
 export const BUDGETLESS_AUTOMATION_SETTINGS: readonly AutomationSetting[] = ["acceptTier1Specs", "assumeInTier1"];
 export type AutomationSetting = (typeof AUTOMATION_SETTINGS)[number];
@@ -144,7 +154,7 @@ export type AutomationSetting = (typeof AUTOMATION_SETTINGS)[number];
 export interface PendingAutoStart {
   projectId: string;
   workItemId: string;
-  type: "build" | "shape";
+  type: "build" | "shape" | "learn";
   setting: AutomationSetting;
   /** The switch's budget when the start was requested. */
   budgetUsd: number;
@@ -843,6 +853,11 @@ export interface GuideSource {
  * revise: the building agent applies the review's findings (worker).
  * merge: merge the change if the policy allows, otherwise hand it to a person (no worker).
  *   The last four take params: { workItemId } and run only when they are the change's `next` task.
+ * learn: propose memory entries from what the owner said while settling a merged work item;
+ *   params: { workItemId } (worker, needs a checkout). Runs only for a `done` work item with a
+ *   `mergeCommit` and something the owner said: an answered or discarded open question or a
+ *   replaced assumption of its accepted spec, or a note on a rejected spec or change of it.
+ *   Every proposal goes through the review queue; the job never writes memory itself.
  */
 export const JOB_TYPES = [
   "relearn-map",
@@ -854,6 +869,7 @@ export const JOB_TYPES = [
   "review",
   "revise",
   "merge",
+  "learn",
 ] as const;
 export type JobType = (typeof JOB_TYPES)[number];
 

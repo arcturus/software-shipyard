@@ -61,6 +61,7 @@ export const automationSchema = z.strictObject({
   shapeOnArrival: automationSwitchSchema.optional(),
   acceptTier1Specs: budgetlessSwitchSchema.optional(),
   assumeInTier1: budgetlessSwitchSchema.optional(),
+  learnAfterMerge: automationSwitchSchema.optional(),
 });
 
 /** Form only; the core checks it again and decides who may set it. Only intake can be scheduled. */
