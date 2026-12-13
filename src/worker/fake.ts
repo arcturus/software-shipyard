@@ -62,6 +62,26 @@ export function fakeShapeOutput(instructions: string) {
   };
 }
 
+/**
+ * A plausible learn output: one decision quoting the first answer of the owner found in the
+ * instructions ("**The owner's answer:** ..."), or no proposal when there is none.
+ */
+export function fakeLearnOutput(instructions: string) {
+  const answer = /^\s*\*\*The owner's answer:\*\* (.+)$/m.exec(instructions)?.[1]?.trim();
+  if (!answer) return { proposals: [] };
+  return {
+    proposals: [
+      {
+        kind: "decision",
+        title: `The owner's answer: ${answer.length > 60 ? `${answer.slice(0, 57)}...` : answer}`,
+        body: `Placeholder from the fake worker. The owner answered: ${answer}`,
+        sourceQuote: answer,
+        whyRecurs: "Placeholder from the fake worker: no model judged whether this will recur.",
+      },
+    ],
+  };
+}
+
 /** Where the fake worker writes during a build, relative to the worktree. */
 export function fakeBuildPath(): string {
   return process.env["SHIPYARD_FAKE_BUILD_PATH"]?.trim() || "docs/fake-change.md";
@@ -169,6 +189,7 @@ export function fakeReview(instructions: string) {
 export function fakeOutputFor(task: WorkerTask): unknown {
   const properties = (task.outputSchema.properties ?? {}) as Record<string, unknown>;
   if ("assessments" in properties) return fakeRelearnPolicyOutput(task.instructions);
+  if ("proposals" in properties) return fakeLearnOutput(task.instructions);
   if ("acceptanceCriteria" in properties) return fakeShapeOutput(task.instructions);
   if ("findings" in properties && "criteria" in properties) return fakeReview(task.instructions);
   // A revision is a build that also answers the review's findings.
