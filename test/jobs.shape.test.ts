@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { BudgetStop, WorkerError, type QueueItem, type SpecPayload, type WorkerTask } from "../src/core/types.js";
+import { BudgetStop, TooLongError, WorkerError, type QueueItem, type SpecPayload, type WorkerTask } from "../src/core/types.js";
 import { handlers } from "../src/jobs/index.js";
 import {
   ALWAYS_OPEN_QUESTIONS,
@@ -120,6 +120,74 @@ describe("shape handler", () => {
     });
     expect(job.spentUsd).toBeCloseTo(0.4);
     expect(summary).toContain("governing tier 2");
+  });
+
+  it("proposes the fake worker's spec with its card", async () => {
+    const { ctx, proposed } = stubContext(createFakeWorker(), {
+      type: "shape",
+      repoPath: repo,
+      params: { workItemId: "w-1" },
+      workItems: [workItem("w-1")],
+      codeAreas: [area("api", 2)],
+    });
+    await shapeHandler.run(ctx);
+    const card = (proposed[0]!.payload as SpecPayload).card;
+    expect(card?.headline).toMatch(/fake worker/);
+    expect(card?.attention).toHaveLength(1);
+    expect(card?.notVerified).toHaveLength(1);
+  });
+
+  it("passes the card on, and asks once for a shorter spec when the core refuses one as too long", async () => {
+    const tasks: WorkerTask[] = [];
+    const card = { headline: "Refuse negative budgets when a job starts.", attention: [], notVerified: ["The web form."] };
+    const worker = createFakeWorker((task) => {
+      tasks.push(task);
+      return { output: output({ spec: tasks.length === 1 ? "A long spec." : "A short spec.", card }), costUsd: 0.1 };
+    });
+    const refusal = "body is 300 words; the limit is 250. Shorten body.";
+    const { ctx, proposed, logs } = stubContext(worker, {
+      type: "shape",
+      repoPath: repo,
+      params: { workItemId: "w-1" },
+      workItems: [workItem("w-1")],
+      codeAreas: [area("api", 2)],
+      memory: [memoryEntry("decision", "caps", "Every job has a spending cap.")],
+      proposeCheck: (input) => {
+        if (input.body === "A long spec.") throw new TooLongError("body", refusal);
+      },
+    });
+    const { summary } = await shapeHandler.run(ctx);
+    expect(tasks).toHaveLength(2);
+    expect(tasks[1]!.access).toBe("read-only");
+    expect(tasks[1]!.instructions).toContain("## Your answer was too long");
+    expect(tasks[1]!.instructions).toContain(refusal);
+    expect(proposed).toHaveLength(1);
+    expect(proposed[0]!.body).toBe("A short spec.");
+    expect((proposed[0]!.payload as SpecPayload).card).toEqual(card);
+    expect(logs.join("\n")).toContain(refusal);
+    expect(summary).toContain("Cost $0.20");
+  });
+
+  it("fails with the core's message, and puts the work item back, when the shorter spec is still too long", async () => {
+    const tasks: WorkerTask[] = [];
+    const worker = createFakeWorker((task) => {
+      tasks.push(task);
+      return { output: output(), costUsd: 0.1 };
+    });
+    const refusal = "acceptanceCriteria[0] is 40 words; the limit is 30. Shorten acceptanceCriteria[0].";
+    const { ctx, proposed, statusMoves } = stubContext(worker, {
+      type: "shape",
+      repoPath: repo,
+      params: { workItemId: "w-1" },
+      workItems: [workItem("w-1")],
+      proposeCheck: () => {
+        throw new TooLongError("acceptanceCriteria[0]", refusal);
+      },
+    });
+    await expect(shapeHandler.run(ctx)).rejects.toThrow(refusal);
+    expect(tasks).toHaveLength(2);
+    expect(proposed).toEqual([]);
+    expect(statusMoves).toEqual(["new->shaping", "shaping->new"]);
   });
 
   it("takes the most restrictive tier, drops unknown areas and invented memory references", async () => {

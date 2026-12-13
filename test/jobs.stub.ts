@@ -97,7 +97,13 @@ export interface StubOptions {
   synced?: { merged: string[]; closed: string[] } | Error;
   /** Makes submitChange fail, as the core does for a tier 0 file. */
   submitError?: Error;
+  /** Called with each submitChange input (`n` counts from 1) before it is recorded; may throw, as the core does for text over a limit. */
+  submitCheck?: (input: SubmitInput, n: number) => void;
+  /** Called with each propose input (`n` counts from 1) before it is recorded; may throw. */
+  proposeCheck?: (input: ProposeInput, n: number) => void;
 }
+
+export type SubmitInput = Parameters<JobContext["submitChange"]>[1];
 
 /** A built change waiting for its next task. */
 export function workChange(workItemId: string, extra: Partial<WorkChange> = {}): WorkChange {
@@ -173,7 +179,9 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
   const commits: string[] = [];
   let workspacePath: string | undefined;
   let change: WorkChange | undefined = options.change ? structuredClone(options.change) : undefined;
-  const submitted: { account: string; checks: WorkChange["checks"] }[] = [];
+  const submitted: SubmitInput[] = [];
+  let submitCalls = 0;
+  let proposeCalls = 0;
   const reviews: ReviewInput[] = [];
   const workspaceRequests: { id: string; reset: boolean }[] = [];
   const calls: string[] = [];
@@ -206,6 +214,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
     // The handler tests do not look at the transcript; the core's tests cover it.
     transcript: { startTask: () => {}, append: () => {} },
     propose: async (input) => {
+      options.proposeCheck?.(input, ++proposeCalls);
       proposed.push(input);
       return { id: `q-${proposed.length}`, projectId: "demo", status: "pending", ...input } as unknown as QueueItem;
     },
@@ -273,6 +282,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
       if (options.submitError) throw options.submitError;
       const item = find(id);
       if (!lastCommit) throw new Error("submitChange before commitWorkspace");
+      options.submitCheck?.(input, ++submitCalls);
       submitted.push(input);
       const files = lastCommit.files;
       const base = {

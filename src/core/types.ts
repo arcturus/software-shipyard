@@ -342,6 +342,75 @@ export interface SpecPayload {
    * exists with tier 1 in effect. Otherwise each becomes an open question (see `assumptionQuestion`).
    */
   assumptions?: SpecAssumption[];
+  /** The decision card the owner reads first. Absent on specs drafted before cards existed. */
+  card?: DecisionCard;
+}
+
+// ---------------------------------------------------------- decision cards
+
+/**
+ * Every limit on what agents write, in one place. The core refuses output over a limit with a
+ * `TooLongError` naming the field; the job then asks the agent once to shorten it.
+ */
+export const TEXT_LIMITS = {
+  /** Words in a card's headline. */
+  headlineWords: 25,
+  /** Bullets the agent may give under "Worth your attention". */
+  attentionItems: 4,
+  /** Bullets under "Not verified". */
+  notVerifiedItems: 3,
+  /** Words in the builder's account of a change. */
+  builderAccountWords: 200,
+  /** Words in the reviser's account of one round. */
+  reviserAccountWords: 120,
+  /** Words in a spec's body. */
+  specBodyWords: 250,
+  /** Words in each acceptance criterion. */
+  criterionWords: 30,
+  /** Words in the reason given for each memory reference. */
+  memoryRefWhyWords: 20,
+  /** Words in each bullet of a card. */
+  bulletWords: 25,
+} as const;
+
+/**
+ * The short card shown first on a spec or a change; everything else sits under "Details".
+ * - headline: one sentence. A spec: what will be done. A change: what was done and whether checks passed.
+ * - attention: only what is unusual or risky. Empty means "Nothing unusual". On a change the core
+ *   puts its own required lines first (failed or skipped check, area outside the spec, path in no
+ *   area, escalation, assumption, deleted file, new dependency), whatever the agent wrote.
+ * - notVerified: what the agent could not check.
+ * - facts: change only, computed by the core; an agent cannot set them.
+ */
+export interface DecisionCard {
+  headline: string;
+  attention: string[];
+  notVerified: string[];
+  facts?: ChangeFacts;
+}
+
+/** What an agent may write on a card. */
+export type DecisionCardInput = Pick<DecisionCard, "headline" | "attention" | "notVerified">;
+
+/** The facts the core adds to a change's card when the change is submitted. */
+export interface ChangeFacts {
+  files: number;
+  linesAdded: number;
+  linesRemoved: number;
+  tier: Tier;
+  checksPassed: number;
+  checksFailed: number;
+  /** Configured checks that did not run. */
+  checksSkipped: number;
+  /** As `ChangePayload.outsideSpec`. */
+  outsideSpec: string[];
+  /** 0 for the build; for a revision, the rounds the change had used when it was submitted. */
+  round: number;
+}
+
+/** Words in a text, counted as runs of non-space characters. */
+export function countWords(text: string): number {
+  return text.split(/\s+/).filter(Boolean).length;
 }
 
 /** One open point the shaping agent settled itself, with the narrowest reading, easiest to undo. */
@@ -456,7 +525,7 @@ export interface CheckResult {
 }
 
 /**
- * Payload of a `change` item. The item's body is the agent's account of what it did.
+ * Payload of a `change` item. The item's body is the agents' accounts by round (see `WorkChange.accounts`).
  * The core recomputes `files` and `tier` from git and the policy; a job cannot set them.
  */
 export interface ChangePayload {
@@ -481,6 +550,24 @@ export interface ChangePayload {
    * the branch had moved since the build. `headCommit` is then that update commit.
    */
   update?: ChangeUpdate;
+  /**
+   * The decision card of the latest build or revision: the agent's headline and bullets, the core's
+   * required attention lines first, and the facts the core computed. Absent on changes built
+   * before cards existed.
+   */
+  card?: DecisionCard;
+}
+
+/** The account of one build or revision, kept as written; a later round never rewrites it. */
+export interface ChangeAccount {
+  /** 0 for the build; for a revision, the rounds the change had used when it was submitted. */
+  round: number;
+  /** The agent's own words, within `TEXT_LIMITS` (builder or reviser). */
+  account: string;
+  /** What the job added beneath it: each acceptance criterion, the answers to findings, notes. */
+  details?: string;
+  at: string;
+  jobId: string;
 }
 
 /**
@@ -574,8 +661,13 @@ export type ChangeTask = (typeof CHANGE_TASKS)[number];
  * always computed by the core.
  */
 export interface WorkChange extends ChangePayload {
-  /** The building agent's account of what it did, in markdown. Replaced after each revision. */
+  /**
+   * The latest account in markdown (its words, then its details). Replaced after each revision;
+   * kept so that older changes, which have no `accounts`, read as before.
+   */
   account: string;
+  /** Every account by round, oldest first. Absent on changes built before rounds were kept. */
+  accounts?: ChangeAccount[];
   /**
    * What happens next: a task (a job to run), "decision" (waiting for a person, see `itemId`),
    * or null when the change is finished (merged or discarded).
@@ -947,6 +1039,17 @@ export class ShipyardError extends Error {
   }
 }
 
+/** Thrown by the core when an agent's text is over a limit of `TEXT_LIMITS`. `field` names it. */
+export class TooLongError extends ShipyardError {
+  constructor(
+    public readonly field: string,
+    message: string,
+  ) {
+    super("invalid", message);
+    this.name = "TooLongError";
+  }
+}
+
 // ------------------------------------------------------------------ worker
 
 /**
@@ -1054,8 +1157,15 @@ export interface JobContext {
    * For build and revise, after the last commit and the checks. Records the change (files and
    * tier computed by the core; refused when a file is at tier 0 or nothing changed), pushes to
    * the pull request if there is one, and sets what comes next.
+   * `account` is the agent's own words, at most `TEXT_LIMITS.builderAccountWords` for a build and
+   * `reviserAccountWords` for a revision; `details` is what the job adds beneath it. A text over a
+   * limit, or a card over one, is refused with a `TooLongError`. The core adds the facts and its
+   * required attention lines to the card, and makes a headline when none is given.
    */
-  submitChange(workItemId: string, input: { account: string; checks: CheckResult[] }): Promise<WorkChange>;
+  submitChange(
+    workItemId: string,
+    input: { account: string; details?: string; card?: DecisionCardInput; checks: CheckResult[] },
+  ): Promise<WorkChange>;
   getChange(workItemId: string): Promise<WorkChange>;
   getChangeDiff(workItemId: string): Promise<{ diff: string; truncated: boolean; available: boolean }>;
   /** For open-pr: pushes the branch and opens the pull request. */

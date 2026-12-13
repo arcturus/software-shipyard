@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { DELETE_TOOL, claudeOptions, createClaudeWorker, describeToolUse, readOnlyGate, writeGate } from "../src/worker/claude.js";
-import { createFakeWorker, FAKE_RELEARN_MAP_OUTPUT } from "../src/worker/fake.js";
+import { createFakeWorker, FAKE_RELEARN_MAP_OUTPUT, fakeBuildText, fakeShapeOutput } from "../src/worker/fake.js";
 import { deleteFile } from "../src/worker/paths.js";
 import { reviewInstructions, reviewJsonSchema, reviewOutputSchema } from "../src/jobs/review.js";
 import { reviseJsonSchema, reviseOutputSchema } from "../src/jobs/revise.js";
-import { reviewPassed, type ReviewRound } from "../src/core/types.js";
+import { TEXT_LIMITS, countWords, reviewPassed, type ReviewRound } from "../src/core/types.js";
 import { createShellRunner } from "../src/jobs/runner.js";
 import type { WorkerTask } from "../src/core/types.js";
 
@@ -414,6 +414,33 @@ describe("fake worker, build", () => {
     expect(output.summary).toContain("docs/fake-change.md");
     expect(output.criteria).toHaveLength(1);
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("returns a card within the limits for a spec and a change, and writes nothing when asked read-only", async () => {
+    const within = (card: { headline: string; attention: string[]; notVerified: string[] }) => {
+      expect(countWords(card.headline)).toBeLessThanOrEqual(TEXT_LIMITS.headlineWords);
+      expect(card.attention.length).toBeLessThanOrEqual(TEXT_LIMITS.attentionItems);
+      expect(card.notVerified.length).toBeLessThanOrEqual(TEXT_LIMITS.notVerifiedItems);
+      for (const line of [...card.attention, ...card.notVerified]) expect(countWords(line)).toBeLessThanOrEqual(TEXT_LIMITS.bulletWords);
+    };
+    const spec = fakeShapeOutput("");
+    within(spec.card);
+    expect(countWords(spec.spec)).toBeLessThanOrEqual(TEXT_LIMITS.specBodyWords);
+
+    const dir = mkdtempSync(path.join(tmpdir(), "shipyard-fakebuild-"));
+    const built = (await withPath(undefined, () => createFakeWorker().run(buildTask(dir)))).output as ReturnType<typeof fakeBuildText>;
+    within(built.card);
+    expect(countWords(built.summary)).toBeLessThanOrEqual(TEXT_LIMITS.builderAccountWords);
+    const revised = (await createFakeWorker().run(buildTask(dir, { outputSchema: reviseJsonSchema }))).output as ReturnType<typeof fakeBuildText>;
+    expect(countWords(revised.summary)).toBeLessThanOrEqual(TEXT_LIMITS.reviserAccountWords);
+
+    // The shortening retry of a build is read-only: the fake answers in words and writes nothing.
+    const empty = mkdtempSync(path.join(tmpdir(), "shipyard-fakebuild-"));
+    const shortened = await createFakeWorker().run(buildTask(empty, { access: "read-only" }));
+    within((shortened.output as ReturnType<typeof fakeBuildText>).card);
+    expect(readdirSync(empty)).toEqual([]);
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(empty, { recursive: true, force: true });
   });
 
   it("writes where SHIPYARD_FAKE_BUILD_PATH says and asks the guard", async () => {

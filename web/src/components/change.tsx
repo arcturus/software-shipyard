@@ -1,18 +1,128 @@
 import { useMemo, type ReactNode } from "react";
 import type {
+  ChangeFacts,
   ChangePayload,
   ChangedFile,
   CheckResult,
   CodeArea,
+  DecisionCard,
   PullRequestRef,
   ReviewFinding,
   ReviewRound,
   Tier,
+  WorkChange,
 } from "../../../src/core/types";
 import { api } from "../api";
 import { MAX_REVIEW_ROUNDS, TIER_CHANGE_HELP, formatDateTime, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
-import { ErrorNote, Loading, TierBadge } from "./ui";
+import { ErrorNote, Loading, Markdown, TierBadge } from "./ui";
+
+// ---------------------------------------------------------- decision card
+
+/** The decision card of a spec or change payload, if it has one. Items from before cards existed have none. */
+export function cardOf(payload: unknown): DecisionCard | undefined {
+  const card = (payload as { card?: Partial<DecisionCard> } | undefined)?.card;
+  if (!card || typeof card.headline !== "string" || !Array.isArray(card.attention) || !Array.isArray(card.notVerified)) {
+    return undefined;
+  }
+  return card as DecisionCard;
+}
+
+function factPhrases(facts: ChangeFacts): string[] {
+  const ran = facts.checksPassed + facts.checksFailed;
+  const checks =
+    ran + facts.checksSkipped === 0
+      ? "no checks configured"
+      : [
+          `${facts.checksPassed} ${facts.checksPassed === 1 ? "check" : "checks"} passed`,
+          ...(facts.checksFailed ? [`${facts.checksFailed} failed`] : []),
+          ...(facts.checksSkipped ? [`${facts.checksSkipped} not run`] : []),
+        ].join(", ");
+  return [
+    `${facts.files} ${facts.files === 1 ? "file" : "files"}, +${facts.linesAdded} −${facts.linesRemoved} lines`,
+    `tier ${facts.tier}`,
+    checks,
+    facts.outsideSpec.length ? `outside the spec: ${facts.outsideSpec.join(", ")}` : "inside the spec's areas",
+    facts.round === 0 ? "as built" : `revision after round ${facts.round}`,
+  ];
+}
+
+/**
+ * The short card shown first on a spec or a change: the headline, what is worth the owner's
+ * attention and what was not verified. On a change, the facts and the first attention lines come
+ * from the shipyard, not the agent.
+ */
+export function DecisionCardView({ card }: { card: DecisionCard }) {
+  return (
+    <section className="panel decision-card" aria-label="Decision card">
+      <p className="decision-card-headline">
+        <strong>{card.headline}</strong>
+      </p>
+      {card.facts ? <p className="muted decision-card-facts">{factPhrases(card.facts).join(" · ")}</p> : null}
+      <h4>Worth your attention</h4>
+      {card.attention.length === 0 ? (
+        <p className="muted">Nothing unusual</p>
+      ) : (
+        <ul className="decision-card-attention">
+          {card.attention.map((line, i) => (
+            <li key={i}>{line}</li>
+          ))}
+        </ul>
+      )}
+      <h4>Not verified</h4>
+      {card.notVerified.length === 0 ? (
+        <p className="muted">Nothing listed</p>
+      ) : (
+        <ul>
+          {card.notVerified.map((line, i) => (
+            <li key={i}>{line}</li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Everything below the card, under a closed "Details". Without a card (an item from before cards
+ * existed) the content is shown as it always was. `open` forces it open, for example while editing.
+ */
+export function FoldedDetails({ folded, open, children }: { folded: boolean; open?: boolean; children: ReactNode }) {
+  if (!folded) return <>{children}</>;
+  return (
+    <details className="item-details" open={open || undefined}>
+      <summary>Details</summary>
+      {children}
+    </details>
+  );
+}
+
+/** A change's accounts, one per round, oldest first; a change from before rounds were kept shows its one account. */
+export function AccountsByRound({ change }: { change: Pick<WorkChange, "account" | "accounts"> }) {
+  const accounts = Array.isArray(change.accounts) ? change.accounts : [];
+  if (accounts.length === 0) {
+    return (
+      <div className="body-box">
+        <Markdown text={change.account} />
+      </div>
+    );
+  }
+  return (
+    <ol className="accounts-by-round plain-list">
+      {accounts.map((entry) => (
+        <li key={`${entry.round}-${entry.at}`}>
+          <h4>
+            {entry.round === 0 ? "Build" : `Revision after round ${entry.round}`}{" "}
+            <span className="muted">{formatDateTime(entry.at)}</span>
+          </h4>
+          <div className="body-box">
+            <Markdown text={entry.details ? `${entry.account}\n\n${entry.details}` : entry.account} />
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+}
 
 export function isChangePayload(payload: unknown): payload is ChangePayload {
   const p = payload as Partial<ChangePayload> | undefined;

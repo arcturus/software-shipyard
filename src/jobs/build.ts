@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   ShipyardError,
+  TEXT_LIMITS,
   specAssumptions,
   specQuestions,
   type ChangePayload,
@@ -18,7 +19,16 @@ import {
   type WorkSpec,
   type Workspace,
 } from "../core/types.js";
-import { nextStep, plural, requireCheckout, runWorkerTask, toJsonSchema } from "./common.js";
+import {
+  cardSchema,
+  nextStep,
+  plural,
+  requireCheckout,
+  runWorkerTask,
+  shortenInstructions,
+  submitWithShortening,
+  toJsonSchema,
+} from "./common.js";
 import { implementAndCheck, writeGuardFor, type ImplementDeps } from "./implement.js";
 import { createShellRunner } from "./runner.js";
 import { wrapUntrusted } from "./shape.js";
@@ -26,10 +36,13 @@ import { wrapUntrusted } from "./shape.js";
 // ------------------------------------------------------------------ output
 
 export const buildOutputSchema = z.object({
+  card: cardSchema("What was done. The shipyard adds the check results itself.").optional(),
   summary: z
     .string()
     .min(1)
-    .describe("Markdown, 80 to 250 words: what you changed and why, naming the files, for the person who will review the change."),
+    .describe(
+      `Your account, markdown, at most ${TEXT_LIMITS.builderAccountWords} words, for a reader who has the diff and the spec: why the change is shaped as it is, what was left out, and what you are unsure about. Do not list files or describe edits the diff shows.`,
+    ),
   criteria: z
     .array(
       z.object({
@@ -292,7 +305,10 @@ export function buildInstructions(input: {
     "",
     "## What to return",
     "",
-    "- `summary`: markdown, 80 to 250 words, for the reviewer: what you changed and why, naming files by repo-relative path in backticks. Cover the whole change, not only your last edit.",
+    "The owner reads the card first, with the diff and the spec at hand. The shipyard refuses an answer over any word limit below, and adds the files, lines, tier and check results to the card itself.",
+    "",
+    cardInstruction("what was done"),
+    `- \`summary\`: your account, markdown, at most ${TEXT_LIMITS.builderAccountWords} words: why the change is shaped as it is, what was left out, and what you are unsure about. Do not list files or describe edits the diff shows. Cover the whole change, not only your last edit.`,
     "- `criteria`: one entry for each acceptance criterion, with its text copied exactly, whether the change meets it, and how (the file and test) or why not. Say `met: false` when you are not sure.",
     "- `notes`: anything the reviewer should know: what you left undone, a write that was refused, a doubt, a risk, an open question you met. Empty if none.",
     "",
@@ -341,10 +357,20 @@ export async function memoryForSpec(
   return { cited, decisions };
 }
 
+/** The line of "What to return" that asks for the card, with its limits. */
+export function cardInstruction(headline: string): string {
+  return `- \`card\`: the short card the owner decides from. \`headline\`: one sentence, at most ${TEXT_LIMITS.headlineWords} words, on ${headline}. \`attention\`: zero to ${TEXT_LIMITS.attentionItems} bullets, at most ${TEXT_LIMITS.bulletWords} words each, only for what is unusual or risky; empty is a valid and common answer. \`notVerified\`: zero to ${TEXT_LIMITS.notVerifiedItems} bullets, at most ${TEXT_LIMITS.bulletWords} words each, on what you could not check.`;
+}
+
 /** The item's body: the agent's account, with every spec criterion accounted for. */
 export function changeBody(output: BuildOutput, spec: WorkSpec): string {
+  return [output.summary.trim(), "", changeReport(output, spec)].join("\n");
+}
+
+/** What the build adds beneath the agent's account: every spec criterion accounted for, and the agent's notes. */
+export function changeReport(output: BuildOutput, spec: WorkSpec): string {
   const reported = new Map(output.criteria.map((entry) => [entry.criterion.trim(), entry]));
-  const lines = [output.summary.trim(), "", "## Acceptance criteria", ""];
+  const lines = ["## Acceptance criteria", ""];
   const seen = new Set<string>();
   for (const criterion of spec.acceptanceCriteria) {
     const entry = reported.get(criterion.trim());
@@ -434,10 +460,35 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
       });
 
       // The change goes to review. The core computes files, tier and outsideSpec from git and the policy,
-      // and decides what comes next: a pull request, or straight to the reviewing agent.
-      const submitted = await ctx.submitChange(workItemId, { account: changeBody(output, spec), checks: results });
+      // and decides what comes next: a pull request, or straight to the reviewing agent. When it refuses
+      // the text as too long, the agent is asked once, read-only, to shorten it: no file changes.
+      let final = output;
+      const submitted = await submitWithShortening(
+        ctx,
+        output,
+        (answer) => {
+          final = answer;
+          return ctx.submitChange(workItemId, {
+            account: answer.summary.trim(),
+            details: changeReport(answer, spec),
+            ...(answer.card ? { card: answer.card } : {}),
+            checks: results,
+          });
+        },
+        async (refusal, previous) =>
+          (
+            await runWorkerTask(ctx, {
+              instructions: shortenInstructions(base, refusal, previous),
+              cwd: workspace.path,
+              schema: buildOutputSchema,
+              jsonSchema: buildJsonSchema,
+              maxTurns: 20,
+              what: "a shorter account of the change",
+            })
+          ).output,
+      );
 
-      const unmet = output.criteria.filter((entry) => !entry.met).length;
+      const unmet = final.criteria.filter((entry) => !entry.met).length;
       const summary = `Built "${item.title}": ${plural(submitted.files.length, "file")} changed on ${workspace.branch}, ${
         results.length ? `${plural(results.length, "check")} passed` : "no checks configured"
       }, governing tier ${submitted.tier}${unmet ? `, ${plural(unmet, "criterion", "criteria")} reported as not met` : ""}. ${nextStep(submitted.next)} Spent $${ctx.job.spentUsd.toFixed(2)}.`;

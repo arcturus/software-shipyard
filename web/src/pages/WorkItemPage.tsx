@@ -3,7 +3,17 @@ import { Link, useParams } from "react-router-dom";
 import type { Job, PendingAutoStart, Project, WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api, type WorkDetail } from "../api";
-import { ChangeAlerts, ChangeDetails, ChangeDiffView, PullRequestLink, reviewsOf } from "../components/change";
+import {
+  AccountsByRound,
+  ChangeAlerts,
+  ChangeDetails,
+  ChangeDiffView,
+  DecisionCardView,
+  FoldedDetails,
+  PullRequestLink,
+  cardOf,
+  reviewsOf,
+} from "../components/change";
 import { ChangePipeline } from "../components/pipeline";
 import {
   ActorText,
@@ -16,8 +26,26 @@ import {
   StatusBadge,
   TierBadge,
 } from "../components/ui";
-import { SpecAssumptions, SpecDetails, WorkPath, WorkSourceText, WorkStatusBadge, isSpecPayload } from "../components/work";
-import { KIND_LABEL, MAX_REVIEW_ROUNDS, formatDateTime, formatUsd, isJobActive, shortCommit } from "../lib/model";
+import {
+  SpecAssumptionList,
+  SpecAssumptions,
+  SpecDetails,
+  SpecQuestionList,
+  WorkPath,
+  WorkSourceText,
+  WorkStatusBadge,
+  isSpecPayload,
+} from "../components/work";
+import {
+  KIND_LABEL,
+  MAX_REVIEW_ROUNDS,
+  formatDateTime,
+  formatUsd,
+  isJobActive,
+  shortCommit,
+  specAssumptionsOf,
+  specQuestionsOf,
+} from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
 export function WorkItemPage() {
@@ -413,19 +441,21 @@ export function WorkItemPage() {
                 "What was built, as it stands now."
               )}
             </p>
-            <h3>The builder's account</h3>
-            <p className="muted">
-              Written by the agent that built the change. The reviewing agent does not see it; the files, tiers,
-              checks, review and diff below come from the shipyard.
-            </p>
-            <div className="body-box">
-              <Markdown text={change.account} />
-            </div>
-            <ChangeDetails change={change} areas={areas} />
-            <section>
-              <h3>Diff</h3>
-              <ChangeDiffView projectId={projectId} workItemId={item.id} version={change.headCommit} />
-            </section>
+            {cardOf(change) ? <DecisionCardView card={cardOf(change)!} /> : null}
+            <FoldedDetails folded={!!cardOf(change)}>
+              <h3>{Array.isArray(change.accounts) && change.accounts.length > 0 ? "The accounts, by round" : "The builder's account"}</h3>
+              <p className="muted">
+                Written by the agent that built the change, and by the reviser for each round after it; no account
+                is rewritten. The reviewing agent does not see them; the files, tiers, checks, review and diff below
+                come from the shipyard.
+              </p>
+              <AccountsByRound change={change} />
+              <ChangeDetails change={change} areas={areas} />
+              <section>
+                <h3>Diff</h3>
+                <ChangeDiffView projectId={projectId} workItemId={item.id} version={change.headCommit} />
+              </section>
+            </FoldedDetails>
           </section>
         </>
       ) : null}
@@ -470,6 +500,28 @@ export function WorkItemPage() {
               . A change that goes beyond the areas it names, or past tier 1, is held for you.
             </p>
           ) : null}
+          {cardOf(spec) ? <DecisionCardView card={cardOf(spec)!} /> : null}
+          {cardOf(spec) ? (
+            <>
+              {spec.openQuestions.length > 0 ? (
+                <section>
+                  <h4>Open questions</h4>
+                  <SpecQuestionList questions={specQuestionsOf(spec.openQuestions, spec.questions)} />
+                </section>
+              ) : null}
+              {spec.assumptions && spec.assumptions.length > 0 ? (
+                <section>
+                  <h4>Assumptions</h4>
+                  <p className="muted">
+                    Open points the shaping agent settled itself, not your word. One you replaced was given as your
+                    answer.
+                  </p>
+                  <SpecAssumptionList assumptions={specAssumptionsOf(spec.assumptions, spec.assumptionRecords)} />
+                </section>
+              ) : null}
+            </>
+          ) : null}
+          <FoldedDetails folded={!!cardOf(spec)}>
           <dl className="meta">
             <div>
               <dt>Accepted by</dt>
@@ -504,7 +556,10 @@ export function WorkItemPage() {
             areas={areas}
             questions={spec.questions}
             assumptionRecords={spec.assumptionRecords}
+            hideQuestions={!!cardOf(spec)}
+            hideAssumptions={!!cardOf(spec)}
           />
+          </FoldedDetails>
         </section>
       ) : null}
 

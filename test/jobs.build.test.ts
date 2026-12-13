@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   BudgetStop,
   ShipyardError,
+  TooLongError,
   WorkerError,
   type ChangePayload,
   type CheckResult,
@@ -141,11 +142,12 @@ describe("build handler", () => {
     // The change is submitted to the core, not proposed as a review item: the review comes first.
     expect(stub.proposed).toEqual([]);
     expect(stub.submitted).toHaveLength(1);
-    const account = stub.submitted[0]!.account;
-    expect(account).toContain("Added the check");
-    expect(account).toContain("**Met:** Starting a job with a negative budget returns a 400 error.");
-    expect(account).toContain("**Not met:** The existing tests pass.");
-    expect(account).toContain("The web form is unchanged.");
+    // The agent's own words go as the account; the criteria and notes go beneath it, as details.
+    expect(stub.submitted[0]!.account).toBe("Added the check in `src/api/jobs.ts` and a test.");
+    const details = stub.submitted[0]!.details ?? "";
+    expect(details).toContain("**Met:** Starting a job with a negative budget returns a 400 error.");
+    expect(details).toContain("**Not met:** The existing tests pass.");
+    expect(details).toContain("The web form is unchanged.");
     expect(stub.submitted[0]!.checks.map((check) => [check.command, check.ok])).toEqual([
       ["npm run typecheck", true],
       ["npm test", true],
@@ -330,6 +332,62 @@ describe("build handler", () => {
       submitError: new ShipyardError("forbidden", "A file is at tier 0."),
     });
     await expect(handler(fakeRunner().runner).run(refused.ctx)).rejects.toThrow(/tier 0/);
+  });
+
+  it("submits the fake worker's change with its card", async () => {
+    const stub = setup(createFakeWorker());
+    await handler(fakeRunner().runner).run(stub.ctx);
+    expect(stub.submitted).toHaveLength(1);
+    expect(stub.submitted[0]!.card?.headline).toMatch(/fake worker/);
+    expect(stub.submitted[0]!.card?.attention).toHaveLength(1);
+    expect(stub.submitted[0]!.card?.notVerified).toHaveLength(1);
+    stub.cleanup();
+  });
+
+  it("sends the card, and asks the agent once, read-only, to shorten an account the core refuses as too long", async () => {
+    const seen: WorkerTask[] = [];
+    const card = { headline: "Negative budgets are refused.", attention: [], notVerified: ["The web form."] };
+    const worker = writingWorker(
+      [
+        { files: { "src/api/a.ts": "x" }, output: output({ summary: "Long account.", card }) },
+        { output: output({ summary: "Short account.", card }) },
+      ],
+      seen,
+    );
+    const { runner, calls } = fakeRunner();
+    const refusal = "account is 250 words; the limit is 200. Shorten account.";
+    const stub = setup(worker, {
+      submitCheck: (input) => {
+        if (input.account === "Long account.") throw new TooLongError("account", refusal);
+      },
+    });
+    await handler(runner).run(stub.ctx);
+
+    expect(seen).toHaveLength(2);
+    expect(seen[1]!.access).toBe("read-only");
+    expect(seen[1]!.cwd).toBe(stub.workspace());
+    expect(seen[1]!.instructions).toContain("## Your answer was too long");
+    expect(seen[1]!.instructions).toContain(refusal);
+    expect(seen[1]!.instructions).toContain("Long account.");
+    // Nothing was committed or checked again for the shorter text.
+    expect(stub.commits).toHaveLength(1);
+    expect(calls.map((call) => call.command)).toEqual(["npm ci", "npm run typecheck", "npm test"]);
+    expect(stub.submitted).toHaveLength(1);
+    expect(stub.submitted[0]).toMatchObject({ account: "Short account.", card });
+    expect(stub.logs.join("\n")).toContain(refusal);
+  });
+
+  it("fails with the core's message when the shortened account is still too long", async () => {
+    const seen: WorkerTask[] = [];
+    const refusal = "card.headline is 40 words; the limit is 25. Shorten card.headline.";
+    const stub = setup(writingWorker([{ files: { "src/api/a.ts": "x" } }], seen), {
+      submitCheck: () => {
+        throw new TooLongError("card.headline", refusal);
+      },
+    });
+    await expect(handler(fakeRunner().runner).run(stub.ctx)).rejects.toThrow(refusal);
+    expect(seen).toHaveLength(2);
+    expect(stub.submitted).toEqual([]);
   });
 
   it("needs a work item id, a spec and whatever openWorkspace demands", async () => {
