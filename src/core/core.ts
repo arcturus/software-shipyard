@@ -965,9 +965,11 @@ export class Core implements ShipyardCore {
         try {
           await this.mergeAndRecord(project, policy, merged, change, actor, "change-review");
         } catch (error) {
-          if (change.branchMoved !== undefined) {
+          // Read through a widened reference: the `delete` above narrows `change.branchMoved` to undefined,
+          // but the merge may have set it again.
+          const moved: WorkChange["branchMoved"] = (change as WorkChange).branchMoved;
+          if (moved !== undefined) {
             // The branch moved since the review: the item stays pending and offers "I resolved it by hand".
-            const moved = change.branchMoved;
             this.saveChange(projectId, change);
             item.payload = changePayload(change);
             this.saveItem(item);
@@ -3536,6 +3538,7 @@ export class Core implements ShipyardCore {
             tier,
             checksPassed: checked.length,
             checksFailed: 0,
+            checksSkipped: skippedChecks(project.build?.checks ?? [], checked).length,
             outsideSpec,
           },
         };
