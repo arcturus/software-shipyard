@@ -94,6 +94,7 @@ const decideSchema = z.object({
   editedTitle: z.string().min(1).optional(),
   editedBody: z.string().optional(),
   editedPayload: z.record(z.string(), z.unknown()).optional(),
+  keepBranch: z.boolean().optional(),
 });
 
 const updateMemorySchema = z

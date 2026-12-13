@@ -225,7 +225,9 @@ export function buildInstructions(input: {
       ? [
           "## Earlier changes the owner rejected",
           "",
-          "This work was built before and the change was rejected. You are starting again from a clean copy. Take the owner's notes as direction:",
+          item.keptBranch
+            ? `This work was built before and the change was rejected, but the owner kept its branch. You are continuing on that branch (\`${item.keptBranch.branch}\`): the earlier commits are already in this working copy, and the review covers them together with what you add. Take the owner's notes as direction:`
+            : "This work was built before and the change was rejected. You are starting again from a clean copy. Take the owner's notes as direction:",
           "",
           ...rejected.flatMap((change) => {
             const when = change.at ? `${change.at.slice(0, 10)}: ` : "";
@@ -422,12 +424,14 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
 
       const { cited, decisions } = await memoryForSpec(ctx, spec);
       const rejected = rejectedChanges(await ctx.listQueue({ status: "rejected", kind: "change" }), workItemId);
+      // Read again: opening the workspace forgets a kept branch that is no longer there.
+      const opened = (await ctx.getWorkItem(workItemId)).item;
 
       // The guides the owner turned on for build agents come last, after the shipyard's own instructions.
       const base = withGuides(
         buildInstructions({
           project: ctx.project,
-          item,
+          item: opened,
           spec,
           areas: ctx.policy.codeAreas,
           cited,

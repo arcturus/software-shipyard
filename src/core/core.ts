@@ -81,6 +81,7 @@ import {
   type KnowledgeArea,
   type KnowledgeKind,
   type KnowledgeTier,
+  type KeptBranch,
   type LengthOverrun,
   type MemoryEntry,
   type MemoryKind,
@@ -863,6 +864,12 @@ export class Core implements ShipyardCore {
   }
 
   private async decideLocked(projectId: string, itemId: string, input: DecideInput, actor: Actor): Promise<QueueItem> {
+    if (input.keepBranch !== undefined && typeof input.keepBranch !== "boolean") {
+      throw new ShipyardError("invalid", "keepBranch must be true or false.");
+    }
+    const keepBranch = input.keepBranch === true;
+    // Keeping a branch is the owner's action, in the web app. An agent always gets the plain reject.
+    if (keepBranch) ownerOnly(actor, "keep the branch of a rejected change");
     return this.yard.exclusive(async () => {
       const item = this.loadItem(projectId, itemId);
       if (item.status !== "pending") {
@@ -871,6 +878,9 @@ export class Core implements ShipyardCore {
       const policy = this.loadPolicy(projectId);
       const permission = this.permission(policy, item, actor);
       if (!permission.allowed) throw new ShipyardError("forbidden", permission.reason);
+      if (keepBranch && (input.decision !== "reject" || item.kind !== "change")) {
+        throw new ShipyardError("invalid", "A branch can only be kept when a change is rejected.");
+      }
 
       const at = this.iso();
       const mode: "human-web" | "agent-on-instruction" = actor.kind === "human" ? "human-web" : "agent-on-instruction";
@@ -878,12 +888,15 @@ export class Core implements ShipyardCore {
       const ref = { type: "item" as const, id: item.id };
 
       if (input.decision === "reject") {
+        const changeWorkId = item.kind === "change" ? (item.payload as Partial<ChangePayload> | undefined)?.workItemId : undefined;
+        let kept: KeptBranch | undefined;
         if (item.kind === "change") {
           // Close the pull request first: a rejected change must not stay mergeable on GitHub.
-          const workItemId = (item.payload as Partial<ChangePayload> | undefined)?.workItemId;
-          const change = typeof workItemId === "string" ? this.changeOf(projectId, workItemId) : undefined;
-          if (change && change.itemId === item.id) {
-            await this.closePr(change, `Rejected in the Software Shipyard by ${describe(actor)}${note ? `: ${note}` : "."}`);
+          const change = typeof changeWorkId === "string" ? this.changeOf(projectId, changeWorkId) : undefined;
+          const current = change && change.itemId === item.id ? change : undefined;
+          if (keepBranch) kept = await this.branchToKeep(this.loadProject(projectId), current, at);
+          if (current) {
+            await this.closePr(current, `Rejected in the Software Shipyard by ${describe(actor)}${note ? `: ${note}` : "."}`, { keepBranch });
           }
         }
         item.status = "rejected";
@@ -892,10 +905,40 @@ export class Core implements ShipyardCore {
         this.record({ actor, projectId, action: "item.rejected", subject: item.id, ref, detail: item.title });
         if (item.kind === "spec") this.reopenWorkAfterRejectedSpec(item, actor);
         if (item.kind === "change") this.reopenWorkAfterRejectedChange(item, actor, note);
+        if (kept && typeof changeWorkId === "string") {
+          const work = this.readWork(projectId, changeWorkId);
+          work.keptBranch = kept;
+          this.saveWork(work);
+          this.record({
+            actor,
+            projectId,
+            action: "change.branch-kept",
+            subject: work.id,
+            ref: { type: "work", id: work.id },
+            detail: `${kept.branch} kept in ${kept.path}${kept.prUrl ? `; ${kept.prUrl} closed` : ""}`,
+          });
+        }
         await this.yard.commit(`item.rejected ${projectId}/${item.id} by ${describe(actor)}`);
-        if (item.kind === "change") {
-          const workItemId = (item.payload as Partial<ChangePayload> | undefined)?.workItemId;
-          if (typeof workItemId === "string") await this.removeWorkspace(this.loadProject(projectId), workItemId);
+        if (item.kind === "change" && !kept && typeof changeWorkId === "string") {
+          await this.removeWorkspace(this.loadProject(projectId), changeWorkId);
+          // A branch kept earlier went with the workspace (and with the pull request on GitHub).
+          if (this.workExists(projectId, changeWorkId)) {
+            const work = this.readWork(projectId, changeWorkId);
+            if (work.keptBranch) {
+              const branch = work.keptBranch.branch;
+              delete work.keptBranch;
+              this.saveWork(work);
+              this.record({
+                actor,
+                projectId,
+                action: "change.branch-removed",
+                subject: work.id,
+                ref: { type: "work", id: work.id },
+                detail: `The kept branch ${branch} went with the rejected change`,
+              });
+              await this.yard.commit(`work.kept-branch-removed ${projectId}/${work.id}`);
+            }
+          }
         }
         return item;
       }
@@ -1554,10 +1597,14 @@ export class Core implements ShipyardCore {
       const live = this.changeOf(projectId, item.id);
       const inFlight = item.status === "building" || item.status === "in-review" || item.status === "change-review";
       if (inFlight) this.stopJobsOf(projectId, item.id, actor, `the work item was dropped by ${describe(actor)}`);
+      // A branch the owner kept goes too: locally, its worktree, and on GitHub.
+      const keptBranch = item.keptBranch;
+      let remoteGone = false;
       if (inFlight && live && live.next !== null) {
         // The pull request goes too. If GitHub refuses, the drop still stands and the log says so.
         try {
           await this.closePr(live, `The work item was dropped in the Software Shipyard: ${reason}`);
+          remoteGone = true;
         } catch (error) {
           this.record({ actor, projectId, action: "change.held", subject: item.id, ref: { type: "work", id: item.id }, detail: errorText(error) });
         }
@@ -1590,7 +1637,7 @@ export class Core implements ShipyardCore {
           });
         }
       }
-      const hadWorkspace = inFlight;
+      const hadWorkspace = inFlight || keptBranch !== undefined;
       const from = item.status;
       item.status = "dropped";
       item.dropReason = reason;
@@ -1606,6 +1653,21 @@ export class Core implements ShipyardCore {
       });
       await this.yard.commit(`work.dropped ${projectId}/${item.id} by ${describe(actor)}`);
       if (hadWorkspace) await this.removeWorkspace(this.loadProject(projectId), item.id);
+      if (keptBranch) {
+        // The local branch and worktree went above; then the remote branch, unless closing the pull request took it.
+        if (!remoteGone) await this.deleteKeptRemote(this.loadProject(projectId), item.id, keptBranch, actor);
+        delete item.keptBranch;
+        this.saveWork(item);
+        this.record({
+          actor,
+          projectId,
+          action: "change.branch-removed",
+          subject: item.id,
+          ref: { type: "work", id: item.id },
+          detail: `The kept branch ${keptBranch.branch} and its worktree were removed: the work item was dropped`,
+        });
+        await this.yard.commit(`work.kept-branch-removed ${projectId}/${item.id}`);
+      }
       return item;
     });
   }
@@ -1722,14 +1784,53 @@ export class Core implements ShipyardCore {
       } catch {
         throw new ShipyardError("invalid", `The checkout has no branch "${from}" to build from.`);
       }
-      await this.removeWorkspace(project, workItemId);
-      const workspace: Workspace = { path: this.worktreePath(project.id, workItemId), branch: `shipyard/${workItemId}`, baseCommit };
+      const branch = `shipyard/${workItemId}`;
+      // A branch the owner kept when rejecting the last change: the build continues from it, in a
+      // worktree recreated from the branch, and the change is counted from the first build's base.
+      let kept = work.keptBranch;
+      if (kept) {
+        const present = await repoGit(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`]).then(
+          () => true,
+          () => false,
+        );
+        if (present) {
+          baseCommit = kept.baseCommit;
+        } else {
+          this.record({
+            actor,
+            projectId: project.id,
+            action: "change.branch-held",
+            subject: work.id,
+            ref: { type: "work", id: work.id },
+            detail: `The kept branch ${branch} is no longer in the checkout; the build starts from "${from}".`,
+          });
+          delete work.keptBranch;
+          kept = undefined;
+        }
+      }
+      await this.removeWorkspace(project, workItemId, { keepBranch: Boolean(kept) });
+      const workspace: Workspace = { path: this.worktreePath(project.id, workItemId), branch, baseCommit };
       fs.mkdirSync(path.dirname(workspace.path), { recursive: true });
       try {
-        await repoGit(repoPath, ["worktree", "add", "-q", "-b", workspace.branch, workspace.path, baseCommit]);
+        await repoGit(
+          repoPath,
+          kept
+            ? ["worktree", "add", "-q", workspace.path, workspace.branch]
+            : ["worktree", "add", "-q", "-b", workspace.branch, workspace.path, baseCommit],
+        );
       } catch (error) {
-        await this.removeWorkspace(project, workItemId);
+        await this.removeWorkspace(project, workItemId, { keepBranch: Boolean(kept) });
         throw new ShipyardError("invalid", `Could not create the build's worktree: ${errorText(error)}`);
+      }
+      if (kept) {
+        this.record({
+          actor,
+          projectId: project.id,
+          action: "change.branch-continued",
+          subject: work.id,
+          ref: { type: "work", id: work.id },
+          detail: `The build continues from the kept branch ${branch}, counted from ${baseCommit.slice(0, 12)}`,
+        });
       }
       const record: BuildRecord = { branch: workspace.branch, baseCommit, path: workspace.path, from };
       this.yard.writeJson(record, ".state", "builds", project.id, `${workItemId}.json`);
@@ -1872,8 +1973,52 @@ export class Core implements ShipyardCore {
     }
   }
 
-  /** Removes a build's worktree and branch. Best effort: it never throws. */
-  private async removeWorkspace(project: Project, workItemId: string): Promise<void> {
+  /**
+   * What a reject that keeps the branch keeps: the change's branch and worktree, as its build
+   * recorded them. Throws `conflict` when there is nothing to keep, before anything is closed.
+   */
+  private async branchToKeep(project: Project, change: WorkChange | undefined, at: string): Promise<KeptBranch> {
+    if (!change) {
+      throw new ShipyardError("conflict", "This change is no longer the one waiting for a decision, so there is no branch to keep. Reject it without keeping the branch.");
+    }
+    const record = this.buildRecord(project.id, change.workItemId);
+    const repoPath = project.repo.path;
+    const gone = new ShipyardError("conflict", "The branch of this change is no longer in the checkout, so it cannot be kept. Reject it without keeping the branch.");
+    if (!record || !repoPath || !isGitCheckout(repoPath)) throw gone;
+    try {
+      await repoGit(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${record.branch}^{commit}`]);
+    } catch {
+      throw gone;
+    }
+    return clean({ branch: record.branch, path: record.path, prUrl: change.pr?.url, baseCommit: record.baseCommit, at });
+  }
+
+  /**
+   * Deletes a kept branch on GitHub, when the project has a pull request host. GitHub refusing is
+   * logged and changes nothing else. Call only while holding the yard's lock, after removeWorkspace.
+   */
+  private async deleteKeptRemote(project: Project, workItemId: string, kept: KeptBranch, actor: Actor): Promise<void> {
+    const host = this.changeHost;
+    const repo = this.hostRepo(project);
+    if (!host || !repo || !kept.prUrl) return;
+    const ref = { type: "work" as const, id: workItemId };
+    try {
+      await host.deleteBranch(repo, kept.branch);
+      this.record({ actor, projectId: project.id, action: "change.remote-branch-deleted", subject: workItemId, ref, detail: `${kept.branch} deleted on GitHub` });
+    } catch (error) {
+      this.record({
+        actor,
+        projectId: project.id,
+        action: "change.branch-held",
+        subject: workItemId,
+        ref,
+        detail: `The kept branch ${kept.branch} could not be deleted on GitHub: ${errorText(error)}`,
+      });
+    }
+  }
+
+  /** Removes a build's worktree and branch (the branch stays with `keepBranch`). Best effort: it never throws. */
+  private async removeWorkspace(project: Project, workItemId: string, options: { keepBranch?: boolean } = {}): Promise<void> {
     if (!SAFE_ID.test(workItemId)) return;
     const wt = this.worktreePath(project.id, workItemId);
     const repoPath = project.repo.path;
@@ -1886,7 +2031,7 @@ export class Core implements ShipyardCore {
     }
     if (hasRepo) {
       await repoGit(repoPath!, ["worktree", "prune"]).catch(() => undefined);
-      await repoGit(repoPath!, ["branch", "-q", "-D", `shipyard/${workItemId}`]).catch(() => undefined);
+      if (!options.keepBranch) await repoGit(repoPath!, ["branch", "-q", "-D", `shipyard/${workItemId}`]).catch(() => undefined);
     }
     try {
       this.yard.remove(".state", "builds", project.id, `${workItemId}.json`);
@@ -1905,7 +2050,8 @@ export class Core implements ShipyardCore {
     const work = this.readWork(job.projectId, workItemId);
     if (work.status !== "building" && work.status !== "dropped") return;
     if (!this.yard.exists("projects", job.projectId, "project.yaml")) return;
-    await this.removeWorkspace(this.loadProject(job.projectId), workItemId);
+    // A kept branch stays, with whatever the build committed to it; the next build recreates its worktree.
+    if (!(work.status === "building" && work.keptBranch)) await this.removeWorkspace(this.loadProject(job.projectId), workItemId);
     if (work.status === "building") {
       this.moveWork(work, "ready", actor);
       await this.yard.commit(`work.status ${job.projectId}/${work.id} ready (build ended without a change)`);
@@ -2702,6 +2848,10 @@ export class Core implements ShipyardCore {
     let mergeCommit: string;
     let where: string;
     let undo: (() => Promise<void>) | undefined;
+    // A kept branch is the branch being merged now. Merging on GitHub deletes it there; the callers
+    // remove it locally with the workspace.
+    const kept = work.keptBranch;
+    let remoteGone = false;
     const host = this.changeHost;
     if (change.pr && host) {
       const pr = change.pr;
@@ -2727,6 +2877,7 @@ export class Core implements ShipyardCore {
             body: `Work item ${work.id}. Accepted by ${describe(actor)}${accepted.decision?.mode === "auto" ? " (automatically; no person reviewed it)" : ""}.`,
           })
         ).mergeCommit;
+        remoteGone = true;
       }
       const note = await this.updateCheckout(pr.repo, repoPath, target);
       where = `${pr.url} merged as ${mergeCommit.slice(0, 12)}${note ? `; ${note}` : ""}`;
@@ -2744,6 +2895,7 @@ export class Core implements ShipyardCore {
       this.saveItem(accepted);
       work.changeItemId = accepted.id;
       work.mergeCommit = mergeCommit;
+      delete work.keptBranch;
       this.moveWork(work, "done", actor);
       change.itemId = accepted.id;
       change.next = null;
@@ -2770,6 +2922,7 @@ export class Core implements ShipyardCore {
       await undo?.();
       throw error;
     }
+    if (kept && !remoteGone) await this.deleteKeptRemote(project, work.id, kept, actor);
   }
 
   /** After a merge on GitHub: fast-forwards the local default branch when that is safe. Returns why not, if not. */
@@ -2796,13 +2949,14 @@ export class Core implements ShipyardCore {
 
   /**
    * Closes the pull request of a change that will not be merged. Throws `conflict` when it
-   * turns out to be merged already, or when GitHub refuses and it is still open.
+   * turns out to be merged already, or when GitHub refuses and it is still open. With `keepBranch`
+   * the remote branch stays.
    */
-  private async closePr(change: WorkChange, comment: string): Promise<void> {
+  private async closePr(change: WorkChange, comment: string, options: { keepBranch?: boolean } = {}): Promise<void> {
     const host = this.changeHost;
     if (!change.pr || !host) return;
     try {
-      await host.close(change.pr, comment);
+      await host.close(change.pr, comment, options.keepBranch ? { keepBranch: true } : {});
     } catch (error) {
       let state: "open" | "merged" | "closed" | undefined;
       try {
@@ -2862,6 +3016,8 @@ export class Core implements ShipyardCore {
           this.saveChange(projectId, change);
           work.changeItemId = item.id;
           work.mergeCommit = mergeCommit;
+          const kept = work.keptBranch;
+          delete work.keptBranch;
           this.moveWork(work, "done", system);
           const repoPath = project.repo.path;
           let note: string | undefined;
@@ -2879,6 +3035,10 @@ export class Core implements ShipyardCore {
           });
           await this.yard.commit(`change.merged-outside ${projectId}/${work.id}`);
           await this.removeWorkspace(project, work.id);
+          if (kept) {
+            await this.deleteKeptRemote(project, work.id, kept, system);
+            await this.yard.commit(`work.kept-branch-removed ${projectId}/${work.id}`);
+          }
           await this.requestLearn(projectId, work.id);
           result.merged.push(work.id);
           return;
@@ -2894,6 +3054,8 @@ export class Core implements ShipyardCore {
         delete change.held;
         this.saveChange(projectId, change);
         this.record({ actor: system, projectId, action: "change.closed-outside", subject: work.id, ref, detail: `${change.pr.url} was closed on GitHub without merging` });
+        // The local branch goes with the workspace below, so a branch kept earlier is no longer kept.
+        delete work.keptBranch;
         this.moveWork(work, "ready", system);
         await this.yard.commit(`change.closed-outside ${projectId}/${work.id}`);
         await this.removeWorkspace(project, work.id);
@@ -4279,6 +4441,7 @@ export class Core implements ShipyardCore {
       mergeCommit: item.mergeCommit,
       dropReason: item.dropReason,
       specNeedsOwner: item.specNeedsOwner,
+      keptBranch: item.keptBranch,
       createdAt: item.createdAt,
       createdBy: item.createdBy,
       updatedAt: item.updatedAt,

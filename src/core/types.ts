@@ -873,6 +873,11 @@ export interface DecideInput {
   editedTitle?: string;
   editedBody?: string;
   editedPayload?: QueueItem["payload"];
+  /**
+   * Only on a reject of a change, and only from the owner in the web app: the pull request is
+   * closed, but the branch (local and remote) and its worktree are kept (`WorkItem.keptBranch`).
+   */
+  keepBranch?: boolean;
 }
 
 /** Whether an actor may decide an item, and why not. */
@@ -1153,9 +1158,27 @@ export interface WorkItem {
    * of this work item waits for the owner, whatever `automation.acceptTier1Specs` says.
    */
   specNeedsOwner?: boolean;
+  /**
+   * Set when the owner rejected a change and kept its branch: the next build continues from it.
+   * Cleared when the work item is done or dropped, which removes the branch and its worktree.
+   */
+  keptBranch?: KeptBranch;
   createdAt: string;
   createdBy: Actor;
   updatedAt: string;
+}
+
+/** A branch kept after its change was rejected, and where it is. */
+export interface KeptBranch {
+  /** `shipyard/<work item id>`, locally and on the remote when there was a pull request. */
+  branch: string;
+  /** Absolute path of the kept worktree. */
+  path: string;
+  /** The URL of the pull request that was closed, when there was one. */
+  prUrl?: string;
+  /** The commit the first build started from: a later build's change is counted from it. */
+  baseCommit: string;
+  at: string;
 }
 
 /** The accepted spec of a work item. */
@@ -1453,8 +1476,10 @@ export interface ChangeHost {
   getState(pr: PullRequestRef): Promise<{ state: "open" | "merged" | "closed"; mergeCommit?: string }>;
   /** Merges with a merge commit and deletes the remote branch. */
   merge(pr: PullRequestRef, input: { title: string; body: string }): Promise<{ mergeCommit: string }>;
-  /** Closes without merging, with a comment, and deletes the remote branch. */
-  close(pr: PullRequestRef, comment: string): Promise<void>;
+  /** Closes without merging, with a comment, and deletes the remote branch unless `keepBranch` is set. */
+  close(pr: PullRequestRef, comment: string, options?: { keepBranch?: boolean }): Promise<void>;
+  /** Deletes a branch of the shipyard (`shipyard/...`) on the remote. */
+  deleteBranch(repo: string, branch: string): Promise<void>;
 }
 
 export interface JobHandler {

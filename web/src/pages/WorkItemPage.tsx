@@ -176,6 +176,30 @@ export function WorkItemPage() {
 
       {work.error ? <p className="note note-warn">Couldn't refresh just now: {work.error.message}</p> : null}
 
+      {item.keptBranch && !closed ? (
+        <section className="panel kept-branch">
+          <h3>Kept branch</h3>
+          <p>
+            You rejected the last change and kept its branch <code>{item.keptBranch.branch}</code>
+            {item.keptBranch.prUrl ? (
+              <>
+                {" "}
+                (its pull request{" "}
+                <a href={item.keptBranch.prUrl} target="_blank" rel="noreferrer noopener">
+                  {item.keptBranch.prUrl}
+                </a>{" "}
+                was closed; the branch stays on GitHub too)
+              </>
+            ) : null}
+            . Its worktree is at <code>{item.keptBranch.path}</code>.
+          </p>
+          <p className="muted">
+            Building this work item again continues from this branch, and the new change includes its earlier commits.
+            The branch and its worktree are removed when the work item is done or dropped.
+          </p>
+        </section>
+      ) : null}
+
       <AutomationNote waiting={work.data.autoStart} jobs={itemJobs} activeJob={activeJob} />
 
       <RunningNow
@@ -1007,13 +1031,15 @@ function NextStepBuild({
           </p>
           <p>
             <Link to={`/queue/${item.projectId}/${lastChange.id}?status=all`}>See that change</Link>. A new build
-            starts from a fresh branch and is given the rejection note.
+            {item.keptBranch ? " continues from the kept branch" : " starts from a fresh branch"} and is given the
+            rejection note.
           </p>
         </div>
       ) : null}
       {lastBuildJob && (lastBuildJob.status === "failed" || lastBuildJob.status === "cancelled") ? (
         <p className="note note-error">
-          The last build {lastBuildJob.status === "failed" ? "failed" : "was cancelled"}, and its branch was removed.{" "}
+          The last build {lastBuildJob.status === "failed" ? "failed" : "was cancelled"}
+          {item.keptBranch ? ". The kept branch stays." : ", and its branch was removed."}{" "}
           <Link to={`/jobs/${lastBuildJob.id}`}>See what happened</Link>.
         </p>
       ) : null}
@@ -1088,10 +1114,17 @@ function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
+  // A kept branch holds work: dropping deletes it, so that is confirmed once more.
+  const [confirmKept, setConfirmKept] = useState(false);
+  const kept = item.keptBranch;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!reason.trim()) return;
+    if (kept && !confirmKept) {
+      setConfirmKept(true);
+      return;
+    }
     setBusy(true);
     setError(undefined);
     try {
@@ -1130,12 +1163,30 @@ function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }
           <span className="field-label">Reason</span>
           <textarea rows={2} value={reason} onChange={(e) => setReason(e.target.value)} autoFocus />
         </label>
+        {kept && confirmKept ? (
+          <div className="note note-warn" role="alertdialog" aria-label="Confirm the drop">
+            <p>
+              <strong>
+                Dropping deletes the kept branch <code>{kept.branch}</code>
+                {kept.prUrl ? ", locally and on GitHub," : ""} and its worktree at <code>{kept.path}</code>.
+              </strong>{" "}
+              The work on it is lost unless you copied it elsewhere.
+            </p>
+          </div>
+        ) : null}
         {error ? <ErrorNote error={error} /> : null}
         <div className="decision-buttons">
           <button type="submit" className="button danger" disabled={busy || !reason.trim()}>
-            {busy ? "Dropping…" : "Drop work item"}
+            {busy ? "Dropping…" : kept && confirmKept ? "Drop and delete the branch" : "Drop work item"}
           </button>
-          <button type="button" className="link-button" onClick={() => setOpen(false)}>
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => {
+              setConfirmKept(false);
+              setOpen(false);
+            }}
+          >
             Keep it
           </button>
         </div>
