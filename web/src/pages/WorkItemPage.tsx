@@ -10,8 +10,10 @@ import {
   ChangeDiffView,
   DecisionCardView,
   FoldedDetails,
+  OverLimitMark,
   PullRequestLink,
   cardOf,
+  overrunsOf,
   reviewsOf,
 } from "../components/change";
 import { ChangePipeline } from "../components/pipeline";
@@ -441,9 +443,12 @@ export function WorkItemPage() {
                 "What was built, as it stands now."
               )}
             </p>
-            {cardOf(change) ? <DecisionCardView card={cardOf(change)!} /> : null}
+            {cardOf(change) ? <DecisionCardView card={cardOf(change)!} overruns={overrunsOf(change)} /> : null}
             <FoldedDetails folded={!!cardOf(change)}>
-              <h3>{Array.isArray(change.accounts) && change.accounts.length > 0 ? "The accounts, by round" : "The builder's account"}</h3>
+              <h3>
+                {Array.isArray(change.accounts) && change.accounts.length > 0 ? "The accounts, by round" : "The builder's account"}{" "}
+                <OverLimitMark overruns={overrunsOf(change)} field="account" />
+              </h3>
               <p className="muted">
                 Written by the agent that built the change, and by the reviser for each round after it; no account
                 is rewritten. The reviewing agent does not see them; the files, tiers, checks, review and diff below
@@ -500,7 +505,7 @@ export function WorkItemPage() {
               . A change that goes beyond the areas it names, or past tier 1, is held for you.
             </p>
           ) : null}
-          {cardOf(spec) ? <DecisionCardView card={cardOf(spec)!} /> : null}
+          {cardOf(spec) ? <DecisionCardView card={cardOf(spec)!} overruns={overrunsOf(spec)} /> : null}
           {cardOf(spec) ? (
             <>
               {spec.openQuestions.length > 0 ? (
@@ -547,6 +552,11 @@ export function WorkItemPage() {
               </dd>
             </div>
           </dl>
+          {overrunsOf(spec).some((overrun) => overrun.field === "body") ? (
+            <p>
+              <OverLimitMark overruns={overrunsOf(spec)} field="body" />
+            </p>
+          ) : null}
           <div className="body-box">
             <Markdown text={spec.body} />
           </div>

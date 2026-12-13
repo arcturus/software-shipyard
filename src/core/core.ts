@@ -37,6 +37,8 @@ import {
   countWords,
   guideRoleOf,
   isLoosening,
+  lengthCeiling,
+  overrunExcess,
   reviewPassed,
   roundsUsed,
   scheduleOffset,
@@ -79,6 +81,7 @@ import {
   type KnowledgeArea,
   type KnowledgeKind,
   type KnowledgeTier,
+  type LengthOverrun,
   type MemoryEntry,
   type MemoryKind,
   type PendingAutoStart,
@@ -104,6 +107,7 @@ import {
   type SpecPayload,
   type SpecQuestion,
   type StartJobInput,
+  type SubmitOptions,
   type Tier,
   type TierPayload,
   type TranscriptLine,
@@ -626,7 +630,16 @@ export class Core implements ShipyardCore {
 
   // ------------------------------------------------------------------ queue
 
+  /** For the owner's API and MCP: a spec over a limit is always refused. */
   async propose(projectId: string, input: ProposeInput, actor: Actor): Promise<QueueItem> {
+    return this.proposeItem(projectId, input, actor, {});
+  }
+
+  /**
+   * The proposal itself. `acceptOverLimit` reaches it only from `JobContext.propose`, after the
+   * job's shorten rounds: a spec still over a limit is then stored as written and marked.
+   */
+  private async proposeItem(projectId: string, input: ProposeInput, actor: Actor, options: SubmitOptions): Promise<QueueItem> {
     this.loadProject(projectId);
     if (!input || typeof input !== "object") throw new ShipyardError("invalid", "A proposal is required.");
     if (!(REVIEW_KINDS as readonly string[]).includes(input.kind)) {
@@ -645,6 +658,7 @@ export class Core implements ShipyardCore {
       if (input.kind === "tier") payload = this.checkTierPayload(policy, payload);
       if (input.kind === "budget" && payload !== undefined) payload = checkBudgetPayload(payload);
       let work: WorkItem | undefined;
+      let overruns: LengthOverrun[] = [];
       if (input.kind === "change") {
         throw new ShipyardError("forbidden", "A change item cannot be proposed: the shipyard creates it itself when a built change is ready for a decision.");
       }
@@ -653,8 +667,14 @@ export class Core implements ShipyardCore {
       }
       if (input.kind === "spec") {
         let spec = checkSpecPayload(payload);
-        // Whoever proposes it, a spec's text stays within the limits the owner reads at.
-        checkSpecLimits(input.body, spec);
+        // Whoever proposes it, a spec's text stays within the limits the owner reads at. Only a
+        // job, after its shorten rounds, may hand one over that is still over: it is kept as
+        // written, marked, and never accepted automatically.
+        overruns = checkSpecLimits(input.body, spec);
+        if (overruns.length > 0) {
+          if (options.acceptOverLimit !== true) throw new TooLongError(overruns);
+          spec = { ...spec, lengthOverruns: overruns };
+        }
         // Assumptions stay only in specs that stay in tier 1 areas, with the owner's switch on.
         // Whoever proposes the spec, every other assumption goes to the owner as an open question.
         if (spec.assumptions && assumptionsProblem(this.loadProject(projectId), policy, spec) !== undefined) {
@@ -688,8 +708,13 @@ export class Core implements ShipyardCore {
         ...(input.jobId ? { jobId: input.jobId } : {}),
         createdAt: at,
       };
+      // Text over a limit is kept from tier 1: a person sees it before it is accepted.
+      if (overruns.length > 0 && item.tier === 1) item.tier = 2;
       const ref = { type: "item" as const, id: item.id };
       this.record({ actor, projectId, action: "item.proposed", subject: item.id, ref, detail: `${item.kind}: ${item.title}` });
+      if (overruns.length > 0) {
+        this.record({ actor, projectId, action: "item.over-limit", subject: item.id, ref, detail: overruns.map(overrunExcess).join("; ") });
+      }
 
       if (item.tier === 1) {
         const system: Actor = clean({ kind: "system" as const, id: "policy", via: "job" as const, jobId: input.jobId });
@@ -728,6 +753,10 @@ export class Core implements ShipyardCore {
       await this.yard.commit(`item.auto-accept-skipped ${project.id}/${item.id}`);
       return item;
     };
+    const overLimit = (item.payload as Partial<SpecPayload> | undefined)?.lengthOverruns ?? [];
+    if (overLimit.length > 0) {
+      return skip(`Not accepted automatically: its text is over the length limit (${overLimit.map((overrun) => overrun.field).join(", ")}).`);
+    }
     const spec = checkSpecPayload(item.payload);
     const problem = autoAcceptProblem(project, policy, work, spec);
     if (problem !== undefined) return skip(problem);
@@ -1959,6 +1988,7 @@ export class Core implements ShipyardCore {
     workItemId: string,
     input: { account: string; details?: string; card?: DecisionCardInput; checks: CheckResult[] },
     actor: Actor,
+    options: SubmitOptions = {},
   ): Promise<WorkChange> {
     this.assertJobFor(job, workItemId, ["build", "revise"], "submit its change");
     if (!input || typeof input !== "object" || typeof input.account !== "string") {
@@ -1971,9 +2001,12 @@ export class Core implements ShipyardCore {
     // The agent's own words stay within the limits; the core's facts and lines are added below.
     const first = job.type === "build";
     const account = trimEnd(input.account);
-    checkWords("account", account, first ? TEXT_LIMITS.builderAccountWords : TEXT_LIMITS.reviserAccountWords);
     const agentCard = input.card === undefined || input.card === null ? undefined : checkCardShape(input.card);
-    if (agentCard) checkCardLimits(agentCard);
+    const overruns: LengthOverrun[] = [];
+    checkWords(overruns, "account", account, first ? TEXT_LIMITS.builderAccountWords : TEXT_LIMITS.reviserAccountWords);
+    if (agentCard) overruns.push(...checkCardLimits(agentCard));
+    // After its shorten rounds a job may hand over text still over a limit: it is kept as written and marked.
+    if (overruns.length > 0 && options.acceptOverLimit !== true) throw new TooLongError(overruns);
     const details = isText(input.details) ? trimEnd(input.details) : undefined;
     return this.yard.exclusive(async () => {
       const project = this.loadProject(job.projectId);
@@ -2048,6 +2081,7 @@ export class Core implements ShipyardCore {
           outsideSpec,
           reviews: [],
           card,
+          ...(overruns.length > 0 ? { lengthOverruns: overruns } : {}),
           account: latest,
           accounts: [entry],
           next: this.hostRepo(project) ? "open-pr" : "review",
@@ -2073,6 +2107,9 @@ export class Core implements ShipyardCore {
         // Earlier accounts are kept as they were written; this round's is added after them.
         const accounts = [...(existing.accounts ?? []), entry];
         change = { ...existing, baseCommit, headCommit, files, tier, checks, outsideSpec, card, account: latest, accounts, next: "review" };
+        // The mark describes the latest round's text only.
+        if (overruns.length > 0) change.lengthOverruns = overruns;
+        else delete change.lengthOverruns;
         delete change.held;
         // The send-back is answered, and an earlier update no longer describes the head.
         delete change.sentBack;
@@ -2089,6 +2126,9 @@ export class Core implements ShipyardCore {
             ? `**Revised** after ${after}. Now at \`${headCommit.slice(0, 12)}\`.\n\n${summary}`
             : `**No revision** after ${after}: the builder changed nothing.\n\n${summary}`,
         );
+      }
+      if (overruns.length > 0) {
+        this.record({ actor, projectId: project.id, action: "change.over-limit", subject: work.id, ref, detail: overruns.map(overrunExcess).join("; ") });
       }
       await this.yard.commit(`change.${first ? "built" : "revised"} ${project.id}/${work.id} by ${describe(actor)}`);
       return change;
@@ -2550,6 +2590,8 @@ export class Core implements ShipyardCore {
         last !== undefined && last.passed === true && (last.headCommit === change.headCommit || (await this.coveredByUpdate(project, change, last)));
       // Without a passed review of exactly this commit, or once escalated, a person decides.
       if (tier === 1 && (change.escalated !== undefined || !reviewed)) tier = 2;
+      // An account or card stored over the length limit is kept from tier 1: a person reads it first.
+      if (tier === 1 && (change.lengthOverruns?.length ?? 0) > 0) tier = 2;
       const outsideSpec = this.outsideSpec(project.id, work.id, now);
       // A spec nobody read authorises tier 1 work in the areas it names, and nothing more.
       if (this.specOf(project.id, work.id)?.acceptance.mode === "auto") {
@@ -3936,9 +3978,9 @@ export class Core implements ShipyardCore {
           startTask: (name: string) => writeTranscript({ at: this.iso(), kind: "task", task: String(name) }),
           append: (message: unknown) => writeTranscript({ at: this.iso(), kind: "message", message }),
         },
-        propose: async (input: ProposeInput) => {
+        propose: async (input: ProposeInput, options?: SubmitOptions) => {
           if (job.status !== "running") throw new ShipyardError("conflict", `Job ${job.id} is no longer running.`);
-          const item = await this.propose(project.id, { ...input, jobId: job.id }, actor);
+          const item = await this.proposeItem(project.id, { ...input, jobId: job.id }, actor, { acceptOverLimit: options?.acceptOverLimit === true });
           job.itemIds.push(item.id);
           this.saveJob(job);
           return item;
@@ -3953,7 +3995,8 @@ export class Core implements ShipyardCore {
         openWorkspace: (workItemId) => this.openWorkspace(job, workItemId, actor),
         commitWorkspace: (workItemId, message) => this.commitWorkspace(job, workItemId, message),
         getWorkspace: (workItemId, options) => this.getWorkspace(job, workItemId, options),
-        submitChange: (workItemId, input) => this.submitChange(job, workItemId, input, actor),
+        submitChange: (workItemId, input, options) =>
+          this.submitChange(job, workItemId, input, actor, { acceptOverLimit: options?.acceptOverLimit === true }),
         getChange: async (workItemId) => this.requireChange(project.id, workItemId),
         getChangeDiff: (workItemId) => this.getWorkChangeDiff(project.id, workItemId),
         openPullRequest: (workItemId) => this.openPullRequest(job, workItemId, actor),
@@ -4402,8 +4445,11 @@ export class Core implements ShipyardCore {
       const questions = specQuestions(payload.openQuestions, item.questions);
       // And the assumptions the owner replaced, which reach them as answers.
       const assumptionRecords = specAssumptions(payload.assumptions, item.assumptionRecords);
+      // The mark stays with the spec as written; an owner's edit may have shortened it, so it goes then.
+      const overLimit = decision.edited ? [] : ((item.payload as Partial<SpecPayload> | undefined)?.lengthOverruns ?? []);
       const spec: WorkSpec = {
         ...payload,
+        ...(Array.isArray(overLimit) && overLimit.length > 0 ? { lengthOverruns: overLimit } : {}),
         body: item.body,
         anchor: item.anchor,
         acceptance: clean({ by: decision.by, at: decision.at, edited: decision.edited, mode: decision.mode, setting }),
@@ -4581,6 +4627,7 @@ function changePayload(change: WorkChange): ChangePayload {
     update: change.update,
     conflict: change.conflict,
     card: change.card,
+    lengthOverruns: change.lengthOverruns,
   });
 }
 
@@ -5201,36 +5248,36 @@ function checkCardShape(value: unknown): DecisionCardInput {
   };
 }
 
-/** Throws a `TooLongError` naming `field` when `text` has more than `limit` words. */
-function checkWords(field: string, text: string, limit: number): void {
+/** Adds an overrun to `overruns` when `text` has more words than `lengthCeiling(limit)`. */
+function checkWords(overruns: LengthOverrun[], field: string, text: string, limit: number): void {
   const words = countWords(text);
-  if (words > limit) {
-    throw new TooLongError(field, `${field} is ${words} words; the limit is ${limit}. Shorten ${field}.`);
-  }
+  if (words > lengthCeiling(limit)) overruns.push({ field, count: words, limit, unit: "words" });
 }
 
-/** Throws a `TooLongError` naming `field` when `list` has more than `limit` entries. */
-function checkCount(field: string, list: readonly unknown[], limit: number): void {
-  if (list.length > limit) {
-    throw new TooLongError(field, `${field} has ${list.length} entries; the limit is ${limit}. Keep only the ${limit} that matter most in ${field}.`);
-  }
+/** Adds an overrun to `overruns` when `list` has more entries than `lengthCeiling(limit)`. */
+function checkCount(overruns: LengthOverrun[], field: string, list: readonly unknown[], limit: number): void {
+  if (list.length > lengthCeiling(limit)) overruns.push({ field, count: list.length, limit, unit: "entries" });
 }
 
-/** The limits of `TEXT_LIMITS` on a card an agent wrote. */
-function checkCardLimits(card: DecisionCardInput): void {
-  checkWords("card.headline", card.headline, TEXT_LIMITS.headlineWords);
-  checkCount("card.attention", card.attention, TEXT_LIMITS.attentionItems);
-  card.attention.forEach((entry, index) => checkWords(`card.attention[${index}]`, entry, TEXT_LIMITS.bulletWords));
-  checkCount("card.notVerified", card.notVerified, TEXT_LIMITS.notVerifiedItems);
-  card.notVerified.forEach((entry, index) => checkWords(`card.notVerified[${index}]`, entry, TEXT_LIMITS.bulletWords));
+/** Every field of a card an agent wrote that is over its limit of `TEXT_LIMITS`, past the margin. */
+function checkCardLimits(card: DecisionCardInput): LengthOverrun[] {
+  const overruns: LengthOverrun[] = [];
+  checkWords(overruns, "card.headline", card.headline, TEXT_LIMITS.headlineWords);
+  checkCount(overruns, "card.attention", card.attention, TEXT_LIMITS.attentionItems);
+  card.attention.forEach((entry, index) => checkWords(overruns, `card.attention[${index}]`, entry, TEXT_LIMITS.bulletWords));
+  checkCount(overruns, "card.notVerified", card.notVerified, TEXT_LIMITS.notVerifiedItems);
+  card.notVerified.forEach((entry, index) => checkWords(overruns, `card.notVerified[${index}]`, entry, TEXT_LIMITS.bulletWords));
+  return overruns;
 }
 
-/** The limits on a proposed spec: its body, each criterion, the reason of each memory reference, and its card. */
-function checkSpecLimits(body: string, spec: SpecPayload): void {
-  checkWords("body", body, TEXT_LIMITS.specBodyWords);
-  spec.acceptanceCriteria.forEach((criterion, index) => checkWords(`acceptanceCriteria[${index}]`, criterion, TEXT_LIMITS.criterionWords));
-  spec.memoryRefs.forEach((ref, index) => checkWords(`memoryRefs[${index}].why`, ref.why, TEXT_LIMITS.memoryRefWhyWords));
-  if (spec.card) checkCardLimits(spec.card);
+/** Every field of a proposed spec over its limit: its body, each criterion, the reason of each memory reference, and its card. */
+function checkSpecLimits(body: string, spec: SpecPayload): LengthOverrun[] {
+  const overruns: LengthOverrun[] = [];
+  checkWords(overruns, "body", body, TEXT_LIMITS.specBodyWords);
+  spec.acceptanceCriteria.forEach((criterion, index) => checkWords(overruns, `acceptanceCriteria[${index}]`, criterion, TEXT_LIMITS.criterionWords));
+  spec.memoryRefs.forEach((ref, index) => checkWords(overruns, `memoryRefs[${index}].why`, ref.why, TEXT_LIMITS.memoryRefWhyWords));
+  if (spec.card) overruns.push(...checkCardLimits(spec.card));
+  return overruns;
 }
 
 function checkWorkSource(source: unknown): WorkSource {

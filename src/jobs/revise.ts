@@ -18,6 +18,7 @@ import {
 } from "../core/types.js";
 import { buildOutputSchema, cardInstruction, findingLine, list, memoryBlock, memoryForSpec, type BuildDeps } from "./build.js";
 import {
+  LENGTH_RULE,
   cardSchema,
   nextStep,
   plural,
@@ -157,7 +158,7 @@ export function reviseInstructions(input: {
     "",
     "## What to return",
     "",
-    "The owner reads the card first. The shipyard refuses an answer over any word limit below, and adds the files, lines, tier and check results to the card itself.",
+    `The owner reads the card first. ${LENGTH_RULE} The shipyard adds the files, lines, tier and check results to the card itself.`,
     "",
     cardInstruction("what this revision changed"),
     `- \`summary\`: your account of this round, markdown, at most ${TEXT_LIMITS.reviserAccountWords} words: only what changed since the previous round and which findings it answers. The accounts of earlier rounds are kept; do not repeat them, and do not describe edits the diff shows.`,
@@ -273,7 +274,7 @@ export function updateReviseInstructions(input: {
     "",
     "## What to return",
     "",
-    "The owner reads the card first. The shipyard refuses an answer over any word limit below, and adds the files, lines, tier and check results to the card itself.",
+    `The owner reads the card first. ${LENGTH_RULE} The shipyard adds the files, lines, tier and check results to the card itself.`,
     "",
     cardInstruction("what this revision changed"),
     `- \`summary\`: your account of this round, markdown, at most ${TEXT_LIMITS.reviserAccountWords} words: only what you changed to bring the change up to date. The accounts of earlier rounds are kept; do not repeat them.`,
@@ -417,25 +418,30 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
       }
 
       // This round's account is added after the earlier ones, which stay as they were. When the core
-      // refuses the text as too long, the agent is asked once, read-only, to shorten it.
+      // refuses the text as too long, the agent is asked, read-only, to shorten it. After the last
+      // shorten round the text is stored as written, marked as over the limit.
       const asked = instructions;
       let final = output;
       const submitted = await submitWithShortening(
         ctx,
         output,
-        (answer) => {
+        (answer, options) => {
           final = answer;
-          return ctx.submitChange(workItemId, {
-            account: answer.summary.trim(),
-            details: sentBack ? sentBackAccount(answer, spec, sentBack) : revisedAccount(answer, spec, review!),
-            ...(answer.card ? { card: answer.card } : {}),
-            checks,
-          });
+          return ctx.submitChange(
+            workItemId,
+            {
+              account: answer.summary.trim(),
+              details: sentBack ? sentBackAccount(answer, spec, sentBack) : revisedAccount(answer, spec, review!),
+              ...(answer.card ? { card: answer.card } : {}),
+              checks,
+            },
+            options,
+          );
         },
-        async (refusal, previous) =>
+        async (overruns, previous) =>
           (
             await runWorkerTask(ctx, {
-              instructions: shortenInstructions(asked, refusal, previous),
+              instructions: shortenInstructions(asked, overruns, previous),
               cwd: workspace.path,
               schema: reviseOutputSchema,
               jsonSchema: reviseJsonSchema,

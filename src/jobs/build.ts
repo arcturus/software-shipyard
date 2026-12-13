@@ -20,6 +20,7 @@ import {
   type Workspace,
 } from "../core/types.js";
 import {
+  LENGTH_RULE,
   cardSchema,
   nextStep,
   plural,
@@ -306,7 +307,7 @@ export function buildInstructions(input: {
     "",
     "## What to return",
     "",
-    "The owner reads the card first, with the diff and the spec at hand. The shipyard refuses an answer over any word limit below, and adds the files, lines, tier and check results to the card itself.",
+    `The owner reads the card first, with the diff and the spec at hand. ${LENGTH_RULE} The shipyard adds the files, lines, tier and check results to the card itself.`,
     "",
     cardInstruction("what was done"),
     `- \`summary\`: your account, markdown, at most ${TEXT_LIMITS.builderAccountWords} words: why the change is shaped as it is, what was left out, and what you are unsure about. Do not list files or describe edits the diff shows. Cover the whole change, not only your last edit.`,
@@ -467,24 +468,29 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
 
       // The change goes to review. The core computes files, tier and outsideSpec from git and the policy,
       // and decides what comes next: a pull request, or straight to the reviewing agent. When it refuses
-      // the text as too long, the agent is asked once, read-only, to shorten it: no file changes.
+      // the text as too long, the agent is asked, read-only, to shorten it: no file changes. After the
+      // last shorten round the text is stored as written, marked as over the limit.
       let final = output;
       const submitted = await submitWithShortening(
         ctx,
         output,
-        (answer) => {
+        (answer, options) => {
           final = answer;
-          return ctx.submitChange(workItemId, {
-            account: answer.summary.trim(),
-            details: changeReport(answer, spec),
-            ...(answer.card ? { card: answer.card } : {}),
-            checks: results,
-          });
+          return ctx.submitChange(
+            workItemId,
+            {
+              account: answer.summary.trim(),
+              details: changeReport(answer, spec),
+              ...(answer.card ? { card: answer.card } : {}),
+              checks: results,
+            },
+            options,
+          );
         },
-        async (refusal, previous) =>
+        async (overruns, previous) =>
           (
             await runWorkerTask(ctx, {
-              instructions: shortenInstructions(base, refusal, previous),
+              instructions: shortenInstructions(base, overruns, previous),
               cwd: workspace.path,
               schema: buildOutputSchema,
               jsonSchema: buildJsonSchema,

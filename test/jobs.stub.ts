@@ -6,6 +6,7 @@ import {
   DEFAULT_KNOWLEDGE_AREAS,
   MAX_REVIEW_ROUNDS,
   ShipyardError,
+  TooLongError,
   changeTier,
   reviewPassed,
   type Actor,
@@ -14,6 +15,7 @@ import {
   type Job,
   type JobContext,
   type JobType,
+  type LengthOverrun,
   type MemoryEntry,
   type Policy,
   type Project,
@@ -97,13 +99,29 @@ export interface StubOptions {
   synced?: { merged: string[]; closed: string[] } | Error;
   /** Makes submitChange fail, as the core does for a tier 0 file. */
   submitError?: Error;
-  /** Called with each submitChange input (`n` counts from 1) before it is recorded; may throw, as the core does for text over a limit. */
+  /**
+   * Called with each submitChange input (`n` counts from 1) before it is recorded; may throw, as the
+   * core does for text over a limit. As in the core, a `TooLongError` with `acceptOverLimit` set
+   * records the change with `lengthOverruns` instead.
+   */
   submitCheck?: (input: SubmitInput, n: number) => void;
-  /** Called with each propose input (`n` counts from 1) before it is recorded; may throw. */
+  /** Called with each propose input (`n` counts from 1) before it is recorded; may throw, with the same exception as `submitCheck`. */
   proposeCheck?: (input: ProposeInput, n: number) => void;
 }
 
 export type SubmitInput = Parameters<JobContext["submitChange"]>[1];
+export type SubmitOptions = Parameters<JobContext["submitChange"]>[2];
+
+/** Runs a stub check as the core runs its limits: a `TooLongError` with `accept` set gives the overruns to record. */
+function overLimit(check: () => void, accept: boolean): LengthOverrun[] {
+  try {
+    check();
+    return [];
+  } catch (error) {
+    if (accept && error instanceof TooLongError) return error.overruns;
+    throw error;
+  }
+}
 
 /** A built change waiting for its next task. */
 export function workChange(workItemId: string, extra: Partial<WorkChange> = {}): WorkChange {
@@ -180,6 +198,8 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
   let workspacePath: string | undefined;
   let change: WorkChange | undefined = options.change ? structuredClone(options.change) : undefined;
   const submitted: SubmitInput[] = [];
+  /** The options of each call to propose or submitChange, in order, recorded or refused. */
+  const submitOptions: SubmitOptions[] = [];
   let submitCalls = 0;
   let proposeCalls = 0;
   const reviews: ReviewInput[] = [];
@@ -213,9 +233,12 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
     },
     // The handler tests do not look at the transcript; the core's tests cover it.
     transcript: { startTask: () => {}, append: () => {} },
-    propose: async (input) => {
-      options.proposeCheck?.(input, ++proposeCalls);
-      proposed.push(input);
+    propose: async (input, opts) => {
+      submitOptions.push(opts);
+      const overruns = overLimit(() => options.proposeCheck?.(input, ++proposeCalls), opts?.acceptOverLimit === true);
+      proposed.push(
+        overruns.length > 0 ? { ...input, payload: { ...(input.payload as object), lengthOverruns: overruns } as unknown as ProposeInput["payload"] } : input,
+      );
       return { id: `q-${proposed.length}`, projectId: "demo", status: "pending", ...input } as unknown as QueueItem;
     },
     listMemory: async (filter) =>
@@ -278,11 +301,12 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
       workspacePath ??= mkdtempSync(nodePath.join(tmpdir(), "shipyard-ws-"));
       return { path: workspacePath, branch: requireChange().branch, baseCommit: requireChange().baseCommit };
     },
-    submitChange: async (id, input) => {
+    submitChange: async (id, input, opts) => {
       if (options.submitError) throw options.submitError;
       const item = find(id);
       if (!lastCommit) throw new Error("submitChange before commitWorkspace");
-      options.submitCheck?.(input, ++submitCalls);
+      submitOptions.push(opts);
+      const overruns = overLimit(() => options.submitCheck?.(input, ++submitCalls), opts?.acceptOverLimit === true);
       submitted.push(input);
       const files = lastCommit.files;
       const base = {
@@ -292,6 +316,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
         account: input.account,
         headCommit: lastCommit.headCommit,
         updatedAt: "2026-12-06T00:00:00.000Z",
+        ...(overruns.length > 0 ? { lengthOverruns: overruns } : {}),
       };
       if (change) {
         change = { ...change, ...base, next: "review" };
@@ -383,6 +408,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
     proposedTiers,
     commits,
     submitted,
+    submitOptions,
     reviews,
     workspaceRequests,
     calls,

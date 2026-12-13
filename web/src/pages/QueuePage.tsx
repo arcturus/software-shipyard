@@ -34,9 +34,11 @@ import {
   ChangeDiffView,
   DecisionCardView,
   FoldedDetails,
+  OverLimitMark,
   PullRequestLink,
   cardOf,
   isChangePayload,
+  overrunsOf,
 } from "../components/change";
 import {
   SpecAssumptions,
@@ -366,6 +368,8 @@ function ItemReviewLoaded({
   const change = isChange && isChangePayload(item.payload) ? item.payload : undefined;
   // A spec or change made since cards existed is read card first, with the rest under a closed "Details".
   const card = spec ? cardOf(spec) : change ? cardOf(change) : undefined;
+  // The fields the shipyard stored over their length limit, each marked where it is shown.
+  const overruns = spec || change ? overrunsOf(item.payload) : [];
 
   // A spec, a change and a tier change are read against the project's policy: area names, paths, tiers, caps.
   const needsPolicy = !!spec || isChange || !!tierChange;
@@ -532,7 +536,7 @@ function ItemReviewLoaded({
         <h2 className="item-title">{item.title}</h2>
       )}
 
-      {card ? <DecisionCardView card={card} /> : null}
+      {card ? <DecisionCardView card={card} overruns={overruns} /> : null}
       {card ? questionsAndAssumptions : null}
 
       <FoldedDetails folded={!!card} open={editing}>
@@ -795,7 +799,8 @@ function ItemReviewLoaded({
                   : "The agent's account"
                 : item.kind === "area" || item.kind === "tier" || item.kind === "budget"
                 ? "Reasoning"
-                : "Content"}
+                : "Content"}{" "}
+            <OverLimitMark overruns={overruns} field={isChange ? "account" : "body"} />
           </h3>
           {canEdit ? (
             editing ? (

@@ -355,13 +355,20 @@ export interface SpecPayload {
   assumptions?: SpecAssumption[];
   /** The decision card the owner reads first. Absent on specs drafted before cards existed. */
   card?: DecisionCard;
+  /**
+   * Set only by the core, when a job handed the spec over still over a limit after its shorten
+   * rounds: each field over, with its count and limit. The text is stored as the agent wrote it.
+   */
+  lengthOverruns?: LengthOverrun[];
 }
 
 // ---------------------------------------------------------- decision cards
 
 /**
- * Every limit on what agents write, in one place. The core refuses output over a limit with a
- * `TooLongError` naming the field; the job then asks the agent once to shorten it.
+ * Every limit on what agents write, in one place. These are the limits stated to the agent. The core
+ * pushes back only past `lengthCeiling(limit)`: it refuses such output with one `TooLongError` that
+ * lists every field over. The job then asks the agent to shorten it, up to `SHORTEN_ROUNDS` times,
+ * and after that hands it over with `acceptOverLimit`: it is stored as written and marked.
  */
 export const TEXT_LIMITS = {
   /** Words in a card's headline. */
@@ -383,6 +390,45 @@ export const TEXT_LIMITS = {
   /** Words in each bullet of a card. */
   bulletWords: 25,
 } as const;
+
+/**
+ * How far past a limit of `TEXT_LIMITS`, as a fraction of it, the core accepts without a shorten
+ * round and without a mark. It applies to word limits and entry-count limits alike.
+ */
+export const LENGTH_MARGIN = 0.2;
+
+/** Shorten rounds a job asks for before it hands an answer over that is still over a limit. */
+export const SHORTEN_ROUNDS = 2;
+
+/** The most a field may have before the core pushes back: `ceil(limit * (1 + LENGTH_MARGIN))`. */
+export function lengthCeiling(limit: number): number {
+  // Rounded first, so that a floating-point error cannot push an exact product up by one.
+  return Math.ceil(Math.round(limit * (1 + LENGTH_MARGIN) * 1e6) / 1e6);
+}
+
+/** One field of an agent's answer that is past `lengthCeiling` of its limit. `limit` is the stated limit. */
+export interface LengthOverrun {
+  /** The field, as the core names it: "body", "account", "card.headline", "acceptanceCriteria[2]". */
+  field: string;
+  /** Words in the field, or entries in the list. */
+  count: number;
+  limit: number;
+  unit: "words" | "entries";
+}
+
+/** One overrun in a sentence: "body is 281 words; the limit is 250". */
+export function describeOverrun(overrun: LengthOverrun): string {
+  return overrun.unit === "entries"
+    ? `${overrun.field} has ${overrun.count} entries; the limit is ${overrun.limit}`
+    : `${overrun.field} is ${overrun.count} words; the limit is ${overrun.limit}`;
+}
+
+/** How far one overrun is past its limit: "body: 31 words over its limit of 250". */
+export function overrunExcess(overrun: LengthOverrun): string {
+  const over = overrun.count - overrun.limit;
+  const unit = overrun.unit === "entries" ? (over === 1 ? "entry" : "entries") : over === 1 ? "word" : "words";
+  return `${overrun.field}: ${over} ${unit} over its limit of ${overrun.limit}`;
+}
 
 /**
  * The short card shown first on a spec or a change; everything else sits under "Details".
@@ -573,6 +619,12 @@ export interface ChangePayload {
    * before cards existed.
    */
   card?: DecisionCard;
+  /**
+   * Set only by the core, when the latest build or revision handed its account or card over still
+   * over a limit after its shorten rounds: each field over, with its count and limit. The text is
+   * stored as the agent wrote it. Cleared by a later round within the limits.
+   */
+  lengthOverruns?: LengthOverrun[];
 }
 
 /** The account of one build or revision, kept as written; a later round never rewrites it. */
@@ -1186,15 +1238,26 @@ export class ShipyardError extends Error {
   }
 }
 
-/** Thrown by the core when an agent's text is over a limit of `TEXT_LIMITS`. `field` names it. */
+/**
+ * Thrown by the core when an agent's text is past `lengthCeiling` of one or more limits of
+ * `TEXT_LIMITS`. `overruns` lists every such field, and the message names each; `field` is the first.
+ */
 export class TooLongError extends ShipyardError {
-  constructor(
-    public readonly field: string,
-    message: string,
-  ) {
-    super("invalid", message);
+  public readonly overruns: LengthOverrun[];
+  public readonly field: string;
+
+  constructor(overruns: readonly LengthOverrun[], message?: string) {
+    super("invalid", message ?? tooLongMessage(overruns));
     this.name = "TooLongError";
+    this.overruns = overruns.map((overrun) => ({ ...overrun }));
+    this.field = overruns[0]?.field ?? "";
   }
+}
+
+/** The message of a `TooLongError`: every field over, then what to do. */
+export function tooLongMessage(overruns: readonly LengthOverrun[]): string {
+  const fields = overruns.map((overrun) => overrun.field);
+  return `${overruns.map(describeOverrun).join(". ")}. Shorten ${fields.length === 1 ? fields[0] : `each of these: ${fields.join(", ")}`}.`;
 }
 
 // ------------------------------------------------------------------ worker
@@ -1254,6 +1317,15 @@ export interface Worker {
 
 // ------------------------------------------------------------ job handlers
 
+/** How a job hands an agent's answer to the core. */
+export interface SubmitOptions {
+  /**
+   * Store an answer still over a limit after the job's shorten rounds, as written, and mark the
+   * fields over. Only `JobContext` takes it; nothing reachable from the HTTP API or MCP sets it.
+   */
+  acceptOverLimit?: boolean;
+}
+
 export interface JobContext {
   job: Job;
   project: Project;
@@ -1273,8 +1345,13 @@ export interface JobContext {
     startTask(name: string): void;
     append(message: unknown): void;
   };
-  /** Adds a review item (auto-accepted if its tier is 1). Records it on the job. */
-  propose(input: ProposeInput): Promise<QueueItem>;
+  /**
+   * Adds a review item (auto-accepted if its tier is 1). Records it on the job. A spec over a
+   * limit is refused with a `TooLongError`, unless `acceptOverLimit` is set: then it is stored as
+   * written, with `lengthOverruns` on its payload, and never accepted automatically. Only a job
+   * can set this option; the owner's API and the MCP tools cannot.
+   */
+  propose(input: ProposeInput, options?: SubmitOptions): Promise<QueueItem>;
   listMemory(filter?: { kind?: MemoryKind; areaId?: string }): Promise<MemoryEntry[]>;
   /** This project's review items, so a job can avoid proposing something twice. */
   listQueue(filter?: { status?: QueueStatus; kind?: ReviewKind }): Promise<QueueItem[]>;
@@ -1306,12 +1383,15 @@ export interface JobContext {
    * the pull request if there is one, and sets what comes next.
    * `account` is the agent's own words, at most `TEXT_LIMITS.builderAccountWords` for a build and
    * `reviserAccountWords` for a revision; `details` is what the job adds beneath it. A text over a
-   * limit, or a card over one, is refused with a `TooLongError`. The core adds the facts and its
-   * required attention lines to the card, and makes a headline when none is given.
+   * limit, or a card over one, is refused with one `TooLongError` listing every field over, unless
+   * `acceptOverLimit` is set: then it is stored as written, with `lengthOverruns` on the change,
+   * and it does not merge without a person. The core adds the facts and its required attention
+   * lines to the card, and makes a headline when none is given.
    */
   submitChange(
     workItemId: string,
     input: { account: string; details?: string; card?: DecisionCardInput; checks: CheckResult[] },
+    options?: SubmitOptions,
   ): Promise<WorkChange>;
   getChange(workItemId: string): Promise<WorkChange>;
   getChangeDiff(workItemId: string): Promise<{ diff: string; truncated: boolean; available: boolean }>;

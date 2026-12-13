@@ -333,6 +333,28 @@ describe("memory tools", () => {
     expect((await callTool(client, "propose", { projectId: "mike", kind: "drift", title: "T", body: "B" })).isError).toBe(false);
   });
 
+  it("cannot reach the option that stores text over a length limit", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const { tools } = await client.listTools();
+    expect(JSON.stringify(tools)).not.toContain("acceptOverLimit");
+    const outcome = await callTool(client, "propose", {
+      projectId: "mike",
+      kind: "hotspot",
+      title: "T",
+      body: "B",
+      acceptOverLimit: true,
+      options: { acceptOverLimit: true },
+    }).catch((error: Error) => ({ isError: true, data: undefined, text: error.message }));
+    // Whatever the tool made of the extra arguments, the core is called with no options at all.
+    const call = lastCall("propose");
+    if (call) {
+      expect(call.args).toHaveLength(3);
+      expect(JSON.stringify(call.args)).not.toContain("acceptOverLimit");
+    } else {
+      expect(outcome.isError).toBe(true);
+    }
+  });
+
   it("rejects policy kinds and budget items on propose, without calling the core", async () => {
     const client = await connect(MANAGER_TOKEN);
     for (const kind of ["area", "tier", "budget"]) {

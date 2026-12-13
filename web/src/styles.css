@@ -456,6 +456,14 @@ input.mono {
   border-color: var(--warn);
   color: var(--warn);
 }
+/* Beside a field the shipyard stored over its length limit. */
+.badge.over-limit {
+  background: var(--warn-soft);
+  border-color: var(--warn);
+  color: var(--warn);
+  font-weight: 500;
+  vertical-align: middle;
+}
 
 .note {
   border: 1px solid var(--border);

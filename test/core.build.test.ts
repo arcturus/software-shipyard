@@ -9,6 +9,7 @@ import {
   TEXT_LIMITS,
   TooLongError,
   createCore,
+  lengthCeiling,
   tighten,
   type Actor,
   type ChangeHost,
@@ -566,6 +567,32 @@ describe("changes built from an automatically accepted spec", () => {
   beforeEach(async () => {
     await area("guide", ["guide"], 1);
     await core.updateProject("ship", { automation: { acceptTier1Specs: { enabled: true, budgetUsd: 0 } } }, owner);
+  });
+
+  it("a change whose account was stored over the length limit is kept from tier 1: it waits for a person", async () => {
+    const workItemId = await autoReadyWork(["docs"]);
+    const account = Array.from({ length: lengthCeiling(TEXT_LIMITS.builderAccountWords) + 3 }, (_, i) => `w${i}`).join(" ");
+    run = async (ctx) => {
+      const workspace = await ctx.openWorkspace(workItemId);
+      write(workspace.path, "docs/readme.md", "# Better\n");
+      await ctx.commitWorkspace(workItemId, "Build the greeting");
+      await ctx.submitChange(workItemId, { account, checks: passed }, { acceptOverLimit: true });
+      return { summary: "built" };
+    };
+    const started = await core.startJob({ projectId: "ship", type: "build", budgetUsd: 1, params: { workItemId } }, owner);
+    await waitForJob(started.id);
+    await settle();
+    expect((await core.getJob(started.id)).status).toBe("succeeded");
+    const change = (await core.getWorkItem("ship", workItemId)).change!;
+    const overruns = [{ field: "account", count: lengthCeiling(TEXT_LIMITS.builderAccountWords) + 3, limit: TEXT_LIMITS.builderAccountWords, unit: "words" }];
+    expect(change.account).toBe(account);
+    expect(change.lengthOverruns).toEqual(overruns);
+    const item = await core.getQueueItem("ship", change.itemId!);
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect((item.payload as ChangePayload).lengthOverruns).toEqual(overruns);
+    expect(await status(workItemId)).toBe("change-review");
+    const marked = (await core.listActivity({ projectId: "ship" })).find((entry) => entry.action === "change.over-limit");
+    expect(marked?.detail).toBe(`account: ${overruns[0]!.count - TEXT_LIMITS.builderAccountWords} words over its limit of ${TEXT_LIMITS.builderAccountWords}`);
   });
 
   it("merge with no person when they stay inside the named tier 1 areas and pass checks and review", async () => {
@@ -1490,7 +1517,7 @@ describe("the decision card and the accounts of a change", () => {
     expect((item.payload as ChangePayload).card).toEqual(card);
   });
 
-  it("refuses an account or a card over a limit, naming the field", async () => {
+  it("refuses an account or a card past the margin of a limit, naming the field", async () => {
     const workItemId = await readyWork(["docs"]);
     const attempt = async (input: Parameters<JobContext["submitChange"]>[1]): Promise<Job> => {
       run = async (ctx) => {
@@ -1506,13 +1533,18 @@ describe("the decision card and the accounts of a change", () => {
       return core.getJob(started.id);
     };
     const card = { headline: "Changed the readme.", attention: [], notVerified: [] };
-    const tooLong = await attempt({ account: words(TEXT_LIMITS.builderAccountWords + 1), checks: passed });
+    const over = (limit: number) => lengthCeiling(limit) + 1;
+    const tooLong = await attempt({ account: words(over(TEXT_LIMITS.builderAccountWords)), checks: passed });
     expect(tooLong.status).toBe("failed");
-    expect(tooLong.error).toContain(`account is ${TEXT_LIMITS.builderAccountWords + 1} words`);
-    const headline = await attempt({ account: "Done.", card: { ...card, headline: words(TEXT_LIMITS.headlineWords + 1) }, checks: passed });
+    expect(tooLong.error).toContain(`account is ${over(TEXT_LIMITS.builderAccountWords)} words`);
+    const headline = await attempt({ account: "Done.", card: { ...card, headline: words(over(TEXT_LIMITS.headlineWords)) }, checks: passed });
     expect(headline.error).toContain("card.headline");
-    const bullets = await attempt({ account: "Done.", card: { ...card, attention: Array(TEXT_LIMITS.attentionItems + 1).fill("x") }, checks: passed });
+    const bullets = await attempt({ account: "Done.", card: { ...card, attention: Array(over(TEXT_LIMITS.attentionItems)).fill("x") }, checks: passed });
     expect(bullets.error).toContain("card.attention");
+    // Two fields over: one refusal that names both.
+    const both = await attempt({ account: words(over(TEXT_LIMITS.builderAccountWords)), card: { ...card, headline: words(over(TEXT_LIMITS.headlineWords)) }, checks: passed });
+    expect(both.error).toContain(`account is ${over(TEXT_LIMITS.builderAccountWords)} words`);
+    expect(both.error).toContain(`card.headline is ${over(TEXT_LIMITS.headlineWords)} words`);
     expect(await status(workItemId)).toBe("ready");
 
     // A revision gets the reviser's limit.
@@ -1524,7 +1556,7 @@ describe("the decision card and the accounts of a change", () => {
       reviseIn(workspace.path, 1);
       await ctx.commitWorkspace(wid(ctx), "Revise");
       try {
-        await ctx.submitChange(wid(ctx), { account: words(TEXT_LIMITS.reviserAccountWords + 1), checks: passed });
+        await ctx.submitChange(wid(ctx), { account: words(over(TEXT_LIMITS.reviserAccountWords)), checks: passed });
       } catch (error) {
         reviseError = error;
         throw error;
@@ -1532,7 +1564,9 @@ describe("the decision card and the accounts of a change", () => {
       return { summary: "revised" };
     };
     try {
-      await attempt({ account: words(TEXT_LIMITS.builderAccountWords), checks: passed });
+      // Within the margin: taken with no mark.
+      await attempt({ account: words(lengthCeiling(TEXT_LIMITS.builderAccountWords)), checks: passed });
+      expect((await core.getWorkItem("ship", workItemId)).change?.lengthOverruns).toBeUndefined();
     } finally {
       reviseHandler.run = originalRevise;
     }
