@@ -980,7 +980,9 @@ export class Core implements ShipyardCore {
         if (spec.workItemId !== original) {
           throw new ShipyardError("invalid", "A spec cannot be moved to a different work item.");
         }
-        accepted.payload = spec;
+        // checkSpecPayload drops the core's length mark; it stays when the owner accepts the spec as written.
+        const overLimit = (item.payload as Partial<SpecPayload> | undefined)?.lengthOverruns;
+        accepted.payload = !edited && Array.isArray(overLimit) && overLimit.length > 0 ? { ...spec, lengthOverruns: overLimit } : spec;
       }
       // Side effects first: if the policy refuses (for example a tier past its cap) the item stays pending.
       const policyChange = this.applyAccepted(policy, accepted);
