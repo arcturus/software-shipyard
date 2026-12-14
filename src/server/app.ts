@@ -311,9 +311,11 @@ export function createApp(options: AppOptions): Hono {
 
   api.get("/projects/:id/queue/:itemId", async (c) => {
     const { id, itemId } = c.req.param();
+    // For a pending change, the state of its branch is read first: it is stored on the item returned below.
+    const branchState = await core.readBranchState(id, itemId);
     const item = await core.getQueueItem(id, itemId);
     const permission = await core.canDecide(id, itemId, OWNER);
-    return c.json({ item, permission });
+    return c.json({ item, permission, ...(branchState ? { branchState } : {}) });
   });
 
   api.get("/projects/:id/queue/:itemId/diff", async (c) => {

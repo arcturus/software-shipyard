@@ -368,17 +368,20 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
     server.registerTool(
       "get_queue_item",
       {
-        description: "Get one review item in full, with whether this agent may decide it.",
+        description:
+          "Get one review item in full, with whether this agent may decide it. For a pending change, also the state of its branch against its target (branchState): up-to-date, behind, conflict, changed-outside or unknown.",
         inputSchema: { projectId: projectIdField, itemId: z.string().min(1) },
       },
       ({ projectId, itemId }) =>
         run(async () => {
           assertVisible(projectId);
+          // Read first: the state is stored on the item returned below.
+          const branchState = await core.readBranchState(projectId, itemId);
           const [item, permission] = await Promise.all([
             core.getQueueItem(projectId, itemId),
             core.canDecide(projectId, itemId, actor),
           ]);
-          return { item, permission };
+          return { item, permission, ...(branchState ? { branchState } : {}) };
         }),
     );
 

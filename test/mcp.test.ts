@@ -211,6 +211,7 @@ describe("management tools", () => {
     expect(byId["q-area"].canDecideReason).toMatch(/web app/);
     const one = await callTool(client, "get_queue_item", { projectId: "mike", itemId: "q-area" });
     expect(one.data.permission.allowed).toBe(false);
+    expect(one.data.branchState).toBeUndefined();
     expect(lastCall("canDecide")!.args[2]).toEqual(MANAGER);
   });
 
@@ -785,6 +786,8 @@ describe("build under tiers", () => {
     const client = await connect(MANAGER_TOKEN);
     const got = await callTool(client, "get_queue_item", { projectId: "shipyard", itemId: "q-change" });
     expect(got.data.permission.allowed).toBe(false);
+    // The branch state of a pending change is read for an agent too.
+    expect(lastCall("readBranchState")!.args).toEqual(["shipyard", "q-change"]);
 
     const decided = await callTool(client, "decide_queue_item", {
       projectId: "shipyard",

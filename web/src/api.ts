@@ -2,6 +2,7 @@ import type {
   Activity,
   Actor,
   AddGuideInput,
+  BranchState,
   CreateProjectInput,
   DecideInput,
   ErrorCode,
@@ -207,8 +208,9 @@ export const api = {
 
   listQueue: (filter: { status?: QueueStatus; projectId?: string; kind?: ReviewKind } = {}) =>
     request<{ items: QueueItem[] }>("GET", `/api/queue${query(filter)}`).then((r) => r.items),
+  /** For a pending change, the state of its branch is read as the item is opened and returned as `branchState`. */
   getQueueItem: (projectId: string, itemId: string) =>
-    request<{ item: QueueItem; permission: Permission }>(
+    request<{ item: QueueItem; permission: Permission; branchState?: BranchState }>(
       "GET",
       `/api/projects/${enc(projectId)}/queue/${enc(itemId)}`,
     ),
@@ -245,7 +247,8 @@ export const api = {
       input,
     ),
   /**
-   * Owner only: for a pending change whose acceptance found a conflict, asks an agent to resolve it.
+   * Owner only: for a pending change with a recorded conflict (found by Accept or by reading its
+   * branch state), asks an agent to resolve it.
    * The item is replaced and the change goes back to revise; past the round limit it stays pending,
    * to be resolved by hand. `job` is the revise job, when it started.
    */

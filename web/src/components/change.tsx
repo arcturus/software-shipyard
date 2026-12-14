@@ -1,5 +1,7 @@
 import { useMemo, type ReactNode } from "react";
 import type {
+  BranchState,
+  BranchStateKind,
   ChangeFacts,
   ChangePayload,
   ChangedFile,
@@ -238,6 +240,85 @@ export function ChangeAlerts({ change }: { change: Pick<ChangePayload, "escalate
           ? `Read the ${blocking === 1 ? "open blocking finding" : `${blocking} open blocking findings`} of the last review round below before deciding.`
           : "Read the review rounds below before deciding."}
       </p>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------ branch state
+
+/** What each state of a change's branch is called, on the item and in the queue list. */
+export const BRANCH_STATE_LABEL: Record<BranchStateKind, string> = {
+  "up-to-date": "up to date",
+  behind: "behind, mergeable",
+  conflict: "in conflict",
+  "changed-outside": "changed outside the shipyard",
+  unknown: "could not be read",
+};
+
+/** The branch state stored on a change payload, if it has one. */
+export function branchStateOf(payload: unknown): BranchState | undefined {
+  const state = (payload as { branchState?: Partial<BranchState> } | undefined)?.branchState;
+  if (!state || typeof state.kind !== "string" || !(state.kind in BRANCH_STATE_LABEL) || !Array.isArray(state.files)) return undefined;
+  return state as BranchState;
+}
+
+/** The states in which Accept is not offered. The queue list marks these, and only these. */
+export function blocksAccept(state: BranchState | undefined): boolean {
+  return state?.kind === "conflict" || state?.kind === "changed-outside";
+}
+
+/**
+ * The state of a pending change's branch against its target, as the shipyard read it when the item
+ * was opened or GitHub was last checked. The actions below follow it.
+ */
+export function BranchStateNote({ state, branch }: { state: BranchState; branch: string }) {
+  const target = state.target ? <code>{state.target}</code> : "the default branch";
+  const tone = blocksAccept(state) ? "note-warn" : state.kind === "unknown" ? "note-info" : "note-ok";
+  return (
+    <div className={`note ${tone} branch-state`} role="status" aria-label="Branch state">
+      <p>
+        <strong>Branch {BRANCH_STATE_LABEL[state.kind]}.</strong>{" "}
+        {state.kind === "up-to-date" ? (
+          <>
+            <code>{branch}</code> already contains the tip of {target}.
+          </>
+        ) : state.kind === "behind" ? (
+          <>
+            {target} moved since this change was built
+            {state.targetCommit ? (
+              <>
+                {" "}
+                (now <code title={state.targetCommit}>{shortCommit(state.targetCommit)}</code>)
+              </>
+            ) : null}
+            , and merges into it without conflicts.
+          </>
+        ) : state.kind === "conflict" ? (
+          <>
+            Merging {target} into the change conflicts in{" "}
+            {state.files.length === 1 ? "this file" : `these ${state.files.length} files`}. Accept is not offered: resolve
+            the conflicts, or reject the change.
+          </>
+        ) : state.kind === "changed-outside" ? (
+          <>
+            {state.reason ?? <>The head of <code>{branch}</code> is not the commit the shipyard recorded.</>} Accept is not
+            offered: the branch must be adopted ("I resolved it by hand"), or the change merged on GitHub.
+          </>
+        ) : (
+          <>
+            The state of the branch could not be read{state.reason ? `: ${state.reason}` : "."} Accept is still offered,
+            and reports the real error if there is one.
+          </>
+        )}
+      </p>
+      {state.kind === "conflict" && state.files.length > 0 ? (
+        <ul className="plain-list mono">
+          {state.files.map((file) => (
+            <li key={file}>{file}</li>
+          ))}
+        </ul>
+      ) : null}
+      <p className="muted">Read {formatDateTime(state.checkedAt)}.</p>
     </div>
   );
 }

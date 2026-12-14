@@ -309,6 +309,13 @@ export function createStubCore(): StubCore {
       record("getQueueItem", projectId, itemId);
       return needItem(projectId, itemId);
     },
+    async readBranchState(projectId, itemId) {
+      record("readBranchState", projectId, itemId);
+      const item = needItem(projectId, itemId);
+      if (item.kind !== "change" || item.status !== "pending") return undefined;
+      // The stub reads no git: it returns the state stored on the item, if any.
+      return (item.payload as Partial<WorkChange> | undefined)?.branchState;
+    },
     async canDecide(projectId, itemId, actor) {
       record("canDecide", projectId, itemId, actor);
       return permission(needItem(projectId, itemId), actor);
