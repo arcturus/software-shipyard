@@ -94,8 +94,8 @@ export interface Project {
 }
 
 /**
- * Shell commands the shipyard runs in a build's worktree, on this machine, with the
- * rights of the user running the shipyard. They execute code an agent wrote, before
+ * Shell commands the shipyard runs in a build's worktree, on this machine (in a container when
+ * `sandbox` is enabled), with the rights of the user running the shipyard. They execute code an agent wrote, before
  * any person has read it. Only the owner, in the web app, may set them.
  */
 export interface BuildConfig {
@@ -103,7 +103,27 @@ export interface BuildConfig {
   setup: string[];
   /** Each must exit 0 for the change to be proposed, e.g. `npm run typecheck`, `npm test`. */
   checks: string[];
+  /** When present and enabled, each setup and check command runs in a rootless Podman container instead of on the host. */
+  sandbox?: BuildSandbox;
 }
+
+/**
+ * One container per command, removed afterwards. Only the worktree is mounted; no host environment
+ * variable is passed in; checks run with no network. Git metadata is not available inside.
+ * An enabled sandbox needs an image. The shipyard never falls back to the host when Podman fails.
+ */
+export interface BuildSandbox {
+  enabled: boolean;
+  /** For example `docker.io/library/node:26-slim`. May be empty only while the sandbox is off. */
+  image: string;
+  /** A whole number > 0. Absent means `DEFAULT_SANDBOX_MEMORY_MB`. */
+  memoryMb?: number;
+  /** A number > 0. Absent means `DEFAULT_SANDBOX_CPUS`. */
+  cpus?: number;
+}
+
+export const DEFAULT_SANDBOX_MEMORY_MB = 4096;
+export const DEFAULT_SANDBOX_CPUS = 2;
 
 /** One automation switch. `budgetUsd` is the budget of each job it starts; it must be > 0 when on. */
 export interface AutomationSwitch {

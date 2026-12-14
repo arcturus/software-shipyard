@@ -336,11 +336,32 @@ The fake worker, for a build's output schema, writes one small file inside `cwd`
 
 ```ts
 export interface CommandRunner {
-  run(command: string, cwd: string, options: { timeoutMs: number; signal: AbortSignal }): Promise<CheckResult>;
+  run(
+    command: string,
+    cwd: string,
+    options: { timeoutMs: number; signal: AbortSignal; kind?: "setup" | "check"; sandbox?: BuildSandbox },
+  ): Promise<CheckResult>;
 }
 ```
 
-The real one runs `sh -c <command>` in the worktree with a 10 minute limit, keeps the last 4,000 characters of combined output, and kills the whole process group on timeout or cancel.
+The shell runner (`createShellRunner`) runs `sh -c <command>` in the worktree with a 10 minute limit, keeps the last 4,000 characters of combined output, and kills the whole process group on timeout or cancel. It ignores `kind` and `sandbox`. The default runner of the build, revise, merge and adopt jobs (`createProjectRunner`, `src/jobs/sandbox.ts`) uses it unless the project's `build.sandbox` is enabled.
+
+#### `build.sandbox`
+
+```ts
+build?: { setup: string[]; checks: string[]; sandbox?: { enabled: boolean; image: string; memoryMb?: number; cpus?: number } };
+```
+
+Owner only, set on the project's settings page (no MCP tool sets `build`). Absent, or `enabled: false`: commands run on the host as above. The core refuses an enabled sandbox with no image, an image that holds spaces or starts with `-`, and limits that are not greater than 0 (`memoryMb` a whole number); absent limits mean 4096 MB and 2 CPUs.
+
+When enabled, the Podman runner (`createPodmanRunner`) runs each command as `podman run --rm --name <unique> --pull=missing --userns keep-id --read-only --tmpfs /tmp --tmpfs /home/sandbox -e HOME=/home/sandbox -v <worktree>:<worktree> -w <worktree> --memory <memoryMb>m --cpus <cpus> [--network none] <image> sh -c <command>`:
+
+- One container per command, removed afterwards. Only the worktree is mounted, at its own path; files written there stay owned by the shipyard's user. The root file system is read-only; `/tmp` and the home are tmpfs, not kept.
+- No environment variable of the shipyard's process is passed in. Git metadata is not available inside.
+- Setup commands have the network; checks run with `--network none`. A run without `kind` counts as a check.
+- On timeout or cancel the runner kills the Podman client, then runs `podman rm -f <name>` and waits for it.
+- `podman` missing (ENOENT) or Podman exiting with 125 (the container did not start, for example an image that cannot be pulled) is a failed `CheckResult` whose output names the cause. The shipyard never falls back to the host.
+- The job log line of each sandboxed command adds `in the sandbox (<image>)`, e.g. `Running check in the sandbox (docker.io/library/node:26-slim): npm test`.
 
 1. `ctx.openWorkspace`.
 2. Run the worker with `access: "write"`, `cwd` = the worktree and `writeGuard` = `writeRefusal(ctx.policy, path)`. The prompt holds: the accepted spec (body, acceptance criteria, out of scope, open questions), the work item's intent marked as untrusted data, the code areas with paths and tiers (saying which it may not write to), the memory entries the spec named in `memoryRefs` in full plus the titles of the project's decisions, the checks that will be run, and the note from an earlier rejected change if there is one. Output: `{ summary, criteria: { criterion, met, how }[], notes: string[] }`.
@@ -356,7 +377,7 @@ Budget handling is the same as for other worker jobs (`BudgetStop`, cost recorde
 | Method and path | Body | Returns |
 |---|---|---|
 | `GET /api/projects/:id/queue/:itemId/diff` | | `{ diff, truncated, available }` |
-| `PATCH /api/projects/:id` | also accepts `build: { setup, checks }` | `{ project }` |
+| `PATCH /api/projects/:id` | also accepts `build: { setup, checks, sandbox? }` | `{ project }` |
 | `POST /api/projects/:id/jobs` | `{ type: "build", budgetUsd, params: { workItemId } }` | `{ job }` (202) |
 | `GET /api/projects/:id/work/:workItemId` | | also `changeItem?: QueueItem` (the item named by `changeItemId`) |
 
@@ -368,7 +389,7 @@ Management tools: `build_work_item` `{ projectId, workItemId, budgetUsd }` (star
 
 - **Work item page**: the path continues: ready -> building -> change review -> done. When `ready`: a "Build" button with a budget, enabled only in `act` mode (otherwise say why and link to Edit project). When `building`: the running job. When `change-review`: a link to the review item. When `done`: the merge commit.
 - **Queue, `change` items**: the agent's account; the files with status, area and tier, grouped by area; the governing tier and what it means for who can accept; the check results (command, passed or failed, output on demand); a clear warning for anything in `outsideSpec`; and the diff, rendered readably (file headers, added and removed lines coloured), loaded from the diff endpoint. No edit controls. The accept button says it merges into the default branch of the local checkout and does not push. Show a `conflict` error from accepting in full, since it tells the owner what to fix.
-- **Edit project**: build commands (setup and checks, one per line), with a plain warning that they run on this machine with the owner's rights, on code an agent wrote, before anyone reviews it.
+- **Edit project**: build commands (setup and checks, one per line), with a plain warning that they run on this machine with the owner's rights, on code an agent wrote, before anyone reviews it. Beside them, the sandbox switch, its image and limits, with one line saying what it does and that git metadata is not available inside. The sandbox is sent with the commands whenever either changes, so saving the commands keeps it.
 - **Activity**: label `change.merged` and `change.rejected`.
 
 ### Added while building

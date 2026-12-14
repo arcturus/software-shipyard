@@ -32,7 +32,7 @@ import {
   withGuides,
 } from "./common.js";
 import { implementAndCheck, writeGuardFor, type ImplementDeps } from "./implement.js";
-import { createShellRunner } from "./runner.js";
+import { createProjectRunner } from "./sandbox.js";
 import { wrapUntrusted } from "./shape.js";
 
 // ------------------------------------------------------------------ output
@@ -515,4 +515,4 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
 }
 
 /** The build that runs the project's commands through the shell. */
-export const buildHandler: JobHandler = createBuildHandler({ runner: createShellRunner() });
+export const buildHandler: JobHandler = createBuildHandler({ runner: createProjectRunner() });
