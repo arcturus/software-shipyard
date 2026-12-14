@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type {
   AreaPayload,
+  BranchState,
   BudgetPayload,
   ChangeConflict,
   ChangePayload,
@@ -30,6 +31,8 @@ import {
   TierBadge,
 } from "../components/ui";
 import {
+  BRANCH_STATE_LABEL,
+  BranchStateNote,
   ChangeAlerts,
   ChangeDetails,
   ChangeDiffView,
@@ -37,6 +40,8 @@ import {
   FoldedDetails,
   OverLimitMark,
   PullRequestLink,
+  blocksAccept,
+  branchStateOf,
   cardOf,
   isChangePayload,
   overrunsOf,
@@ -274,6 +279,9 @@ export function QueuePage() {
               const current = item.id === selectedItem && item.projectId === selectedProject;
               // A spec or change made since cards existed shows its headline under the title.
               const headline = item.kind === "spec" || item.kind === "change" ? cardOf(item.payload)?.headline : undefined;
+              // A pending change whose stored branch state stops Accept stands out before it is opened.
+              const branchState = item.kind === "change" && item.status === "pending" ? branchStateOf(item.payload) : undefined;
+              const branchMark = branchState && blocksAccept(branchState) ? BRANCH_STATE_LABEL[branchState.kind] : undefined;
               return (
                 <li key={`${item.projectId}/${item.id}`}>
                   <Link
@@ -283,7 +291,8 @@ export function QueuePage() {
                     onClick={() => setFlash(undefined)}
                   >
                     <span className="queue-link-title">{item.title}</span>
-                    {headline ? <span className="queue-link-headline">{headline}</span> : null}
+                    {branchMark ? <span className="badge branch-state-mark">Branch {branchMark}</span> : null}
+                    {headline ?<span className="queue-link-headline">{headline}</span> : null}
                     <span className="queue-link-meta">
                       {KIND_LABEL[item.kind]} · {projectName(item.projectId)}
                       {item.status !== "pending" ? ` · ${item.status}` : ""}
@@ -340,6 +349,7 @@ function ItemReview({
     <ItemReviewLoaded
       item={loaded.data.item}
       permission={loaded.data.permission}
+      branchState={loaded.data.branchState}
       projectName={projectName}
       remaining={remaining}
       onDecided={onDecided}
@@ -351,6 +361,7 @@ function ItemReview({
 function ItemReviewLoaded({
   item,
   permission,
+  branchState: readState,
   projectName,
   remaining,
   onDecided,
@@ -358,6 +369,8 @@ function ItemReviewLoaded({
 }: {
   item: QueueItem;
   permission: Permission;
+  /** For a pending change: the state of its branch, read as the item was opened. */
+  branchState?: BranchState;
   projectName: string;
   remaining: number;
   onDecided: (item: QueueItem) => Promise<void>;
@@ -421,6 +434,9 @@ function ItemReviewLoaded({
   const [confirmReject, setConfirmReject] = useState(false);
 
   const pending = item.status === "pending";
+  // The state of a pending change's branch: as just read, or else as last stored. Accept follows it.
+  const branchState = pending && change ? (readState ?? branchStateOf(change)) : undefined;
+  const acceptBlocked = blocksAccept(branchState);
   // Work worth keeping: a change whose last agent review passed, or one blocked only because its target moved.
   const lastReviewPassed = change ? reviewsOf(change).at(-1)?.passed === true : false;
   const rejectNeedsConfirm = !!change && (lastReviewPassed || !!change.conflict);
@@ -527,6 +543,7 @@ function ItemReviewLoaded({
       </div>
 
       {change ? <ChangeAlerts change={change} /> : null}
+      {change && branchState ? <BranchStateNote state={branchState} branch={change.branch} /> : null}
       {change?.pr ? (
         <p className="pipeline-pr">
           <a className="button" href={change.pr.url} target="_blank" rel="noreferrer noopener">
@@ -932,6 +949,19 @@ function ItemReviewLoaded({
           <p className="muted">
             Tier {item.tier} ({TIER_NAME[item.tier]}): {isChange ? TIER_CHANGE_HELP[item.tier] : TIER_REVIEW_HELP[item.tier]}
           </p>
+          {/* Offered first: a change in conflict is resolved before it can be accepted. */}
+          {change?.conflict && !change.conflict.byHand ? (
+            <ResolveConflicts
+              item={item}
+              conflict={change.conflict}
+              disabled={busy !== undefined}
+              onStarted={async (after) => {
+                // Past the round limit the item stays pending, now saying to resolve the conflicts by hand.
+                if (after.status !== "pending") await onDecided(after);
+                onStale();
+              }}
+            />
+          ) : null}
           {canDecide ? (
             <>
               {item.kind === "spec" && spec ? (
@@ -1060,6 +1090,8 @@ function ItemReviewLoaded({
                 )
               ) : null}
               <div className="decision-buttons">
+                {/* In conflict or changed outside the shipyard, the branch cannot be accepted as it is. */}
+                {acceptBlocked ? null : (
                 <button
                   type="button"
                   className="button primary"
@@ -1080,6 +1112,7 @@ function ItemReviewLoaded({
                         ? "Accept with edits"
                         : "Accept"}
                 </button>
+                )}
                 <button
                   type="button"
                   className="button danger"
@@ -1154,22 +1187,11 @@ function ItemReviewLoaded({
               You can't decide this item here: {permission.reason}
             </p>
           )}
-          {change?.conflict && !change.conflict.byHand ? (
-            <ResolveConflicts
-              item={item}
-              conflict={change.conflict}
-              disabled={busy !== undefined}
-              onStarted={async (after) => {
-                // Past the round limit the item stays pending, now saying to resolve the conflicts by hand.
-                if (after.status !== "pending") await onDecided(after);
-                onStale();
-              }}
-            />
-          ) : null}
-          {change && (change.branchMoved || change.handResolution?.state === "failed") ? (
+          {change && (change.branchMoved || change.handResolution?.state === "failed" || branchState?.kind === "changed-outside") ? (
             <ResolvedByHand
               item={item}
               change={change}
+              outside={branchState?.kind === "changed-outside" ? branchState : undefined}
               disabled={busy !== undefined}
               onStarted={async (after) => {
                 if (after.status !== "pending") await onDecided(after);
@@ -1247,8 +1269,8 @@ function ItemReviewLoaded({
 }
 
 /**
- * "Resolve conflicts with an agent": shown on a pending change whose acceptance found a conflict with
- * its moved target branch. The item is replaced and the change goes back to revise; past the round
+ * "Resolve conflicts with an agent": shown first on a pending change whose branch state, or a failed
+ * Accept, found a conflict with its moved target branch. The item is replaced and the change goes back to revise; past the round
  * limit it stays here, and the alert above says the conflicts must be resolved by hand.
  */
 function ResolveConflicts({
@@ -1305,18 +1327,22 @@ function ResolveConflicts({
 
 /**
  * "I resolved it by hand": shown on a pending change when accepting it failed because its branch
- * moved, in place of "reject it and build again", and on a change whose last attempt was not adopted.
+ * moved, in place of "reject it and build again", on a change whose branch state reads as changed
+ * outside the shipyard, and on a change whose last attempt was not adopted.
  * The item is replaced and the shipyard runs the checks on the branch's tip; the change comes back
  * as a new item.
  */
 function ResolvedByHand({
   item,
   change,
+  outside,
   disabled,
   onStarted,
 }: {
   item: QueueItem;
   change: ChangePayload;
+  /** The branch state, when reading it found the branch changed outside the shipyard. */
+  outside?: BranchState;
   disabled: boolean;
   onStarted: (item: QueueItem) => Promise<void>;
 }) {
@@ -1339,13 +1365,18 @@ function ResolvedByHand({
 
   return (
     <div className="note note-warn resolved-by-hand">
-      <h4>{moved ? "The branch moved since the review" : "Try the branch again"}</h4>
+      <h4>{moved ? "The branch moved since the review" : outside ? "The branch changed outside the shipyard" : "Try the branch again"}</h4>
       {moved ? (
         <p>
           The branch <code>{change.branch}</code> is at <code title={moved.tip}>{shortCommit(moved.tip)}</code>{" "}
           {moved.where === "github" ? "on GitHub" : "in the checkout"}, but the shipyard reviewed{" "}
           <code title={moved.reviewedCommit}>{shortCommit(moved.reviewedCommit)}</code>, so it cannot be accepted as it
           is.
+        </p>
+      ) : outside ? (
+        <p>
+          {outside.reason ?? <>The head of <code>{change.branch}</code> is not the commit the shipyard recorded.</>} It
+          cannot be accepted as it is: adopt the branch here, or merge the change on GitHub.
         </p>
       ) : null}
       <p>

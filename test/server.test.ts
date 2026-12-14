@@ -138,6 +138,29 @@ describe("queue", () => {
     expect((await call("GET", "/api/projects/mike/queue/nope")).status).toBe(404);
   });
 
+  it("reads the branch state of a pending change before returning it, and returns it with the item", async () => {
+    const branchState = { kind: "conflict", files: ["docs/hello.md"], target: "main", targetCommit: "ddd444", checkedAt: NOW };
+    const item = seedChange(core);
+    item.payload = { ...(item.payload as object), branchState };
+    const res = await call("GET", "/api/projects/shipyard/queue/q-change");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.branchState).toEqual(branchState);
+    expect(body.item.payload.branchState).toEqual(branchState);
+    expect(body.permission.allowed).toBe(true);
+    expect(lastCall("readBranchState")!.args).toEqual(["shipyard", "q-change"]);
+    // Read before the item, so the item carries what was just stored.
+    const order = core.calls.map((c) => c.method).filter((m) => m === "readBranchState" || m === "getQueueItem");
+    expect(order).toEqual(["readBranchState", "getQueueItem"]);
+  });
+
+  it("returns no branch state for an item that is not a pending change", async () => {
+    const body = await (await call("GET", "/api/projects/mike/queue/q-area")).json();
+    expect(body.item.id).toBe("q-area");
+    expect(body.branchState).toBeUndefined();
+    expect(lastCall("readBranchState")!.args).toEqual(["mike", "q-area"]);
+  });
+
   it("decides an item as the owner, passing edits through", async () => {
     const res = await call("POST", "/api/projects/mike/queue/q-map/decision", {
       decision: "accept",

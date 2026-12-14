@@ -614,6 +614,11 @@ export interface ChangePayload {
    */
   conflict?: ChangeConflict;
   /**
+   * The state of the change's branch against its target, as last read while the change waited for
+   * a decision (`readBranchState`). Cleared when the change's head moves.
+   */
+  branchState?: BranchState;
+  /**
    * Set when accepting the change failed because its branch had moved since it was reviewed,
    * locally or on GitHub. The owner can then say they resolved it by hand (`resolvedByHand`).
    * Cleared when the owner does, and by a later accept that finds the branch as reviewed.
@@ -702,6 +707,30 @@ export interface ChangeConflict {
   resolveRequestedAt?: string;
   /** Set when the agent could not resolve them, or the round limit was reached: a person must resolve them by hand. */
   byHand?: boolean;
+}
+
+/**
+ * The state of a pending change's branch, read without changing the branch, the worktree or the
+ * checkout:
+ * - `up-to-date`: the tip of the target is already in the change;
+ * - `behind`: the target moved, and merging it into the change merges cleanly;
+ * - `conflict`: merging the target into the change conflicts in `files`;
+ * - `changed-outside`: the branch's tip is not the commit the shipyard recorded (`headCommit`);
+ * - `unknown`: the state could not be read (`reason` says why). Accepting still reports the real error.
+ */
+export type BranchStateKind = "up-to-date" | "behind" | "conflict" | "changed-outside" | "unknown";
+
+export interface BranchState {
+  kind: BranchStateKind;
+  /** conflict: the files git could not merge. Empty otherwise. */
+  files: string[];
+  /** The target branch and its tip, once they were read. */
+  target?: string;
+  targetCommit?: string;
+  /** changed-outside and unknown: why, in one sentence. */
+  reason?: string;
+  /** When this state was found. A later read that finds the same state keeps it. */
+  checkedAt: string;
 }
 
 /** Accepting found the change's branch at another commit than the one that was reviewed. */
@@ -1611,6 +1640,15 @@ export interface ShipyardCore {
   /** Without projectId: across all projects. Newest first. */
   listQueue(filter?: { projectId?: string; status?: QueueStatus; kind?: ReviewKind }): Promise<QueueItem[]>;
   getQueueItem(projectId: string, itemId: string): Promise<QueueItem>;
+  /**
+   * For a pending `change` item waiting for a decision: reads the state of its branch against its
+   * target (`BranchState`) without changing the branch, the worktree or the checkout. Git runs in
+   * a scratch repository that borrows the checkout's objects; with a pull request, both branches
+   * are fetched from GitHub into it. A state that differs from the stored one is stored on the
+   * change and the item and committed; a `conflict` also records `ChangePayload.conflict`, so the
+   * owner can ask an agent to resolve it before any Accept. Undefined for any other item.
+   */
+  readBranchState(projectId: string, itemId: string): Promise<BranchState | undefined>;
   canDecide(projectId: string, itemId: string, actor: Actor): Promise<Permission>;
   /** Throws ShipyardError("forbidden") when the policy does not let this actor decide. */
   decideQueueItem(projectId: string, itemId: string, input: DecideInput, actor: Actor): Promise<QueueItem>;
@@ -1646,8 +1684,8 @@ export interface ShipyardCore {
    */
   redraftSpec(projectId: string, itemId: string, input: { budgetUsd: number }, actor: Actor): Promise<{ item: QueueItem; job: Job }>;
   /**
-   * Owner in the web app only, under the project's merge lock. For a pending `change` item whose
-   * acceptance failed on a recorded conflict (`ChangePayload.conflict`): marks the item `replaced`
+   * Owner in the web app only, under the project's merge lock. For a pending `change` item with a
+   * recorded conflict (`ChangePayload.conflict`, from a failed Accept or `readBranchState`): marks the item `replaced`
    * and sends the change back to `revise` with `sentBack.reason` "conflict", then starts the revise
    * task with what is left of the change's budget (or holds the change, saying why). The send-back
    * does not count towards `MAX_REVIEW_ROUNDS`. When the change has already used them all, the

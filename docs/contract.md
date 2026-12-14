@@ -110,7 +110,7 @@ All routes under `/api` need `Authorization: Bearer <ownerToken>`. JSON in and o
 | `POST /api/projects` | `CreateProjectInput` | `{ project: Project }` (201) |
 | `GET /api/projects/:id` | | `{ project: Project, policy: Policy, counts: { pending: number, memory: number } }` |
 | `GET /api/queue?status=&projectId=&kind=` | | `{ items: QueueItem[] }` |
-| `GET /api/projects/:id/queue/:itemId` | | `{ item: QueueItem, permission: Permission }` |
+| `GET /api/projects/:id/queue/:itemId` | | `{ item: QueueItem, permission: Permission, branchState?: BranchState }` (for a pending change, `readBranchState` runs first, so the item carries the state just read) |
 | `POST /api/projects/:id/queue/:itemId/decision` | `DecideInput` | `{ item: QueueItem }` |
 | `GET /api/projects/:id/memory?kind=&areaId=&q=` | | `{ entries: MemoryEntry[] }` |
 | `GET /api/projects/:id/memory/:kind/:entryId` | | `{ entry: MemoryEntry }` |
@@ -150,7 +150,7 @@ Management (need `manage: true`):
 - `start_job` `{ projectId, type, budgetUsd }`
 - `get_job` `{ jobId }`, `list_jobs` `{ projectId? }`
 - `list_queue` `{ projectId?, status?, kind? }` — each item includes whether this agent may decide it
-- `get_queue_item` `{ projectId, itemId }`
+- `get_queue_item` `{ projectId, itemId }` — for a pending change, also its `branchState`, read as for the web API
 - `decide_queue_item` `{ projectId, itemId, decision, note? }` — the description must say: only call this when the owner has told you to decide this specific item; policy items can only be decided in the web app.
 - `list_activity` `{ projectId?, limit? }`
 

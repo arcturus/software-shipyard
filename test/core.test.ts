@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { z } from "zod";
 import { runWorkerTask } from "../src/jobs/common.js";
 import type { Issue, IssueSource } from "../src/jobs/github.js";
@@ -2712,6 +2713,14 @@ describe("a change whose target moved after it reached a person", () => {
 
   /** Builds a change to docs/readme.md until it waits for a person, then commits a conflicting edit to main. */
   async function pendingThenConflicting(): Promise<{ workItemId: string; itemId: string; tip: string }> {
+    const { workItemId, itemId } = await pendingChange();
+    write(repoPath, "docs/readme.md", "# Readme\nfrom main\n");
+    git(["commit", "-q", "-am", "main moves"]);
+    return { workItemId, itemId, tip: git(["rev-parse", "HEAD"]) };
+  }
+
+  /** Builds a change to docs/readme.md until it waits for a person. */
+  async function pendingChange(): Promise<{ workItemId: string; itemId: string; head: string }> {
     const work = await core.createWorkItem("ship", { title: "Greet", intent: "x" }, owner);
     const spec = await core.propose(
       "ship",
@@ -2729,9 +2738,7 @@ describe("a change whose target moved after it reached a person", () => {
     expect(change.next).toBe("decision");
     // The ended merge job gives up the project's slot just after the change reaches a person.
     await new Promise((resolve) => setTimeout(resolve, 50));
-    write(repoPath, "docs/readme.md", "# Readme\nfrom main\n");
-    git(["commit", "-q", "-am", "main moves"]);
-    return { workItemId: work.id, itemId: change.itemId!, tip: git(["rev-parse", "HEAD"]) };
+    return { workItemId: work.id, itemId: change.itemId!, head: change.headCommit };
   }
 
   beforeEach(async () => {
@@ -2860,6 +2867,267 @@ describe("a change whose target moved after it reached a person", () => {
   }, 30_000);
 });
 
+describe("the branch state of a change waiting for a decision", () => {
+  const passedChecks: CheckResult[] = [{ command: "npm test", ok: true, exitCode: 0, durationMs: 5, outputTail: "ok" }];
+  const pass: ReviewInput = { summary: "Fine.", findings: [], criteria: [{ criterion: "It greets", met: true, evidence: "docs" }] };
+
+  const wid = (ctx: JobContext): string => String(ctx.job.params?.workItemId);
+  const chain: JobHandler[] = [
+    {
+      type: "build",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        const workspace = await ctx.openWorkspace(id);
+        write(workspace.path, "docs/readme.md", "# Readme\nfrom the change\n");
+        await ctx.commitWorkspace(id, "Build");
+        await ctx.submitChange(id, { account: "Done.", checks: passedChecks });
+        return { summary: "built" };
+      },
+    },
+    {
+      type: "review",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        await ctx.getWorkspace(id);
+        await ctx.recordReview(id, pass);
+        return { summary: "reviewed" };
+      },
+    },
+    {
+      type: "revise",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        const workspace = await ctx.getWorkspace(id, { reset: true });
+        write(workspace.path, "docs/readme.md", "# Readme\nfrom main\nfrom the change\n");
+        await ctx.commitWorkspace(id, "Revise");
+        await ctx.submitChange(id, { account: "Revised.", checks: passedChecks });
+        return { summary: "revised" };
+      },
+    },
+    {
+      type: "merge",
+      usesWorker: false,
+      run: async (ctx) => {
+        const result = await ctx.finalizeChange(wid(ctx), { check: async () => passedChecks });
+        return { summary: result.merged ? "merged" : "not merged" };
+      },
+    },
+  ];
+
+  function git(args: string[], cwd = repoPath): string {
+    return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", ...args], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+      .toString()
+      .trim();
+  }
+
+  function write(root: string, file: string, text: string): void {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  }
+
+  const yard = () => path.join(path.dirname(yardPath), "state-yard");
+  const worktreeOf = (workItemId: string) => path.join(yard(), ".state", "worktrees", "ship", workItemId);
+  const changeOf = async (workItemId: string): Promise<WorkChange> => (await core.getWorkItem("ship", workItemId)).change!;
+  const yardCommits = () => Number(git(["rev-list", "--count", "HEAD"], yard()));
+
+  async function stopped(workItemId: string): Promise<WorkChange> {
+    for (let i = 0; i < 1500; i++) {
+      const jobs = (await core.listJobs({ projectId: "ship" })).filter((job) => job.params?.workItemId === workItemId);
+      const change = (await core.getWorkItem("ship", workItemId)).change;
+      if (!jobs.some((job) => job.status === "queued" || job.status === "running") && change) {
+        if (change.next === null || change.next === "decision" || change.held !== undefined) return change;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`the chain of ${workItemId} did not stop`);
+  }
+
+  /** Builds a change to docs/readme.md until it waits for a person. */
+  async function pending(): Promise<{ workItemId: string; itemId: string; head: string; branch: string }> {
+    const work = await core.createWorkItem("ship", { title: "Greet", intent: "x" }, owner);
+    const spec = await core.propose(
+      "ship",
+      {
+        kind: "spec",
+        title: "Spec: greet",
+        body: "b",
+        payload: { workItemId: work.id, acceptanceCriteria: ["It greets"], areaIds: ["docs"], tier: 2, openQuestions: [], outOfScope: [], memoryRefs: [] },
+      },
+      agent,
+    );
+    await core.decideQueueItem("ship", spec.id, { decision: "accept" }, owner);
+    await core.startJob({ projectId: "ship", type: "build", budgetUsd: 5, params: { workItemId: work.id } }, owner);
+    const change = await stopped(work.id);
+    expect(change.next).toBe("decision");
+    // The ended merge job gives up the project's slot just after the change reaches a person.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return { workItemId: work.id, itemId: change.itemId!, head: change.headCommit, branch: change.branch };
+  }
+
+  /** A commit on main, in the checkout. */
+  function mainMoves(file: string, text: string): string {
+    write(repoPath, file, text);
+    git(["add", "-A"]);
+    git(["commit", "-q", "-m", `main moves: ${file}`]);
+    return git(["rev-parse", "HEAD"]);
+  }
+
+  beforeEach(async () => {
+    await shutdownCore(core);
+    git(["init", "-q", "-b", "main"]);
+    write(repoPath, "docs/readme.md", "# Readme\n");
+    git(["add", "-A"]);
+    git(["commit", "-q", "-m", "first"]);
+    core = await createCore({ yardPath: yard(), worker: fakeWorker, handlers: chain });
+    await core.createProject({ id: "ship", name: "Ship", owner: { name: "F" }, entry: "relearn", repo: { path: repoPath }, mode: { access: "act" } }, owner);
+    const area = await core.propose("ship", { kind: "area", title: "docs", body: "", payload: { id: "docs", name: "docs", paths: ["docs"], description: "docs" } }, agent);
+    await core.decideQueueItem("ship", area.id, { decision: "accept" }, owner);
+    const tier = await core.propose(
+      "ship",
+      { kind: "tier", title: "docs tier", body: "", payload: { target: { type: "code", areaId: "docs" }, from: 0, to: 2 } },
+      agent,
+    );
+    await core.decideQueueItem("ship", tier.id, { decision: "accept" }, owner);
+  });
+
+  it("reads up to date, then behind and mergeable once main moves on other lines; it is stored and committed, and Accept merges", async () => {
+    const { workItemId, itemId } = await pending();
+    expect(await core.readBranchState("ship", itemId)).toMatchObject({ kind: "up-to-date", files: [], target: "main" });
+
+    const tip = mainMoves("docs/other.md", "other\n");
+    const commits = yardCommits();
+    const behind = await core.readBranchState("ship", itemId);
+    expect(behind).toMatchObject({ kind: "behind", files: [], target: "main", targetCommit: tip });
+    // Stored on the change and the item, in one yard commit.
+    expect(yardCommits()).toBe(commits + 1);
+    expect(git(["log", "-1", "--format=%s"], yard())).toContain("change.branch-state");
+    expect((await changeOf(workItemId)).branchState).toEqual(behind);
+    expect(((await core.getQueueItem("ship", itemId)).payload as ChangePayload).branchState).toEqual(behind);
+    expect((await changeOf(workItemId)).conflict).toBeUndefined();
+    // The same state read again writes nothing.
+    expect(await core.readBranchState("ship", itemId)).toEqual(behind);
+    expect(yardCommits()).toBe(commits + 1);
+
+    await core.decideQueueItem("ship", itemId, { decision: "accept" }, owner);
+    expect(fs.readFileSync(path.join(repoPath, "docs/readme.md"), "utf8")).toBe("# Readme\nfrom the change\n");
+    expect(fs.readFileSync(path.join(repoPath, "docs/other.md"), "utf8")).toBe("other\n");
+    expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("done");
+  }, 30_000);
+
+  it("reads a conflict with its files before any Accept, and Resolve conflicts with an agent starts the revise job", async () => {
+    const { workItemId, itemId } = await pending();
+    const tip = mainMoves("docs/readme.md", "# Readme\nfrom main\n");
+
+    const state = await core.readBranchState("ship", itemId);
+    expect(state).toMatchObject({ kind: "conflict", files: ["docs/readme.md"], target: "main", targetCommit: tip });
+    const item = await core.getQueueItem("ship", itemId);
+    expect((item.payload as ChangePayload).branchState).toMatchObject({ kind: "conflict" });
+    expect((item.payload as ChangePayload).conflict).toMatchObject({ target: "main", targetCommit: tip, files: ["docs/readme.md"] });
+    expect((await core.listActivity({ projectId: "ship" })).some((entry) => entry.action === "change.accept-conflict")).toBe(false);
+
+    // No Accept was tried, and there is no "no recorded conflict" error.
+    const result = await core.resolveChangeConflicts("ship", itemId, owner);
+    expect(result.item).toMatchObject({ id: itemId, status: "replaced" });
+    expect(result.change.sentBack).toMatchObject({ reason: "conflict", target: "main", targetCommit: tip, files: ["docs/readme.md"] });
+    expect(result.job).toMatchObject({ type: "revise", params: { workItemId } });
+
+    // The revision merges main in: the new item's branch state is read afresh.
+    const after = await stopped(workItemId);
+    expect(after.next).toBe("decision");
+    expect(after.itemId).not.toBe(itemId);
+    expect(after.branchState).toBeUndefined();
+    expect(after.conflict).toBeUndefined();
+    expect(await core.readBranchState("ship", after.itemId!)).toMatchObject({ kind: "up-to-date", targetCommit: tip });
+  }, 30_000);
+
+  it("keeps a conflict a person must resolve by hand while the same conflict is read, and replaces it once main moves again", async () => {
+    const { workItemId, itemId } = await pending();
+    mainMoves("docs/readme.md", "# Readme\nfrom main\n");
+    const first = await core.readBranchState("ship", itemId);
+    expect(first?.kind).toBe("conflict");
+    // Mark the recorded conflict as one a person must resolve by hand, as the round limit does.
+    const changeFile = path.join(yard(), "projects", "ship", "work", workItemId, "change.yaml");
+    const stored = parseYaml(fs.readFileSync(changeFile, "utf8")) as WorkChange;
+    stored.conflict = { ...stored.conflict!, byHand: true };
+    fs.writeFileSync(changeFile, stringifyYaml(stored));
+
+    const commits = yardCommits();
+    expect(await core.readBranchState("ship", itemId)).toEqual(first);
+    expect((await changeOf(workItemId)).conflict).toMatchObject({ byHand: true, files: ["docs/readme.md"] });
+    expect(yardCommits()).toBe(commits);
+
+    const tip = mainMoves("docs/readme.md", "# Readme\nfrom main, again\n");
+    expect(await core.readBranchState("ship", itemId)).toMatchObject({ kind: "conflict", targetCommit: tip });
+    const replaced = (await changeOf(workItemId)).conflict!;
+    expect(replaced).toMatchObject({ targetCommit: tip, files: ["docs/readme.md"] });
+    expect(replaced.byHand).toBeUndefined();
+  }, 30_000);
+
+  it("reads a branch with a commit the shipyard did not make as changed outside the shipyard", async () => {
+    const { workItemId, itemId, head } = await pending();
+    write(worktreeOf(workItemId), "docs/readme.md", "# Readme\nby hand\n");
+    git(["commit", "-q", "-am", "By hand"], worktreeOf(workItemId));
+    const tip = git(["rev-parse", "HEAD"], worktreeOf(workItemId));
+
+    const state = await core.readBranchState("ship", itemId);
+    expect(state).toMatchObject({ kind: "changed-outside", files: [] });
+    expect(state!.reason).toContain(tip.slice(0, 12));
+    expect(state!.reason).toContain(head.slice(0, 12));
+    expect(((await core.getQueueItem("ship", itemId)).payload as ChangePayload).branchState).toMatchObject({ kind: "changed-outside" });
+    // Reading it moved nothing.
+    expect((await changeOf(workItemId)).headCommit).toBe(head);
+    expect(git(["rev-parse", "HEAD"], worktreeOf(workItemId))).toBe(tip);
+  }, 30_000);
+
+  it("says the state could not be read when the branch is missing, and Accept still reports the real error", async () => {
+    const { itemId, branch } = await pending();
+    git(["update-ref", "-d", `refs/heads/${branch}`]);
+
+    const state = await core.readBranchState("ship", itemId);
+    expect(state).toMatchObject({ kind: "unknown", files: [] });
+    expect(state!.reason).toContain(branch);
+    expect(((await core.getQueueItem("ship", itemId)).payload as ChangePayload).branchState).toMatchObject({ kind: "unknown" });
+
+    const refused = await core.decideQueueItem("ship", itemId, { decision: "accept" }, owner).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(refused).toBeInstanceOf(ShipyardError);
+    expect((refused as ShipyardError).message).toMatch(/no longer exists/);
+    expect((await core.getQueueItem("ship", itemId)).status).toBe("pending");
+  }, 30_000);
+
+  it("reading the state leaves the branch tips, HEAD, the status and the worktree's HEAD unchanged, and writes nothing in the checkout", async () => {
+    const { workItemId, itemId } = await pending();
+    mainMoves("docs/readme.md", "# Readme\nfrom main\n");
+    const snapshot = () => ({
+      branches: git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]),
+      head: git(["rev-parse", "HEAD"]),
+      symbolicHead: git(["symbolic-ref", "HEAD"]),
+      status: git(["status", "--porcelain"]),
+      worktreeHead: git(["rev-parse", "HEAD"], worktreeOf(workItemId)),
+      worktreeStatus: git(["status", "--porcelain"], worktreeOf(workItemId)),
+      objects: git(["count-objects", "-v"]),
+      fetchHead: fs.existsSync(path.join(repoPath, ".git", "FETCH_HEAD")),
+    });
+    const before = snapshot();
+    expect((await core.readBranchState("ship", itemId))?.kind).toBe("conflict");
+    expect(snapshot()).toEqual(before);
+  }, 30_000);
+
+  it("gives nothing for an item that is not a pending change", async () => {
+    const { itemId } = await pending();
+    const area = await core.propose("ship", { kind: "area", title: "app", body: "", payload: { id: "app", name: "app", paths: ["app"], description: "app" } }, agent);
+    expect(await core.readBranchState("ship", area.id)).toBeUndefined();
+    await core.decideQueueItem("ship", itemId, { decision: "reject" }, owner);
+    expect(await core.readBranchState("ship", itemId)).toBeUndefined();
+    await expectCode(core.readBranchState("ship", "nope"), "not_found");
+  }, 30_000);
+});
+
 describe("I resolved it by hand", () => {
   const passedChecks: CheckResult[] = [{ command: "npm test", ok: true, exitCode: 0, durationMs: 5, outputTail: "ok" }];
   const pass: ReviewInput = { summary: "Fine.", findings: [], criteria: [{ criterion: "It greets", met: true, evidence: "docs" }] };
@@ -2928,6 +3196,16 @@ describe("I resolved it by hand", () => {
         run: async (command) => ({ command, ok: adoptOk, exitCode: adoptOk ? 0 : 1, durationMs: 1, outputTail: adoptOk ? "ok" : "1 test failed" }),
       },
     }),
+    // The GitHub check, as the intake job runs it.
+    {
+      type: "intake",
+      usesWorker: false,
+      needsCheckout: false,
+      run: async (ctx) => {
+        await ctx.syncPullRequests();
+        return { summary: "synced" };
+      },
+    },
   ];
 
   /** A stand-in for GitHub. Its branches are commits in the local repository's object store. */
@@ -3276,6 +3554,46 @@ describe("I resolved it by hand", () => {
     expect(git(["rev-parse", "HEAD"], worktree)).toBe(local);
     expect(await changeOf(workItemId)).toEqual(before);
     expect((await core.getQueueItem("ship", itemId)).status).toBe("pending");
+  }, 30_000);
+
+  it("reads the branch state from GitHub: changed outside when the pull request's branch has a commit made there, unknown when GitHub cannot be read", async () => {
+    const gh = await useHost();
+    const { workItemId, itemId, head } = await pending();
+    expect((await changeOf(workItemId)).pr).toBeDefined();
+    expect(await core.readBranchState("ship", itemId)).toMatchObject({ kind: "up-to-date", target: "main", targetCommit: gh.remote.get("main") });
+
+    const tip = commitOn(head, "docs/readme.md", "# Readme\nfrom the change\nfixed on GitHub\n", "Fix on GitHub");
+    gh.remote.set(`shipyard/${workItemId}`, tip);
+    const outside = await core.readBranchState("ship", itemId);
+    expect(outside).toMatchObject({ kind: "changed-outside", files: [] });
+    expect(outside!.reason).toContain("on GitHub");
+    expect(outside!.reason).toContain(tip.slice(0, 12));
+
+    gh.remote.delete(`shipyard/${workItemId}`);
+    const unknown = await core.readBranchState("ship", itemId);
+    expect(unknown).toMatchObject({ kind: "unknown", files: [] });
+    expect(unknown!.reason).toMatch(/could not be read from GitHub/);
+    // Accept is still possible, and reports the real error; nothing was merged.
+    const refused = await refusal(core.decideQueueItem("ship", itemId, { decision: "accept" }, owner));
+    expect(refused.message).toMatch(/no branch/);
+    expect(gh.merged).toEqual([]);
+    expect((await core.getQueueItem("ship", itemId)).status).toBe("pending");
+  }, 30_000);
+
+  it("the GitHub check refreshes the branch state of a change waiting for a decision", async () => {
+    const gh = await useHost();
+    const { workItemId, itemId, head } = await pending();
+    expect(((await core.getQueueItem("ship", itemId)).payload as ChangePayload).branchState).toBeUndefined();
+
+    const tip = commitOn(git(["rev-parse", "main"]), "docs/readme.md", "# Readme\nfrom main\n", "Main moves on GitHub");
+    gh.remote.set("main", tip);
+    const job = await core.startJob({ projectId: "ship", type: "intake" }, owner);
+    expect((await waitForJob(job.id)).status).toBe("succeeded");
+
+    const item = await core.getQueueItem("ship", itemId);
+    expect((item.payload as ChangePayload).branchState).toMatchObject({ kind: "conflict", files: ["docs/readme.md"], target: "main", targetCommit: tip });
+    expect((item.payload as ChangePayload).conflict).toMatchObject({ targetCommit: tip, files: ["docs/readme.md"] });
+    expect((await changeOf(workItemId)).headCommit).toBe(head);
   }, 30_000);
 
   it("names the commits made outside the shipyard in the reviewer's instructions", () => {

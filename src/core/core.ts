@@ -4,6 +4,7 @@
  */
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { classifyPaths } from "./paths.js";
 import { Yard, trimEnd } from "./store.js";
@@ -52,6 +53,7 @@ import {
   type AutomationSetting,
   type AutomationSettings,
   type AutomationSwitch,
+  type BranchState,
   type BudgetPayload,
   type BuildConfig,
   type ChangeAccount,
@@ -830,6 +832,101 @@ export class Core implements ShipyardCore {
     return this.loadItem(projectId, itemId);
   }
 
+  async readBranchState(projectId: string, itemId: string): Promise<BranchState | undefined> {
+    const project = this.loadProject(projectId);
+    const read = this.changeAwaitingDecision(projectId, this.loadItem(projectId, itemId));
+    if (!read) return undefined;
+    // Git and GitHub are read outside the yard's lock; what was found is stored under it.
+    const state = await this.workOutBranchState(project, read);
+    return this.yard.exclusive(async () => {
+      const item = this.loadItem(projectId, itemId);
+      const change = this.changeAwaitingDecision(projectId, item);
+      // The change moved on meanwhile: what was found describes a head it no longer has.
+      if (!change || change.headCommit !== read.headCommit) return undefined;
+      let conflict = change.conflict;
+      if (state.kind === "conflict" && state.target && state.targetCommit) {
+        const found: ChangeConflict = { target: state.target, targetCommit: state.targetCommit, files: state.files, at: state.checkedAt };
+        // As after a failed Accept: the same conflict stays as recorded, so one a person must resolve by hand stays theirs.
+        if (!conflict || !sameConflict(conflict, found)) conflict = found;
+      }
+      const stateChanged = !change.branchState || !sameBranchState(change.branchState, state);
+      if (!stateChanged && conflict === change.conflict) return change.branchState;
+      if (stateChanged) change.branchState = state;
+      if (conflict) change.conflict = conflict;
+      this.saveChange(projectId, change);
+      item.payload = changePayload(change);
+      this.saveItem(item);
+      await this.yard.commit(`change.branch-state ${projectId}/${change.workItemId} ${change.branchState!.kind}`);
+      return change.branchState;
+    });
+  }
+
+  /** The change a `change` item stands for, while it is pending and its change waits for this item's decision. */
+  private changeAwaitingDecision(projectId: string, item: QueueItem): WorkChange | undefined {
+    if (item.kind !== "change" || item.status !== "pending") return undefined;
+    const workItemId = (item.payload as Partial<ChangePayload> | undefined)?.workItemId;
+    const change = typeof workItemId === "string" ? this.changeOf(projectId, workItemId) : undefined;
+    return change && change.itemId === item.id && change.next === "decision" ? change : undefined;
+  }
+
+  /**
+   * The state of a change's branch against its target. Writes nothing in the checkout: refs are read
+   * there, and everything else (fetching from GitHub, `merge-tree`) runs in a scratch repository
+   * that borrows the checkout's objects and is removed afterwards. Never throws: a failure is `unknown`.
+   */
+  private async workOutBranchState(project: Project, change: WorkChange): Promise<BranchState> {
+    const checkedAt = this.iso();
+    const unknown = (reason: string, target?: string): BranchState => clean({ kind: "unknown" as const, files: [], target, reason, checkedAt });
+    const repoPath = project.repo.path;
+    if (!repoPath || !isGitCheckout(repoPath)) return unknown("The project's checkout is missing.");
+    if (!isCommit(change.headCommit)) return unknown("The change has no recorded head commit.");
+    const host = change.pr ? this.changeHost : undefined;
+    let scratch: string | undefined;
+    try {
+      scratch = await scratchRepository(repoPath);
+      const where = host ? "on GitHub" : "in the checkout";
+      const tipOf = async (branch: string): Promise<string> => {
+        try {
+          const tip = host && change.pr ? await host.fetchBranch(change.pr.repo, scratch!, branch) : await branchTip(repoPath, branch);
+          if (!isCommit(tip)) throw new Error(`no commit for ${branch}`);
+          return tip;
+        } catch (error) {
+          throw new Error(
+            host ? `The branch ${branch} could not be read from GitHub: ${firstLine(errorText(error))}` : `The branch ${branch} is not in the checkout.`,
+          );
+        }
+      };
+      let tip: string;
+      try {
+        tip = await tipOf(change.branch);
+      } catch (error) {
+        return unknown(errorText(error));
+      }
+      if (tip !== change.headCommit) {
+        return {
+          kind: "changed-outside",
+          files: [],
+          reason: `The branch ${change.branch} is at ${tip.slice(0, 12)} ${where}, not at ${change.headCommit.slice(0, 12)}, the commit the shipyard recorded.`,
+          checkedAt,
+        };
+      }
+      let target: string | undefined;
+      try {
+        target = await this.mergeTarget(project, repoPath, change.workItemId);
+        const targetCommit = await tipOf(target);
+        if (await isAncestor(scratch, targetCommit, change.headCommit)) return { kind: "up-to-date", files: [], target, targetCommit, checkedAt };
+        const files = await mergeConflicts(scratch, change.headCommit, targetCommit);
+        return { kind: files.length > 0 ? "conflict" : "behind", files, target, targetCommit, checkedAt };
+      } catch (error) {
+        return unknown(firstLine(errorText(error)), target);
+      }
+    } catch (error) {
+      return unknown(`The branch could not be compared: ${firstLine(errorText(error))}`);
+    } finally {
+      if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+
   async canDecide(projectId: string, itemId: string, actor: Actor): Promise<Permission> {
     this.loadProject(projectId);
     const item = this.loadItem(projectId, itemId);
@@ -1289,7 +1386,8 @@ export class Core implements ShipyardCore {
   }
 
   /**
-   * The owner asks an agent to resolve the conflicts recorded when accepting a change failed. The
+   * The owner asks an agent to resolve the conflicts recorded when accepting a change failed, or
+   * found by reading its branch state (`readBranchState`) before any Accept. The
    * item ends as `replaced`, and the change goes back to `revise` through the usual send-back; the
    * revision, a new agent review and the merge step follow, and the result comes back as a new item.
    * Past the round limit the change stays with a person, who must resolve the conflicts by hand.
@@ -1309,7 +1407,7 @@ export class Core implements ShipyardCore {
         }
         const conflict = change.conflict;
         if (!conflict) {
-          throw new ShipyardError("conflict", `Change ${itemId} has no recorded conflict. Accepting it finds one when its target branch has moved.`);
+          throw new ShipyardError("conflict", `Change ${itemId} has no recorded conflict. Reading its branch state, or accepting it, finds one when its target branch has moved.`);
         }
         if (conflict.byHand) {
           throw new ShipyardError("conflict", `The conflicts of change ${itemId} must be resolved by hand, or the change rejected.`);
@@ -2491,8 +2589,9 @@ export class Core implements ShipyardCore {
         // The send-back is answered, and an earlier update no longer describes the head.
         delete change.sentBack;
         delete change.update;
-        // So is a conflict the owner asked an agent to resolve.
+        // So is a conflict the owner asked an agent to resolve, and the branch state read for the old head.
         delete change.conflict;
+        delete change.branchState;
         this.saveChange(project.id, change);
         this.record({ actor, projectId: project.id, action: "change.revised", subject: work.id, ref, detail: `${files.length} file(s), now at ${headCommit.slice(0, 12)}, tier ${tier}` });
         // The pull request gets the card and a link, not the account.
@@ -2815,6 +2914,7 @@ export class Core implements ShipyardCore {
     change.files = files;
     change.outsideSpec = this.outsideSpec(project.id, work.id, files);
     delete change.held;
+    delete change.branchState;
     this.saveChange(project.id, change);
     this.record({
       actor,
@@ -3222,6 +3322,8 @@ export class Core implements ShipyardCore {
     const projectId = job.projectId;
     const system: Actor = { kind: "system", id: "github", via: "job", jobId: job.id };
     for (const candidate of this.allWork(projectId)) {
+      // A change still waiting for a decision on an open pull request: its branch state is read again below.
+      const waiting: { itemId?: string } = {};
       await this.yard.exclusive(async () => {
         if (!this.workExists(projectId, candidate.id)) return;
         const work = this.readWork(projectId, candidate.id);
@@ -3235,7 +3337,10 @@ export class Core implements ShipyardCore {
           job.log.push({ at: this.iso(), message: `Could not read ${change.pr.url}: ${errorText(error)}` });
           return;
         }
-        if (state.state === "open") return;
+        if (state.state === "open") {
+          if (change.next === "decision" && change.itemId) waiting.itemId = change.itemId;
+          return;
+        }
         const project = this.loadProject(projectId);
         this.stopJobsOf(projectId, work.id, system, "its pull request was decided on GitHub", job.id);
         const at = this.iso();
@@ -3303,6 +3408,16 @@ export class Core implements ShipyardCore {
         await this.removeWorkspace(project, work.id);
         result.closed.push(work.id);
       });
+      // Outside the yard's lock, which reading the state takes itself to store what it found.
+      const itemId = waiting.itemId;
+      if (itemId !== undefined) {
+        try {
+          const branch = await this.readBranchState(projectId, itemId);
+          if (branch) job.log.push({ at: this.iso(), message: `Branch state of ${itemId}: ${branch.kind}${branch.reason ? ` (${branch.reason})` : ""}` });
+        } catch (error) {
+          job.log.push({ at: this.iso(), message: `Could not read the branch state of ${itemId}: ${errorText(error)}` });
+        }
+      }
     }
     return result;
   }
@@ -3544,9 +3659,10 @@ export class Core implements ShipyardCore {
           },
         };
       }
-      // An earlier update, conflict or send-back does not describe this head.
+      // An earlier update, conflict, send-back or branch state does not describe this head.
       delete change.update;
       delete change.conflict;
+      delete change.branchState;
       delete change.sentBack;
       delete change.branchMoved;
       delete change.held;
@@ -5214,6 +5330,7 @@ function changePayload(change: WorkChange): ChangePayload {
     escalated: change.escalated,
     update: change.update,
     conflict: change.conflict,
+    branchState: change.branchState,
     branchMoved: change.branchMoved,
     outsideCommits: change.outsideCommits,
     handResolution: change.handResolution,
@@ -5274,6 +5391,41 @@ function mergeConflicts(cwd: string, ours: string, theirs: string): Promise<stri
       },
     );
   });
+}
+
+/** True when two branch states say the same thing, whenever they were found. */
+function sameBranchState(a: BranchState, b: BranchState): boolean {
+  return (
+    a.kind === b.kind &&
+    a.target === b.target &&
+    a.targetCommit === b.targetCommit &&
+    a.reason === b.reason &&
+    a.files.join("\0") === b.files.join("\0")
+  );
+}
+
+/** The tip of a local branch of the checkout. Only reads. */
+async function branchTip(repoPath: string, branch: string): Promise<string> {
+  return (await repoGit(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`])).trim();
+}
+
+/**
+ * A bare repository in the system's temporary directory that borrows the checkout's objects (git
+ * alternates): what is fetched or written there (FETCH_HEAD, fetched commits, merge-tree's trees)
+ * never reaches the checkout. The caller removes it.
+ */
+async function scratchRepository(repoPath: string): Promise<string> {
+  const objects = path.resolve(repoPath, (await repoGit(repoPath, ["rev-parse", "--git-path", "objects"])).trim());
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-branch-state-"));
+  try {
+    await repoGit(dir, ["init", "-q", "--bare"]);
+    fs.mkdirSync(path.join(dir, "objects", "info"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "objects", "info", "alternates"), `${objects}\n`);
+    return dir;
+  } catch (error) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 /** `owner/repo` for a GitHub remote, or undefined for anything else. */

@@ -763,6 +763,13 @@ details summary {
   font-size: 0.86rem;
   margin: 0.1rem 0;
 }
+/* A pending change whose branch is in conflict or changed outside the shipyard. */
+.badge.branch-state-mark {
+  background: var(--warn-soft);
+  border-color: var(--warn);
+  color: var(--warn);
+  margin: 0.15rem 0;
+}
 
 /* The decision card of a spec or change, and the closed "Details" below it. */
 .decision-card-headline {
@@ -1228,6 +1235,10 @@ details summary {
 }
 .resolve-conflicts {
   margin-top: 1rem;
+}
+/* Offered before the decision buttons. */
+.decision .resolve-conflicts {
+  margin-bottom: 1rem;
 }
 .memory-refs {
   padding-left: 1.2rem;
