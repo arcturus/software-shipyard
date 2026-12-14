@@ -31,13 +31,16 @@ export function App() {
 
   return (
     <div className="shell">
+      <a className="skip-link" href="#main">
+        Skip to the content
+      </a>
       <Sidebar
         onSignOut={() => {
           clearToken();
           setAuthorised(false);
         }}
       />
-      <main className="main">
+      <main className="main" id="main" tabIndex={-1}>
         <Routes>
           <Route path="/" element={<Navigate to="/queue" replace />} />
           <Route path="/queue" element={<QueuePage />} />
@@ -113,7 +116,13 @@ function Sidebar({ onSignOut }: { onSignOut: () => void }) {
 
   return (
     <nav className="sidebar" aria-label="Main">
-      <div className="brand">Shipyard</div>
+      <div className="brand">
+        <svg className="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+          <rect width="24" height="24" rx="6" fill="currentColor" />
+          <path className="brand-mark-cut" d="M5 14h14l-2.4 4.5H7.4zM11 5.5v7H6.5zM12.5 7.5l4.5 5h-4.5z" />
+        </svg>
+        Shipyard
+      </div>
       <ul>
         <li>
           <NavLink to="/queue">
