@@ -31,7 +31,7 @@ import {
   withGuides,
 } from "./common.js";
 import { implementAndCheck, writeGuardFor } from "./implement.js";
-import { createShellRunner } from "./runner.js";
+import { createProjectRunner } from "./sandbox.js";
 import { wrapUntrusted } from "./shape.js";
 
 // ------------------------------------------------------------------ output
@@ -468,4 +468,4 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
 }
 
 /** The revise job that runs the project's commands through the shell. */
-export const reviseHandler: JobHandler = createReviseHandler({ runner: createShellRunner() });
+export const reviseHandler: JobHandler = createReviseHandler({ runner: createProjectRunner() });

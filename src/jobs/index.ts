@@ -12,6 +12,7 @@ import { shapeHandler } from "./shape.js";
 
 export { buildHandler, createBuildHandler } from "./build.js";
 export { createShellRunner, type CommandRunner } from "./runner.js";
+export { createPodmanRunner, createProjectRunner } from "./sandbox.js";
 export { createGhIssueSource, type Issue, type IssueSource } from "./github.js";
 export { createIntakeHandler } from "./intake.js";
 export { learnHandler } from "./learn.js";

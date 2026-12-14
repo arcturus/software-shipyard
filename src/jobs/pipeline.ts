@@ -5,7 +5,8 @@
 import type { JobContext, JobHandler } from "../core/types.js";
 import { nextStep, plural, requireCheckout, requireWorkItemId } from "./common.js";
 import { runSetupAndChecks } from "./implement.js";
-import { createShellRunner, type CommandRunner } from "./runner.js";
+import type { CommandRunner } from "./runner.js";
+import { createProjectRunner } from "./sandbox.js";
 
 /** Pushes the branch and opens the pull request. */
 export const openPrHandler: JobHandler = {
@@ -76,7 +77,7 @@ export function createMergeHandler(deps: { runner: CommandRunner }): JobHandler 
 }
 
 /** The merge job that runs the project's commands through the shell. */
-export const mergeHandler: JobHandler = createMergeHandler({ runner: createShellRunner() });
+export const mergeHandler: JobHandler = createMergeHandler({ runner: createProjectRunner() });
 
 /**
  * After the owner's "I resolved it by hand": runs the project's setup and checks on the tip of the
@@ -112,4 +113,4 @@ export function createAdoptHandler(deps: { runner: CommandRunner }): JobHandler 
 }
 
 /** The adopt job that runs the project's commands through the shell. */
-export const adoptHandler: JobHandler = createAdoptHandler({ runner: createShellRunner() });
+export const adoptHandler: JobHandler = createAdoptHandler({ runner: createProjectRunner() });

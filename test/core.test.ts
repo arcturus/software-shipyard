@@ -1642,6 +1642,32 @@ describe("automation", () => {
     expect(latest).toMatchObject({ action: "project.updated", detail: "automation", actor: owner });
   });
 
+  it("only the owner sets the build sandbox; an enabled one needs an image and positive limits", async () => {
+    const sandbox = { enabled: true, image: "docker.io/library/node:26-slim", memoryMb: 2048, cpus: 1 };
+    const build = { setup: ["npm ci"], checks: ["npm test"], sandbox };
+    await expectCode(core.updateProject("mike", { build }, agent), "forbidden");
+    const bad = [
+      { enabled: true, image: "" },
+      { enabled: true, image: "   " },
+      { enabled: true } as never,
+      { enabled: "yes", image: "img" } as never,
+      { enabled: true, image: "--privileged" },
+      { enabled: true, image: "node with spaces" },
+      { enabled: true, image: "img", memoryMb: 0 },
+      { enabled: true, image: "img", memoryMb: 1.5 },
+      { enabled: true, image: "img", cpus: -1 },
+    ];
+    for (const candidate of bad) {
+      await expectCode(core.updateProject("mike", { build: { setup: [], checks: [], sandbox: candidate } }, owner), "invalid");
+    }
+    expect((await core.getProject("mike")).build).toBeUndefined();
+
+    expect((await core.updateProject("mike", { build }, owner)).build).toEqual(build);
+    // Off, it may keep an empty image.
+    const off = { setup: [], checks: [], sandbox: { enabled: false, image: "" } };
+    expect((await core.updateProject("mike", { build: off }, owner)).build).toEqual(off);
+  });
+
   it("a project.yaml without automation has both switches off and starts nothing by itself", async () => {
     expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).not.toContain("automation");
     await core.updateProject("mike", { mode: { access: "act" } }, owner);

@@ -1,9 +1,18 @@
 import { spawn } from "node:child_process";
-import type { CheckResult } from "../core/types.js";
+import type { BuildSandbox, CheckResult } from "../core/types.js";
+
+export interface RunOptions {
+  timeoutMs: number;
+  signal: AbortSignal;
+  /** Setup commands may reach the network in the sandbox; checks may not. Absent is treated as a check. */
+  kind?: "setup" | "check";
+  /** The project's `build.sandbox`. The shell runner ignores it and `kind`. */
+  sandbox?: BuildSandbox;
+}
 
 /** Runs a project's setup and check commands. Injected into the build job so tests use a fake. */
 export interface CommandRunner {
-  run(command: string, cwd: string, options: { timeoutMs: number; signal: AbortSignal }): Promise<CheckResult>;
+  run(command: string, cwd: string, options: RunOptions): Promise<CheckResult>;
 }
 
 /** Each command gets ten minutes. */
