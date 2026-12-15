@@ -11,6 +11,7 @@ import {
 } from "react-router-dom";
 import { UNAUTHORIZED_EVENT, api, clearToken, getToken, setToken } from "./api";
 import { ErrorNote, Loading, PageHeader } from "./components/ui";
+import { checkActivity, notificationPermission, notifyQueue, requestNotificationPermission } from "./lib/notify";
 import { useAsync } from "./lib/useAsync";
 import { ActivityPage } from "./pages/ActivityPage";
 import { GuideItemPage } from "./pages/GuideItemPage";
@@ -138,9 +139,22 @@ function OldJobRedirect() {
   );
 }
 
+/** Notifications watch every project, whichever sidebar is shown. */
+function checkNotifications() {
+  api
+    .listQueue({ status: "pending" })
+    .then(notifyQueue)
+    .catch(() => undefined);
+  checkActivity();
+}
+
 /** Refreshes on navigation, when a decision is made, and once a minute. */
-function useSidebarRefresh(refresh: () => void) {
+function useSidebarRefresh(sidebarRefresh: () => void) {
   const location = useLocation();
+  const refresh = useCallback(() => {
+    sidebarRefresh();
+    checkNotifications();
+  }, [sidebarRefresh]);
   useEffect(() => {
     refresh();
   }, [refresh, location.pathname]);
@@ -163,6 +177,7 @@ function CountBadge({ value, label, quiet }: { value: number | undefined; label:
 }
 
 function SidebarFrame({ label, onSignOut, children }: { label: string; onSignOut: () => void; children: ReactNode }) {
+  const [permission, setPermission] = useState(notificationPermission);
   return (
     <nav className="sidebar" aria-label={label}>
       <div className="brand">
@@ -174,6 +189,15 @@ function SidebarFrame({ label, onSignOut, children }: { label: string; onSignOut
       </div>
       {children}
       <div className="sidebar-foot">
+        {permission === "default" ? (
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => void requestNotificationPermission().then(setPermission)}
+          >
+            Turn on notifications
+          </button>
+        ) : null}
         <span className="muted">Signed in as owner</span>
         <button type="button" className="link-button" onClick={onSignOut}>
           Forget token

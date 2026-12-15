@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig, type PluginOption } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -16,6 +17,17 @@ export default defineConfig(async () => {
     plugins,
     server: { host: "127.0.0.1", port: 5173, proxy },
     preview: { host: "127.0.0.1", port: 4173, proxy },
-    build: { outDir: "dist", emptyOutDir: true },
+    build: {
+      outDir: "dist",
+      emptyOutDir: true,
+      // The service worker needs a fixed name at the root, so its scope is the whole app.
+      rollupOptions: {
+        input: {
+          main: fileURLToPath(new URL("index.html", import.meta.url)),
+          sw: fileURLToPath(new URL("src/sw.ts", import.meta.url)),
+        },
+        output: { entryFileNames: (chunk: { name: string }) => (chunk.name === "sw" ? "sw.js" : "assets/[name]-[hash].js") },
+      },
+    },
   };
 });

@@ -1594,6 +1594,23 @@ export function seed(empty: boolean): MockState {
     chainJob("job-20261206-opr081", "beacon", "open-pr", FEED, "2026-12-06T09:11:00.000Z", { summary: "Opened pull request #3: https://github.com/sample/beacon/pull/3" }),
     chainJob("job-20261206-rev081", "beacon", "review", FEED, "2026-12-06T09:12:00.000Z", { status: "running", budget: 3.69, spent: 0.22, log: ["Worker started with read-only access to the worktree.", "The reviewer is reading site/feed.ts."] }),
   );
+  // A failed job, so the job.failed notification can be seen (web/src/lib/notify.ts).
+  jobs.push({
+    id: "job-20261206-map009",
+    projectId: "beacon",
+    type: "relearn-map",
+    status: "failed",
+    budgetUsd: 2,
+    spentUsd: 0.12,
+    worker: "claude",
+    startedBy: OWNER,
+    createdAt: "2026-12-06T08:40:00.000Z",
+    startedAt: "2026-12-06T08:40:01.000Z",
+    finishedAt: "2026-12-06T08:41:30.000Z",
+    error: "The checkout path does not exist: /home/sample/beacon.",
+    itemIds: [],
+    log: [{ at: "2026-12-06T08:41:30.000Z", message: "The checkout path does not exist: /home/sample/beacon." }],
+  });
 
   // The build jobs above were started by the owner; newest first, as the API lists them.
   jobs.sort((x, y) => y.createdAt.localeCompare(x.createdAt));
@@ -1602,6 +1619,8 @@ export function seed(empty: boolean): MockState {
     // A scheduled check that found nothing: hidden on the Activity page unless "Show all" is ticked.
     { at: "2026-12-06T09:05:00.000Z", actor: { kind: "system", id: "schedule", via: "job" }, projectId: "lantern", action: "job.started", subject: "job-20261206-int001", detail: "intake, no cost, started by the schedule (schedule.intake, every 5 minutes)", ref: { type: "job", id: "job-20261206-int001" } },
     { at: "2026-12-06T09:05:01.000Z", actor: { kind: "system", id: "intake", via: "job", jobId: "job-20261206-int001" }, projectId: "lantern", action: "job.succeeded", subject: "job-20261206-int001", detail: "Checked acme/lantern: 0 work items created, 0 issues left for people because of a label, 0 already known.", ref: { type: "job", id: "job-20261206-int001" }, quiet: true },
+    { at: "2026-12-06T08:40:00.000Z", actor: OWNER, projectId: "beacon", action: "job.started", subject: "job-20261206-map009", detail: "relearn-map, budget $2", ref: { type: "job", id: "job-20261206-map009" } },
+    { at: "2026-12-06T08:41:30.000Z", actor: { kind: "system", id: "relearn-map", via: "job", jobId: "job-20261206-map009" }, projectId: "beacon", action: "job.failed", subject: "job-20261206-map009", detail: "The checkout path does not exist: /home/sample/beacon.", ref: { type: "job", id: "job-20261206-map009" } },
     { at: "2026-12-06T09:12:00.000Z", actor: PIPELINE, projectId: "beacon", action: "job.started", subject: "job-20261206-rev081", detail: "review for w-20261206-feed01", ref: { type: "job", id: "job-20261206-rev081" } },
     { at: "2026-12-05T13:20:00.000Z", actor: PIPELINE, projectId: "skiff", action: "change.held", subject: SEARCH, detail: "Out of budget before revise: $0.04 of $2.00 left.", ref: { type: "work", id: SEARCH } },
     { at: "2026-12-05T12:32:00.000Z", actor: { kind: "system", id: "merge", via: "job", jobId: "job-20261205-mrg021" }, projectId: "lantern", action: "item.proposed", subject: "q-20261205-chg002", detail: "Change: Export a reading list as a text file (escalated after 3 review rounds)", ref: { type: "item", id: "q-20261205-chg002" } },
