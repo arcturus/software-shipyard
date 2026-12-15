@@ -3417,7 +3417,7 @@ export class Core implements ShipyardCore {
         ).mergeCommit;
         remoteGone = true;
       }
-      const note = await this.updateCheckout(pr.repo, repoPath, target);
+      const note = await this.fastForwardAfterMerge(pr.repo, repoPath, target);
       where = `${pr.url} merged as ${mergeCommit.slice(0, 12)}${note ? `; ${note}` : ""}`;
     } else {
       const before = (await repoGit(repoPath, ["rev-parse", "HEAD"])).trim();
@@ -3464,7 +3464,7 @@ export class Core implements ShipyardCore {
   }
 
   /** After a merge on GitHub: fast-forwards the local default branch when that is safe. Returns why not, if not. */
-  private async updateCheckout(repo: string, repoPath: string, target: string): Promise<string | undefined> {
+  private async fastForwardAfterMerge(repo: string, repoPath: string, target: string): Promise<string | undefined> {
     const host = this.changeHost;
     if (!host) return undefined;
     try {
@@ -3565,7 +3565,7 @@ export class Core implements ShipyardCore {
           const repoPath = project.repo.path;
           let note: string | undefined;
           if (repoPath && isGitCheckout(repoPath)) {
-            note = await this.updateCheckout(change.pr.repo, repoPath, await this.mergeTarget(project, repoPath, work.id).catch(() => "main"));
+            note = await this.fastForwardAfterMerge(change.pr.repo, repoPath, await this.mergeTarget(project, repoPath, work.id).catch(() => "main"));
           }
           this.record({ actor: system, projectId, action: "item.accepted", subject: item.id, ref: { type: "item", id: item.id }, detail: `outside: ${item.title}` });
           this.record({
