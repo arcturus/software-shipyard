@@ -1870,7 +1870,11 @@ export class Core implements ShipyardCore {
     } catch {
       // The recorded base stands.
     }
-    const files = classifyPaths(this.loadPolicy(project.id), await changedPaths(wt, baseCommit, tip));
+    const files = classifyPaths(
+      this.loadPolicy(project.id),
+      await changedPaths(wt, baseCommit, tip),
+      this.specAreas(project.id, change.workItemId),
+    );
     if (files.length === 0) throw new ShipyardError("conflict", `Nothing on ${change.branch} differs from ${baseCommit.slice(0, 12)}, so there is no change left to look at.`);
     const blocked = files.filter((file) => file.tier === 0);
     if (blocked.length > 0) {
@@ -2398,7 +2402,11 @@ export class Core implements ShipyardCore {
       }
       const headCommit = (await repoGit(wt, ["rev-parse", "HEAD"])).trim();
       const base = await this.currentBase(record, change, headCommit);
-      const files = classifyPaths(this.loadPolicy(job.projectId), await changedPaths(wt, base, headCommit));
+      const files = classifyPaths(
+        this.loadPolicy(job.projectId),
+        await changedPaths(wt, base, headCommit),
+        this.specAreas(job.projectId, workItemId),
+      );
       return { headCommit, files, blocked: files.filter((file) => file.tier === 0), ignored };
     });
   }
@@ -2627,8 +2635,13 @@ export class Core implements ShipyardCore {
     return { ...meta, body };
   }
 
+  /** The areas the accepted spec names; `classifyPaths` lets new files inherit from them. */
+  private specAreas(projectId: string, workItemId: string): string[] {
+    return this.specOf(projectId, workItemId)?.areaIds ?? [];
+  }
+
   private outsideSpec(projectId: string, workItemId: string, files: ChangedFile[]): string[] {
-    const specAreas = this.specOf(projectId, workItemId)?.areaIds ?? [];
+    const specAreas = this.specAreas(projectId, workItemId);
     return [...new Set(files.map((file) => file.areaId ?? "(no area)"))].filter((id) => !specAreas.includes(id));
   }
 
@@ -2698,7 +2711,7 @@ export class Core implements ShipyardCore {
       }
       // After a conflicting update, the revision merged the target in: its tip is the new base.
       const baseCommit = first ? record.baseCommit : await this.currentBase(record, existing, headCommit);
-      const files = classifyPaths(policy, await changedPaths(record.path, baseCommit, headCommit));
+      const files = classifyPaths(policy, await changedPaths(record.path, baseCommit, headCommit), this.specAreas(project.id, work.id));
       if (files.length === 0) throw new ShipyardError("invalid", "Nothing differs from the base, so there is no change to submit.");
       const blocked = files.filter((file) => file.tier === 0);
       if (blocked.length > 0) {
@@ -3103,7 +3116,7 @@ export class Core implements ShipyardCore {
     // The tip that was merged in is the change's new base, so its files are still its own.
     const reviewedCommit = change.headCommit;
     this.yard.writeJson({ ...record, baseCommit: tip }, ".state", "builds", project.id, `${work.id}.json`);
-    const files = classifyPaths(this.loadPolicy(project.id), await changedPaths(record.path, tip, commit));
+    const files = classifyPaths(this.loadPolicy(project.id), await changedPaths(record.path, tip, commit), this.specAreas(project.id, work.id));
     change.update = { commit, reviewedCommit, targetCommit: tip, checks: [], at: this.iso() };
     change.baseCommit = tip;
     change.headCommit = commit;
@@ -3265,7 +3278,11 @@ export class Core implements ShipyardCore {
       // A moved branch recorded earlier does not describe this head; a merge below records it again if it still holds.
       delete change.branchMoved;
       const policy = this.loadPolicy(project.id);
-      const now = classifyPaths(policy, change.files.map((file) => ({ path: file.path, status: file.status })));
+      const now = classifyPaths(
+        policy,
+        change.files.map((file) => ({ path: file.path, status: file.status })),
+        this.specAreas(project.id, work.id),
+      );
       const blockedNow = now.some((file) => file.tier === 0);
       const current = changeTier(now, change.checks);
       let tier: Tier = RESTRICTIVENESS[current] > RESTRICTIVENESS[change.tier] ? current : change.tier;
@@ -3365,7 +3382,7 @@ export class Core implements ShipyardCore {
     if (project.mode.access !== "act") {
       throw new ShipyardError("forbidden", `Project ${project.id} is in observe mode; a change cannot be merged. It can be rejected.`);
     }
-    const blocked = classifyPaths(policy, change.files).filter((file) => file.tier === 0);
+    const blocked = classifyPaths(policy, change.files, this.specAreas(project.id, change.workItemId)).filter((file) => file.tier === 0);
     if (blocked.length > 0) {
       throw new ShipyardError(
         "forbidden",
@@ -3809,7 +3826,11 @@ export class Core implements ShipyardCore {
         return change;
       }
       const head = (await repoGit(record.path, ["rev-parse", "HEAD"])).trim();
-      const files = classifyPaths(this.loadPolicy(project.id), await changedPaths(record.path, hand.baseCommit, hand.tip));
+      const files = classifyPaths(
+        this.loadPolicy(project.id),
+        await changedPaths(record.path, hand.baseCommit, hand.tip),
+        this.specAreas(project.id, work.id),
+      );
       const blocked = files.filter((file) => file.tier === 0);
       if (head !== hand.tip || blocked.length > 0) {
         const why =
@@ -5217,7 +5238,11 @@ export class Core implements ShipyardCore {
 
   /** The tier that governs a decision now: the stricter of the item's tier and the policy's current one. */
   private governingTier(policy: Policy, item: QueueItem): Tier {
-    const current = item.kind === "change" ? currentChangeTier(policy, item) : tierFor(policy, item.kind);
+    const workItemId = (item.payload as Partial<ChangePayload> | undefined)?.workItemId;
+    const current =
+      item.kind === "change"
+        ? currentChangeTier(policy, item, typeof workItemId === "string" ? this.specAreas(item.projectId, workItemId) : [])
+        : tierFor(policy, item.kind);
     return RESTRICTIVENESS[current] > RESTRICTIVENESS[item.tier] ? current : item.tier;
   }
 
@@ -5499,12 +5524,13 @@ async function changedPaths(cwd: string, base: string, head: string): Promise<{ 
 }
 
 /** The tier that governs a stored change under the policy as it is now. 0 when it touches an observe-only path. */
-function currentChangeTier(policy: Policy, item: QueueItem): Tier {
+function currentChangeTier(policy: Policy, item: QueueItem, specAreaIds: readonly string[]): Tier {
   const payload = item.payload as Partial<ChangePayload> | undefined;
   if (!payload || !Array.isArray(payload.files) || payload.files.length === 0) return 3;
   const files = classifyPaths(
     policy,
     payload.files.map((file) => ({ path: String(file.path), status: file.status })),
+    specAreaIds,
   );
   if (files.some((file) => file.tier === 0)) return 0;
   return changeTier(files, Array.isArray(payload.checks) ? payload.checks : []);
@@ -5774,6 +5800,9 @@ function requiredAttention(input: {
   if (areas.length) lines.push(`Touches areas the spec did not name: ${areas.join(", ")}.`);
   const unmapped = input.files.filter((file) => file.areaId === null).map((file) => `\`${file.path}\``);
   if (unmapped.length) lines.push(`Paths in ${NO_AREA}, governed as tier 3: ${shortList(unmapped)}.`);
+  // Every one is listed: each is a tier the policy did not set.
+  const inherited = input.files.filter((file) => file.inherited).map((file) => `\`${file.path}\` (${file.areaId}, tier ${file.tier})`);
+  if (inherited.length) lines.push(`New paths in no area that took the area and tier of their folder: ${inherited.join(", ")}.`);
   if (input.assumptions > 0) lines.push(`Built on ${input.assumptions} assumption(s) of the shaping agent.`);
   const deleted = input.files.filter((file) => file.status === "deleted").map((file) => `\`${file.path}\``);
   if (deleted.length) lines.push(`Deletes ${shortList(deleted)}.`);

@@ -3,7 +3,7 @@
  * the core: the MCP layer, the build job and the worker's write gate all use it.
  */
 import nodePath from "node:path";
-import type { ChangedFile, CodeArea, Policy, Tier } from "./types.js";
+import { RESTRICTIVENESS, type ChangedFile, type CodeArea, type Policy, type Tier } from "./types.js";
 
 function globToRegExp(glob: string): RegExp {
   let source = "";
@@ -78,12 +78,53 @@ export function governingTier(policy: Policy, repoPath: string): { areaId: strin
   return match ? { areaId: match.area.id, tier: match.area.tierInEffect } : { areaId: null, tier: 3 };
 }
 
-/** Classifies the paths of a change against the policy. */
+/** The folder a pattern names its entry in, when that folder is written without wildcards. */
+function literalParent(pattern: string): string | undefined {
+  const cleaned = normalizePath(pattern);
+  const slash = cleaned.lastIndexOf("/");
+  if (slash <= 0) return undefined;
+  const parent = cleaned.slice(0, slash);
+  return /[*?]/.test(parent) ? undefined : parent;
+}
+
+/**
+ * The area a new path in no area inherits: one whose pattern sits directly in the path's folder.
+ * Inheritance needs such an area that the spec names or that is at tier 1; the strictest area
+ * with a pattern in that folder then governs. Never at the repo root, and never tier 0.
+ */
+function inheritedArea(policy: Policy, repoPath: string, specAreaIds: readonly string[]): { areaId: string; tier: Tier } | undefined {
+  const target = resolveRepoPath(repoPath);
+  if (target === undefined) return undefined;
+  const folder = nodePath.posix.dirname(target);
+  if (folder === ".") return undefined;
+  const neighbours = policy.codeAreas.filter((area) => area.paths.some((raw) => literalParent(raw) === folder));
+  if (!neighbours.some((area) => specAreaIds.includes(area.id) || area.tierInEffect === 1)) return undefined;
+  let strictest = neighbours[0]!;
+  for (const area of neighbours) if (RESTRICTIVENESS[area.tierInEffect] > RESTRICTIVENESS[strictest.tierInEffect]) strictest = area;
+  // Tier 0 handling stays as it was: such a path remains in no area, at tier 3.
+  if (strictest.tierInEffect === 0) return undefined;
+  return { areaId: strictest.id, tier: strictest.tierInEffect };
+}
+
+/**
+ * Classifies the paths of a change against the policy. An added or renamed path in no area may
+ * inherit the area of its folder (see `inheritedArea`), and is then marked `inherited`.
+ */
 export function classifyPaths(
   policy: Policy,
   paths: { path: string; status: ChangedFile["status"] }[],
+  specAreaIds: readonly string[] = [],
 ): ChangedFile[] {
-  return paths.map((entry) => ({ ...entry, ...governingTier(policy, entry.path) }));
+  return paths.map((entry) => {
+    const governed = governingTier(policy, entry.path);
+    const inherited =
+      governed.areaId === null && (entry.status === "added" || entry.status === "renamed")
+        ? inheritedArea(policy, entry.path, specAreaIds)
+        : undefined;
+    return inherited
+      ? { path: entry.path, status: entry.status, ...inherited, inherited: true }
+      : { path: entry.path, status: entry.status, ...governed };
+  });
 }
 
 /**
