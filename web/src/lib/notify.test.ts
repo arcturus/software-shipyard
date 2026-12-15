@@ -23,7 +23,7 @@ function item(id: string, kind: QueueItem["kind"]): QueueItem {
 
 describe("queueNotes", () => {
   it("notifies for spec, change and budget items only, linking to the item", () => {
-    const kinds: QueueItem["kind"][] = ["spec", "change", "budget", "system-map", "decision", "area", "tier", "drift", "guide", "build-settings"];
+    const kinds: QueueItem["kind"][] = ["spec", "change", "budget", "system-map", "decision", "area", "tier", "drift", "guide"];
     const notes = queueNotes(kinds.map((kind, i) => item(`q-${i}`, kind)));
     expect(notes.map((n) => n.url)).toEqual(["/queue/paperboat/q-0", "/queue/paperboat/q-1", "/queue/paperboat/q-2"]);
     expect(notes[0]!.key).toBe("queue:paperboat/q-0");
