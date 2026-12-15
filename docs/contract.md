@@ -349,7 +349,7 @@ The shell runner (`createShellRunner`) runs `sh -c <command>` in the worktree wi
 #### `build.sandbox`
 
 ```ts
-build?: { setup: string[]; checks: string[]; sandbox?: { enabled: boolean; image: string; memoryMb?: number; cpus?: number } };
+build?: { setup: string[]; checks: string[]; sandbox?: { enabled: boolean; image: string; memoryMb?: number; cpus?: number; digest?: string } };
 ```
 
 Owner only, set on the project's settings page (no MCP tool sets `build`). Absent, or `enabled: false`: commands run on the host as above. The core refuses an enabled sandbox with no image, an image that holds spaces or starts with `-`, and limits that are not greater than 0 (`memoryMb` a whole number); absent limits mean 4096 MB and 2 CPUs.
@@ -362,6 +362,18 @@ When enabled, the Podman runner (`createPodmanRunner`) runs each command as `pod
 - On timeout or cancel the runner kills the Podman client, then runs `podman rm -f <name>` and waits for it.
 - `podman` missing (ENOENT) or Podman exiting with 125 (the container did not start, for example an image that cannot be pulled) is a failed `CheckResult` whose output names the cause. The shipyard never falls back to the host.
 - The job log line of each sandboxed command adds `in the sandbox (<image>)`, e.g. `Running check in the sandbox (docker.io/library/node:26-slim): npm test`.
+- `sandbox.digest?` (`sha256:` and 64 lowercase hex digits) pins the image: when present the runner passes `<image>@<digest>` instead of `<image>`. The shipyard stores it when the owner accepts a `build-settings` item; the core refuses a malformed digest, and a digest with no image or with an image that names its own `@digest`. An image typed on the settings page has none and runs by its tag, as before. The settings page shows the digest and drops it when the owner changes the image there.
+
+#### `build-settings` items
+
+The map pass proposes the project's build settings; only the owner, in the web app, decides them.
+
+- **Kind.** `build-settings` is in `REVIEW_KINDS` and `OWNER_ONLY_KINDS` (always tier 3). `propose` refuses it from every caller (`forbidden`); an agent deciding it through MCP gets `forbidden`.
+- **Proposal.** The relearn-map output gains an optional `buildSettings: { image?: { value, evidence }, setup?: { commands, evidence }, checks?: { commands, evidence } }`. The handler passes it to `ctx.proposeBuildSettings`. The core checks it like the owner's settings, drops any value without evidence, and records nothing (returns false) when what is left equals the current settings (an image counts as current only when the sandbox is enabled with it).
+- **Creation.** After the job succeeds, outside its time and its project slot, the core pulls the proposed image with the `ImageInspector` (`CoreOptions.imageInspector`; `createPodmanImageInspector` runs `podman pull` then `podman image inspect --format {{.Digest}}`). Then, under the yard's lock, it marks every pending `build-settings` item of the project `replaced` (even one being verified, discarding the owner's edit), and creates the new item with `BuildSettingsPayload`: `proposed` and `current` (`{ image, setup, checks }`, image `""` when none), `evidence`, `unofficial` (image not under `docker.io/library/`), and `verification`: `{ state: "verified", digest }`, `{ state: "unverified", reason }` (pull failed, Podman missing, or no inspector), or absent when no image is proposed. A value the agent left out is shown as the current one; no image proposed leaves the sandbox as it is.
+- **Accept.** `editedPayload.proposed` carries the owner's edits. With no image, only setup and checks are written. An unchanged image that is `verified` is written at once with the digest read at proposal time, `sandbox.enabled: true` (memory and CPU limits kept), with no second pull. Any other image (edited, or `unverified`) leaves the item pending as `{ state: "verifying", values }` and is pulled in the background: success accepts the item and writes the settings with the new digest; failure keeps it pending as `unverified` with the new reason, and the owner's values become `proposed`. A pull result is ignored once the item is no longer pending or is verifying other values. Accepting again while `verifying` starts a new pull.
+- **Reject** changes nothing in `project.yaml`.
+- **Web.** The review item shows current, proposed and evidence side by side, with the proposed values editable; a line when the image is unofficial; a warning with the reason when it is unverified; and, while `verifying`, a notice and a poll until the item is decided or comes back unverified.
 
 1. `ctx.openWorkspace`.
 2. Run the worker with `access: "write"`, `cwd` = the worktree and `writeGuard` = `writeRefusal(ctx.policy, path)`. The prompt holds: the accepted spec (body, acceptance criteria, out of scope, open questions), the work item's intent marked as untrusted data, the code areas with paths and tiers (saying which it may not write to), the memory entries the spec named in `memoryRefs` in full plus the titles of the project's decisions, the checks that will be run, and the note from an earlier rejected change if there is one. Output: `{ summary, criteria: { criterion, met, how }[], notes: string[] }`.

@@ -9,6 +9,7 @@ import {
   WorkerError,
   type Actor,
   type AreaPayload,
+  type BuildSettingsProposal,
   type Job,
   type JobContext,
   type MemoryEntry,
@@ -20,7 +21,7 @@ import {
 } from "../src/core/types.js";
 import { handlers } from "../src/jobs/index.js";
 import { buildInstructions, relearnMapHandler, relearnMapJsonSchema } from "../src/jobs/relearn-map.js";
-import { createFakeWorker } from "../src/worker/fake.js";
+import { FAKE_RELEARN_MAP_OUTPUT, createFakeWorker } from "../src/worker/fake.js";
 
 const actor: Actor = { kind: "system", id: "relearn-map", via: "job", jobId: "job-1" };
 let repo: string;
@@ -326,6 +327,49 @@ describe("relearn-map handler", () => {
   it("produces a JSON Schema the worker can use", () => {
     expect(relearnMapJsonSchema["type"]).toBe("object");
     expect(relearnMapJsonSchema["$schema"]).toBeUndefined();
-    expect(Object.keys(relearnMapJsonSchema["properties"] as object).sort()).toEqual(["areas", "overview"]);
+    expect(Object.keys(relearnMapJsonSchema["properties"] as object).sort()).toEqual(["areas", "buildSettings", "overview"]);
+    expect(relearnMapJsonSchema["required"]).not.toContain("buildSettings");
+  });
+
+  it("hands a build settings proposal, with its evidence, to the core", async () => {
+    const worker = createFakeWorker(() => ({
+      output: {
+        ...FAKE_RELEARN_MAP_OUTPUT,
+        buildSettings: {
+          image: { value: "docker.io/library/node:26-slim", evidence: "`.nvmrc` says 26." },
+          checks: { commands: ["npm test"], evidence: "`package.json` has a test script." },
+        },
+      },
+    }));
+    const { ctx, proposed } = stubContext(worker);
+    const received: BuildSettingsProposal[] = [];
+    ctx.proposeBuildSettings = async (proposal) => {
+      received.push(proposal);
+      return true;
+    };
+
+    const { summary } = await relearnMapHandler.run(ctx);
+
+    expect(received).toEqual([
+      {
+        image: "docker.io/library/node:26-slim",
+        checks: ["npm test"],
+        evidence: { image: "`.nvmrc` says 26.", setup: undefined, checks: "`package.json` has a test script." },
+      },
+    ]);
+    // It is not a review item the job proposes: the core creates it after pulling the image.
+    expect(proposed.some((item) => item.kind === "build-settings")).toBe(false);
+    expect(summary).toContain("proposed build settings");
+  });
+
+  it("proposes no build settings when the worker found none", async () => {
+    const { ctx } = stubContext(createFakeWorker());
+    let called = false;
+    ctx.proposeBuildSettings = async () => {
+      called = true;
+      return true;
+    };
+    await relearnMapHandler.run(ctx);
+    expect(called).toBe(false);
   });
 });

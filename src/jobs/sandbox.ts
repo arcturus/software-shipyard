@@ -2,9 +2,16 @@
  * Runs a project's setup and check commands in a rootless Podman container, one per command,
  * when the project's `build.sandbox` is enabled. It never falls back to the host.
  */
-import { spawn as nodeSpawn } from "node:child_process";
+import { execFile, spawn as nodeSpawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { DEFAULT_SANDBOX_CPUS, DEFAULT_SANDBOX_MEMORY_MB, type BuildSandbox, type CheckResult } from "../core/types.js";
+import { promisify } from "node:util";
+import {
+  DEFAULT_SANDBOX_CPUS,
+  DEFAULT_SANDBOX_MEMORY_MB,
+  type BuildSandbox,
+  type CheckResult,
+  type ImageInspector,
+} from "../core/types.js";
 import { OUTPUT_TAIL_CHARS, createShellRunner, type CommandRunner } from "./runner.js";
 
 /** The writable home inside the container, for tool caches. A tmpfs: nothing in it is kept. */
@@ -56,7 +63,8 @@ export function podmanArgs(options: {
     "--cpus",
     String(sandbox.cpus ?? DEFAULT_SANDBOX_CPUS),
     ...(kind === "check" ? ["--network", "none"] : []),
-    sandbox.image,
+    // Pinned: a tag may point to other contents later; the digest cannot.
+    sandbox.digest ? `${sandbox.image}@${sandbox.digest}` : sandbox.image,
     "sh",
     "-c",
     command,
@@ -158,6 +166,31 @@ export function createPodmanRunner(spawn: Spawn = defaultSpawn): CommandRunner {
           finish(code);
         });
       });
+    },
+  };
+}
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Pulls an image with Podman and reads its digest, for `build-settings` items. Never rejects.
+ * The image name was checked by the core: it cannot look like an option.
+ */
+export function createPodmanImageInspector(pullTimeoutMs = 10 * 60_000): ImageInspector {
+  return {
+    async inspect(image) {
+      try {
+        await execFileAsync("podman", ["pull", "--quiet", image], { timeout: pullTimeoutMs });
+        const { stdout } = await execFileAsync("podman", ["image", "inspect", "--format", "{{.Digest}}", image], { timeout: 60_000 });
+        const digest = stdout.trim();
+        return /^sha256:[0-9a-f]{64}$/.test(digest) ? { ok: true, digest } : { ok: false, reason: `Podman reported no digest for ${image}.` };
+      } catch (error) {
+        const failure = error as NodeJS.ErrnoException & { stderr?: string; killed?: boolean };
+        if (failure.code === "ENOENT") return { ok: false, reason: "Podman is not installed (no `podman` command was found), so the image could not be pulled." };
+        if (failure.killed) return { ok: false, reason: `Pulling ${image} took longer than ${Math.round(pullTimeoutMs / 1000)} seconds.` };
+        const detail = String(failure.stderr ?? "").trim().split("\n").filter(Boolean).at(-1) ?? failure.message;
+        return { ok: false, reason: `Podman could not pull ${image}: ${detail}` };
+      }
     },
   };
 }

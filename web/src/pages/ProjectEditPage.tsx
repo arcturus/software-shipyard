@@ -177,6 +177,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           : cpus !== undefined && !(Number.isFinite(cpus) && cpus > 0)
             ? "The CPU limit must be a number greater than 0."
             : undefined;
+  const digest = sandboxBefore?.digest && image === sandboxBefore.image ? sandboxBefore.digest : undefined;
   // Kept once set, even when off, so turning it back on keeps the image.
   const nextSandbox: BuildSandbox | undefined =
     sandboxBefore || sandboxOn || image
@@ -185,6 +186,8 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           image,
           ...(memoryMb !== undefined ? { memoryMb } : {}),
           ...(cpus !== undefined ? { cpus } : {}),
+          // The digest pins the image it was read from: a changed image drops it.
+          ...(digest ? { digest } : {}),
         }
       : undefined;
   const sandboxChanged = JSON.stringify(nextSandbox ?? null) !== JSON.stringify(sandboxBefore ?? null);
@@ -744,6 +747,17 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
                   spellCheck={false}
                 />
               </Field>
+              {sandboxBefore?.digest ? (
+                <p className="field-hint">
+                  {digest ? (
+                    <>
+                      Pinned to <code>{sandboxBefore.digest}</code>: the sandbox runs the image by this digest.
+                    </>
+                  ) : (
+                    <>The image changed, so its digest will be cleared on save and the new image runs by its tag.</>
+                  )}
+                </p>
+              ) : null}
               <Field label="Memory limit, in megabytes (optional)" hint="Default 4096.">
                 <input type="number" min="1" step="1" value={sandboxMemory} onChange={(e) => setSandboxMemory(e.target.value)} placeholder="4096" />
               </Field>
