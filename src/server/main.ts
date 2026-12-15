@@ -7,6 +7,7 @@ import { serve } from "@hono/node-server";
 import { createCore, shutdownCore } from "../core/index.js";
 import { createGhChangeHost, createGhGuideSource } from "../host/github.js";
 import { handlers } from "../jobs/index.js";
+import { createPodmanImageInspector } from "../jobs/sandbox.js";
 import { createClaudeWorker } from "../worker/claude.js";
 import { createFakeWorker } from "../worker/fake.js";
 import { createApp } from "./app.js";
@@ -64,6 +65,8 @@ async function main(): Promise<void> {
     ...(config.githubWrite ? { changeHost: createGhChangeHost() } : {}),
     // Guides are only read from GitHub, so the source is there whatever SHIPYARD_GITHUB_WRITE says.
     guideSource: createGhGuideSource(),
+    // Pulls the image a map pass proposes, so the owner sees whether it exists and accepts it pinned.
+    imageInspector: createPodmanImageInspector(),
   });
   const tokens = await loadOrCreateTokens(config.yardPath);
 

@@ -11,7 +11,7 @@ import { createIntakeHandler } from "../src/jobs/intake.js";
 import { createAdoptHandler } from "../src/jobs/pipeline.js";
 import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { reviewInstructions } from "../src/jobs/review.js";
-import { createFakeWorker } from "../src/worker/fake.js";
+import { FAKE_RELEARN_MAP_OUTPUT, createFakeWorker } from "../src/worker/fake.js";
 import {
   BudgetStop,
   LENGTH_MARGIN,
@@ -29,14 +29,17 @@ import {
   tighten,
   type Activity,
   type Actor,
+  type BuildSettingsPayload,
   type ChangeHost,
   type ChangePayload,
   type CheckResult,
+  type ImageInspector,
   type Job,
   type JobContext,
   type JobHandler,
   type Project,
   type PullRequestRef,
+  type QueueItem,
   type ReviewInput,
   type ShipyardCore,
   type SpecPayload,
@@ -1103,6 +1106,203 @@ describe("after the first run", () => {
     expect(byAction.get("policy.area-added")).toEqual({ type: "item", id: item.id });
     expect(byAction.get("job.started")).toEqual({ type: "job", id: job.id });
     expect(byAction.get("job.succeeded")).toEqual({ type: "job", id: job.id });
+  });
+});
+
+describe("build settings from the map pass", () => {
+  const node26 = "docker.io/library/node:26-slim";
+  const node24 = "docker.io/library/node:24-slim";
+  const digestA = `sha256:${"a".repeat(64)}`;
+  const digestB = `sha256:${"b".repeat(64)}`;
+  type Pull = { ok: true; digest: string } | { ok: false; reason: string };
+  const proposal = {
+    image: { value: node26, evidence: "`.nvmrc` says 26." },
+    setup: { commands: ["npm ci"], evidence: "`package-lock.json` is committed." },
+    checks: { commands: ["npm test"], evidence: "`package.json` has a test script." },
+  };
+  let pulls: string[];
+  /** What the fake pull answers for each image; a held image waits for its release. */
+  let answers: Map<string, Pull>;
+  let held: Map<string, (pull: Pull) => void>;
+  let build: Record<string, unknown> | undefined;
+
+  const inspector: ImageInspector = {
+    inspect(image) {
+      pulls.push(image);
+      if (held.has(image)) return new Promise<Pull>((resolve) => held.set(image, resolve));
+      return Promise.resolve(answers.get(image) ?? { ok: true, digest: digestA });
+    },
+  };
+  const mapWorker = createFakeWorker(() => ({ output: { ...FAKE_RELEARN_MAP_OUTPUT, ...(build ? { buildSettings: build } : {}) } }));
+
+  beforeEach(async () => {
+    pulls = [];
+    answers = new Map();
+    held = new Map();
+    build = proposal;
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker: mapWorker, handlers: [relearnMapHandler], imageInspector: inspector });
+    await makeProject();
+  });
+
+  async function until<T>(read: () => Promise<T | undefined>): Promise<T> {
+    for (let i = 0; i < 400; i++) {
+      const value = await read();
+      if (value !== undefined) return value;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error("timed out");
+  }
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 100));
+  const settingsItems = () => core.listQueue({ projectId: "mike", kind: "build-settings" });
+  const projectYaml = () => fs.readFileSync(path.join(yardPath, "projects", "mike", "project.yaml"), "utf8");
+  const payloadOf = (item: QueueItem) => item.payload as BuildSettingsPayload;
+
+  /** Runs a map pass and waits for its build-settings item, when it should make one. */
+  async function mapPass(expectItem = true): Promise<QueueItem | undefined> {
+    const before = new Set((await settingsItems()).map((item) => item.id));
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    expect(job.status).toBe("succeeded");
+    if (!expectItem) return undefined;
+    return until(async () => (await settingsItems()).find((item) => !before.has(item.id)));
+  }
+
+  it("leaves one pending tier 3 item with image, setup, checks and evidence for each", async () => {
+    const item = (await mapPass())!;
+    expect(item).toMatchObject({ kind: "build-settings", status: "pending", tier: 3 });
+    expect(payloadOf(item)).toEqual({
+      proposed: { image: node26, setup: ["npm ci"], checks: ["npm test"] },
+      current: { image: "", setup: [], checks: [] },
+      evidence: { image: "`.nvmrc` says 26.", setup: "`package-lock.json` is committed.", checks: "`package.json` has a test script." },
+      unofficial: false,
+      verification: { state: "verified", digest: digestA },
+    });
+    expect(await core.listQueue({ projectId: "mike", kind: "build-settings", status: "pending" })).toHaveLength(1);
+    expect(pulls).toEqual([node26]);
+  });
+
+  it("creates no item when the proposal equals the current build settings", async () => {
+    await core.updateProject("mike", { build: { setup: ["npm ci"], checks: ["npm test"], sandbox: { enabled: true, image: node26 } } }, owner);
+    await mapPass(false);
+    await pause();
+    expect(await settingsItems()).toHaveLength(0);
+    expect(pulls).toEqual([]);
+  });
+
+  it("cannot be proposed by anyone, nor decided by an agent; the owner decides it", async () => {
+    await expectCode(core.propose("mike", { kind: "build-settings", title: "T", body: "B" }, agent), "forbidden");
+    await expectCode(core.propose("mike", { kind: "build-settings", title: "T", body: "B" }, owner), "forbidden");
+    const item = (await mapPass())!;
+    expect((await core.canDecide("mike", item.id, agent)).allowed).toBe(false);
+    await expectCode(core.decideQueueItem("mike", item.id, { decision: "accept" }, agent), "forbidden");
+    await expectCode(core.decideQueueItem("mike", item.id, { decision: "reject" }, agent), "forbidden");
+    expect((await core.decideQueueItem("mike", item.id, { decision: "reject" }, owner)).status).toBe("rejected");
+  });
+
+  it("accepting an unchanged verified image writes it with its digest, without a second pull", async () => {
+    const item = (await mapPass())!;
+    const accepted = await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
+    expect(accepted.status).toBe("accepted");
+    expect((await core.getProject("mike")).build).toEqual({
+      setup: ["npm ci"],
+      checks: ["npm test"],
+      sandbox: { enabled: true, image: node26, digest: digestA },
+    });
+    expect(pulls).toEqual([node26]);
+  });
+
+  it("rejecting leaves project.yaml as it was", async () => {
+    const item = (await mapPass())!;
+    const before = projectYaml();
+    await core.decideQueueItem("mike", item.id, { decision: "reject" }, owner);
+    expect(projectYaml()).toBe(before);
+  });
+
+  it("accepting with no image writes only setup and checks", async () => {
+    const item = (await mapPass())!;
+    const editedPayload = { ...payloadOf(item), proposed: { image: "", setup: ["npm ci"], checks: ["npm run lint"] } };
+    const accepted = await core.decideQueueItem("mike", item.id, { decision: "accept", editedPayload }, owner);
+    expect(accepted).toMatchObject({ status: "accepted", decision: { edited: true } });
+    expect((await core.getProject("mike")).build).toEqual({ setup: ["npm ci"], checks: ["npm run lint"] });
+  });
+
+  it("an edited image stays pending while it is verified, then is accepted with its digest", async () => {
+    const item = (await mapPass())!;
+    held.set(node24, () => {});
+    const editedPayload = { ...payloadOf(item), proposed: { image: node24, setup: ["npm ci"], checks: ["npm test"] } };
+    const waiting = await core.decideQueueItem("mike", item.id, { decision: "accept", editedPayload }, owner);
+    expect(waiting.status).toBe("pending");
+    expect(payloadOf(waiting).verification).toEqual({ state: "verifying", values: editedPayload.proposed });
+    expect((await core.getProject("mike")).build).toBeUndefined();
+
+    await until(async () => (pulls.includes(node24) ? true : undefined));
+    held.get(node24)!({ ok: true, digest: digestB });
+    const accepted = await until(async () => {
+      const current = await core.getQueueItem("mike", item.id);
+      return current.status === "accepted" ? current : undefined;
+    });
+    expect(accepted.decision).toMatchObject({ by: owner, edited: true, mode: "human-web" });
+    expect((await core.getProject("mike")).build?.sandbox).toEqual({ enabled: true, image: node24, digest: digestB });
+  });
+
+  it("an unverified image cannot be accepted as it is: it is pulled again and stays pending with the new reason", async () => {
+    answers.set(node26, { ok: false, reason: "Podman is not installed." });
+    const item = (await mapPass())!;
+    expect(payloadOf(item).verification).toEqual({ state: "unverified", reason: "Podman is not installed." });
+
+    answers.set(node26, { ok: false, reason: "manifest unknown" });
+    const waiting = await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
+    expect(payloadOf(waiting).verification?.state).toBe("verifying");
+    const failed = await until(async () => {
+      const current = await core.getQueueItem("mike", item.id);
+      return payloadOf(current).verification?.state === "unverified" ? current : undefined;
+    });
+    expect(failed.status).toBe("pending");
+    expect(payloadOf(failed).verification).toEqual({ state: "unverified", reason: "manifest unknown" });
+    expect((await core.getProject("mike")).build).toBeUndefined();
+
+    answers.set(node26, { ok: true, digest: digestB });
+    await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
+    await until(async () => ((await core.getQueueItem("mike", item.id)).status === "accepted" ? true : undefined));
+    expect((await core.getProject("mike")).build?.sandbox).toEqual({ enabled: true, image: node26, digest: digestB });
+  });
+
+  it("a second proposal replaces a pending first one, even while it is verified; its pull then changes nothing", async () => {
+    const first = (await mapPass())!;
+    held.set(node24, () => {});
+    const editedPayload = { ...payloadOf(first), proposed: { image: node24, setup: ["npm ci"], checks: ["npm test"] } };
+    await core.decideQueueItem("mike", first.id, { decision: "accept", editedPayload }, owner);
+    await until(async () => (pulls.includes(node24) ? true : undefined));
+
+    const second = (await mapPass())!;
+    const replaced = await core.getQueueItem("mike", first.id);
+    expect(replaced.status).toBe("replaced");
+    expect(await core.listQueue({ projectId: "mike", kind: "build-settings", status: "pending" })).toEqual([
+      expect.objectContaining({ id: second.id }),
+    ]);
+
+    const before = projectYaml();
+    held.get(node24)!({ ok: true, digest: digestB });
+    await pause();
+    expect(await core.getQueueItem("mike", first.id)).toEqual(replaced);
+    expect(projectYaml()).toBe(before);
+  });
+
+  it("marks an image outside docker.io/library/ and still lets the owner accept it", async () => {
+    build = { ...proposal, image: { value: "ghcr.io/acme/tools:1", evidence: "`Dockerfile` starts FROM it." } };
+    const item = (await mapPass())!;
+    expect(payloadOf(item).unofficial).toBe(true);
+    await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
+    expect((await core.getProject("mike")).build?.sandbox).toEqual({ enabled: true, image: "ghcr.io/acme/tools:1", digest: digestA });
+  });
+
+  it("the settings accept a digest beside the image, and refuse one that is not sha256", async () => {
+    const project = await core.updateProject("mike", { build: { setup: [], checks: [], sandbox: { enabled: true, image: node26, digest: digestA } } }, owner);
+    expect(project.build?.sandbox?.digest).toBe(digestA);
+    await expectCode(
+      core.updateProject("mike", { build: { setup: [], checks: [], sandbox: { enabled: true, image: node26, digest: "latest" } } }, owner),
+      "invalid",
+    );
   });
 });
 

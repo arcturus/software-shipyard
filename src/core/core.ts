@@ -25,6 +25,7 @@ import {
   MEMORY_KINDS,
   MIN_CONCURRENCY,
   MIN_SCHEDULE_MINUTES,
+  OFFICIAL_IMAGE_PREFIX,
   WORK_STATUSES,
   OWNER_ONLY_KINDS,
   POLICY_KINDS,
@@ -57,6 +58,9 @@ import {
   type BudgetPayload,
   type BuildConfig,
   type BuildSandbox,
+  type BuildSettingsPayload,
+  type BuildSettingsProposal,
+  type BuildSettingsValues,
   type ChangeAccount,
   type ChangeConflict,
   type ChangeFacts,
@@ -76,6 +80,7 @@ import {
   type GuideSource,
   type GuideVersion,
   type HandResolution,
+  type ImageInspector,
   type Job,
   type JobContext,
   type JobHandler,
@@ -141,6 +146,8 @@ export interface CoreOptions {
   publicUrl?: string;
   /** Where guides are read from. Read-only. Without one, guides cannot be added or checked for updates. */
   guideSource?: GuideSource;
+  /** Pulls a proposed sandbox image and reads its digest. Without one, no image can be verified. */
+  imageInspector?: ImageInspector;
   /** For tests. */
   now?: () => Date;
 }
@@ -222,6 +229,9 @@ export class Core implements ShipyardCore {
   private readonly changeHost: ChangeHost | undefined;
   private readonly publicUrl: string | undefined;
   private readonly guideSource: GuideSource | undefined;
+  private readonly imageInspector: ImageInspector | undefined;
+  /** Build settings a running job proposed, by job id. Offered once the job has ended. */
+  private readonly buildProposals = new Map<string, BuildSettingsProposal>();
   /** Build jobs that submitted a change in this process, so their cost and the chain go to that change. */
   private readonly submitted = new Set<string>();
   /** One merge at a time per project: the tail of each project's chain of merges. */
@@ -241,6 +251,7 @@ export class Core implements ShipyardCore {
     this.changeHost = options.changeHost;
     this.publicUrl = isText(options.publicUrl) ? options.publicUrl.trim().replace(/\/+$/, "") : undefined;
     this.guideSource = options.guideSource;
+    this.imageInspector = options.imageInspector;
   }
 
   async init(): Promise<void> {
@@ -671,6 +682,9 @@ export class Core implements ShipyardCore {
       if (input.kind === "guide") {
         throw new ShipyardError("forbidden", "A guide item cannot be proposed: only the owner adds or updates a guide, on the Guides page of the web app.");
       }
+      if (input.kind === "build-settings") {
+        throw new ShipyardError("forbidden", "A build-settings item cannot be proposed: the shipyard creates it itself from the map pass, after pulling the image.");
+      }
       if (input.kind === "spec") {
         let spec = checkSpecPayload(payload);
         // Whoever proposes it, a spec's text stays within the limits the owner reads at. Only a
@@ -1042,6 +1056,8 @@ export class Core implements ShipyardCore {
         }
         return item;
       }
+
+      if (item.kind === "build-settings") return this.acceptBuildSettings(item, input, actor, note, mode);
 
       if (item.kind === "change") {
         if (input.editedTitle !== undefined || input.editedBody !== undefined || input.editedPayload !== undefined) {
@@ -4695,6 +4711,14 @@ export class Core implements ShipyardCore {
         createWorkItem: (input) => this.createWorkItem(project.id, input, actor),
         setWorkStatus: (workItemId, status) => this.setWorkStatus(project.id, workItemId, status, actor),
         setProposedTier: (areaId, tier, evidence) => this.setProposedTier(project.id, areaId, tier, evidence, actor),
+        proposeBuildSettings: async (proposal: BuildSettingsProposal) => {
+          if (job.status !== "running") throw new ShipyardError("conflict", `Job ${job.id} is no longer running.`);
+          if (job.type !== "relearn-map") throw new ShipyardError("forbidden", "Only the map pass proposes build settings.");
+          const checked = checkBuildProposal(proposal);
+          if (!checked || isCurrentBuild(this.loadProject(project.id), checked)) return false;
+          this.buildProposals.set(job.id, checked);
+          return true;
+        },
         openWorkspace: (workItemId) => this.openWorkspace(job, workItemId, actor),
         commitWorkspace: (workItemId, message) => this.commitWorkspace(job, workItemId, message),
         getWorkspace: (workItemId, options) => this.getWorkspace(job, workItemId, options),
@@ -4782,6 +4806,10 @@ export class Core implements ShipyardCore {
         console.warn(`shipyard: could not save job ${job.id}: ${errorText(error)}`);
       }
       this.active.delete(job.id);
+      // Outside the job's time and its slot: the image pull may be slow.
+      const buildProposal = this.buildProposals.get(job.id);
+      this.buildProposals.delete(job.id);
+      if (buildProposal && job.status === "succeeded") void this.offerBuildSettings(job, buildProposal);
       this.pruneTranscripts(job.projectId);
       // The slot is free. A chained task started above already holds it again and keeps priority.
       void this.startPending(job.projectId);
@@ -5055,7 +5083,9 @@ export class Core implements ShipyardCore {
         ? "accepting a spec authorises the work"
         : item.kind === "guide"
           ? "a guide's text becomes part of agents' instructions"
-          : item.kind === "change"
+          : item.kind === "build-settings"
+            ? "build settings are commands that run on the shipyard's machine"
+            : item.kind === "change"
             ? `it touches paths governed by tier ${tier}`
             : `${item.kind} items are at tier ${tier}`;
     return { allowed: false, reason: `Only the owner can decide this, in the web app: ${why}.` };
@@ -5169,6 +5199,180 @@ export class Core implements ShipyardCore {
     }
 
     return undefined; // drift: nothing beyond the status yet. budget: decideQueueItem starts the new job.
+  }
+
+  // --------------------------------------------------------- build settings
+
+  /**
+   * After a map pass ended: pulls the proposed image, then, under the yard's lock, marks every
+   * pending `build-settings` item `replaced` (even one being verified) and creates the new one.
+   * Never rejects.
+   */
+  private async offerBuildSettings(job: Job, proposal: BuildSettingsProposal): Promise<void> {
+    try {
+      const pull = proposal.image ? await this.inspectImage(proposal.image) : undefined;
+      await this.yard.exclusive(async () => {
+        const project = this.loadProject(job.projectId);
+        // The owner may have changed the settings while the image was pulled.
+        if (isCurrentBuild(project, proposal)) return;
+        const actor: Actor = { kind: "system", id: job.type, via: "job", jobId: job.id };
+        const replaced: string[] = [];
+        for (const old of await this.listQueue({ projectId: project.id, kind: "build-settings", status: "pending" })) {
+          old.status = "replaced";
+          this.saveItem(old);
+          replaced.push(old.id);
+          this.record({ actor, projectId: project.id, action: "item.replaced", subject: old.id, ref: { type: "item", id: old.id }, detail: "by a newer build settings proposal" });
+        }
+        const current = currentBuild(project);
+        const proposed: BuildSettingsValues = {
+          image: proposal.image ?? "",
+          setup: proposal.setup ?? current.setup,
+          checks: proposal.checks ?? current.checks,
+        };
+        const payload: BuildSettingsPayload = {
+          proposed,
+          current,
+          evidence: proposal.evidence,
+          unofficial: isUnofficialImage(proposed.image),
+          ...(pull ? { verification: pull.ok ? { state: "verified" as const, digest: pull.digest } : { state: "unverified" as const, reason: pull.reason } } : {}),
+        };
+        const at = this.iso();
+        const item: QueueItem = {
+          id: this.newId("q", (id) => this.yard.exists("projects", project.id, "queue", `${id}.md`)),
+          projectId: project.id,
+          kind: "build-settings",
+          title: `Build settings${proposed.image ? `: ${proposed.image}` : ""}`,
+          body: buildSettingsBody(proposed),
+          anchor: { date: at.slice(0, 10) },
+          evidence: (["image", "setup", "checks"] as const).flatMap((key) => (proposal.evidence[key] ? [`${key}: ${proposal.evidence[key]}`] : [])),
+          payload,
+          status: "pending",
+          tier: tierFor(this.loadPolicy(project.id), "build-settings"),
+          proposedBy: actor,
+          jobId: job.id,
+          createdAt: at,
+        };
+        this.saveItem(item);
+        this.record({ actor, projectId: project.id, action: "item.proposed", subject: item.id, ref: { type: "item", id: item.id }, detail: `build-settings: ${item.title}` });
+        await this.yard.commit(`item.proposed ${project.id}/${item.id} by ${describe(actor)}${replaced.length ? `, replacing ${replaced.join(", ")}` : ""}`);
+        job.itemIds.push(item.id);
+        this.saveJob(job);
+      });
+    } catch (error) {
+      console.warn(`shipyard: could not offer the build settings of job ${job.id}: ${errorText(error)}`);
+    }
+  }
+
+  /** Pulls an image and reads its digest. Never rejects. */
+  private async inspectImage(image: string): Promise<{ ok: true; digest: string } | { ok: false; reason: string }> {
+    if (!this.imageInspector) return { ok: false, reason: "This shipyard has no way to pull images, so the image could not be verified." };
+    try {
+      const result = await this.imageInspector.inspect(image);
+      if (result.ok && !IMAGE_DIGEST.test(result.digest)) return { ok: false, reason: `Podman gave "${result.digest}" as the digest of ${image}, which is not a sha256 digest.` };
+      return result;
+    } catch (error) {
+      return { ok: false, reason: `The image ${image} could not be pulled: ${firstLine(errorText(error))}` };
+    }
+  }
+
+  /**
+   * Accepting a `build-settings` item, under the yard's lock. With no image, or the proposed image
+   * already verified, it is accepted at once. Otherwise it stays pending as `verifying` while the
+   * shipyard pulls the image; `verifyBuildSettings` then accepts it or records why not.
+   */
+  private async acceptBuildSettings(
+    item: QueueItem,
+    input: DecideInput,
+    actor: Actor,
+    note: string | undefined,
+    mode: "human-web" | "agent-on-instruction",
+  ): Promise<QueueItem> {
+    if (input.editedTitle !== undefined || input.editedBody !== undefined) {
+      throw new ShipyardError("invalid", "Only the image, setup and checks of build settings can be edited.");
+    }
+    const payload = item.payload as BuildSettingsPayload | undefined;
+    if (!payload?.proposed) throw new ShipyardError("invalid", `Item ${item.id} has no proposed build settings.`);
+    const values = input.editedPayload !== undefined ? checkEditedBuild(input.editedPayload) : payload.proposed;
+    const edited = !sameBuildValues(values, payload.proposed);
+    const verification = payload.verification;
+    if (!values.image) return this.applyBuildSettings(item, values, undefined, actor, note, mode, edited);
+    if (values.image === payload.proposed.image && verification?.state === "verified") {
+      return this.applyBuildSettings(item, values, verification.digest, actor, note, mode, edited);
+    }
+    item.payload = { ...payload, verification: { state: "verifying", values } };
+    this.saveItem(item);
+    this.record({ actor, projectId: item.projectId, action: "item.verifying", subject: item.id, ref: { type: "item", id: item.id }, detail: values.image });
+    await this.yard.commit(`item.verifying ${item.projectId}/${item.id} by ${describe(actor)}`);
+    void this.verifyBuildSettings(item.projectId, item.id, values, actor, note, mode, edited);
+    return item;
+  }
+
+  /** The background pull of an accept that waits for it. Its result is ignored once the item is no longer pending. Never rejects. */
+  private async verifyBuildSettings(
+    projectId: string,
+    itemId: string,
+    values: BuildSettingsValues,
+    actor: Actor,
+    note: string | undefined,
+    mode: "human-web" | "agent-on-instruction",
+    edited: boolean,
+  ): Promise<void> {
+    try {
+      const pull = await this.inspectImage(values.image);
+      await this.yard.exclusive(async () => {
+        const item = this.loadItem(projectId, itemId);
+        const payload = item.payload as BuildSettingsPayload | undefined;
+        const verification = payload?.verification;
+        if (item.status !== "pending" || !payload || verification?.state !== "verifying" || !sameBuildValues(verification.values, values)) return;
+        if (pull.ok) {
+          await this.applyBuildSettings(item, values, pull.digest, actor, note, mode, edited);
+          return;
+        }
+        // The item now proposes what the owner tried, with why it could not be verified.
+        item.payload = { ...payload, proposed: values, unofficial: isUnofficialImage(values.image), verification: { state: "unverified", reason: pull.reason } };
+        this.saveItem(item);
+        this.record({ actor, projectId, action: "item.unverified", subject: item.id, ref: { type: "item", id: item.id }, detail: pull.reason });
+        await this.yard.commit(`item.unverified ${projectId}/${item.id}`);
+      });
+    } catch (error) {
+      console.warn(`shipyard: could not verify the image of item ${projectId}/${itemId}: ${errorText(error)}`);
+    }
+  }
+
+  /**
+   * Writes the accepted build settings and accepts the item, under the yard's lock. With an image,
+   * the sandbox is turned on with it and its digest; without one, only setup and checks are written.
+   */
+  private async applyBuildSettings(
+    item: QueueItem,
+    values: BuildSettingsValues,
+    digest: string | undefined,
+    actor: Actor,
+    note: string | undefined,
+    mode: "human-web" | "agent-on-instruction",
+    edited: boolean,
+  ): Promise<QueueItem> {
+    const project = this.loadProject(item.projectId);
+    const sandbox = project.build?.sandbox;
+    const build: BuildConfig = { ...project.build, setup: [...values.setup], checks: [...values.checks] };
+    if (values.image) {
+      build.sandbox = checkSandbox(clean({ enabled: true, image: values.image, digest, memoryMb: sandbox?.memoryMb, cpus: sandbox?.cpus }));
+    }
+    project.build = checkBuild(build);
+    this.yard.writeYaml(project, "projects", project.id, "project.yaml");
+    const { verification: _before, ...rest } = item.payload as BuildSettingsPayload;
+    const accepted: QueueItem = {
+      ...item,
+      payload: { ...rest, proposed: values, ...(digest ? { verification: { state: "verified" as const, digest } } : {}) },
+      status: "accepted",
+      decision: clean({ by: actor, at: this.iso(), note, edited, mode }),
+    };
+    this.saveItem(accepted);
+    const ref = { type: "item" as const, id: accepted.id };
+    this.record({ actor, projectId: project.id, action: "item.accepted", subject: accepted.id, ref, detail: accepted.title });
+    this.record({ actor, projectId: project.id, action: "project.updated", subject: project.id, ref: { type: "project", id: project.id }, detail: "build" });
+    await this.yard.commit(`item.accepted ${project.id}/${accepted.id} by ${describe(actor)}`);
+    return accepted;
   }
 
   private savePolicy(policy: Policy, at: string): void {
@@ -5769,7 +5973,109 @@ function checkSandbox(sandbox: unknown): BuildSandbox {
     }
     result.cpus = candidate.cpus;
   }
+  if (candidate.digest !== undefined) {
+    if (typeof candidate.digest !== "string" || !IMAGE_DIGEST.test(candidate.digest)) {
+      throw new ShipyardError("invalid", "The sandbox digest must be sha256: followed by 64 lowercase hex digits.");
+    }
+    // Podman runs `image@digest`: an image that already names a digest cannot take another.
+    if (!image || image.includes("@")) throw new ShipyardError("invalid", "A digest needs an image without one of its own.");
+    result.digest = candidate.digest;
+  }
   return result;
+}
+
+/** A digest as Podman reports it. */
+const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
+/** The longest evidence sentence kept on a `build-settings` item. */
+const MAX_EVIDENCE_CHARS = 500;
+
+/** The project's build settings as a `build-settings` item shows them. */
+function currentBuild(project: Project): BuildSettingsValues {
+  return {
+    image: project.build?.sandbox?.image ?? "",
+    setup: [...(project.build?.setup ?? [])],
+    checks: [...(project.build?.checks ?? [])],
+  };
+}
+
+/** True when accepting would change nothing: every value given equals the project's, and an image given is already the enabled sandbox's. */
+function isCurrentBuild(project: Project, values: { image?: string; setup?: string[]; checks?: string[] }): boolean {
+  const current = currentBuild(project);
+  const same = (a: string[] | undefined, b: string[]) => a === undefined || JSON.stringify(a) === JSON.stringify(b);
+  const sameImage = !values.image || (values.image === current.image && project.build?.sandbox?.enabled === true);
+  return sameImage && same(values.setup, current.setup) && same(values.checks, current.checks);
+}
+
+function sameBuildValues(a: BuildSettingsValues, b: BuildSettingsValues): boolean {
+  return a.image === b.image && JSON.stringify(a.setup) === JSON.stringify(b.setup) && JSON.stringify(a.checks) === JSON.stringify(b.checks);
+}
+
+function isUnofficialImage(image: string): boolean {
+  return image !== "" && !image.startsWith(OFFICIAL_IMAGE_PREFIX);
+}
+
+/** An image the shipyard may pin by digest: a container image name with no digest of its own. */
+function checkImage(image: unknown): string {
+  if (typeof image !== "string") throw new ShipyardError("invalid", "The sandbox image must be text.");
+  const trimmed = image.trim();
+  if (trimmed && (!/^[^\s-]\S*$/.test(trimmed) || trimmed.includes("@"))) {
+    throw new ShipyardError("invalid", `"${trimmed}" is not a container image name the shipyard can pin.`);
+  }
+  return trimmed;
+}
+
+/**
+ * A job's proposal, checked like the owner's own settings. A value without evidence is dropped:
+ * the agent proposes nothing it has no evidence for. Undefined when nothing is left.
+ */
+function checkBuildProposal(proposal: unknown): BuildSettingsProposal | undefined {
+  const candidate = proposal as Partial<BuildSettingsProposal> | null;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new ShipyardError("invalid", "A build settings proposal must be an object.");
+  }
+  const evidenceOf = (key: "image" | "setup" | "checks"): string | undefined => {
+    const text = candidate.evidence?.[key];
+    return isText(text) ? text.trim().slice(0, MAX_EVIDENCE_CHARS) : undefined;
+  };
+  const result: BuildSettingsProposal = { evidence: {} };
+  const image = candidate.image !== undefined ? checkImage(candidate.image) : "";
+  if (image && evidenceOf("image")) {
+    result.image = image;
+    result.evidence.image = evidenceOf("image");
+  }
+  const commands = checkBuild({ setup: candidate.setup, checks: candidate.checks });
+  if (commands.setup.length > 0 && evidenceOf("setup")) {
+    result.setup = commands.setup;
+    result.evidence.setup = evidenceOf("setup");
+  }
+  if (commands.checks.length > 0 && evidenceOf("checks")) {
+    result.checks = commands.checks;
+    result.evidence.checks = evidenceOf("checks");
+  }
+  return result.image !== undefined || result.setup !== undefined || result.checks !== undefined ? result : undefined;
+}
+
+/** The values the owner accepts a `build-settings` item with: `editedPayload.proposed`. */
+function checkEditedBuild(payload: unknown): BuildSettingsValues {
+  const proposed = (payload as Partial<BuildSettingsPayload> | null)?.proposed;
+  if (!proposed || typeof proposed !== "object") throw new ShipyardError("invalid", "Edited build settings need proposed image, setup and checks.");
+  const commands = checkBuild({ setup: proposed.setup, checks: proposed.checks });
+  return { image: checkImage(proposed.image ?? ""), setup: commands.setup, checks: commands.checks };
+}
+
+function buildSettingsBody(values: BuildSettingsValues): string {
+  const list = (commands: string[]) => (commands.length ? commands.map((command) => `- \`${command}\``) : ["- (none)"]);
+  return [
+    `Image: ${values.image ? `\`${values.image}\`` : "none proposed; the sandbox stays as it is"}`,
+    "",
+    "Setup:",
+    "",
+    ...list(values.setup),
+    "",
+    "Checks:",
+    "",
+    ...list(values.checks),
+  ].join("\n");
 }
 
 /**

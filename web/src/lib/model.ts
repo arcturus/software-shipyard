@@ -35,6 +35,7 @@ export const REVIEW_KINDS = [
   "spec",
   "change",
   "guide",
+  "build-settings",
 ] as const satisfies readonly ReviewKind[];
 
 type Missing<All, Listed> = Exclude<All, Listed>;
@@ -57,6 +58,7 @@ export const KIND_LABEL: Record<ReviewKind, string> = {
   spec: "Spec",
   change: "Change",
   guide: "Guide",
+  "build-settings": "Build settings",
 };
 
 /** What each guide role reaches. Mirrors the contract's `guideRoleOf`. */
@@ -360,6 +362,8 @@ export function acceptEffect(kind: ReviewKind): string {
       return "Accepting merges this change: its pull request on GitHub when it has one, otherwise the branch in the project's local checkout. Rejecting discards the branch, closes the pull request and sends the work item back to ready; your note is given to the next build.";
     case "guide":
       return "Accepting stores this text and commit as the guide, for jobs started from now on in the projects that use it. Rejecting leaves the guide as it was.";
+    case "build-settings":
+      return "Accepting writes the image, setup and checks to the project's build settings and turns the sandbox on with that image, pinned by its digest. An edited or unverified image is pulled first; the item is accepted only if the pull succeeds. With no image, only setup and checks are written. Rejecting changes nothing.";
     default:
       return "";
   }

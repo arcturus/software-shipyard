@@ -38,6 +38,29 @@ export const relearnMapOutputSchema = z.object({
       }),
     )
     .min(1),
+  buildSettings: z
+    .object({
+      image: z
+        .object({
+          value: z.string().min(1).describe("A full image name, e.g. docker.io/library/node:26-slim."),
+          evidence: z.string().min(1).describe("One short sentence: the file and the line or value it was taken from."),
+        })
+        .optional(),
+      setup: z
+        .object({
+          commands: z.array(z.string().min(1)).min(1).describe("Run once before the checks, e.g. npm ci."),
+          evidence: z.string().min(1).describe("One short sentence: the file and the line or value they were taken from."),
+        })
+        .optional(),
+      checks: z
+        .object({
+          commands: z.array(z.string().min(1)).min(1).describe("Each must exit 0, e.g. npm test."),
+          evidence: z.string().min(1).describe("One short sentence: the file and the line or value they were taken from."),
+        })
+        .optional(),
+    })
+    .optional()
+    .describe("The project's build settings, only where the repository gives evidence. Leave out what it does not show."),
 });
 
 export type RelearnMapOutput = z.infer<typeof relearnMapOutputSchema>;
@@ -94,6 +117,14 @@ export function buildInstructions(project: Project, policy: Policy): string {
     "- `evidence`: the repo-relative files you actually read that support what you wrote. Do not list a file you did not open.",
     "",
     "Also return `overview`: markdown, usually 150 to 300 words, describing the system as a whole and how the areas fit together.",
+    "",
+    "## Build settings",
+    "",
+    "If the repository shows how to build and check it (package.json scripts and engines, .nvmrc, a Dockerfile, CI workflows, pyproject.toml), also return `buildSettings`: the container image the commands should run in, the setup commands run once (for example `npm ci`), and the check commands that must pass (for example `npm test`). The commands run in a container from that image, in the repository's root, and checks run without network.",
+    "",
+    "- For each of the three, give `evidence`: one short sentence naming the file and the line or value you took it from.",
+    "- Propose nothing you have no evidence for. Leave out any of the three you could not find, or leave out `buildSettings` altogether.",
+    "- Prefer Docker's official images (`docker.io/library/...`), with the full name and a tag matching the version the repository asks for.",
     "",
     "## Rules for the writing",
     "",
@@ -259,11 +290,30 @@ export const relearnMapHandler: JobHandler = {
       }
     }
 
+    // The core pulls the image and creates the item once this job has ended.
+    let buildNote: string | undefined;
+    const build = output.buildSettings;
+    if (build && ctx.proposeBuildSettings) {
+      try {
+        const recorded = await ctx.proposeBuildSettings({
+          ...(build.image ? { image: build.image.value } : {}),
+          ...(build.setup ? { setup: build.setup.commands } : {}),
+          ...(build.checks ? { checks: build.checks.commands } : {}),
+          evidence: { image: build.image?.evidence, setup: build.setup?.evidence, checks: build.checks?.evidence },
+        });
+        buildNote = recorded ? "proposed build settings" : "found the build settings already as proposed";
+      } catch (error) {
+        if (!(error instanceof ShipyardError)) throw error;
+        ctx.log(`Left out the build settings: ${error.message}`);
+      }
+    }
+
     const parts = [
       `Mapped ${output.areas.length} area${output.areas.length === 1 ? "" : "s"}`,
       `proposed ${areasProposed} area item${areasProposed === 1 ? "" : "s"} and ${mapsProposed} system map item${mapsProposed === 1 ? "" : "s"}`,
     ];
     if (skipped) parts.push(`left out ${skipped} already proposed, confirmed or repeated`);
+    if (buildNote) parts.push(buildNote);
     const summary = `${parts.join(", ")}. Cost $${result.costUsd.toFixed(2)}.${
       result.stoppedForBudget ? " The worker reached its budget, so the map may be incomplete." : ""
     }`;

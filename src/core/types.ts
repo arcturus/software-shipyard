@@ -120,6 +120,65 @@ export interface BuildSandbox {
   memoryMb?: number;
   /** A number > 0. Absent means `DEFAULT_SANDBOX_CPUS`. */
   cpus?: number;
+  /**
+   * `sha256:` and 64 hex digits, stored when the owner accepted a `build-settings` item: the image
+   * as the shipyard pulled it. When present, Podman runs `image@digest`. Cleared when the owner
+   * changes the image on the settings page.
+   */
+  digest?: string;
+}
+
+/** The images Docker publishes itself. An image outside this prefix is marked on a `build-settings` item. */
+export const OFFICIAL_IMAGE_PREFIX = "docker.io/library/";
+
+/** The values a `build-settings` item proposes. `image` is empty when there is none. */
+export interface BuildSettingsValues {
+  image: string;
+  setup: string[];
+  checks: string[];
+}
+
+/**
+ * What a job hands the core as its proposal for the project's build settings. A value it has no
+ * evidence for is left out: it stays as the project has it. Each evidence is one short sentence.
+ */
+export interface BuildSettingsProposal {
+  image?: string;
+  setup?: string[];
+  checks?: string[];
+  evidence: { image?: string; setup?: string; checks?: string };
+}
+
+/**
+ * Where the shipyard stands on the image of a `build-settings` item.
+ * - verified: the shipyard pulled `proposed.image` and read its digest.
+ * - unverified: the pull failed, or Podman is missing; `reason` says why. Not accepted with that image.
+ * - verifying: the owner accepted with `values` (edited, or an unverified image) and the pull runs.
+ *   The item stays pending until it ends: verified, it is accepted; otherwise it becomes `unverified`.
+ * Absent when no image is proposed.
+ */
+export type BuildSettingsVerification =
+  | { state: "verified"; digest: string }
+  | { state: "unverified"; reason: string }
+  | { state: "verifying"; values: BuildSettingsValues };
+
+/** Payload of a `build-settings` item. Only the core creates it, after a relearn-map job ends. */
+export interface BuildSettingsPayload {
+  proposed: BuildSettingsValues;
+  /** The project's settings when the item was created. */
+  current: BuildSettingsValues;
+  evidence: BuildSettingsProposal["evidence"];
+  /** True when `proposed.image` is not under `OFFICIAL_IMAGE_PREFIX`. Accepting is still allowed. */
+  unofficial: boolean;
+  verification?: BuildSettingsVerification;
+}
+
+/**
+ * Pulls an image with Podman and reads its digest. Never rejects: a failure, or Podman missing,
+ * is `{ ok: false, reason }`.
+ */
+export interface ImageInspector {
+  inspect(image: string): Promise<{ ok: true; digest: string } | { ok: false; reason: string }>;
 }
 
 export const DEFAULT_SANDBOX_MEMORY_MB = 4096;
@@ -270,8 +329,20 @@ export type MemoryKind = (typeof MEMORY_KINDS)[number];
  *   Its tier is the most restrictive tier among the paths it touches (see `changeTier`).
  * - guide: a new guide, or a new version of one, fetched from GitHub (see `GuidePayload`). It
  *   belongs to the yard, not to a project. Accepting it stores the guide's text and commit.
+ * - build-settings: the map pass's proposal for the project's sandbox image, setup and checks
+ *   (see `BuildSettingsPayload`). Only the core creates it. Accepting writes them to `build`.
  */
-export const REVIEW_KINDS = [...MEMORY_KINDS, "area", "tier", "drift", "budget", "spec", "change", "guide"] as const;
+export const REVIEW_KINDS = [
+  ...MEMORY_KINDS,
+  "area",
+  "tier",
+  "drift",
+  "budget",
+  "spec",
+  "change",
+  "guide",
+  "build-settings",
+] as const;
 export type ReviewKind = (typeof REVIEW_KINDS)[number];
 
 /** Review kinds that change the policy. Always tier 3; cannot be earned. */
@@ -279,9 +350,10 @@ export const POLICY_KINDS: readonly ReviewKind[] = ["area", "tier"];
 
 /**
  * Review kinds fixed at tier 3: policy changes; specs, because a spec authorises work; and guides,
- * because a guide's text becomes part of agents' instructions.
+ * because a guide's text becomes part of agents' instructions; and build settings, because they are
+ * commands that run on the shipyard's machine.
  */
-export const OWNER_ONLY_KINDS: readonly ReviewKind[] = ["area", "tier", "spec", "guide"];
+export const OWNER_ONLY_KINDS: readonly ReviewKind[] = ["area", "tier", "spec", "guide", "build-settings"];
 
 export type KnowledgeKind = MemoryKind | "drift";
 export type KnowledgeTier = 1 | 2 | 3;
@@ -935,7 +1007,15 @@ export interface QueueItem {
   /** Why the proposer believes this: file paths, observations. */
   evidence: string[];
   /** Structured content for `area` and `tier` items. */
-  payload?: AreaPayload | TierPayload | BudgetPayload | SpecPayload | ChangePayload | GuidePayload | Record<string, unknown>;
+  payload?:
+    | AreaPayload
+    | TierPayload
+    | BudgetPayload
+    | SpecPayload
+    | ChangePayload
+    | GuidePayload
+    | BuildSettingsPayload
+    | Record<string, unknown>;
   status: QueueStatus;
   /** The tier that governed this item when it was proposed. */
   tier: Tier;
@@ -1570,6 +1650,13 @@ export interface JobContext {
   syncPullRequests(): Promise<{ merged: string[]; closed: string[] }>;
   /** Records what the system suggests for a code area. It has no effect on the tier in effect. */
   setProposedTier(areaId: string, tier: Tier, evidence: string[]): Promise<void>;
+  /**
+   * For relearn-map: records a proposal for the project's build settings. Returns false, recording
+   * nothing, when it equals the current settings. After the job succeeds, outside its time and its
+   * project slot, the core pulls the image and creates the `build-settings` item, replacing a
+   * pending one. Throws ShipyardError("invalid") for a malformed proposal.
+   */
+  proposeBuildSettings?(proposal: BuildSettingsProposal): Promise<boolean>;
   signal: AbortSignal;
   /**
    * The guides the project turned on for this job's role (see `guideRoleOf`), in order, as they
