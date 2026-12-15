@@ -17,7 +17,6 @@ import type {
 } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api } from "../api";
-import { BuildSettingsReview } from "../components/build-settings";
 import {
   ActorText,
   AnchorText,
@@ -326,18 +325,6 @@ function ItemReview({
 
   if (loaded.error) return <ErrorNote error={loaded.error} onRetry={() => void loaded.reload()} />;
   if (!loaded.data) return <Loading what="Loading the item" />;
-  if (loaded.data.item.kind === "build-settings") {
-    return (
-      <BuildSettingsReview
-        // Read again after a decision or a pull: start from what is stored now.
-        key={JSON.stringify([loaded.data.item.status, loaded.data.item.payload])}
-        item={loaded.data.item}
-        permission={loaded.data.permission}
-        onDecided={onDecided}
-        onStale={() => void loaded.reload()}
-      />
-    );
-  }
   return (
     <ItemReviewLoaded
       item={loaded.data.item}

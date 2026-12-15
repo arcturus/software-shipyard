@@ -15,16 +15,6 @@ const worktree = "/yard/.state/worktrees/app/w-1";
 const hasPair = (args: string[], a: string, b: string) => args.some((arg, i) => arg === a && args[i + 1] === b);
 
 describe("podman arguments", () => {
-  it("runs the image by digest when one is stored, and the plain image otherwise", () => {
-    const digest = `sha256:${"a".repeat(64)}`;
-    const pinned = podmanArgs({ name: "n", sandbox: { ...sandbox, digest }, worktree, command: "true", kind: "check" });
-    expect(pinned).toContain(`docker.io/library/node:26-slim@${digest}`);
-    expect(pinned).not.toContain("docker.io/library/node:26-slim");
-    const plain = podmanArgs({ name: "n", sandbox, worktree, command: "true", kind: "check" });
-    expect(plain).toContain("docker.io/library/node:26-slim");
-    expect(plain.some((arg) => arg.includes("@sha256:"))).toBe(false);
-  });
-
   it("runs setup in a removed, read-only container with only the worktree mounted, limits set and the network on", () => {
     const args = podmanArgs({ name: "shipyard-x", sandbox, worktree, command: "npm ci", kind: "setup" });
     expect(args[0]).toBe("run");

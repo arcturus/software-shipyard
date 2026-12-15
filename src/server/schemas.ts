@@ -51,7 +51,6 @@ const buildSandboxSchema = z
     image: z.string().trim(),
     memoryMb: z.number().int().positive().optional(),
     cpus: z.number().positive().optional(),
-    digest: z.string().optional(),
   })
   .refine((value) => !value.enabled || value.image !== "", { message: "an enabled sandbox needs an image", path: ["image"] });
 export const buildSchema = z.strictObject({
