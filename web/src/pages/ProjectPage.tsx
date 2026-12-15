@@ -24,7 +24,7 @@ import {
   MEMORY_KINDS,
   formatDateTime,
   formatUsd,
-  isJobActive, githubRepoOf, nextScheduledTurn } from "../lib/model";
+  isJobActive, githubRepoOf, nextScheduledTurn, totalSpentUsd } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 import { ACCESS_LABEL, ENTRY_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
@@ -126,6 +126,13 @@ export function ProjectPage() {
         <div className="stat">
           <span className="stat-value">{policy.codeAreas.length}</span>
           <span className="stat-label">code {policy.codeAreas.length === 1 ? "area" : "areas"}</span>
+        </div>
+        <div className="stat">
+          <span className="stat-value">{jobs.data ? formatUsd(totalSpentUsd(jobs.data)) : "…"}</span>
+          <span className="stat-label">spent so far</span>
+          <button type="button" className="button" onClick={() => void jobs.reload()}>
+            Recalculate
+          </button>
         </div>
       </div>
 

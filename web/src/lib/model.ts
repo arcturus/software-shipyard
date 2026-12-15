@@ -2,6 +2,7 @@ import type {
   Actor,
   ChangeTask,
   GuideRole,
+  Job,
   JobStatus,
   JobType,
   KnowledgeKind,
@@ -382,6 +383,14 @@ export function formatDate(iso: string | undefined): string {
 
 export function formatUsd(value: number): string {
   return `$${value.toFixed(2)}`;
+}
+
+/**
+ * What a project's jobs have cost so far, whatever their status. Rounded to 1e-6 as the core rounds
+ * spend. Only jobs are added up: a change's spentUsd is already the sum of its jobs.
+ */
+export function totalSpentUsd(jobs: readonly Job[]): number {
+  return Math.round(jobs.reduce((sum, job) => sum + job.spentUsd, 0) * 1e6) / 1e6;
 }
 
 export function shortCommit(commit: string | undefined): string {
