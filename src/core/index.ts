@@ -2,7 +2,7 @@ import { Core, type CoreOptions, type TierTarget } from "./core.js";
 import { ShipyardError, type Actor, type Policy, type ShipyardCore, type Tier } from "./types.js";
 
 export * from "./types.js";
-export type { CoreOptions, TierTarget } from "./core.js";
+export type { CoreOptions, GitExecutor, TierTarget } from "./core.js";
 
 /** Opens (and if needed creates) the yard and returns the core over it. */
 export async function createCore(options: CoreOptions): Promise<ShipyardCore> {

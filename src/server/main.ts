@@ -31,6 +31,11 @@ function expandHome(p: string): string {
 
 function readConfig() {
   const yardPath = path.resolve(expandHome(process.env.SHIPYARD_YARD?.trim() || "~/playground/shipyard-yard"));
+  const checkoutsRoot = path.resolve(expandHome(process.env.SHIPYARD_CHECKOUTS?.trim() || "~/playground/shipyard-checkouts"));
+  // The yard commits everything in it (`git add -A`): a product's code must never land there.
+  if (checkoutsRoot === yardPath || checkoutsRoot.startsWith(yardPath + path.sep)) {
+    throw new Error(`SHIPYARD_CHECKOUTS must be outside the yard (${yardPath}), got "${checkoutsRoot}".`);
+  }
 
   const rawPort = process.env.SHIPYARD_PORT?.trim() || "4780";
   const port = Number(rawPort);
@@ -49,7 +54,7 @@ function readConfig() {
     throw new Error(`SHIPYARD_GITHUB_WRITE must be "on" or "off", got "${rawGithubWrite}".`);
   }
 
-  return { yardPath, port, workerName, githubWrite: rawGithubWrite === "on" } as const;
+  return { yardPath, checkoutsRoot, port, workerName, githubWrite: rawGithubWrite === "on" } as const;
 }
 
 async function main(): Promise<void> {
@@ -59,6 +64,7 @@ async function main(): Promise<void> {
   // The core creates the yard if it does not exist, so build it before the tokens.
   const core = await createCore({
     yardPath: config.yardPath,
+    checkoutsRoot: config.checkoutsRoot,
     worker,
     handlers,
     ...(config.githubWrite ? { changeHost: createGhChangeHost() } : {}),
@@ -79,6 +85,7 @@ async function main(): Promise<void> {
       "Shipyard is running.",
       `  Listen:  ${HOST}:${info.port}${HOST === "127.0.0.1" ? "" : " (reachable from the network, over plain HTTP)"}`,
       `  Yard:    ${config.yardPath}`,
+      `  Clones:  ${config.checkoutsRoot}`,
       `  Worker:  ${worker.name}`,
       config.githubWrite
         ? "  GitHub:  writing is on. For a project in act mode with a GitHub repository, the shipyard pushes branches, opens and comments on pull requests, and merges tier 1 changes that pass review. Set SHIPYARD_GITHUB_WRITE=off to keep everything local."

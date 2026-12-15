@@ -63,6 +63,7 @@ import {
   type ChangePayload,
   type ChangedFile,
   type CheckResult,
+  type CheckoutUpdate,
   type CodeArea,
   type CreateProjectInput,
   type CreateWorkItemInput,
@@ -140,9 +141,49 @@ export interface CoreOptions {
   publicUrl?: string;
   /** Where guides are read from. Read-only. Without one, guides cannot be added or checked for updates. */
   guideSource?: GuideSource;
+  /**
+   * Absolute folder the shipyard clones projects into, as `<checkoutsRoot>/<id>`, when a project
+   * has a remote and no `repo.path`. Must be outside the yard. Without one, nothing is cloned.
+   */
+  checkoutsRoot?: string;
+  /** Runs git for cloning and updating checkouts. For tests; the default runs the real git. */
+  git?: GitExecutor;
   /** For tests. */
   now?: () => Date;
 }
+
+/** Runs git with `args`, in `cwd` when given. Resolves with stdout; rejects with git's message. */
+export type GitExecutor = (args: string[], options?: { cwd?: string; timeoutMs?: number }) => Promise<string>;
+
+/** How long a clone may take before it is stopped. */
+const CLONE_TIMEOUT_MS = 30 * 60_000;
+/** How long a fetch or local git step of a checkout update may take. */
+const CHECKOUT_GIT_TIMEOUT_MS = 10 * 60_000;
+/** No prompts, no hooks: the shipyard runs git unattended. */
+const UNATTENDED_GIT = ["-c", "core.hooksPath=/dev/null"];
+
+const defaultGit: GitExecutor = (args, options) =>
+  new Promise((resolve, reject) => {
+    execFile(
+      "git",
+      args,
+      {
+        ...(options?.cwd ? { cwd: options.cwd } : {}),
+        ...(options?.timeoutMs ? { timeout: options.timeoutMs } : {}),
+        maxBuffer: 64 * 1024 * 1024,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+          GCM_INTERACTIVE: "never",
+          GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes",
+        },
+      },
+      (error, stdout, stderr) => {
+        if (error) reject(new Error(`${stderr || stdout || error.message}`.trim()));
+        else resolve(stdout);
+      },
+    );
+  });
 
 export type TierTarget = TierPayload["target"];
 
@@ -231,6 +272,10 @@ export class Core implements ShipyardCore {
   private scheduleMinute = 0;
   /** Ticks run one after another; this is the tail of that chain. It never rejects. */
   private scheduleChain: Promise<void> = Promise.resolve();
+  private readonly checkoutsRoot: string | undefined;
+  private readonly git: GitExecutor;
+  /** Project ids whose clone is under way in this process, so two creations cannot race for one folder. */
+  private readonly cloning = new Set<string>();
 
   constructor(options: CoreOptions) {
     this.yard = new Yard(options.yardPath);
@@ -240,6 +285,16 @@ export class Core implements ShipyardCore {
     this.changeHost = options.changeHost;
     this.publicUrl = isText(options.publicUrl) ? options.publicUrl.trim().replace(/\/+$/, "") : undefined;
     this.guideSource = options.guideSource;
+    this.git = options.git ?? defaultGit;
+    if (options.checkoutsRoot !== undefined) {
+      const root = path.resolve(options.checkoutsRoot);
+      const yard = path.resolve(options.yardPath);
+      // A checkout inside the yard would be committed to it by `git add -A`.
+      if (root === yard || root.startsWith(yard + path.sep)) {
+        throw new ShipyardError("invalid", `The checkouts folder ${root} must be outside the yard (${yard}).`);
+      }
+      this.checkoutsRoot = root;
+    }
   }
 
   async init(): Promise<void> {
@@ -418,7 +473,13 @@ export class Core implements ShipyardCore {
       access: isOwnerOnWeb ? (input.mode?.access ?? "observe") : "observe",
     });
 
-    return this.yard.exclusive(async () => {
+    if (this.yard.exists("projects", input.id)) {
+      throw new ShipyardError("conflict", `A project with id "${input.id}" already exists.`);
+    }
+    const cloned = await this.cloneFor(input.id, repo);
+    if (cloned) repo.path = cloned;
+
+    const created = this.yard.exclusive(async () => {
       if (this.yard.exists("projects", input.id)) {
         throw new ShipyardError("conflict", `A project with id "${input.id}" already exists.`);
       }
@@ -455,6 +516,13 @@ export class Core implements ShipyardCore {
       await this.yard.commit(`project.created ${project.id} by ${describe(actor)}`);
       return project;
     });
+    try {
+      return await created;
+    } catch (error) {
+      // The project was not saved: the clone made for it goes too.
+      if (cloned) fs.rmSync(cloned, { recursive: true, force: true });
+      throw error;
+    }
   }
 
   async updateProject(projectId: string, input: UpdateProjectInput, actor: Actor): Promise<Project> {
@@ -483,7 +551,11 @@ export class Core implements ShipyardCore {
     const concurrency = input.concurrency !== undefined ? checkConcurrency(input.concurrency) : undefined;
     const schedule = input.schedule !== undefined ? checkSchedule(input.schedule) : undefined;
 
-    const updated = await this.yard.exclusive(async () => {
+    // A project that already has a checkout is never cloned again.
+    const cloned = next.repo !== undefined && !this.loadProject(projectId).repo.path ? await this.cloneFor(projectId, next.repo) : undefined;
+    if (cloned) next.repo = { ...next.repo, path: cloned };
+
+    const saving = this.yard.exclusive(async () => {
       const project = this.loadProject(projectId);
       const before = JSON.stringify(project);
       const changed: string[] = [];
@@ -525,10 +597,134 @@ export class Core implements ShipyardCore {
       await this.yard.commit(`project.updated ${projectId} by ${describe(actor)}`);
       return project;
     });
+    let updated: Project;
+    try {
+      updated = await saving;
+    } catch (error) {
+      if (cloned) fs.rmSync(cloned, { recursive: true, force: true });
+      throw error;
+    }
     // More slots may be free now: waiting automatic starts take them. Lowering the number stops
     // nothing that runs; only new starts wait.
     if (concurrency !== undefined) void this.startPending(projectId);
     return updated;
+  }
+
+  /**
+   * Clones `repo.remote` into `<checkoutsRoot>/<projectId>` when there is a checkouts folder, a
+   * remote and no path; returns the clone's path, or undefined when nothing is to be cloned. Runs
+   * outside the yard's lock. A GitHub remote is tried over SSH, then HTTPS. On failure nothing is
+   * left at the target and it throws.
+   */
+  private async cloneFor(projectId: string, repo: Project["repo"]): Promise<string | undefined> {
+    if (!this.checkoutsRoot || !repo.remote || repo.path) return undefined;
+    const target = path.join(this.checkoutsRoot, projectId);
+    if (this.cloning.has(projectId) || fs.existsSync(target)) {
+      throw new ShipyardError("conflict", `${target} already exists or is being cloned; the shipyard clones only into a free folder.`);
+    }
+    this.cloning.add(projectId);
+    try {
+      fs.mkdirSync(this.checkoutsRoot, { recursive: true });
+      const github = githubRepo(repo.remote);
+      const urls = github ? [`git@github.com:${github}.git`, `https://github.com/${github}.git`] : [repo.remote];
+      const failures: string[] = [];
+      for (const url of urls) {
+        try {
+          await this.git([...UNATTENDED_GIT, "clone", "--", url, target], { timeoutMs: CLONE_TIMEOUT_MS });
+          return target;
+        } catch (error) {
+          fs.rmSync(target, { recursive: true, force: true });
+          failures.push(`${url}: ${firstLine(errorText(error))}`);
+        }
+      }
+      throw new ShipyardError("invalid", `Could not clone the repository into ${target}. ${failures.join(" ")}`);
+    } finally {
+      this.cloning.delete(projectId);
+    }
+  }
+
+  async updateCheckout(projectId: string, options: { discardLocal?: boolean }, actor: Actor): Promise<CheckoutUpdate> {
+    const discardLocal = options?.discardLocal ?? false;
+    if (typeof discardLocal !== "boolean") throw new ShipyardError("invalid", "discardLocal must be true or false.");
+    if (discardLocal) ownerOnly(actor, "discard local changes in a checkout");
+    const project = this.loadProject(projectId);
+    const repoPath = project.repo.path;
+    if (!repoPath || !path.isAbsolute(repoPath) || !isGitCheckout(repoPath)) {
+      throw new ShipyardError("invalid", `Project ${projectId} has no local git checkout (repo.path) to update.`);
+    }
+    this.assertCheckoutFree(projectId);
+    const git = (...args: string[]): Promise<string> =>
+      this.git([...UNATTENDED_GIT, ...args], { cwd: repoPath, timeoutMs: CHECKOUT_GIT_TIMEOUT_MS }).then((out) => out.trim());
+    const ok = (...args: string[]): Promise<boolean> => git(...args).then(() => true, () => false);
+
+    // Fetching only moves remote-tracking refs, so it runs outside the lock.
+    try {
+      await git("fetch", "--quiet", "origin");
+    } catch (error) {
+      throw new ShipyardError("invalid", `Could not fetch from origin: ${firstLine(errorText(error))}`);
+    }
+    let branch = project.repo.defaultBranch?.trim();
+    if (!branch) branch = (await git("symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD").catch(() => "")).replace(/^origin\//, "");
+    if (!branch) branch = await this.defaultBranch(project, repoPath);
+    if (!/^[A-Za-z0-9._/-]+$/.test(branch) || branch.startsWith("-")) throw new ShipyardError("invalid", `"${branch}" is not a usable branch name.`);
+    const name = branch;
+    const remoteTip = await git("rev-parse", "--verify", "--quiet", `refs/remotes/origin/${name}^{commit}`).catch(() => {
+      throw new ShipyardError("invalid", `The remote has no branch "${name}".`);
+    });
+
+    return this.yard.exclusive(async () => {
+      this.assertCheckoutFree(projectId);
+      const current = await git("symbolic-ref", "--short", "-q", "HEAD").catch(() => "");
+      const head = await git("rev-parse", "--verify", "--quiet", "HEAD^{commit}").catch(() => "");
+      const localTip = await git("rev-parse", "--verify", "--quiet", `refs/heads/${name}^{commit}`).catch(() => "");
+      const dirty = (await git("status", "--porcelain", "--untracked-files=no")) !== "";
+      const problems: string[] = [];
+      if (dirty) problems.push("it has uncommitted changes");
+      if (localTip && !(await ok("merge-base", "--is-ancestor", localTip, remoteTip))) problems.push(`its branch ${name} has commits that are not on origin/${name}`);
+      // A detached HEAD's own commits would be left behind by switching away.
+      if (!current && head && !(await ok("merge-base", "--is-ancestor", head, remoteTip))) problems.push("HEAD is detached on commits that are not on the remote");
+      if (problems.length > 0 && !discardLocal) {
+        throw new ShipyardError(
+          "conflict",
+          `The checkout was left as it is: ${problems.join("; ")}. The owner can discard local changes from the project's edit page in the web app.`,
+        );
+      }
+      const reset = problems.length > 0;
+      try {
+        if (reset) {
+          await git("switch", "--quiet", "--discard-changes", "-C", name, remoteTip);
+          await git("reset", "--quiet", "--hard", remoteTip);
+          // The owner's answer: discarding also removes untracked files. Ignored files stay.
+          await git("clean", "-f", "-d", "--quiet");
+        } else {
+          if (current !== name) await git("switch", "--quiet", ...(localTip ? [name] : ["-c", name, remoteTip]));
+          await git("merge", "--quiet", "--ff-only", remoteTip);
+        }
+      } catch (error) {
+        throw new ShipyardError("conflict", `Could not take the checkout to origin/${name}: ${firstLine(errorText(error))}`);
+      }
+      const before = localTip || null;
+      this.record({
+        actor,
+        projectId,
+        action: reset ? "project.checkout-reset" : "project.checkout-updated",
+        subject: projectId,
+        ref: { type: "project", id: projectId },
+        detail: `${name}: ${before ? before.slice(0, 12) : "none"} -> ${remoteTip.slice(0, 12)}${reset ? ` (discarded: ${problems.join("; ")})` : ""}`,
+      });
+      await this.yard.commit(`${reset ? "project.checkout-reset" : "project.checkout-updated"} ${projectId} by ${describe(actor)}`);
+      return { branch: name, before, after: remoteTip, reset };
+    });
+  }
+
+  /** Throws `conflict` while a job of the project is queued or running, or a build worktree exists. Kept branches do not count. */
+  private assertCheckoutFree(projectId: string): void {
+    const job = [...this.active.values()].find((running) => running.job.projectId === projectId)?.job;
+    if (job) throw new ShipyardError("conflict", `Project ${projectId} has a ${job.type} job that is ${job.status} (${job.id}); update the checkout when it has finished.`);
+    for (const workItemId of this.yard.list(".state", "worktrees", projectId)) {
+      const kept = this.workExists(projectId, workItemId) && this.readWork(projectId, workItemId).keptBranch !== undefined;
+      if (!kept) throw new ShipyardError("conflict", `A build worktree exists for work item ${workItemId}; update the checkout when it is gone.`);
+    }
   }
 
   // ----------------------------------------------------------------- policy

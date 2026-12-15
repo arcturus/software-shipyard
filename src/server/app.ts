@@ -108,6 +108,8 @@ const setAreaTierSchema = z.object({
   note: z.string().optional(),
 });
 
+const updateCheckoutSchema = z.object({ discardLocal: z.boolean().optional() });
+
 const queueQuerySchema = z.object({
   status: z.enum(["pending", "accepted", "rejected", "replaced"]).optional(),
   projectId: z.string().min(1).optional(),
@@ -267,6 +269,11 @@ export function createApp(options: AppOptions): Hono {
   api.patch("/projects/:id", async (c) => {
     const input = parse(updateProjectSchema, await jsonBody(c));
     return c.json({ project: await core.updateProject(c.req.param("id"), compactDeep(input), OWNER) });
+  });
+
+  api.post("/projects/:id/checkout", async (c) => {
+    const { discardLocal } = parse(updateCheckoutSchema, await jsonBody(c));
+    return c.json({ checkout: await core.updateCheckout(c.req.param("id"), { discardLocal }, OWNER) });
   });
 
   api.post("/projects/:id/areas/:areaId/tier", async (c) => {
