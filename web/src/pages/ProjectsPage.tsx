@@ -71,7 +71,7 @@ export function ProjectsPage() {
                   <dd>
                     {counts ? (
                       counts.pending > 0 ? (
-                        <Link to={`/queue?project=${project.id}`}>{counts.pending}</Link>
+                        <Link to={`/projects/${project.id}/queue`}>{counts.pending}</Link>
                       ) : (
                         "0"
                       )
@@ -84,7 +84,7 @@ export function ProjectsPage() {
                   <div>
                     <dt>Open work</dt>
                     <dd>
-                      <Link to={`/work?project=${project.id}`}>{counts.work}</Link>
+                      <Link to={`/projects/${project.id}/work`}>{counts.work}</Link>
                     </dd>
                   </div>
                 ) : null}

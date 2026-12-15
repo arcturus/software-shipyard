@@ -98,7 +98,7 @@ export function ProjectNewPage() {
   return (
     <div className="page narrow">
       <PageHeader
-        crumbs={<Link to="/projects">Projects</Link>}
+        crumbs={<Link to="/">Projects</Link>}
         title="Add a project"
         lead="A project starts with no code areas and a cautious knowledge policy. Areas and tiers are proposed later and wait for your review."
       />
@@ -304,7 +304,7 @@ export function ProjectNewPage() {
           <button type="submit" className="button primary" disabled={busy}>
             {busy ? "Adding…" : "Add project"}
           </button>
-          <Link to="/projects">Cancel</Link>
+          <Link to="/">Cancel</Link>
         </div>
       </form>
     </div>

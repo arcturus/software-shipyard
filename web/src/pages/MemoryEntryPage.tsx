@@ -27,7 +27,7 @@ export function MemoryEntryPage() {
   const projectName = detail.data?.project.name ?? projectId;
   const crumbs = (
     <>
-      <Link to="/projects">Projects</Link> / <Link to={`/projects/${projectId}`}>{projectName}</Link> /{" "}
+      <Link to="/">Projects</Link> / <Link to={`/projects/${projectId}`}>{projectName}</Link> /{" "}
       <Link to={`/projects/${projectId}/memory`}>Collective memory</Link>
     </>
   );
@@ -163,14 +163,14 @@ export function MemoryEntryPage() {
           <dt>Source</dt>
           <dd>
             {entry.source.itemId ? (
-              <Link to={`/queue/${projectId}/${entry.source.itemId}?status=all`}>Review item</Link>
+              <Link to={`/projects/${projectId}/queue/${entry.source.itemId}?status=all`}>Review item</Link>
             ) : (
               <span className="muted">No review item</span>
             )}
             {entry.source.jobId ? (
               <>
                 {" · "}
-                <Link to={`/jobs/${entry.source.jobId}`}>Job {entry.source.jobId}</Link>
+                <Link to={`/projects/${projectId}/jobs/${entry.source.jobId}`}>Job {entry.source.jobId}</Link>
               </>
             ) : null}
           </dd>
