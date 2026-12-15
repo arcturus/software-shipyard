@@ -923,25 +923,6 @@ describe("build under tiers", () => {
     expect((await call("PATCH", "/api/projects/shipyard", { build: { setup: [], checks: [] } })).status).toBe(200);
   });
 
-  it("stores the build sandbox, and refuses an enabled one with no image before calling the core", async () => {
-    const build = { setup: ["npm ci"], checks: ["npm test"], sandbox: { enabled: true, image: "docker.io/library/node:26-slim", memoryMb: 4096, cpus: 2 } };
-    const bad: unknown[] = [
-      { build: { ...build, sandbox: { enabled: true, image: "" } } },
-      { build: { ...build, sandbox: { enabled: true } } },
-      { build: { ...build, sandbox: { enabled: true, image: "img", memoryMb: 0 } } },
-      { build: { ...build, sandbox: { enabled: true, image: "img", cpus: -1 } } },
-      { build: { ...build, sandbox: { enabled: true, image: "img", network: "host" } } },
-    ];
-    for (const body of bad) {
-      expect((await call("PATCH", "/api/projects/shipyard", body)).status, JSON.stringify(body)).toBe(400);
-    }
-    expect(lastCall("updateProject")).toBeUndefined();
-    const res = await call("PATCH", "/api/projects/shipyard", { build });
-    expect(res.status).toBe(200);
-    expect((await res.json()).project.build).toEqual(build);
-    expect(lastCall("updateProject")!.args).toEqual(["shipyard", { build }, OWNER]);
-  });
-
   it("refuses an automation switch turned on without a budget greater than 0, before calling the core", async () => {
     const bad: unknown[] = [
       { automation: { buildOnSpecAccepted: { enabled: true } } },

@@ -4,7 +4,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { writeRefusal } from "../core/paths.js";
-import { BudgetStop, type BuildSandbox, type CheckResult, type JobContext, type Workspace, type WorkspaceChange } from "../core/types.js";
+import { BudgetStop, type CheckResult, type JobContext, type Workspace, type WorkspaceChange } from "../core/types.js";
 import { plural } from "./common.js";
 import { COMMAND_TIMEOUT_MS, type CommandRunner } from "./runner.js";
 import { wrapUntrusted } from "./shape.js";
@@ -67,11 +67,6 @@ export function fixInstructions(base: string, failed: CheckResult[], round: numb
   ].join("\n");
 }
 
-/** For the job log: where a command runs, when not on the host. */
-export function inSandbox(sandbox: BuildSandbox | undefined): string {
-  return sandbox?.enabled ? ` in the sandbox (${sandbox.image})` : "";
-}
-
 export function describeFailure(check: CheckResult): string {
   const how = check.exitCode === null ? "did not finish" : `exited with ${check.exitCode}`;
   return `\`${check.command}\` ${how} after ${(check.durationMs / 1000).toFixed(1)}s. Last output:\n${check.outputTail.trim() || "(no output)"}`;
@@ -103,11 +98,10 @@ export function assertAdmissible(change: WorkspaceChange, options: { checkIgnore
  * command that fails ends it there, and its result is returned with the others as a failure.
  */
 export async function runSetupAndChecks(ctx: JobContext, runner: CommandRunner, worktree: string): Promise<CheckResult[]> {
-  const sandbox = ctx.project.build?.sandbox;
-  const run = async (command: string, kind: "setup" | "check"): Promise<CheckResult> => {
+  const run = async (command: string, kind: string): Promise<CheckResult> => {
     if (ctx.signal.aborted) throw new Error("The job was cancelled.");
-    ctx.log(`Running ${kind} after the update${inSandbox(sandbox)}: ${command}`);
-    const result = await runner.run(command, worktree, { timeoutMs: COMMAND_TIMEOUT_MS, signal: ctx.signal, kind, sandbox });
+    ctx.log(`Running ${kind} after the update: ${command}`);
+    const result = await runner.run(command, worktree, { timeoutMs: COMMAND_TIMEOUT_MS, signal: ctx.signal });
     if (ctx.signal.aborted) throw new Error("The job was cancelled.");
     ctx.log(`${result.ok ? "Passed" : "Failed"} in ${(result.durationMs / 1000).toFixed(1)}s: ${command}`);
     return result;
@@ -154,12 +148,10 @@ export async function implementAndCheck<T>(
   const setup = ctx.project.build?.setup ?? [];
   const checks = ctx.project.build?.checks ?? [];
 
-  const sandbox = ctx.project.build?.sandbox;
-
-  const runCommand = async (command: string, kind: "setup" | "check"): Promise<CheckResult> => {
+  const runCommand = async (command: string, kind: string): Promise<CheckResult> => {
     if (ctx.signal.aborted) throw new Error("The job was cancelled.");
-    ctx.log(`Running ${kind}${inSandbox(sandbox)}: ${command}`);
-    const result = await deps.runner.run(command, workspace.path, { timeoutMs: COMMAND_TIMEOUT_MS, signal: ctx.signal, kind, sandbox });
+    ctx.log(`Running ${kind}: ${command}`);
+    const result = await deps.runner.run(command, workspace.path, { timeoutMs: COMMAND_TIMEOUT_MS, signal: ctx.signal });
     if (ctx.signal.aborted) throw new Error("The job was cancelled.");
     ctx.log(`${result.ok ? "Passed" : "Failed"} in ${(result.durationMs / 1000).toFixed(1)}s: ${command}`);
     return result;

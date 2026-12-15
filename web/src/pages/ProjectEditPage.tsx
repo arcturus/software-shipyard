@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import type { AutomationSettings, BuildSandbox, CodeArea, Policy, Project, Signal, Tier, UpdateProjectInput } from "../../../src/core/types";
+import type { AutomationSettings, CodeArea, Policy, Project, Signal, Tier, UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
 import { ProjectGuidesSection } from "../components/guides";
 import { ErrorNote, Field, Loading, PageHeader } from "../components/ui";
@@ -119,11 +119,6 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const [confirmAct, setConfirmAct] = useState(false);
   const [buildSetup, setBuildSetup] = useState((project.build?.setup ?? []).join("\n"));
   const [buildChecks, setBuildChecks] = useState((project.build?.checks ?? []).join("\n"));
-  const sandboxBefore = project.build?.sandbox;
-  const [sandboxOn, setSandboxOn] = useState(sandboxBefore?.enabled ?? false);
-  const [sandboxImage, setSandboxImage] = useState(sandboxBefore?.image ?? "");
-  const [sandboxMemory, setSandboxMemory] = useState(sandboxBefore?.memoryMb !== undefined ? String(sandboxBefore.memoryMb) : "");
-  const [sandboxCpus, setSandboxCpus] = useState(sandboxBefore?.cpus !== undefined ? String(sandboxBefore.cpus) : "");
   const [autoBuild, setAutoBuild] = useState(project.automation?.buildOnSpecAccepted?.enabled ?? false);
   const [autoBuildBudget, setAutoBuildBudget] = useState(budgetText(project.automation?.buildOnSpecAccepted?.budgetUsd));
   const [autoShape, setAutoShape] = useState(project.automation?.shapeOnArrival?.enabled ?? false);
@@ -163,31 +158,6 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const buildChanged =
     setupCommands.join("\n") !== (project.build?.setup ?? []).join("\n") ||
     checkCommands.join("\n") !== (project.build?.checks ?? []).join("\n");
-
-  const image = sandboxImage.trim();
-  const memoryMb = sandboxMemory.trim() === "" ? undefined : Number(sandboxMemory.trim());
-  const cpus = sandboxCpus.trim() === "" ? undefined : Number(sandboxCpus.trim());
-  const sandboxError =
-    sandboxOn && !image
-      ? "Give the image the commands run in."
-      : image && !/^[^\s-]\S*$/.test(image)
-        ? "An image name has no spaces and does not start with -."
-        : memoryMb !== undefined && !(Number.isSafeInteger(memoryMb) && memoryMb > 0)
-          ? "The memory limit must be a whole number of megabytes, greater than 0."
-          : cpus !== undefined && !(Number.isFinite(cpus) && cpus > 0)
-            ? "The CPU limit must be a number greater than 0."
-            : undefined;
-  // Kept once set, even when off, so turning it back on keeps the image.
-  const nextSandbox: BuildSandbox | undefined =
-    sandboxBefore || sandboxOn || image
-      ? {
-          enabled: sandboxOn,
-          image,
-          ...(memoryMb !== undefined ? { memoryMb } : {}),
-          ...(cpus !== undefined ? { cpus } : {}),
-        }
-      : undefined;
-  const sandboxChanged = JSON.stringify(nextSandbox ?? null) !== JSON.stringify(sandboxBefore ?? null);
 
   const autoBuildUsd = parseBudget(autoBuildBudget);
   const autoShapeUsd = parseBudget(autoShapeBudget);
@@ -238,7 +208,6 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     !needsConfirm &&
     !needsTierConfirmTick &&
     !buildError &&
-    !sandboxError &&
     !autoBuildError &&
     !autoShapeError &&
     !autoLearnError &&
@@ -274,10 +243,8 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
         }),
       mode: { storage, access },
     };
-    // Sent only when changed, so saving other fields never rewrites the commands. The sandbox always goes with them.
-    if (buildChanged || sandboxChanged) {
-      input.build = { setup: setupCommands, checks: checkCommands, ...(nextSandbox ? { sandbox: nextSandbox } : {}) };
-    }
+    // Sent only when changed, so saving other fields never rewrites the commands.
+    if (buildChanged) input.build = { setup: setupCommands, checks: checkCommands };
     if (automationChanged) input.automation = nextAutomation;
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
     if (scheduleChanged) input.schedule = { intake: nextIntakeSchedule };
@@ -724,36 +691,8 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
               spellCheck={false}
             />
           </Field>
-          <label className="radio">
-            <input type="checkbox" checked={sandboxOn} onChange={(e) => setSandboxOn(e.target.checked)} />
-            <span>
-              <strong>Run these commands in a sandbox</strong>
-              <span className="field-hint">
-                Each command runs in its own rootless Podman container that sees only the worktree, gets none of the
-                shipyard's environment, and has no network for checks; git metadata is not available inside.
-              </span>
-            </span>
-          </label>
-          {sandboxOn || image ? (
-            <>
-              <Field label="Container image" hint="Pulled when missing. Podman must be installed; the shipyard never falls back to the host." error={show(sandboxError)}>
-                <input
-                  value={sandboxImage}
-                  onChange={(e) => setSandboxImage(e.target.value)}
-                  placeholder="docker.io/library/node:26-slim"
-                  spellCheck={false}
-                />
-              </Field>
-              <Field label="Memory limit, in megabytes (optional)" hint="Default 4096.">
-                <input type="number" min="1" step="1" value={sandboxMemory} onChange={(e) => setSandboxMemory(e.target.value)} placeholder="4096" />
-              </Field>
-              <Field label="CPU limit (optional)" hint="Default 2.">
-                <input type="number" min="0.1" step="0.5" value={sandboxCpus} onChange={(e) => setSandboxCpus(e.target.value)} placeholder="2" />
-              </Field>
-            </>
-          ) : null}
-          {buildChanged || sandboxChanged ? (
-            <p className="note note-info">You have changed the build settings. They take effect from the next build.</p>
+          {buildChanged ? (
+            <p className="note note-info">You have changed the build commands. They take effect from the next build.</p>
           ) : null}
         </fieldset>
 

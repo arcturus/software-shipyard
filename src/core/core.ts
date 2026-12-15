@@ -56,7 +56,6 @@ import {
   type BranchState,
   type BudgetPayload,
   type BuildConfig,
-  type BuildSandbox,
   type ChangeAccount,
   type ChangeConflict,
   type ChangeFacts,
@@ -5740,36 +5739,7 @@ function checkBuild(build: unknown): BuildConfig {
     }
     return value.map((command: string) => command.trim());
   };
-  const result: BuildConfig = { setup: commands(candidate.setup, "setup"), checks: commands(candidate.checks, "check") };
-  if (candidate.sandbox !== undefined) result.sandbox = checkSandbox(candidate.sandbox);
-  return result;
-}
-
-/** An enabled sandbox needs an image; limits, when given, must be positive (absent means the defaults). */
-function checkSandbox(sandbox: unknown): BuildSandbox {
-  const candidate = sandbox as Partial<BuildSandbox> | null;
-  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate) || typeof candidate.enabled !== "boolean") {
-    throw new ShipyardError("invalid", "The sandbox setting needs enabled (true or false) and an image.");
-  }
-  const image = typeof candidate.image === "string" ? candidate.image.trim() : undefined;
-  if (image === undefined) throw new ShipyardError("invalid", "The sandbox image must be text.");
-  if (candidate.enabled && !image) throw new ShipyardError("invalid", "An enabled sandbox needs an image.");
-  // The image is passed to podman as an argument: it may not look like an option or hold spaces.
-  if (image && !/^[^\s-]\S*$/.test(image)) throw new ShipyardError("invalid", `"${image}" is not a container image name.`);
-  const result: BuildSandbox = { enabled: candidate.enabled, image };
-  if (candidate.memoryMb !== undefined) {
-    if (typeof candidate.memoryMb !== "number" || !Number.isSafeInteger(candidate.memoryMb) || candidate.memoryMb <= 0) {
-      throw new ShipyardError("invalid", "The sandbox memory limit must be a whole number of megabytes greater than 0.");
-    }
-    result.memoryMb = candidate.memoryMb;
-  }
-  if (candidate.cpus !== undefined) {
-    if (typeof candidate.cpus !== "number" || !Number.isFinite(candidate.cpus) || candidate.cpus <= 0) {
-      throw new ShipyardError("invalid", "The sandbox CPU limit must be a number greater than 0.");
-    }
-    result.cpus = candidate.cpus;
-  }
-  return result;
+  return { setup: commands(candidate.setup, "setup"), checks: commands(candidate.checks, "check") };
 }
 
 /**

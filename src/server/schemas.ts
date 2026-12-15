@@ -45,19 +45,7 @@ export const modeSchema = z.object({
 
 /** Form only. The core holds the rules (who may set them); see `BuildConfig`. */
 const buildCommandsSchema = z.array(z.string().trim().min(1)).max(10);
-const buildSandboxSchema = z
-  .strictObject({
-    enabled: z.boolean(),
-    image: z.string().trim(),
-    memoryMb: z.number().int().positive().optional(),
-    cpus: z.number().positive().optional(),
-  })
-  .refine((value) => !value.enabled || value.image !== "", { message: "an enabled sandbox needs an image", path: ["image"] });
-export const buildSchema = z.strictObject({
-  setup: buildCommandsSchema,
-  checks: buildCommandsSchema,
-  sandbox: buildSandboxSchema.optional(),
-});
+export const buildSchema = z.strictObject({ setup: buildCommandsSchema, checks: buildCommandsSchema });
 
 /** Form only; the core checks it again and decides who may set it. A switch that is on needs a budget > 0. */
 const automationSwitchSchema = z
