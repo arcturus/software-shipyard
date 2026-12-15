@@ -300,6 +300,8 @@ These override anything above that disagrees. Types: `BuildConfig`, `Project.bui
 
 The governing tier of a change is `changeTier(files, checks)`: the most restrictive among its files, and never 1 unless at least one check ran and all passed. Nothing happens at all unless the project's access is `act`.
 
+A new path in no area can inherit a tier. `classifyPaths(policy, paths, specAreaIds)` gives an `added` or `renamed` path that matches no area the area of its folder when the folder is not the repo root, some area has a pattern whose literal parent is exactly that folder (`test/mcp.test.ts` → `test`), and at least one such area is named by the accepted spec or is at tier 1. The strictest area with a pattern in that folder then governs, and the file is marked `inherited: true`. A folder whose strictest area is tier 0 gives no inheritance. Modified and deleted paths, and the old path of a rename, stay in no area at tier 3. Every `classifyPaths` call of the core passes the spec's `areaIds`, so the tier is the same when the change is decided. The card's required attention lists every inherited file.
+
 ### Where a build works
 
 - The project's checkout (`repo.path`) must be a git repository. A build never touches its working tree.
