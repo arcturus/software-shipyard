@@ -191,7 +191,7 @@ export function ProjectNewPage() {
           <legend>Repository</legend>
           <Field
             label="Local checkout path (optional)"
-            hint="Absolute path of a checkout the worker can read. A Relearn pass needs it."
+            hint="Absolute path of a checkout the worker can read. A Relearn pass needs it. Leave it empty with a remote and the shipyard clones the remote into its checkouts folder."
             error={pathError}
           >
             <input
@@ -224,6 +224,12 @@ export function ProjectNewPage() {
               />
             </Field>
           </div>
+          {repoRemote.trim() && !repoPath.trim() ? (
+            <p className="note note-info">
+              The project is added only once the remote has been cloned. For a large repository that can take minutes.
+              If the clone fails, nothing is added.
+            </p>
+          ) : null}
         </fieldset>
 
         <fieldset>
@@ -302,7 +308,7 @@ export function ProjectNewPage() {
         ) : null}
         <div className="form-actions">
           <button type="submit" className="button primary" disabled={busy}>
-            {busy ? "Adding…" : "Add project"}
+            {busy ? (repoRemote.trim() && !repoPath.trim() ? "Cloning and adding…" : "Adding…") : "Add project"}
           </button>
           <Link to="/">Cancel</Link>
         </div>

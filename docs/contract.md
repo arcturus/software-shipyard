@@ -34,6 +34,7 @@ export function createCore(options: {
 | Variable | Default | Meaning |
 |---|---|---|
 | `SHIPYARD_YARD` | `~/playground/shipyard-yard` | Path of the private yard |
+| `SHIPYARD_CHECKOUTS` | `~/playground/shipyard-checkouts` | Folder projects are cloned into (`<folder>/<id>`). The server refuses to start when it is inside the yard |
 | `SHIPYARD_PORT` | `4780` | HTTP port; the server binds to 127.0.0.1 only |
 | `SHIPYARD_WORKER` | `claude` | `claude` or `fake` |
 
@@ -794,3 +795,30 @@ Owner token only, like the rest of `/api`.
 - **Guide item**: the full text of a new guide, or the diff and both commits of an update, with Accept and Reject.
 - **Edit project**: a Guides section, saved on its own, to turn guides on per role and order them.
 - **Job page**: the guides used, each with its commit.
+
+## Checkouts: cloning a project and updating its checkout
+
+The shipyard keeps a local copy of a project that only has a remote. Checkouts live outside the yard, so the yard's `git add -A` never picks up product code.
+
+### Core
+
+- `CoreOptions.checkoutsRoot` (absolute folder; `createCore` refuses one inside the yard) and `CoreOptions.git` (a `GitExecutor`, `(args, { cwd?, timeoutMs? }) => Promise<string>`, for tests; the default runs `git` with prompts off and `core.hooksPath=/dev/null`). Without `checkoutsRoot` nothing is cloned.
+- **Cloning.** `createProject`, and `updateProject` when the update gives `repo` and the stored project has no `repo.path`, clone `repo.remote` into `<checkoutsRoot>/<id>` before saving, when the result has a remote and no path. The project then stores that absolute `repo.path`. The clone runs outside the yard's lock, after checking that the id and the folder are free (409 otherwise). It is a full `git clone` with a 30-minute timeout. A GitHub remote is tried as `git@github.com:<owner>/<repo>.git`, then `https://github.com/<owner>/<repo>.git`. When the clone fails, or saving fails after it, nothing is saved and the folder is removed (400 for a failed clone). A project that already has `repo.path` is never cloned.
+- **`updateCheckout(projectId, { discardLocal? }, actor): Promise<CheckoutUpdate>`** (`{ branch, before, after, reset }`). Needs `repo.path` to be a git checkout. Refused with `conflict` while a job of the project is queued or running, or while a folder under `.state/worktrees/<id>` exists whose work item has no kept branch. It fetches `origin` outside the lock. The branch is `repo.defaultBranch`, else `origin/HEAD`, else the current branch. Under the lock it checks again, then switches to the branch and fast-forwards it to `origin/<branch>`. A checkout with uncommitted changes to tracked files, a local branch with commits that are not on the remote, or a detached HEAD on such commits is refused with `conflict` and left as it is. With `discardLocal`, which only a `human` via `web` may pass (`forbidden` otherwise), it instead runs `git reset --hard` to the remote tip and `git clean -fd`, so untracked files go and ignored files stay. Logs `project.checkout-updated`, or `project.checkout-reset` when local changes were discarded.
+
+### HTTP API
+
+| Method and path | Body | Response |
+|---|---|---|
+| `POST /api/projects/:id/checkout` | `{ discardLocal?: boolean }` | `{ checkout: CheckoutUpdate }` |
+
+`main.ts` reads `SHIPYARD_CHECKOUTS` (default `~/playground/shipyard-checkouts`) and refuses to start when it is inside the yard.
+
+### MCP
+
+- `update_checkout { projectId }` (management tools): fast-forward only. It has no discard option.
+
+### Web
+
+- **New project**: with a remote and no path, a note says the project is added only once the clone exists.
+- **Edit project**: a Checkout section, for a project with a path and a remote, with "Take to main branch" and a "Discard local changes" checkbox.

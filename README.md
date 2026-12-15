@@ -27,6 +27,7 @@ On start it prints:
 | Variable | Default | Meaning |
 |---|---|---|
 | `SHIPYARD_YARD` | `~/playground/shipyard-yard` | Where the private yard lives |
+| `SHIPYARD_CHECKOUTS` | `~/playground/shipyard-checkouts` | Where the shipyard clones a project that has a remote and no checkout path, as `<folder>/<id>`. Must be outside the yard |
 | `SHIPYARD_PORT` | `4780` | Port |
 | `SHIPYARD_HOST` | `127.0.0.1` | Address to listen on. `0.0.0.0` makes it reachable from the network, over plain HTTP with only the tokens as protection |
 | `SHIPYARD_YARD_PUSH` | on | If the yard has an `origin` remote, it is pushed after each commit as a backup. `off` disables this |
@@ -36,7 +37,8 @@ On start it prints:
 
 ## What works today
 
-- Registering a project, from the web app or from an agent through MCP, and editing it afterwards (owner only).
+- Registering a project, from the web app or from an agent through MCP, and editing it afterwards (owner only). A project given a remote and no checkout path is cloned first (full clone; a GitHub remote over SSH, then HTTPS, with your existing keys or `gh` credentials); registering waits for the clone, and a failed clone registers nothing.
+- Updating a checkout: "Take to main branch" on the project's edit page, or the MCP tool `update_checkout`, fetches and fast-forwards the checkout to the remote tip of its default branch. It is refused while a job of the project runs or a build worktree exists. Only the owner, in the web app, can discard local changes (reset to the remote tip and delete untracked files).
 - Relearn, map pass: a read-only agent explores a checkout and proposes code areas and a system map entry for each.
 - Relearn, policy pass: proposes a tier for each confirmed area, with evidence from the code and the git history.
 - Intake: open issues from a project's GitHub signals become work items, unless they carry an excluded label (`human-needed` by default). Intake itself only reads issues. The pull request for a work item that came from an issue in the same repository says `Closes #<number>`, so a merged pull request closes its source issue. It needs the `gh` CLI, logged in.

@@ -337,7 +337,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           <legend>Repository</legend>
           <Field
             label="Local checkout path (optional)"
-            hint="Absolute path of a checkout the worker can read. Relearn and Shape need it."
+            hint="Absolute path of a checkout the worker can read. Relearn and Shape need it. Left empty with a remote, saving clones the remote first, which can take minutes."
             error={pathError}
           >
             <input
@@ -891,7 +891,64 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           <Link to={`/projects/${project.id}`}>Cancel</Link>
         </div>
       </form>
+      {project.repo.path && project.repo.remote ? <CheckoutSection project={project} /> : null}
       <ProjectGuidesSection project={project} />
     </div>
+  );
+}
+
+/** Takes the project's checkout to the remote tip of its default branch. */
+function CheckoutSection({ project }: { project: Project }) {
+  const [discardLocal, setDiscardLocal] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  const [message, setMessage] = useState<string | undefined>(undefined);
+
+  async function update() {
+    setBusy(true);
+    setError(undefined);
+    setMessage(undefined);
+    try {
+      const result = await api.updateCheckout(project.id, discardLocal ? { discardLocal: true } : {});
+      const before = result.before ? result.before.slice(0, 12) : "none";
+      setMessage(
+        `${result.branch} is now at ${result.after.slice(0, 12)} (was ${before}).${result.reset ? " Local changes were discarded." : ""}`,
+      );
+      setDiscardLocal(false);
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="form" aria-labelledby="project-checkout">
+      <fieldset>
+        <legend id="project-checkout">Checkout</legend>
+        <p className="field-hint">
+          Fetches <code>{project.repo.path}</code> and fast-forwards it to the remote tip of its default branch. It is
+          refused while a job of this project is queued or running or a build worktree exists, and when the checkout
+          has uncommitted changes or commits that are not on the remote.
+        </p>
+        <label className="radio">
+          <input type="checkbox" checked={discardLocal} onChange={(e) => setDiscardLocal(e.target.checked)} />
+          <span>
+            <strong>Discard local changes</strong>
+            <span className="field-hint">
+              Resets the checkout to the remote tip and deletes untracked files (ignored files stay). Uncommitted work and
+              local commits on the default branch are lost.
+            </span>
+          </span>
+        </label>
+        {error ? <ErrorNote error={error} /> : null}
+        {message ? <p className="note note-info">{message}</p> : null}
+        <div className="form-actions">
+          <button type="button" className="button" disabled={busy} onClick={() => void update()}>
+            {busy ? "Updating…" : "Take to main branch"}
+          </button>
+        </div>
+      </fieldset>
+    </section>
   );
 }

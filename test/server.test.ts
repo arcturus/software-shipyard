@@ -1225,6 +1225,28 @@ describe("setting a code area's tier", () => {
   });
 });
 
+describe("updating a checkout", () => {
+  it("passes discardLocal as the owner and returns what happened", async () => {
+    const res = await call("POST", "/api/projects/mike/checkout", { discardLocal: true });
+    expect(res.status).toBe(200);
+    expect((await res.json()).checkout).toMatchObject({ branch: "main", reset: true });
+    expect(lastCall("updateCheckout")!.args).toEqual(["mike", { discardLocal: true }, OWNER]);
+    expect((await call("POST", "/api/projects/mike/checkout")).status).toBe(200);
+    expect(lastCall("updateCheckout")!.args).toEqual(["mike", { discardLocal: undefined }, OWNER]);
+  });
+
+  it("returns 400 for a discardLocal that is not a boolean, 409 while a job runs and 401 for an agent token", async () => {
+    expect((await call("POST", "/api/projects/mike/checkout", { discardLocal: "yes" })).status).toBe(400);
+    core.jobs.push({ ...core.jobs[0]!, id: "job-busy", status: "queued" });
+    const busy = await call("POST", "/api/projects/mike/checkout", {});
+    expect(busy.status).toBe(409);
+    expect((await busy.json()).error.code).toBe("conflict");
+    const calls = core.calls.length;
+    expect((await call("POST", "/api/projects/mike/checkout", {}, MANAGER_TOKEN)).status).toBe(401);
+    expect(core.calls.length).toBe(calls);
+  });
+});
+
 describe("guides", () => {
   it("lists the guides, the waiting guide items and which projects use each guide", async () => {
     seedGuide(core);

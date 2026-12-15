@@ -3,6 +3,7 @@ import type {
   Actor,
   AddGuideInput,
   BranchState,
+  CheckoutUpdate,
   CreateProjectInput,
   DecideInput,
   ErrorCode,
@@ -183,6 +184,9 @@ export const api = {
   getProject: (id: string) => request<ProjectDetail>("GET", `/api/projects/${enc(id)}`),
   updateProject: (id: string, input: UpdateProjectInput) =>
     request<{ project: Project }>("PATCH", `/api/projects/${enc(id)}`, input).then((r) => r.project),
+  /** Fetches the checkout and takes it to the remote tip of its default branch. */
+  updateCheckout: (id: string, input: { discardLocal?: boolean }) =>
+    request<{ checkout: CheckoutUpdate }>("POST", `/api/projects/${enc(id)}/checkout`, input).then((r) => r.checkout),
   /** Owner only: sets a code area's tier in effect, recorded as a tier item the owner accepted. */
   setAreaTier: (projectId: string, areaId: string, input: { to: Tier; note?: string }) =>
     request<{ policy: Policy }>(

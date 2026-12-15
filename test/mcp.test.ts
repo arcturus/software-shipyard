@@ -61,6 +61,7 @@ const MANAGEMENT_TOOLS = [
   "list_projects",
   "get_project",
   "create_project",
+  "update_checkout",
   "start_job",
   "get_job",
   "list_jobs",
@@ -191,6 +192,24 @@ describe("management tools", () => {
     expect(created.isError).toBe(false);
     expect(created.data.project.id).toBe("new-one");
     expect(lastCall("createProject")!.args[1]).toEqual(MANAGER);
+  });
+
+  it("updates a checkout as the agent, never with discardLocal", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const { tools } = await client.listTools();
+    expect(JSON.stringify(tools.find((t) => t.name === "update_checkout")!.inputSchema)).not.toContain("discard");
+    const updated = await callTool(client, "update_checkout", { projectId: "mike" });
+    expect(updated.isError).toBe(false);
+    expect(updated.data.checkout).toMatchObject({ branch: "main", reset: false });
+    expect(lastCall("updateCheckout")!.args).toEqual(["mike", {}, MANAGER]);
+    // An extra discardLocal is either refused or dropped: it never reaches the core.
+    await callTool(client, "update_checkout", { projectId: "mike", discardLocal: true }).catch(() => undefined);
+    expect(core.calls.filter((c) => c.method === "updateCheckout").every((c) => JSON.stringify(c.args[1]) === "{}")).toBe(true);
+
+    core.jobs.push({ ...core.jobs[0]!, id: "job-busy", status: "running" });
+    const busy = await callTool(client, "update_checkout", { projectId: "mike" });
+    expect(busy.isError).toBe(true);
+    expect(busy.data.error.code).toBe("conflict");
   });
 
   it("starts, gets and lists jobs as the agent", async () => {
@@ -507,7 +526,8 @@ describe("changes after the first run", () => {
   it("offers no tool to update or retire memory", async () => {
     const client = await connect(MANAGER_TOKEN);
     const names = (await client.listTools()).tools.map((t) => t.name);
-    expect(names.filter((n) => /update|retire|delete|remove/.test(n))).toEqual([]);
+    // update_checkout moves a project's checkout, not memory.
+    expect(names.filter((n) => /update|retire|delete|remove/.test(n))).toEqual(["update_checkout"]);
   });
 });
 
@@ -636,7 +656,8 @@ describe("policy pass, work items and Shape", () => {
     const client = await connect(MANAGER_TOKEN);
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name);
-    expect(names.filter((n) => /update|edit|drop|delete|remove/.test(n))).toEqual([]);
+    // update_checkout fast-forwards the checkout; it changes no project setting.
+    expect(names.filter((n) => /update|edit|drop|delete|remove/.test(n))).toEqual(["update_checkout"]);
     for (const name of ["update_project", "drop_work_item"]) {
       const result = await callTool(client, name, { projectId: "mike", workItemId: "w-issue", reason: "r", name: "X" }).catch(
         (error: Error) => ({ isError: true, text: error.message }),

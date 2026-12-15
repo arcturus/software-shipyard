@@ -122,7 +122,9 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
           description: z.string().optional(),
           owner: ownerSchema.describe("The one accountable human."),
           people: z.array(personSchema).optional(),
-          repo: repoSchema.optional().describe("path: absolute path of a local checkout."),
+          repo: repoSchema
+            .optional()
+            .describe("path: absolute path of a local checkout. With a remote and no path, the shipyard clones the remote first and returns once the clone exists, which can take minutes."),
           signals: z
             .array(signalSchema)
             .optional()
@@ -144,6 +146,20 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
             throw new ShipyardError("forbidden", "This agent is limited to a fixed list of projects and cannot create new ones.");
           }
           return { project: await core.createProject(input, actor) };
+        }),
+    );
+
+    server.registerTool(
+      "update_checkout",
+      {
+        description:
+          "Fetch the project's local checkout and fast-forward it to the remote tip of its default branch. Refused while a job of the project is queued or running or a build worktree exists, and when the checkout has uncommitted changes or commits not on the remote: only the owner, in the web app, can discard those.",
+        inputSchema: { projectId: projectIdField },
+      },
+      ({ projectId }) =>
+        run(async () => {
+          assertVisible(projectId);
+          return { checkout: await core.updateCheckout(projectId, {}, actor) };
         }),
     );
 

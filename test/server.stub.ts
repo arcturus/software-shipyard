@@ -261,6 +261,16 @@ export function createStubCore(): StubCore {
       if (mode) project.mode = { ...project.mode, ...mode };
       return project;
     },
+    async updateCheckout(projectId, options, actor: Actor) {
+      record("updateCheckout", projectId, options, actor);
+      needProject(projectId);
+      // Like the core: only the owner may discard, and a busy project is refused. The stub reads no git.
+      if (options.discardLocal) ownerOnly(actor);
+      if (jobs.some((j) => j.projectId === projectId && (j.status === "queued" || j.status === "running"))) {
+        throw new ShipyardError("conflict", "A job is queued or running for this project.");
+      }
+      return { branch: "main", before: "a".repeat(40), after: "b".repeat(40), reset: options.discardLocal === true };
+    },
 
     async getPolicy(projectId) {
       record("getPolicy", projectId);

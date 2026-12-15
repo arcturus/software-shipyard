@@ -1180,6 +1180,206 @@ describe("updating a project", () => {
   });
 });
 
+describe("checkouts", () => {
+  let root: string;
+  let seed: string;
+  let origin: string;
+  let checkouts: string;
+
+  const git = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+      .toString()
+      .trim();
+  /** Commits a file in the seed repository and pushes it to origin. Returns the new tip. */
+  const pushCommit = (file: string, text: string): string => {
+    fs.writeFileSync(path.join(seed, file), text);
+    git(seed, "add", file);
+    git(seed, "commit", "-q", "-m", `write ${file}`);
+    git(seed, "push", "-q", "origin", "main");
+    return git(seed, "rev-parse", "HEAD");
+  };
+  const openWith = async (extra: { git?: Parameters<typeof createCore>[0]["git"] } = {}): Promise<void> => {
+    await shutdownCore(core);
+    core = await createCore({
+      yardPath,
+      worker: fakeWorker,
+      handlers: [handler, shapeHandler, policyHandler, intakeHandler],
+      checkoutsRoot: checkouts,
+      ...extra,
+    });
+  };
+  const create = (id: string, repo: Project["repo"], actor: Actor = owner) =>
+    core.createProject({ id, name: id, owner: { name: "Francisco" }, entry: "relearn", repo }, actor);
+
+  beforeEach(async () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-checkouts-"));
+    seed = path.join(root, "seed");
+    origin = path.join(root, "origin.git");
+    checkouts = path.join(root, "checkouts");
+    fs.mkdirSync(seed);
+    git(seed, "init", "-q", "-b", "main");
+    fs.writeFileSync(path.join(seed, "README.md"), "one\n");
+    git(seed, "add", "README.md");
+    git(seed, "commit", "-q", "-m", "first");
+    git(root, "clone", "-q", "--bare", seed, origin);
+    git(seed, "remote", "add", "origin", origin);
+    await openWith();
+  });
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("refuses a checkouts folder inside the yard", async () => {
+    await expect(createCore({ yardPath, worker: fakeWorker, handlers: [], checkoutsRoot: path.join(yardPath, "checkouts") })).rejects.toThrow(
+      /outside the yard/,
+    );
+  });
+
+  it("creating a project with a remote and no path clones it first and stores the absolute path", async () => {
+    const project = await create("widget", { remote: origin });
+    const target = path.join(checkouts, "widget");
+    expect(project.repo.path).toBe(target);
+    expect(fs.existsSync(path.join(target, ".git"))).toBe(true);
+    expect(fs.readFileSync(path.join(target, "README.md"), "utf8")).toBe("one\n");
+    const stored = parseYaml(fs.readFileSync(path.join(yardPath, "projects/widget/project.yaml"), "utf8")) as Project;
+    expect(stored.repo).toEqual({ remote: origin, path: target });
+    // The clone is not in the yard, so nothing of it is committed there.
+    expect(execFileSync("git", ["ls-files"], { cwd: yardPath }).toString()).not.toContain("README.md");
+  });
+
+  it("a failed clone saves nothing and leaves no folder", async () => {
+    await expect(create("widget", { remote: path.join(root, "missing.git") })).rejects.toThrow(/Could not clone/);
+    expect(fs.existsSync(path.join(yardPath, "projects", "widget"))).toBe(false);
+    expect(fs.existsSync(path.join(checkouts, "widget"))).toBe(false);
+  });
+
+  it("refuses when the target folder or the id is taken, before cloning", async () => {
+    fs.mkdirSync(path.join(checkouts, "widget"), { recursive: true });
+    await expectCode(create("widget", { remote: origin }), "conflict");
+    expect(fs.readdirSync(path.join(checkouts, "widget"))).toEqual([]);
+    await create("other", { path: repoPath });
+    const calls: string[][] = [];
+    await openWith({ git: async (args) => (calls.push(args), "") });
+    await expectCode(create("other", { remote: origin }), "conflict");
+    expect(calls).toEqual([]);
+  });
+
+  it("tries a GitHub remote over SSH first, then HTTPS", async () => {
+    const urls: string[] = [];
+    await openWith({
+      git: async (args) => {
+        const at = args.indexOf("clone");
+        const [url, target] = [args[at + 2]!, args[at + 3]!];
+        urls.push(url);
+        expect(args).toContain("core.hooksPath=/dev/null");
+        if (url.startsWith("git@")) throw new Error("Permission denied (publickey).");
+        execFileSync("git", ["init", "-q", target]);
+        return "";
+      },
+    });
+    const project = await create("widget", { remote: "https://github.com/acme/widget" });
+    expect(urls).toEqual(["git@github.com:acme/widget.git", "https://github.com/acme/widget.git"]);
+    expect(project.repo.path).toBe(path.join(checkouts, "widget"));
+    expect(fs.existsSync(path.join(checkouts, "widget", ".git"))).toBe(true);
+  });
+
+  it("an owner update giving a remote and no path clones; a project with a path is never cloned", async () => {
+    await create("widget", {});
+    const updated = await core.updateProject("widget", { repo: { remote: origin } }, owner);
+    expect(updated.repo.path).toBe(path.join(checkouts, "widget"));
+    expect(fs.existsSync(path.join(checkouts, "widget", ".git"))).toBe(true);
+
+    await create("kept", { path: repoPath });
+    // Even an update that leaves out the stored path does not clone.
+    const kept = await core.updateProject("kept", { repo: { remote: origin } }, owner);
+    expect(kept.repo).toEqual({ remote: origin });
+    expect(fs.existsSync(path.join(checkouts, "kept"))).toBe(false);
+    await core.updateProject("kept", { repo: { path: repoPath, remote: origin } }, owner);
+    expect(fs.existsSync(path.join(checkouts, "kept"))).toBe(false);
+  });
+
+  describe("updating a checkout", () => {
+    let checkout: string;
+    const head = () => git(checkout, "rev-parse", "HEAD");
+
+    beforeEach(async () => {
+      checkout = (await create("widget", { remote: origin })).repo.path!;
+    });
+
+    it("fast-forwards a clean checkout to the remote tip, for the owner and for an agent", async () => {
+      const tip = pushCommit("a.txt", "a\n");
+      const result = await core.updateCheckout("widget", {}, owner);
+      expect(result).toMatchObject({ branch: "main", after: tip, reset: false });
+      expect(head()).toBe(tip);
+      const [latest] = await core.listActivity({ projectId: "widget", limit: 1 });
+      expect(latest).toMatchObject({ action: "project.checkout-updated", actor: owner });
+
+      const next = pushCommit("b.txt", "b\n");
+      await core.updateCheckout("widget", {}, agent);
+      expect(head()).toBe(next);
+      const [byAgent] = await core.listActivity({ projectId: "widget", limit: 1 });
+      expect(byAgent).toMatchObject({ action: "project.checkout-updated", actor: agent });
+    });
+
+    it("refuses while a job is queued or running, and while a build worktree exists", async () => {
+      const before = head();
+      pushCommit("a.txt", "a\n");
+      let release: () => void = () => undefined;
+      run = () => new Promise((resolve) => (release = () => resolve({ summary: "done" })));
+      const busy = await core.startJob({ projectId: "widget", type: "relearn-map", budgetUsd: 1 }, owner);
+      await expectCode(core.updateCheckout("widget", {}, owner), "conflict");
+      expect(head()).toBe(before);
+      for (let i = 0; i < 100 && (await core.getJob(busy.id)).status !== "running"; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      release();
+      await waitForJob(busy.id);
+
+      fs.mkdirSync(path.join(yardPath, ".state", "worktrees", "widget", "w-1"), { recursive: true });
+      await expectCode(core.updateCheckout("widget", {}, owner), "conflict");
+      expect(head()).toBe(before);
+    });
+
+    it("leaves a dirty or diverged checkout as it is without discardLocal", async () => {
+      const before = head();
+      pushCommit("a.txt", "a\n");
+      fs.writeFileSync(path.join(checkout, "README.md"), "mine\n");
+      await expectCode(core.updateCheckout("widget", {}, owner), "conflict");
+      expect(head()).toBe(before);
+      expect(fs.readFileSync(path.join(checkout, "README.md"), "utf8")).toBe("mine\n");
+
+      git(checkout, "commit", "-q", "-am", "local");
+      const local = head();
+      await expectCode(core.updateCheckout("widget", {}, owner), "conflict");
+      expect(head()).toBe(local);
+      expect(git(checkout, "status", "--porcelain")).toBe("");
+    });
+
+    it("discards local changes only for the owner in the web app", async () => {
+      const tip = pushCommit("a.txt", "a\n");
+      fs.writeFileSync(path.join(checkout, "README.md"), "mine\n");
+      fs.writeFileSync(path.join(checkout, "stray.txt"), "untracked\n");
+      const before = head();
+
+      await expectCode(core.updateCheckout("widget", { discardLocal: true }, agent), "forbidden");
+      expect(head()).toBe(before);
+      expect(fs.readFileSync(path.join(checkout, "README.md"), "utf8")).toBe("mine\n");
+
+      const result = await core.updateCheckout("widget", { discardLocal: true }, owner);
+      expect(result).toMatchObject({ after: tip, reset: true });
+      expect(head()).toBe(tip);
+      expect(fs.readFileSync(path.join(checkout, "README.md"), "utf8")).toBe("one\n");
+      expect(fs.existsSync(path.join(checkout, "stray.txt"))).toBe(false);
+      const [latest] = await core.listActivity({ projectId: "widget", limit: 1 });
+      expect(latest).toMatchObject({ action: "project.checkout-reset", actor: owner });
+    });
+  });
+});
+
 describe("work items", () => {
   beforeEach(() => makeProject());
 

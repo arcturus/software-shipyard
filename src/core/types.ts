@@ -177,6 +177,14 @@ export interface CreateProjectInput {
 }
 
 /** What the owner may change after creation. The id never changes. */
+/** What `updateCheckout` did: the branch, its commit before (null when it had none) and after, and whether local changes were discarded. */
+export interface CheckoutUpdate {
+  branch: string;
+  before: string | null;
+  after: string;
+  reset: boolean;
+}
+
 export interface UpdateProjectInput {
   name?: string;
   description?: string;
@@ -1627,6 +1635,11 @@ export interface ShipyardCore {
   createProject(input: CreateProjectInput, actor: Actor): Promise<Project>;
   /** Owner in the web app only. */
   updateProject(projectId: string, input: UpdateProjectInput, actor: Actor): Promise<Project>;
+  /**
+   * Fetches the project's checkout and takes it to the remote tip of its default branch.
+   * `discardLocal` (owner in the web app only) resets a dirty or diverged checkout instead of refusing.
+   */
+  updateCheckout(projectId: string, options: { discardLocal?: boolean }, actor: Actor): Promise<CheckoutUpdate>;
 
   getPolicy(projectId: string): Promise<Policy>;
   /**

@@ -1025,6 +1025,14 @@ function createApi(state: MockState) {
       return [200, { project: project(b), policy: policy(b), counts: counts(b) }];
     }
 
+    if (a === "projects" && b && c === "checkout" && !d && method === "POST") {
+      const p = project(b);
+      if (!p.repo.path) throw new HttpError(400, "invalid", "This project has no local checkout to update.");
+      const reset = (body as { discardLocal?: boolean } | undefined)?.discardLocal === true;
+      const checkout = { branch: p.repo.defaultBranch ?? "main", before: "a".repeat(40), after: "b".repeat(40), reset };
+      log({ actor: OWNER, projectId: b, action: reset ? "project.checkout-reset" : "project.checkout-updated", subject: b, detail: `${checkout.branch}: aaaaaaaaaaaa -> bbbbbbbbbbbb`, ref: { type: "project", id: b } });
+      return [200, { checkout }];
+    }
     if (a === "projects" && b && !c && method === "PATCH") {
       const p = project(b);
       const input = (body ?? {}) as UpdateProjectInput;
