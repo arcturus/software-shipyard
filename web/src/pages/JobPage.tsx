@@ -92,7 +92,7 @@ export function JobPage() {
       <PageHeader
         crumbs={
           <>
-            <Link to="/projects">Projects</Link> /{" "}
+            <Link to="/">Projects</Link> /{" "}
             <Link to={`/projects/${j.projectId}`}>{project.data?.name ?? j.projectId}</Link>
           </>
         }
@@ -188,8 +188,8 @@ export function JobPage() {
       <section>
         <div className="section-head">
           <h3>Proposed items ({j.itemIds.length})</h3>
-          {pendingCount > 0 ? <Link to={`/queue?project=${j.projectId}`}>Review {pendingCount} pending</Link> : null}
-          {j.type === "intake" ? <Link to={`/work?project=${j.projectId}`}>See the project's work items</Link> : null}
+          {pendingCount > 0 ? <Link to={`/projects/${j.projectId}/queue`}>Review {pendingCount} pending</Link> : null}
+          {j.type === "intake" ? <Link to={`/projects/${j.projectId}/work`}>See the project's work items</Link> : null}
         </div>
         {j.itemIds.length === 0 ? (
           <p className="muted">{active ? "Nothing proposed yet." : "This job proposed nothing."}</p>
@@ -199,7 +199,7 @@ export function JobPage() {
               const item = byId.get(id);
               return (
                 <li key={id}>
-                  <Link className="entry-title" to={`/queue/${j.projectId}/${id}?status=all`}>
+                  <Link className="entry-title" to={`/projects/${j.projectId}/queue/${id}?status=all`}>
                     {item ? item.title : id}
                   </Link>
                   {item ? (

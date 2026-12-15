@@ -49,7 +49,7 @@ export function MemoryPage() {
       <PageHeader
         crumbs={
           <>
-            <Link to="/projects">Projects</Link> / <Link to={`/projects/${projectId}`}>{projectName}</Link>
+            <Link to="/">Projects</Link> / <Link to={`/projects/${projectId}`}>{projectName}</Link>
           </>
         }
         title="Collective memory"

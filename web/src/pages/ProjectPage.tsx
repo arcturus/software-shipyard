@@ -61,7 +61,7 @@ export function ProjectPage() {
   if (detail.error) {
     return (
       <div className="page">
-        <PageHeader crumbs={<Link to="/projects">Projects</Link>} title="Project" />
+        <PageHeader crumbs={<Link to="/">Projects</Link>} title="Project" />
         <ErrorNote error={detail.error} onRetry={() => void detail.reload()} />
       </div>
     );
@@ -92,7 +92,7 @@ export function ProjectPage() {
   return (
     <div className="page">
       <PageHeader
-        crumbs={<Link to="/projects">Projects</Link>}
+        crumbs={<Link to="/">Projects</Link>}
         title={project.name}
         lead={project.description}
         actions={
@@ -103,7 +103,7 @@ export function ProjectPage() {
             <Link className="button" to={`/projects/${project.id}/memory`}>
               Collective memory
             </Link>
-            <Link className="button" to={`/activity?project=${project.id}`}>
+            <Link className="button" to={`/projects/${project.id}/activity`}>
               Activity
             </Link>
           </>
@@ -111,7 +111,7 @@ export function ProjectPage() {
       />
 
       <div className="stats">
-        <Link className="stat" to={`/queue?project=${project.id}`}>
+        <Link className="stat" to={`/projects/${project.id}/queue`}>
           <span className="stat-value">{counts.pending}</span>
           <span className="stat-label">pending review</span>
         </Link>
@@ -119,7 +119,7 @@ export function ProjectPage() {
           <span className="stat-value">{counts.memory}</span>
           <span className="stat-label">memory {counts.memory === 1 ? "entry" : "entries"}</span>
         </Link>
-        <Link className="stat" to={`/work?project=${project.id}`}>
+        <Link className="stat" to={`/projects/${project.id}/work`}>
           <span className="stat-value">{counts.work ?? openWork.length}</span>
           <span className="stat-label">open work {(counts.work ?? openWork.length) === 1 ? "item" : "items"}</span>
         </Link>
@@ -174,7 +174,7 @@ export function ProjectPage() {
         {openWork.length > 0 ? <WorkTable items={openWork} /> : null}
         {closedWork > 0 ? (
           <p>
-            <Link to={`/work?project=${project.id}&show=all`}>
+            <Link to={`/projects/${project.id}/work?show=all`}>
               Show {closedWork} done or dropped {closedWork === 1 ? "item" : "items"}
             </Link>
           </p>
@@ -196,7 +196,7 @@ export function ProjectPage() {
           <p className="note note-info">
             {activeJobs.length === 1 ? (
               <>
-                A job is running for this project. <Link to={`/jobs/${activeJobs[0]!.id}`}>Follow it</Link>.
+                A job is running for this project. <Link to={`/projects/${project.id}/jobs/${activeJobs[0]!.id}`}>Follow it</Link>.
               </>
             ) : (
               <>{activeJobs.length} jobs are running for this project (see Running now above).</>
@@ -312,7 +312,7 @@ function JobsTable({ jobs }: { jobs: Job[] }) {
             {shown.map((job) => (
               <tr key={job.id}>
                 <td>
-                  <Link to={`/jobs/${job.id}`}>{JOB_TYPE_LABEL[job.type] ?? job.type}</Link>
+                  <Link to={`/projects/${job.projectId}/jobs/${job.id}`}>{JOB_TYPE_LABEL[job.type] ?? job.type}</Link>
                 </td>
                 <td>
                   <JobStatusBadge status={job.status} />
@@ -394,7 +394,7 @@ function RunningNow({
         <ul className="plain-list">
           {activeJobs.map((job) => (
             <li key={job.id}>
-              <JobStatusBadge status={job.status} /> <Link to={`/jobs/${job.id}`}>{JOB_TYPE_LABEL[job.type] ?? job.type}</Link>
+              <JobStatusBadge status={job.status} /> <Link to={`/projects/${job.projectId}/jobs/${job.id}`}>{JOB_TYPE_LABEL[job.type] ?? job.type}</Link>
               {itemOf(job.params?.["workItemId"])}
               <span className="muted"> · started {formatDateTime(job.startedAt ?? job.createdAt)}</span>
             </li>
@@ -625,7 +625,7 @@ function StartJob({
     try {
       const job = await api.startJob(project.id, { type, budgetUsd: amount });
       onStarted();
-      navigate(`/jobs/${job.id}`);
+      navigate(`/projects/${project.id}/jobs/${job.id}`);
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
       setBusy(false);
@@ -746,7 +746,7 @@ function Intake({
       </div>
       {activeJob && activeJob.id !== startedId ? (
         <p className="muted">
-          Another job is running for this project. <Link to={`/jobs/${activeJob.id}`}>Follow it</Link>.
+          Another job is running for this project. <Link to={`/projects/${activeJob.projectId}/jobs/${activeJob.id}`}>Follow it</Link>.
         </p>
       ) : null}
       {error ? <ErrorNote error={error} /> : null}
@@ -755,7 +755,7 @@ function Intake({
           {mine.status === "succeeded"
             ? (mine.summary ?? "Checked GitHub.")
             : `The check did not finish: ${mine.error ?? mine.status}.`}{" "}
-          <Link to={`/jobs/${mine.id}`}>Details</Link>
+          <Link to={`/projects/${mine.projectId}/jobs/${mine.id}`}>Details</Link>
         </p>
       ) : null}
     </div>

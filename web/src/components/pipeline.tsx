@@ -158,7 +158,7 @@ export function pipelineRows(
       help: "A person accepts or rejects the change in the review queue. Accepting merges it.",
       state: "waiting",
       detail: change.itemId ? (
-        <Link to={`/queue/${item.projectId}/${change.itemId}`}>Review the change</Link>
+        <Link to={`/projects/${item.projectId}/queue/${change.itemId}`}>Review the change</Link>
       ) : (
         "The review item could not be found."
       ),
@@ -278,7 +278,7 @@ export function ChangePipeline({
                     {row.detail ? <div className="pipeline-detail">{row.detail}</div> : null}
                     {row.job ? (
                       <div>
-                        <Link to={`/jobs/${row.job.id}`}>{isJobActive(row.job.status) ? "Follow the job" : "Job log"}</Link>
+                        <Link to={`/projects/${row.job.projectId}/jobs/${row.job.id}`}>{isJobActive(row.job.status) ? "Follow the job" : "Job log"}</Link>
                       </div>
                     ) : null}
                   </td>
@@ -327,7 +327,7 @@ export function ChangePipeline({
             {earlier.map((j) => (
               <li key={j.id}>
                 {CHANGE_TASK_LABEL[j.type as Step]}: {JOB_STATUS_LABEL[j.status].toLowerCase()},{" "}
-                {formatDateTime(j.createdAt)}. <Link to={`/jobs/${j.id}`}>Job log</Link>
+                {formatDateTime(j.createdAt)}. <Link to={`/projects/${j.projectId}/jobs/${j.id}`}>Job log</Link>
               </li>
             ))}
           </ul>
@@ -474,7 +474,7 @@ function StartTask({
           {activeJob.params?.workItemId === item.id
             ? "A job is running for this work item. "
             : "Another job is running for this project and no slot is free. "}
-          <Link to={`/jobs/${activeJob.id}`}>Follow it</Link>. The task can start once it ends.
+          <Link to={`/projects/${activeJob.projectId}/jobs/${activeJob.id}`}>Follow it</Link>. The task can start once it ends.
         </p>
       ) : (
         <form className="start-job plain" onSubmit={submit}>

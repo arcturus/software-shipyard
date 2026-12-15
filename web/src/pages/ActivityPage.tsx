@@ -1,4 +1,4 @@
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { Activity } from "../../../src/core/types";
 import { api } from "../api";
 import { ActorText, Empty, ErrorNote, Loading, PageHeader } from "../components/ui";
@@ -59,9 +59,10 @@ function refLink(a: Activity): string | undefined {
     case "project":
       return `/projects/${ref.id}`;
     case "job":
-      return `/jobs/${ref.id}`;
+      // Without a project the old path resolves the job's project when opened.
+      return a.projectId ? `/projects/${a.projectId}/jobs/${ref.id}` : `/jobs/${ref.id}`;
     case "item":
-      return a.projectId ? `/queue/${a.projectId}/${ref.id}?status=all` : undefined;
+      return a.projectId ? `/projects/${a.projectId}/queue/${ref.id}?status=all` : undefined;
     case "work":
       return a.projectId ? `/projects/${a.projectId}/work/${ref.id}` : undefined;
     case "memory":
@@ -75,9 +76,10 @@ function refLink(a: Activity): string | undefined {
 const PAGE_SIZES = [10, 20, 50];
 const DEFAULT_PAGE_SIZE = 10;
 
+/** Under `/projects/:projectId/activity` one project's activity; at `/activity` all projects'. */
 export function ActivityPage() {
   const [search, setSearch] = useSearchParams();
-  const projectId = search.get("project") ?? "";
+  const projectId = useParams().projectId ?? "";
   const sizeParam = Number(search.get("size"));
   const size = PAGE_SIZES.includes(sizeParam) ? sizeParam : DEFAULT_PAGE_SIZE;
   const pageParam = Number(search.get("page"));
@@ -140,17 +142,6 @@ export function ActivityPage() {
         }
       />
       <div className="filters">
-        <label>
-          <span>Project</span>
-          <select value={projectId} onChange={(e) => setParam("project", e.target.value)}>
-            <option value="">All projects</option>
-            {(projects.data ?? []).map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-        </label>
         <label>
           <span>Per page</span>
           <select
