@@ -76,7 +76,7 @@ export function WorkItemPage() {
   if (work.error && !work.data) {
     return (
       <div className="page narrow">
-        <PageHeader crumbs={<Link to="/work">Work</Link>} title="Work item" />
+        <PageHeader crumbs={<Link to={`/projects/${projectId}/work`}>Work</Link>} title="Work item" />
         <ErrorNote error={work.error} onRetry={() => void work.reload()} />
       </div>
     );
@@ -119,8 +119,8 @@ export function WorkItemPage() {
       <PageHeader
         crumbs={
           <>
-            <Link to="/projects">Projects</Link> / <Link to={`/projects/${projectId}`}>{project?.name ?? projectId}</Link>{" "}
-            / <Link to={`/work?project=${projectId}`}>Work</Link>
+            <Link to="/">Projects</Link> / <Link to={`/projects/${projectId}`}>{project?.name ?? projectId}</Link>{" "}
+            / <Link to={`/projects/${projectId}/work`}>Work</Link>
           </>
         }
         title={item.title}
@@ -233,7 +233,7 @@ export function WorkItemPage() {
           </p>
           {shapeJob ? (
             <p>
-              <Link className="button" to={`/jobs/${shapeJob.id}`}>
+              <Link className="button" to={`/projects/${shapeJob.projectId}/jobs/${shapeJob.id}`}>
                 Follow the job
               </Link>
             </p>
@@ -250,7 +250,7 @@ export function WorkItemPage() {
           </p>
           {item.specItemId ? (
             <p>
-              <Link className="button primary" to={`/queue/${projectId}/${item.specItemId}`}>
+              <Link className="button primary" to={`/projects/${projectId}/queue/${item.specItemId}`}>
                 Review the spec
               </Link>
             </p>
@@ -301,7 +301,7 @@ export function WorkItemPage() {
           </p>
           {buildJob ? (
             <p>
-              <Link className="button" to={`/jobs/${buildJob.id}`}>
+              <Link className="button" to={`/projects/${buildJob.projectId}/jobs/${buildJob.id}`}>
                 Follow the job
               </Link>{" "}
               <span className="muted">
@@ -357,7 +357,7 @@ export function WorkItemPage() {
           ) : null}
           {item.changeItemId ? (
             <p>
-              <Link className="button primary" to={`/queue/${projectId}/${item.changeItemId}`}>
+              <Link className="button primary" to={`/projects/${projectId}/queue/${item.changeItemId}`}>
                 Review the change
               </Link>
             </p>
@@ -416,7 +416,7 @@ export function WorkItemPage() {
           ) : null}
           {item.changeItemId ? (
             <p>
-              <Link to={`/queue/${projectId}/${item.changeItemId}?status=all`}>See the change that was merged</Link>
+              <Link to={`/projects/${projectId}/queue/${item.changeItemId}?status=all`}>See the change that was merged</Link>
             </p>
           ) : null}
         </section>
@@ -460,7 +460,7 @@ export function WorkItemPage() {
             <p className="section-lead">
               {item.status === "change-review" && change.itemId ? (
                 <>
-                  This is what you decide on. <Link to={`/queue/${projectId}/${change.itemId}`}>Open it in the review queue</Link>{" "}
+                  This is what you decide on. <Link to={`/projects/${projectId}/queue/${change.itemId}`}>Open it in the review queue</Link>{" "}
                   to accept or reject it.
                 </>
               ) : (
@@ -572,7 +572,7 @@ export function WorkItemPage() {
             <div>
               <dt>Review item</dt>
               <dd>
-                <Link to={`/queue/${projectId}/${spec.source.itemId}?status=all`}>{spec.source.itemId}</Link>
+                <Link to={`/projects/${projectId}/queue/${spec.source.itemId}?status=all`}>{spec.source.itemId}</Link>
               </dd>
             </div>
           </dl>
@@ -682,7 +682,7 @@ function LearnSection({
         <ul className="plain-list">
           {(details.data ?? []).map(({ job, items }) => (
             <li key={job.id}>
-              <Link to={`/jobs/${job.id}`}>Learn job</Link> <JobStatusBadge status={job.status} />{" "}
+              <Link to={`/projects/${job.projectId}/jobs/${job.id}`}>Learn job</Link> <JobStatusBadge status={job.status} />{" "}
               <span className="muted">
                 {job.startedBy.kind === "system" && job.startedBy.id === "automation"
                   ? "started automatically after the merge"
@@ -695,7 +695,7 @@ function LearnSection({
                   {items.map((proposal) => (
                     <li key={proposal.id}>
                       {KIND_LABEL[proposal.kind]}:{" "}
-                      <Link to={`/queue/${item.projectId}/${proposal.id}?status=all`}>{proposal.title}</Link>{" "}
+                      <Link to={`/projects/${item.projectId}/queue/${proposal.id}?status=all`}>{proposal.title}</Link>{" "}
                       <StatusBadge status={proposal.status} />
                     </li>
                   ))}
@@ -746,14 +746,14 @@ function BusyNote({ job, item, project }: { job: Job; item: WorkItem; project: P
   if (job.params?.workItemId === item.id) {
     return (
       <p className="note note-info">
-        A {job.type} job is running for this work item. <Link to={`/jobs/${job.id}`}>Follow it</Link>. A work item
+        A {job.type} job is running for this work item. <Link to={`/projects/${job.projectId}/jobs/${job.id}`}>Follow it</Link>. A work item
         runs one job at a time.
       </p>
     );
   }
   return (
     <p className="note note-info">
-      Another job is running for this project. <Link to={`/jobs/${job.id}`}>Follow it</Link>.{" "}
+      Another job is running for this project. <Link to={`/projects/${job.projectId}/jobs/${job.id}`}>Follow it</Link>.{" "}
       {limit === 1
         ? "Only one job runs per project at a time."
         : `This project runs up to ${limit} jobs at a time and all of them are in use.`}
@@ -786,7 +786,7 @@ function RunningNow({
         <ul>
           {activeJobs.map((j) => (
             <li key={j.id}>
-              <Link to={`/jobs/${j.id}`}>{j.type}</Link> ({j.status})
+              <Link to={`/projects/${j.projectId}/jobs/${j.id}`}>{j.type}</Link> ({j.status})
               {typeof j.params?.workItemId === "string" ? (
                 j.params.workItemId === itemId ? (
                   " for this work item"
@@ -850,7 +850,7 @@ function AutomationNote({
           {formatDateTime(waiting.requestedAt)}).{" "}
           {activeJob ? (
             <>
-              The project is busy with <Link to={`/jobs/${activeJob.id}`}>another job</Link>. Waiting work items start
+              The project is busy with <Link to={`/projects/${activeJob.projectId}/jobs/${activeJob.id}`}>another job</Link>. Waiting work items start
               oldest first.
             </>
           ) : (
@@ -863,7 +863,7 @@ function AutomationNote({
           {automatic.map((j) => (
             <li key={j.id}>
               {STEP_LABEL[j.type] ?? j.type} was started automatically by the project's settings, not by a person, on{" "}
-              {formatDateTime(j.createdAt)}: <Link to={`/jobs/${j.id}`}>{j.status}</Link>. A failed or cancelled
+              {formatDateTime(j.createdAt)}: <Link to={`/projects/${j.projectId}/jobs/${j.id}`}>{j.status}</Link>. A failed or cancelled
               automatic step is not retried; you decide what happens next.
             </li>
           ))}
@@ -925,20 +925,20 @@ function NextStepNew({
             )}
           </p>
           <p>
-            <Link to={`/queue/${item.projectId}/${lastSpec.id}?status=all`}>See that draft</Link>. A new Shape run
+            <Link to={`/projects/${item.projectId}/queue/${lastSpec.id}?status=all`}>See that draft</Link>. A new Shape run
             is given the rejection note.
           </p>
         </div>
       ) : lastSpec && lastSpec.status === "replaced" ? (
         <p className="note note-info">
           You asked for the last draft to be redrafted with your answers to its open questions.{" "}
-          <Link to={`/queue/${item.projectId}/${lastSpec.id}?status=all`}>See that draft</Link>. The Shape run that
+          <Link to={`/projects/${item.projectId}/queue/${lastSpec.id}?status=all`}>See that draft</Link>. The Shape run that
           request started was given those answers; a Shape run started here is not.
         </p>
       ) : null}
       {lastShapeJob && lastShapeJob.status === "failed" ? (
         <p className="note note-error">
-          The last Shape run failed. <Link to={`/jobs/${lastShapeJob.id}`}>See what happened</Link>.
+          The last Shape run failed. <Link to={`/projects/${lastShapeJob.projectId}/jobs/${lastShapeJob.id}`}>See what happened</Link>.
         </p>
       ) : null}
       <p>
@@ -1030,7 +1030,7 @@ function NextStepBuild({
             )}
           </p>
           <p>
-            <Link to={`/queue/${item.projectId}/${lastChange.id}?status=all`}>See that change</Link>. A new build
+            <Link to={`/projects/${item.projectId}/queue/${lastChange.id}?status=all`}>See that change</Link>. A new build
             {item.keptBranch ? " continues from the kept branch" : " starts from a fresh branch"} and is given the
             rejection note.
           </p>
@@ -1040,7 +1040,7 @@ function NextStepBuild({
         <p className="note note-error">
           The last build {lastBuildJob.status === "failed" ? "failed" : "was cancelled"}
           {item.keptBranch ? ". The kept branch stays." : ", and its branch was removed."}{" "}
-          <Link to={`/jobs/${lastBuildJob.id}`}>See what happened</Link>.
+          <Link to={`/projects/${lastBuildJob.projectId}/jobs/${lastBuildJob.id}`}>See what happened</Link>.
         </p>
       ) : null}
       <p>

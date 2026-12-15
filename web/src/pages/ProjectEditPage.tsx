@@ -81,7 +81,7 @@ export function ProjectEditPage() {
   if (detail.error) {
     return (
       <div className="page narrow">
-        <PageHeader crumbs={<Link to="/projects">Projects</Link>} title="Edit project" />
+        <PageHeader crumbs={<Link to="/">Projects</Link>} title="Edit project" />
         <ErrorNote error={detail.error} onRetry={() => void detail.reload()} />
       </div>
     );
@@ -306,7 +306,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
       <PageHeader
         crumbs={
           <>
-            <Link to="/projects">Projects</Link> / <Link to={`/projects/${project.id}`}>{project.name}</Link>
+            <Link to="/">Projects</Link> / <Link to={`/projects/${project.id}`}>{project.name}</Link>
           </>
         }
         title="Edit project"

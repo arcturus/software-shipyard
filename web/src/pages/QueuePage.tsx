@@ -8,7 +8,6 @@ import type {
   ChangePayload,
   DecideInput,
   Permission,
-  Project,
   QueueItem,
   QueueStatus,
   ReviewKind,
@@ -106,15 +105,16 @@ function autoAssumptions(item: QueueItem): string {
 }
 
 export function QueuePage() {
-  const { projectId: selectedProject, itemId: selectedItem } = useParams();
+  // The queue is always one project's: the project comes from the route.
+  const { projectId: selectedProject = "", itemId: selectedItem } = useParams();
   const [search] = useSearchParams();
   const navigate = useNavigate();
+  const base = `/projects/${selectedProject}/queue`;
 
   const statusParam = search.get("status");
   const status: StatusFilter = STATUS_FILTERS.some((s) => s.value === statusParam)
     ? (statusParam as StatusFilter)
     : "pending";
-  const projectFilter = search.get("project") ?? "";
   const kindParam = search.get("kind") ?? "";
   const kindFilter = (REVIEW_KINDS as readonly string[]).includes(kindParam) ? (kindParam as ReviewKind) : "";
 
@@ -124,24 +124,28 @@ export function QueuePage() {
   const queue = useAsync(async () => {
     const list = await api.listQueue({
       status: status === "all" ? undefined : status,
-      projectId: projectFilter || undefined,
+      projectId: selectedProject,
       kind: kindFilter || undefined,
     });
     // The API lists newest first. Pending items are reviewed in the order they were
     // proposed, so a code area comes before the system map entry that describes it.
     if (status !== "pending") return list;
     return [...list].reverse().sort((x, y) => x.createdAt.localeCompare(y.createdAt));
-  }, [status, projectFilter, kindFilter]);
+  }, [status, selectedProject, kindFilter]);
 
-  const items = queue.data;
+  // Kept to this project even if the server ignored the filter, so a decision never moves to another project.
+  const items = useMemo(
+    () => queue.data?.filter((i) => i.projectId === selectedProject),
+    [queue.data, selectedProject],
+  );
   const searchText = search.toString() ? `?${search.toString()}` : "";
 
   // With nothing selected, open the first item so the page always shows one item in full.
   useEffect(() => {
     if (selectedItem || !items || items.length === 0) return;
     const first = items[0]!;
-    navigate(`/queue/${first.projectId}/${first.id}${searchText}`, { replace: true });
-  }, [selectedItem, items, navigate, searchText]);
+    navigate(`${base}/${first.id}${searchText}`, { replace: true });
+  }, [selectedItem, items, navigate, searchText, base]);
 
   function setFilter(key: string, value: string) {
     const next = new URLSearchParams(search);
@@ -150,7 +154,7 @@ export function QueuePage() {
     setFlash(undefined);
     // Changing a filter drops the selection; the first match is opened.
     const text = next.toString();
-    navigate(`/queue${text ? `?${text}` : ""}`);
+    navigate(`${base}${text ? `?${text}` : ""}`);
   }
 
   const projectName = useMemo(() => {
@@ -166,22 +170,21 @@ export function QueuePage() {
     // A decision that started a job goes to that job.
     const startedJobId = decided.decision?.startedJobId;
     if (startedJobId) {
-      navigate(`/jobs/${startedJobId}`);
+      navigate(`/projects/${decided.projectId}/jobs/${startedJobId}`);
       return;
     }
-    // Next pending item after the one just decided, in the order shown.
+    // Next pending item of this project after the one just decided, in the order shown.
     const list = items ?? [];
     const index = list.findIndex((i) => i.id === decided.id && i.projectId === decided.projectId);
     const pendingOthers = (from: number, to: number) =>
       list.slice(from, to).find((i) => i.status === "pending" && i.id !== decided.id);
     const next = pendingOthers(index + 1, list.length) ?? pendingOthers(0, Math.max(index, 0));
     await queue.reload();
-    if (next) navigate(`/queue/${next.projectId}/${next.id}${searchText}`);
-    else if (status === "pending") navigate(`/queue${searchText}`);
+    if (next) navigate(`${base}/${next.id}${searchText}`);
+    else if (status === "pending") navigate(`${base}${searchText}`);
   }
 
-  const noProjects = projects.data !== undefined && projects.data.length === 0;
-  const filtered = projectFilter !== "" || kindFilter !== "" || status !== "pending";
+  const filtered = kindFilter !== "" || status !== "pending";
 
   return (
     <div className="page queue-page">
@@ -197,17 +200,6 @@ export function QueuePage() {
             {STATUS_FILTERS.map((s) => (
               <option key={s.value} value={s.value}>
                 {s.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          <span>Project</span>
-          <select value={projectFilter} onChange={(e) => setFilter("project", e.target.value)}>
-            <option value="">All projects</option>
-            {(projects.data ?? []).map((p: Project) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
               </option>
             ))}
           </select>
@@ -241,32 +233,20 @@ export function QueuePage() {
               {flash}
             </p>
           ) : null}
-          {noProjects ? (
-            <Empty title="No projects yet">
-              <p>
-                The queue fills when a project is learned or an agent proposes something. Start by adding a
-                project.
-              </p>
-              <p>
-                <Link className="button primary" to="/projects/new">
-                  Add a project
-                </Link>
-              </p>
-            </Empty>
-          ) : filtered ? (
+          {filtered ? (
             <Empty title="Nothing matches these filters">
               <p>
-                <Link to="/queue">Show everything pending</Link>
+                <Link to={base}>Show everything pending</Link>
               </p>
             </Empty>
           ) : (
             <Empty title="Nothing is waiting for review">
               <p>
                 New items appear when a Relearn pass runs or an agent proposes something it learned. You can
-                start a pass from a project's page.
+                start a pass from the project's overview.
               </p>
               <p>
-                <Link to="/projects">Go to projects</Link>
+                <Link to={`/projects/${selectedProject}`}>Go to the overview</Link>
               </p>
             </Empty>
           )}
@@ -286,7 +266,7 @@ export function QueuePage() {
               return (
                 <li key={`${item.projectId}/${item.id}`}>
                   <Link
-                    to={`/queue/${item.projectId}/${item.id}${searchText}`}
+                    to={`${base}/${item.id}${searchText}`}
                     className={current ? "queue-link current" : "queue-link"}
                     aria-current={current ? "true" : undefined}
                     onClick={() => setFlash(undefined)}
@@ -594,7 +574,7 @@ function ItemReviewLoaded({
         </div>
         <div>
           <dt>From job</dt>
-          <dd>{item.jobId ? <Link to={`/jobs/${item.jobId}`}>{item.jobId}</Link> : <span className="muted">None</span>}</dd>
+          <dd>{item.jobId ? <Link to={`/projects/${item.projectId}/jobs/${item.jobId}`}>{item.jobId}</Link> : <span className="muted">None</span>}</dd>
         </div>
         <div>
           <dt>Proposed</dt>
@@ -801,7 +781,7 @@ function ItemReviewLoaded({
                 <div>
                   <dt>Job that stopped</dt>
                   <dd>
-                    <Link to={`/jobs/${budget.jobId}`}>{JOB_TYPE_LABEL[budget.type] ?? budget.type}</Link>{" "}
+                    <Link to={`/projects/${item.projectId}/jobs/${budget.jobId}`}>{JOB_TYPE_LABEL[budget.type] ?? budget.type}</Link>{" "}
                     <code>{budget.jobId}</code>
                   </dd>
                 </div>
@@ -1260,18 +1240,18 @@ function ItemReviewLoaded({
               change?.handResolution ? (
                 <p className="muted">
                   The shipyard checks the branch you resolved by hand in{" "}
-                  <Link to={`/jobs/${item.decision.startedJobId}`}>this job</Link>. The result comes back to the review
+                  <Link to={`/projects/${item.projectId}/jobs/${item.decision.startedJobId}`}>this job</Link>. The result comes back to the review
                   queue as a new item, after an agent review if the checks pass.
                 </p>
               ) : (
                 <p className="muted">
-                  An agent is resolving the conflicts in <Link to={`/jobs/${item.decision.startedJobId}`}>this job</Link>. The
+                  An agent is resolving the conflicts in <Link to={`/projects/${item.projectId}/jobs/${item.decision.startedJobId}`}>this job</Link>. The
                   result comes back to the review queue as a new item after a new agent review.
                 </p>
               )
             ) : (
               <p className="muted">
-                The new draft is being shaped by <Link to={`/jobs/${item.decision.startedJobId}`}>this job</Link>.
+                The new draft is being shaped by <Link to={`/projects/${item.projectId}/jobs/${item.decision.startedJobId}`}>this job</Link>.
               </p>
             )
           ) : null}
