@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { NavLink, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { UNAUTHORIZED_EVENT, api, clearToken, getToken, setToken } from "./api";
+import { checkActivity, notificationPermission, notifyQueue, requestNotificationPermission } from "./lib/notify";
 import { ActivityPage } from "./pages/ActivityPage";
 import { GuideItemPage } from "./pages/GuideItemPage";
 import { GuidesPage } from "./pages/GuidesPage";
@@ -79,13 +80,18 @@ function Sidebar({ onSignOut }: { onSignOut: () => void }) {
   const [pending, setPending] = useState<number | undefined>(undefined);
   const [work, setWork] = useState<number | undefined>(undefined);
   const [guides, setGuides] = useState<number | undefined>(undefined);
+  const [permission, setPermission] = useState(notificationPermission);
   const location = useLocation();
 
   const refresh = useCallback(() => {
     api
       .listQueue({ status: "pending" })
-      .then((items) => setPending(items.length))
+      .then((items) => {
+        setPending(items.length);
+        notifyQueue(items);
+      })
       .catch(() => undefined);
+    checkActivity();
     // Guide items are the yard's, not a project's: they wait on the Guides page.
     api
       .listGuideItems({ status: "pending" })
@@ -162,6 +168,15 @@ function Sidebar({ onSignOut }: { onSignOut: () => void }) {
         </li>
       </ul>
       <div className="sidebar-foot">
+        {permission === "default" ? (
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => void requestNotificationPermission().then(setPermission)}
+          >
+            Turn on notifications
+          </button>
+        ) : null}
         <span className="muted">Signed in as owner</span>
         <button type="button" className="link-button" onClick={onSignOut}>
           Forget token
