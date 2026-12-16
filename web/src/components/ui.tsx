@@ -3,6 +3,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Actor, Anchor, JobStatus, QueueStatus, ReviewKind, Tier } from "../../../src/core/types";
 import {
+  FAMILY_LABEL,
   JOB_STATUS_LABEL,
   KIND_LABEL,
   STATUS_LABEL,
@@ -13,6 +14,7 @@ import {
   actorLabel,
   actorVia,
   formatDate,
+  reviewFamilyOf,
   shortCommit,
 } from "../lib/model";
 
@@ -53,7 +55,14 @@ export function TierBadge({ tier, context = "code" }: { tier: Tier; context?: "c
 }
 
 export function KindBadge({ kind }: { kind: ReviewKind }) {
-  return <span className="badge kind">{KIND_LABEL[kind]}</span>;
+  const family = reviewFamilyOf(kind);
+  // Memory kinds name their family in words, so the cue does not rest on colour alone.
+  return (
+    <span className={family ? `badge kind kind-family-${family}` : "badge kind"}>
+      {family === "memory" ? `${FAMILY_LABEL.memory} · ` : ""}
+      {KIND_LABEL[kind]}
+    </span>
+  );
 }
 
 export function StatusBadge({ status }: { status: QueueStatus }) {
