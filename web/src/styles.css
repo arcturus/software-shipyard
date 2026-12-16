@@ -20,6 +20,18 @@
   --danger: #9e2828;
   --danger-soft: #fae6e3;
 
+  /* Review families: hues kept apart from the tier and status tones above. */
+  --fam-memory: #7a2e9e;
+  --fam-memory-soft: #f3e8f8;
+  --fam-policy: #5c6b10;
+  --fam-policy-soft: #eff2db;
+  --fam-spec: #a02d6e;
+  --fam-spec-soft: #f9e6f0;
+  --fam-change: #0c6b70;
+  --fam-change-soft: #dff2f2;
+  --fam-budget: #4338a8;
+  --fam-budget-soft: #ebe9fa;
+
   /* Radius: controls, panels, frames. */
   --r-sm: 4px;
   --r-md: 6px;
@@ -66,6 +78,16 @@
     --warn-soft: #382c15;
     --danger: #f09a94;
     --danger-soft: #3d211f;
+    --fam-memory: #d1a3ec;
+    --fam-memory-soft: #33223f;
+    --fam-policy: #c6d36c;
+    --fam-policy-soft: #2a2e14;
+    --fam-spec: #ee9bc9;
+    --fam-spec-soft: #3a1f2f;
+    --fam-change: #6fd0d3;
+    --fam-change-soft: #163234;
+    --fam-budget: #aaa4f2;
+    --fam-budget-soft: #25233f;
   }
 }
 
@@ -597,6 +619,26 @@ input.mono {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+.badge.kind-family-memory {
+  background: var(--fam-memory-soft);
+  color: var(--fam-memory);
+}
+.badge.kind-family-policy {
+  background: var(--fam-policy-soft);
+  color: var(--fam-policy);
+}
+.badge.kind-family-spec {
+  background: var(--fam-spec-soft);
+  color: var(--fam-spec);
+}
+.badge.kind-family-change {
+  background: var(--fam-change-soft);
+  color: var(--fam-change);
+}
+.badge.kind-family-budget {
+  background: var(--fam-budget-soft);
+  color: var(--fam-budget);
+}
 .badge.tier-0 {
   background: var(--surface-2);
   color: var(--muted);
@@ -954,6 +996,25 @@ details summary:hover {
 .queue-link:hover {
   background: var(--surface-2);
 }
+.queue-link > .badge.kind {
+  justify-self: start;
+}
+.queue-link.family-memory {
+  border-left-color: var(--fam-memory);
+}
+.queue-link.family-policy {
+  border-left-color: var(--fam-policy);
+}
+.queue-link.family-spec {
+  border-left-color: var(--fam-spec);
+}
+.queue-link.family-change {
+  border-left-color: var(--fam-change);
+}
+.queue-link.family-budget {
+  border-left-color: var(--fam-budget);
+}
+/* After the family borders, so the current item keeps its accent. */
 .queue-link.current {
   background: var(--accent-soft);
   border-left-color: var(--accent);

@@ -66,6 +66,7 @@ import {
   acceptEffect,
   formatDateTime,
   formatUsd,
+  reviewFamilyOf,
   shortCommit,
   specAssumptionsOf,
   specQuestionsOf,
@@ -262,14 +263,19 @@ export function QueuePage() {
               // A pending change whose stored branch state stops Accept stands out before it is opened.
               const branchState = item.kind === "change" && item.status === "pending" ? branchStateOf(item.payload) : undefined;
               const branchMark = branchState && blocksAccept(branchState) ? BRANCH_STATE_LABEL[branchState.kind] : undefined;
+              const family = reviewFamilyOf(item.kind);
+              const linkClass = ["queue-link", family ? `family-${family}` : "", current ? "current" : ""]
+                .filter(Boolean)
+                .join(" ");
               return (
                 <li key={`${item.projectId}/${item.id}`}>
                   <Link
                     to={`${base}/${item.id}${searchText}`}
-                    className={current ? "queue-link current" : "queue-link"}
+                    className={linkClass}
                     aria-current={current ? "true" : undefined}
                     onClick={() => setFlash(undefined)}
                   >
+                    <KindBadge kind={item.kind} />
                     <span className="queue-link-title">{item.title}</span>
                     {branchMark ? <span className="badge branch-state-mark">Branch {branchMark}</span> : null}
                     {headline ?<span className="queue-link-headline">{headline}</span> : null}

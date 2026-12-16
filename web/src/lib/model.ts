@@ -60,6 +60,39 @@ export const KIND_LABEL: Record<ReviewKind, string> = {
   guide: "Guide",
 };
 
+/** The type of work a review item is, as the queue colours it. */
+export type ReviewFamily = "memory" | "policy" | "spec" | "change" | "budget";
+
+export const FAMILY_LABEL: Record<ReviewFamily, string> = {
+  memory: "Memory",
+  policy: "Policy",
+  spec: "Spec",
+  change: "Code change",
+  budget: "Budget",
+};
+
+/** The family of a review kind. Guides are not in the project queue, so they have none. */
+export function reviewFamilyOf(kind: ReviewKind): ReviewFamily | undefined {
+  switch (kind) {
+    case "system-map":
+    case "decision":
+    case "incident":
+    case "hotspot":
+    case "open-question":
+    case "drift":
+      return "memory";
+    case "area":
+    case "tier":
+      return "policy";
+    case "spec":
+    case "change":
+    case "budget":
+      return kind;
+    case "guide":
+      return undefined;
+  }
+}
+
 /** What each guide role reaches. Mirrors the contract's `guideRoleOf`. */
 export const GUIDE_ROLE_HELP: Record<GuideRole, string> = {
   build: "Given to the build and revise agents.",

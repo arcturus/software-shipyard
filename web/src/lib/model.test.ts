@@ -1,6 +1,36 @@
 import { describe, expect, it } from "vitest";
 import type { Job } from "../../../src/core/types";
-import { totalSpentUsd } from "./model";
+import { FAMILY_LABEL, REVIEW_KINDS, reviewFamilyOf, totalSpentUsd } from "./model";
+
+describe("reviewFamilyOf", () => {
+  it("puts the six knowledge kinds in the memory family", () => {
+    for (const kind of ["system-map", "decision", "incident", "hotspot", "open-question", "drift"] as const) {
+      expect(reviewFamilyOf(kind)).toBe("memory");
+    }
+  });
+
+  it("puts area and tier in the policy family", () => {
+    expect(reviewFamilyOf("area")).toBe("policy");
+    expect(reviewFamilyOf("tier")).toBe("policy");
+  });
+
+  it("gives spec, change and budget their own family", () => {
+    expect(reviewFamilyOf("spec")).toBe("spec");
+    expect(reviewFamilyOf("change")).toBe("change");
+    expect(reviewFamilyOf("budget")).toBe("budget");
+  });
+
+  it("leaves guides without a family, as they are not in the project queue", () => {
+    expect(reviewFamilyOf("guide")).toBeUndefined();
+  });
+
+  it("gives every project review kind a labelled family", () => {
+    for (const kind of REVIEW_KINDS.filter((k) => k !== "guide")) {
+      const family = reviewFamilyOf(kind);
+      expect(family && FAMILY_LABEL[family]).toBeTruthy();
+    }
+  });
+});
 
 const job = (spentUsd: number) => ({ spentUsd }) as Job;
 
