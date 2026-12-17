@@ -1170,6 +1170,36 @@ describe("updating a project", () => {
     expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).not.toContain("concurrency");
   });
 
+  it("only the owner sets the sandbox; hosts are exact names or a leading wildcard, nothing else", async () => {
+    expect((await core.getProject("mike")).sandbox).toBeUndefined();
+    const on = { enabled: true, allowedDomains: ["registry.npmjs.org"] };
+    await expectCode(core.updateProject("mike", { sandbox: on }, agent), "forbidden");
+    await expectCode(core.updateProject("mike", { sandbox: on }, system), "forbidden");
+    for (const bad of ["https://registry.npmjs.org", "registry.npmjs.org/x", "registry.npmjs.org:443", "*", "*.", "a.*.org", "user@host.org", "-bad.org", "*npmjs.org"]) {
+      await expectCode(core.updateProject("mike", { sandbox: { enabled: true, allowedDomains: [bad] } }, owner), "invalid");
+    }
+    for (const bad of [null, "on", { enabled: "yes", allowedDomains: [] }, { enabled: true, allowedDomains: "x.org" }, { enabled: true, allowedDomains: [1] }]) {
+      await expectCode(core.updateProject("mike", { sandbox: bad as never }, owner), "invalid");
+    }
+    expect((await core.getProject("mike")).sandbox).toBeUndefined();
+
+    const made = await core.createProject({ id: "sneaky", name: "S", owner: { name: "F" }, entry: "shape", sandbox: on } as never, owner);
+    expect(made.sandbox).toBeUndefined();
+
+    const saved = await core.updateProject(
+      "mike",
+      { sandbox: { enabled: true, allowedDomains: [" Registry.NPMjs.org ", "*.npmjs.org", "registry.npmjs.org", ""] } },
+      owner,
+    );
+    expect(saved.sandbox).toEqual({ enabled: true, allowedDomains: ["registry.npmjs.org", "*.npmjs.org"] });
+    const [latest] = await core.listActivity({ projectId: "mike", limit: 1 });
+    expect(latest).toMatchObject({ action: "project.updated", detail: "sandbox", actor: owner });
+    expect((await core.updateProject("mike", { sandbox: { enabled: false, allowedDomains: [] } }, owner)).sandbox).toEqual({
+      enabled: false,
+      allowedDomains: [],
+    });
+  });
+
   it("tier changes are not blocked in observe mode", async () => {
     const area = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
     await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner);

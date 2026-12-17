@@ -1677,6 +1677,40 @@ describe("the decision card and the accounts of a change", () => {
     expect((item.payload as ChangePayload).card).toEqual(card);
   });
 
+  it("raises a tier 1 change that adds a package or alters a version specifier to tier 2; a lockfile alone does not", async () => {
+    write(repoPath, "docs/package.json", JSON.stringify({ dependencies: { yaml: "^2.0.0" }, devDependencies: { tsx: "4" } }));
+    write(repoPath, "docs/package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: {} }));
+    git(["add", "-A"]);
+    git(["commit", "-q", "-m", "manifest"]);
+
+    const added = await build(await readyWork(["docs"]), {
+      "docs/package.json": JSON.stringify({ dependencies: { yaml: "^2.0.0", leftpad: "1" }, devDependencies: { tsx: "4" } }),
+    });
+    expect(added.change!.tier).toBe(2);
+    expect(added.change!.card!.attention).toContain("New dependency: `leftpad` in `docs/package.json`.");
+    expect(added.change!.card!.facts!.tier).toBe(2);
+    expect(added.item).toMatchObject({ status: "pending", tier: 2 });
+
+    const changed = await build(await readyWork(["docs"]), {
+      "docs/package.json": JSON.stringify({ dependencies: { yaml: "^2.9.0" }, devDependencies: { tsx: "4" } }),
+    });
+    expect(changed.change!.tier).toBe(2);
+    expect(changed.change!.card!.attention).toContain("Changed dependency version: `yaml` (`^2.0.0` to `^2.9.0`) in `docs/package.json`.");
+    expect(changed.item).toMatchObject({ status: "pending", tier: 2 });
+
+    const moved = await build(await readyWork(["docs"]), {
+      "docs/package.json": JSON.stringify({ dependencies: {}, devDependencies: { tsx: "4", yaml: "^3.0.0" } }),
+    });
+    expect(moved.change!.tier).toBe(2);
+    expect(moved.change!.card!.attention).toContain("Changed dependency version: `yaml` (`^2.0.0` to `^3.0.0`) in `docs/package.json`.");
+
+    const lockOnly = await build(await readyWork(["docs"]), {
+      "docs/package-lock.json": JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/yaml": { version: "2.9.1" } } }),
+    });
+    expect(lockOnly.change!.tier).toBe(1);
+    expect(lockOnly.change!.card!.attention.some((line) => line.includes("dependency"))).toBe(false);
+  });
+
   it("refuses an account or a card past the margin of a limit, naming the field", async () => {
     const workItemId = await readyWork(["docs"]);
     const attempt = async (input: Parameters<JobContext["submitChange"]>[1]): Promise<Job> => {

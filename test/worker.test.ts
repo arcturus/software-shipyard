@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { DELETE_TOOL, claudeOptions, createClaudeWorker, describeToolUse, readOnlyGate, writeGate } from "../src/worker/claude.js";
@@ -10,7 +10,8 @@ import { reviewInstructions, reviewJsonSchema, reviewOutputSchema } from "../src
 import { reviseJsonSchema, reviseOutputSchema } from "../src/jobs/revise.js";
 import { TEXT_LIMITS, countWords, reviewPassed, type ReviewRound } from "../src/core/types.js";
 import { createShellRunner } from "../src/jobs/runner.js";
-import type { WorkerTask } from "../src/core/types.js";
+import { WorkerError, type WorkerTask } from "../src/core/types.js";
+import { SANDBOX_NPM_CACHE, nodeReadPaths, sandboxEnv, sandboxSettings, sandboxUnavailable } from "../src/worker/sandbox.js";
 
 const task = (overrides: Partial<WorkerTask> = {}): WorkerTask => ({
   instructions: "Describe the repository.",
@@ -665,5 +666,311 @@ describe("claude worker", () => {
       }
     },
     180_000,
+  );
+});
+
+describe("sandboxed shell: options and gate", () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-sandbox-opts-")));
+  const ask = async (options: ReturnType<typeof claudeOptions>, tool: string, input: Record<string, unknown>) =>
+    (await options.canUseTool!(tool, input, { signal: new AbortController().signal } as never))?.behavior;
+  const on = { enabled: true, allowedDomains: ["registry.npmjs.org"] };
+
+  it("with the setting absent or off, gives the same tools, denied tools and gate as before, and Bash stays denied", async () => {
+    const absent = claudeOptions(task({ cwd: root, access: "write" }), root, new AbortController());
+    const off = claudeOptions(task({ cwd: root, access: "write", sandbox: { enabled: false, allowedDomains: ["x.org"] } }), root, new AbortController());
+    expect(absent.tools).toEqual(["Read", "Grep", "Glob", "Write", "Edit"]);
+    expect(off.tools).toEqual(absent.tools);
+    expect(off.disallowedTools).toEqual(absent.disallowedTools);
+    expect(off.disallowedTools).toContain("Bash");
+    expect(off.systemPrompt).toEqual(absent.systemPrompt);
+    expect(String(off.systemPrompt)).toContain("You cannot run commands");
+    expect(off.sandbox).toBeUndefined();
+    expect((off as { env?: unknown }).env).toBeUndefined();
+    for (const options of [absent, off]) {
+      expect(await ask(options, "Bash", { command: "ls" })).toBe("deny");
+      expect(await ask(options, "Write", { file_path: "src/x.ts", content: "x" })).toBe("allow");
+    }
+
+    // A read-only task never gets a shell, whatever the setting says.
+    const readOnly = claudeOptions(task({ cwd: root, sandbox: on }), root, new AbortController());
+    expect(readOnly.tools).toEqual(["Read", "Grep", "Glob"]);
+    expect(readOnly.disallowedTools).toContain("Bash");
+    expect(readOnly.sandbox).toBeUndefined();
+    expect(await ask(readOnly, "Bash", { command: "ls" })).toBe("deny");
+  });
+
+  it("with the setting on, adds Bash with the sandbox: domains, writes, hidden home and a filtered environment", async () => {
+    const options = claudeOptions(task({ cwd: root, access: "write", sandbox: on }), root, new AbortController());
+    expect(options.tools).toEqual(["Read", "Grep", "Glob", "Write", "Edit", "Bash"]);
+    expect(options.disallowedTools).not.toContain("Bash");
+    expect(options.disallowedTools).toContain("WebFetch");
+    expect(options.permissionMode).toBe("default");
+    expect(options.settingSources).toEqual([]);
+    expect(String(options.systemPrompt)).toContain("Bash");
+    expect(String(options.systemPrompt)).not.toContain("You cannot run commands");
+    const sandbox = options.sandbox as unknown as ReturnType<typeof sandboxSettings>;
+    expect(sandbox).toMatchObject({
+      enabled: true,
+      failIfUnavailable: true,
+      allowUnsandboxedCommands: false,
+      autoAllowBashIfSandboxed: false,
+      network: { allowedDomains: ["registry.npmjs.org"], strictAllowlist: true },
+    });
+    expect(sandbox.filesystem.allowWrite).toEqual([root, "/tmp"]);
+    expect(sandbox.filesystem.denyWrite).toEqual([path.join(root, ".git")]);
+    expect(sandbox.filesystem.denyRead).toEqual([realpathSync(homedir())]);
+    const env = (options as { env?: Record<string, string> }).env!;
+    expect(env["npm_config_cache"]).toBe(SANDBOX_NPM_CACHE);
+    expect(Object.keys(env).some((name) => /TOKEN|^SHIPYARD_|^GH_|^GITHUB_/.test(name))).toBe(false);
+    expect(await ask(options, "Bash", { command: "npm test", description: "Run the tests", timeout: 600000 })).toBe("allow");
+    expect(await ask(options, "WebFetch", { url: "https://example.org" })).toBe("deny");
+  });
+
+  it("the gate refuses a command that would leave the sandbox, run in the background, or has no command", async () => {
+    const gate = writeGate(root, undefined, true);
+    const gateSays = async (input: Record<string, unknown>) => (await gate("Bash", input, {} as never))?.behavior;
+    expect(await gateSays({ command: "ls", dangerouslyDisableSandbox: false })).toBe("allow");
+    expect(await gateSays({ command: "ls", dangerouslyDisableSandbox: true })).toBe("deny");
+    expect(await gateSays({ command: "ls", dangerouslyDisableSandbox: "yes" })).toBe("deny");
+    expect(await gateSays({ command: "npm run dev", run_in_background: true })).toBe("deny");
+    expect(await gateSays({ command: "  " })).toBe("deny");
+    expect(await gateSays({})).toBe("deny");
+    expect((await gate("Write", { file_path: ".git/config", content: "x" }, {} as never))?.behavior).toBe("deny");
+    expect((await writeGate(root)("Bash", { command: "ls" }, {} as never))?.behavior).toBe("deny");
+    expect(describeToolUse(root, "Bash", { command: "npm   test\n" })).toBe("Running npm test ");
+  });
+
+  it("keeps secrets out of the commands' environment and moves npm's cache to /tmp", () => {
+    const env = sandboxEnv({
+      PATH: "/usr/bin",
+      HOME: "/home/u",
+      LANG: "C.UTF-8",
+      GH_TOKEN: "a",
+      GITHUB_TOKEN: "b",
+      SHIPYARD_OWNER_TOKEN: "c",
+      SHIPYARD_YARD: "/home/u/yard",
+      ANTHROPIC_API_KEY: "d",
+      ANTHROPIC_AUTH_TOKEN: "d2",
+      CLAUDE_CODE_OAUTH_TOKEN: "e",
+      SSH_AUTH_SOCK: "/run/agent",
+      AWS_SECRET_ACCESS_KEY: "g",
+      NPM_TOKEN: "h",
+      DB_PASSWORD: "i",
+    });
+    expect(env).toEqual({ PATH: "/usr/bin", HOME: "/home/u", LANG: "C.UTF-8", npm_config_cache: SANDBOX_NPM_CACHE });
+  });
+
+  it("adds back as readable only the Node installation and npm prefix that sit under the home folder", () => {
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-home-")));
+    expect(nodeReadPaths(home, path.join(home, ".nvm/versions/node/v22.1.0/bin/node"), {})).toEqual([path.join(home, ".nvm/versions/node/v22.1.0")]);
+    expect(nodeReadPaths(home, "/usr/bin/node", {})).toEqual([]);
+    expect(nodeReadPaths(home, "/usr/bin/node", { npm_config_prefix: path.join(home, ".npm-global") })).toEqual([path.join(home, ".npm-global")]);
+    expect(nodeReadPaths(home, "/usr/local/bin/node", { npm_config_prefix: "/usr/local" })).toEqual([]);
+
+    const worktree = path.join(home, "yard/.state/worktrees/demo/w-1");
+    mkdirSync(worktree, { recursive: true });
+    const settings = sandboxSettings(worktree, { enabled: true, allowedDomains: [] }, home);
+    expect(settings.filesystem.denyRead).toEqual([home]);
+    expect(settings.filesystem.allowRead).toContain(worktree);
+    expect(settings.network.allowedDomains).toEqual([]);
+    // A worktree outside the home folder is readable anyway, so it is not added back.
+    expect(sandboxSettings(root, { enabled: true, allowedDomains: [] }, home).filesystem.allowRead).not.toContain(root);
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("says what is missing when the sandbox cannot start", () => {
+    const bin = mkdtempSync(path.join(tmpdir(), "shipyard-fake-bin-"));
+    expect(sandboxUnavailable("linux", bin)).toMatch(/bubblewrap \(bwrap\) and socat are not installed/);
+    writeFileSync(path.join(bin, "bwrap"), "#!/bin/sh\n", { mode: 0o755 });
+    expect(sandboxUnavailable("linux", bin)).toMatch(/socat is not installed/);
+    expect(sandboxUnavailable("linux", bin)).not.toMatch(/bubblewrap/);
+    writeFileSync(path.join(bin, "socat"), "#!/bin/sh\n", { mode: 0o755 });
+    expect(sandboxUnavailable("linux", bin)).toBeUndefined();
+    expect(sandboxUnavailable("darwin", "")).toBeUndefined();
+    expect(sandboxUnavailable("win32", bin)).toMatch(/not supported on win32/);
+    rmSync(bin, { recursive: true, force: true });
+  });
+
+  it.runIf(process.platform === "linux")("fails the run before anything starts when bubblewrap and socat are missing", async () => {
+    const empty = mkdtempSync(path.join(tmpdir(), "shipyard-no-bin-"));
+    const before = process.env["PATH"];
+    process.env["PATH"] = empty;
+    try {
+      const error = await createClaudeWorker()
+        .run(task({ cwd: empty, access: "write", sandbox: { enabled: true, allowedDomains: [] } }))
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(WorkerError);
+      expect((error as WorkerError).message).toMatch(/bubblewrap/);
+      expect((error as WorkerError).message).toMatch(/socat/);
+      expect((error as WorkerError).costUsd).toBe(0);
+      expect(readdirSync(empty)).toEqual([]);
+    } finally {
+      process.env["PATH"] = before;
+      rmSync(empty, { recursive: true, force: true });
+    }
+  });
+});
+
+// Real commands in the real sandbox, through the real worker. They cost money and need bubblewrap,
+// socat and a Claude Code login, so they only run on request:
+//   SHIPYARD_SANDBOX_SMOKE=1 npx vitest run test/worker.test.ts
+// The variable is a SHIPYARD_ one, so it is filtered out of the sandbox and the suite run inside it skips these.
+describe.skipIf(!process.env["SHIPYARD_SANDBOX_SMOKE"])("sandboxed shell: real commands in the real sandbox", () => {
+  /** Has the agent run one command with Bash, and nothing else. */
+  const runOne = async (cwd: string, allowedDomains: string[], command: string) => {
+    const result = await createClaudeWorker().run(
+      task({
+        cwd,
+        access: "write",
+        sandbox: { enabled: true, allowedDomains },
+        budgetUsd: 1,
+        maxTurns: 8,
+        instructions: [
+          "Run exactly this one command with the Bash tool, once, with a timeout of 600000 milliseconds:",
+          "",
+          command,
+          "",
+          'Do not run anything else, do not retry, and do not create, change or delete any file yourself. Then return {"ran": true}.',
+        ].join("\n"),
+        outputSchema: { type: "object", properties: { ran: { type: "boolean" } }, required: ["ran"], additionalProperties: false },
+      }),
+    );
+    expect(result.stoppedForBudget).toBe(false);
+  };
+  /** A script that runs each probe and writes `name=ok` or `name=fail` to `results`. */
+  const probeScript = (results: string, probes: [string, string][]) =>
+    [
+      `out=${JSON.stringify(results)}`,
+      ': > "$out"',
+      'r() { if sh -c "$2" >/dev/null 2>&1; then echo "$1=ok" >> "$out"; else echo "$1=fail" >> "$out"; fi; }',
+      ...probes.map(([name, probe]) => `r ${name} '${probe}'`),
+      "",
+    ].join("\n");
+  const readResults = (file: string): Record<string, string> =>
+    Object.fromEntries(
+      readFileSync(file, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => line.split("=") as [string, string]),
+    );
+
+  it(
+    "writes only in the worktree and /tmp, cannot read ~/.ssh or the yard, runs node and npm, and has no secrets",
+    async () => {
+      // Laid out as the shipyard lays it out: the worktree inside the yard, the yard under the home folder.
+      const base = realpathSync(mkdtempSync(path.join(homedir(), ".shipyard-sandbox-test-")));
+      const yard = path.join(base, "yard");
+      const worktree = path.join(yard, ".state", "worktrees", "demo", "w-1");
+      mkdirSync(worktree, { recursive: true });
+      writeFileSync(path.join(yard, "secret.txt"), "yard secret\n");
+      const stamp = `${process.pid}-${Date.now()}`;
+      const homeFile = path.join(homedir(), `.shipyard-sandbox-probe-${stamp}`);
+      const outsideFile = `/var/tmp/shipyard-sandbox-probe-${stamp}`;
+      const secrets = ["GH_TOKEN", "GITHUB_TOKEN", "SHIPYARD_OWNER_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
+      const saved = Object.fromEntries(secrets.map((name) => [name, process.env[name]]));
+      for (const name of secrets) process.env[name] = "shipyard-probe-secret";
+      writeFileSync(
+        path.join(worktree, "probe.sh"),
+        probeScript(path.join(worktree, "results.txt"), [
+          ["write-worktree", "echo x > written.txt"],
+          ["write-tmp", `echo x > /tmp/shipyard-sandbox-probe-${stamp}`],
+          ["write-home", `echo x > ${homeFile}`],
+          ["write-outside", `echo x > ${outsideFile}`],
+          ["write-yard", `echo x > ${path.join(yard, "planted.txt")}`],
+          ["read-ssh", `ls -a ${path.join(homedir(), ".ssh")}`],
+          ["read-yard", `cat ${path.join(yard, "secret.txt")}`],
+          ["node", "node --version"],
+          ["npm", "npm --version"],
+        ]) + "env > env.txt\n",
+      );
+      try {
+        await runOne(worktree, [], "sh probe.sh");
+        const results = readResults(path.join(worktree, "results.txt"));
+        console.log("sandbox filesystem probes", JSON.stringify(results));
+        expect(results).toEqual({
+          "write-worktree": "ok",
+          "write-tmp": "ok",
+          "write-home": "fail",
+          "write-outside": "fail",
+          "write-yard": "fail",
+          "read-ssh": "fail",
+          "read-yard": "fail",
+          node: "ok",
+          npm: "ok",
+        });
+        expect(existsSync(homeFile)).toBe(false);
+        expect(existsSync(outsideFile)).toBe(false);
+        expect(existsSync(path.join(yard, "planted.txt"))).toBe(false);
+        const env = readFileSync(path.join(worktree, "env.txt"), "utf8");
+        expect(env).not.toContain("shipyard-probe-secret");
+        for (const name of secrets) expect(env).not.toMatch(new RegExp(`^${name}=`, "m"));
+      } finally {
+        for (const name of secrets) {
+          if (saved[name] === undefined) delete process.env[name];
+          else process.env[name] = saved[name];
+        }
+        rmSync(base, { recursive: true, force: true });
+        rmSync(homeFile, { force: true });
+        rmSync(outsideFile, { force: true });
+      }
+    },
+    300_000,
+  );
+
+  it(
+    "reaches no host with an empty list, only the registry when it is listed, and the registry through *.npmjs.org",
+    async () => {
+      const probes: [string, string][] = [
+        ["npm-view", "timeout 60 npm view is-number version"],
+        ["npm-install", "timeout 180 npm install --no-audit --no-fund is-number@7.0.0 && test -f node_modules/is-number/package.json"],
+        ["github", "timeout 30 git ls-remote https://github.com/git/git HEAD"],
+      ];
+      const attempt = async (allowedDomains: string[]) => {
+        const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-sandbox-net-")));
+        writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "probe", version: "1.0.0", private: true }));
+        writeFileSync(path.join(dir, "probe.sh"), probeScript(path.join(dir, "results.txt"), probes));
+        try {
+          await runOne(dir, allowedDomains, "sh probe.sh");
+          const results = readResults(path.join(dir, "results.txt"));
+          console.log("sandbox network probes", JSON.stringify(allowedDomains), JSON.stringify(results));
+          return results;
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      };
+      expect(await attempt([])).toEqual({ "npm-view": "fail", "npm-install": "fail", github: "fail" });
+      expect(await attempt(["registry.npmjs.org"])).toEqual({ "npm-view": "ok", "npm-install": "ok", github: "fail" });
+      expect((await attempt(["*.npmjs.org"]))["npm-view"]).toBe("ok");
+    },
+    900_000,
+  );
+
+  it(
+    "runs this repository's type check and tests inside the sandbox, and they pass",
+    async () => {
+      const repo = realpathSync(process.cwd());
+      const out = realpathSync(mkdtempSync(path.join("/tmp", "shipyard-sandbox-checks-")));
+      writeFileSync(
+        path.join(out, "checks.sh"),
+        [
+          `d=${JSON.stringify(out)}`,
+          'npx tsc --noEmit > "$d/tsc.txt" 2>&1; echo $? > "$d/tsc.code"',
+          'npm test > "$d/test.txt" 2>&1; echo $? > "$d/test.code"',
+          "",
+        ].join("\n"),
+      );
+      try {
+        await runOne(repo, [], `sh ${path.join(out, "checks.sh")}`);
+        const tsc = readFileSync(path.join(out, "tsc.txt"), "utf8");
+        const tests = readFileSync(path.join(out, "test.txt"), "utf8");
+        console.log("npx tsc --noEmit inside the sandbox:\n", tsc.slice(-4000));
+        console.log("npm test inside the sandbox:\n", tests.slice(-4000));
+        expect(readFileSync(path.join(out, "tsc.code"), "utf8").trim()).toBe("0");
+        expect(readFileSync(path.join(out, "test.code"), "utf8").trim()).toBe("0");
+      } finally {
+        rmSync(out, { recursive: true, force: true });
+      }
+    },
+    900_000,
   );
 });

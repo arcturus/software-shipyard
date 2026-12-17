@@ -641,6 +641,38 @@ describe("build instructions", () => {
   });
 });
 
+describe("the sandboxed shell", () => {
+  const sandbox = { enabled: true, allowedDomains: ["registry.npmjs.org"] };
+
+  it("is passed to the write run only when the setting is on, and the instructions ask to run the checks", async () => {
+    const seen: WorkerTask[] = [];
+    const { runner } = fakeRunner();
+    await handler(runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], seen), { project: { sandbox } }).ctx);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.access).toBe("write");
+    expect(seen[0]!.sandbox).toEqual(sandbox);
+    expect(seen[0]!.instructions).toContain("You have a shell, the Bash tool.");
+    expect(seen[0]!.instructions).toContain("`registry.npmjs.org`");
+    expect(seen[0]!.instructions).toContain("run the project's type check and tests");
+    expect(seen[0]!.instructions).not.toContain("You cannot run anything");
+    expect(seen[0]!.instructions).not.toContain("you cannot run them");
+
+    for (const project of [{}, { sandbox: { enabled: false, allowedDomains: ["registry.npmjs.org"] } }]) {
+      const off: WorkerTask[] = [];
+      await handler(fakeRunner().runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], off), { project }).ctx);
+      expect(off[0]!.sandbox).toBeUndefined();
+      expect(off[0]!.instructions).toContain("You cannot run anything");
+      expect(off[0]!.instructions).not.toContain("Bash");
+    }
+  });
+
+  it("says when no host can be reached", () => {
+    const stub = setup(createFakeWorker(), { project: { sandbox: { enabled: true, allowedDomains: [] } } });
+    const text = buildInstructions({ project: stub.project, item: workItem("w-1"), spec: spec(), areas: [], cited: [], decisions: [], rejected: [] });
+    expect(text).toContain("can reach no host at all");
+  });
+});
+
 describe("change body", () => {
   it("accounts for every spec criterion, whatever the agent reported", () => {
     const body = changeBody(
