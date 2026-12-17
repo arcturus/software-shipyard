@@ -3859,3 +3859,216 @@ describe("I resolved it by hand", () => {
     expect(plain).toContain(`An agent implemented the spec below for the work item "Greet". You are a second`);
   });
 });
+
+describe("mapping new files after a merge", () => {
+  const passedChecks: CheckResult[] = [{ command: "npm test", ok: true, exitCode: 0, durationMs: 5, outputTail: "ok" }];
+  const pass: ReviewInput = { summary: "Fine.", findings: [], criteria: [{ criterion: "It works", met: true, evidence: "x" }] };
+  /** What the next build writes, by repo path. */
+  let files: Record<string, string>;
+  /** The state the host reports for every pull request. */
+  let prState: "open" | "merged";
+
+  const wid = (ctx: JobContext): string => String(ctx.job.params?.workItemId);
+  const chain: JobHandler[] = [
+    {
+      type: "build",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        const workspace = await ctx.openWorkspace(id);
+        for (const [file, text] of Object.entries(files)) write(workspace.path, file, text);
+        await ctx.commitWorkspace(id, "Build");
+        await ctx.submitChange(id, { account: "Done.", checks: passedChecks });
+        return { summary: "built" };
+      },
+    },
+    { type: "open-pr", usesWorker: false, run: async (ctx) => ({ summary: (await ctx.openPullRequest(wid(ctx))).pr?.url ?? "none" }) },
+    {
+      type: "review",
+      run: async (ctx) => {
+        await ctx.getWorkspace(wid(ctx));
+        await ctx.recordReview(wid(ctx), pass);
+        return { summary: "reviewed" };
+      },
+    },
+    {
+      type: "merge",
+      usesWorker: false,
+      run: async (ctx) => ({ summary: (await ctx.finalizeChange(wid(ctx), { check: async () => passedChecks })).merged ? "merged" : "not merged" }),
+    },
+    { type: "intake", usesWorker: false, needsCheckout: false, run: async (ctx) => (await ctx.syncPullRequests(), { summary: "synced" }) },
+  ];
+
+  /** A stand-in for GitHub: its branches are the local ones, and every pull request is in `prState`. */
+  const host: ChangeHost = {
+    fetchBranch: async (_repo, checkoutPath, branch) => git(["rev-parse", branch], checkoutPath),
+    pushBranch: async () => {},
+    openPullRequest: async (repo) => ({ repo, number: 1, url: `https://github.com/${repo}/pull/1` }),
+    comment: async () => {},
+    getState: async () => (prState === "merged" ? { state: "merged", mergeCommit: git(["rev-parse", "main"]) } : { state: "open" }),
+    merge: async () => ({ mergeCommit: git(["rev-parse", "main"]) }),
+    close: async () => {},
+    deleteBranch: async () => {},
+  };
+
+  function git(args: string[], cwd = repoPath): string {
+    return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", ...args], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+      .toString()
+      .trim();
+  }
+
+  function write(root: string, file: string, text: string): void {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  }
+
+  const yard = () => path.join(path.dirname(yardPath), "map-yard");
+  const policyFile = () => fs.readFileSync(path.join(yard(), "projects/ship/policy.yaml"), "utf8");
+  const areaOf = async (id: string) => (await core.getPolicy("ship")).codeAreas.find((area) => area.id === id);
+
+  async function stopped(workItemId: string): Promise<WorkChange> {
+    for (let i = 0; i < 1500; i++) {
+      const jobs = (await core.listJobs({ projectId: "ship" })).filter((job) => job.params?.workItemId === workItemId);
+      const change = (await core.getWorkItem("ship", workItemId)).change;
+      if (!jobs.some((job) => job.status === "queued" || job.status === "running") && change) {
+        if (change.next === null || change.next === "decision" || change.held !== undefined) return change;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`the chain of ${workItemId} did not stop`);
+  }
+
+  /** Builds `files` under a spec naming `areaIds` until the change waits for the owner. */
+  async function pending(areaIds: string[]): Promise<{ workItemId: string; change: WorkChange }> {
+    const work = await core.createWorkItem("ship", { title: "Work", intent: "x" }, owner);
+    const spec = await core.propose(
+      "ship",
+      {
+        kind: "spec",
+        title: "Spec: work",
+        body: "b",
+        payload: { workItemId: work.id, acceptanceCriteria: ["It works"], areaIds, tier: 2, openQuestions: [], outOfScope: [], memoryRefs: [] },
+      },
+      agent,
+    );
+    await core.decideQueueItem("ship", spec.id, { decision: "accept" }, owner);
+    await core.startJob({ projectId: "ship", type: "build", budgetUsd: 5, params: { workItemId: work.id } }, owner);
+    const change = await stopped(work.id);
+    expect(change.next).toBe("decision");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return { workItemId: work.id, change };
+  }
+
+  /** Builds `files` and the owner accepts the change. */
+  async function merged(areaIds: string[]): Promise<WorkChange> {
+    const { workItemId, change } = await pending(areaIds);
+    await core.decideQueueItem("ship", change.itemId!, { decision: "accept" }, owner);
+    expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("done");
+    return change;
+  }
+
+  beforeEach(async () => {
+    await shutdownCore(core);
+    git(["init", "-q", "-b", "main"]);
+    write(repoPath, "docs/readme.md", "# Readme\n");
+    git(["add", "-A"]);
+    git(["commit", "-q", "-m", "first"]);
+    files = {};
+    prState = "open";
+    core = await createCore({ yardPath: yard(), worker: fakeWorker, handlers: chain });
+    await core.createProject({ id: "ship", name: "Ship", owner: { name: "F" }, entry: "relearn", repo: { path: repoPath }, mode: { access: "act" } }, owner);
+    await core.updateProject("ship", { build: { setup: [], checks: ["npm test"] } }, owner);
+    const area = await core.propose("ship", { kind: "area", title: "docs", body: "", payload: { id: "docs", name: "docs", paths: ["docs"], description: "docs" } }, agent);
+    await core.decideQueueItem("ship", area.id, { decision: "accept" }, owner);
+    await core.setAreaTier("ship", "docs", 2, undefined, owner);
+  });
+
+  it("adds an inherited file's exact path to its area, with no queue item", async () => {
+    files = { "docs/readme.md": "# Better\n", "guide/new.md": "x\n" };
+    const items = (await core.listQueue({ projectId: "ship" })).length;
+    const change = await merged(["docs"]);
+    expect(change.files.find((file) => file.path === "guide/new.md")).toMatchObject({ areaId: "docs", inherited: true });
+    expect((await areaOf("docs"))!.paths).toEqual(["docs", "guide/new.md"]);
+    expect(parseYaml(policyFile()).codeAreas.find((area: { id: string }) => area.id === "docs").paths).toEqual(["docs", "guide/new.md"]);
+    // Only the spec and the change went through the queue.
+    expect((await core.listQueue({ projectId: "ship" })).length).toBe(items + 2);
+    const logged = (await core.listActivity({ projectId: "ship" })).find((entry) => entry.action === "policy.area-updated");
+    expect(logged).toMatchObject({ subject: "docs", actor: { kind: "system", id: "policy" } });
+    expect(logged!.detail).toContain("guide/new.md");
+  }, 30_000);
+
+  it("puts a new file no area covers in no-mapped at tier 1, then governs later changes to it by that tier", async () => {
+    files = { "fresh/new.ts": "x\n" };
+    await merged([]);
+    expect(await areaOf("no-mapped")).toMatchObject({ name: "no mapped", paths: ["fresh/new.ts"], tierInEffect: 1 });
+    expect(policyFile()).toContain("fresh/new.ts");
+    expect((await core.listActivity({ projectId: "ship" })).find((entry) => entry.action === "policy.area-added")).toMatchObject({
+      subject: "no-mapped",
+      actor: { kind: "system" },
+    });
+
+    files = { "fresh/new.ts": "changed\n", "docs/readme.md": "# Better\n" };
+    const { change } = await pending(["docs"]);
+    expect(change.files.find((file) => file.path === "fresh/new.ts")).toEqual({ path: "fresh/new.ts", status: "modified", areaId: "no-mapped", tier: 1 });
+    await core.decideQueueItem("ship", change.itemId!, { decision: "accept" }, owner);
+  }, 60_000);
+
+  it("keeps the tier the owner gave no-mapped when it adds more paths to it", async () => {
+    files = { "a.txt": "x\n" };
+    await merged([]);
+    await core.setAreaTier("ship", "no-mapped", 2, undefined, owner);
+    files = { "b.txt": "x\n" };
+    await merged([]);
+    expect(await areaOf("no-mapped")).toMatchObject({ paths: ["a.txt", "b.txt"], tierInEffect: 2 });
+  }, 60_000);
+
+  it("leaves policy.yaml unchanged when a merge adds no unmapped file", async () => {
+    files = { "docs/readme.md": "# Better\n", "docs/more.md": "x\n" };
+    const before = policyFile();
+    await merged(["docs"]);
+    expect(policyFile()).toBe(before);
+  }, 30_000);
+
+  it("maps new files the same way when the pull request was merged on GitHub", async () => {
+    await shutdownCore(core);
+    core = await createCore({ yardPath: yard(), worker: fakeWorker, handlers: chain, changeHost: host });
+    await core.updateProject("ship", { repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" } }, owner);
+    files = { "fresh/new.ts": "x\n", "docs/readme.md": "# Better\n", "guide/new.md": "x\n" };
+    const { workItemId } = await pending([]);
+    prState = "merged";
+    const job = await core.startJob({ projectId: "ship", type: "intake" }, owner);
+    for (let i = 0; i < 400 && ["queued", "running"].includes((await core.getJob(job.id)).status); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("done");
+    // The rest of the change is in docs, so both new files inherit it.
+    expect((await areaOf("docs"))!.paths).toEqual(["docs", "fresh/new.ts", "guide/new.md"]);
+  }, 30_000);
+
+  describe("the owner's remap", () => {
+    it("replaces an area's paths, saves policy.yaml and logs policy.area-updated", async () => {
+      const policy = await core.setAreaPaths("ship", "docs", ["docs/**", " guide/start.md "], owner);
+      expect(policy.codeAreas.find((area) => area.id === "docs")!.paths).toEqual(["docs/**", "guide/start.md"]);
+      expect(policyFile()).toContain("guide/start.md");
+      expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({ action: "policy.area-updated", subject: "docs", actor: owner, detail: "docs: docs/**, guide/start.md" });
+    });
+
+    it("is refused to agents and the system, and checks the paths", async () => {
+      await expectCode(core.setAreaPaths("ship", "docs", ["x"], agent), "forbidden");
+      await expectCode(core.setAreaPaths("ship", "docs", ["x"], system), "forbidden");
+      await expectCode(core.setAreaPaths("ship", "docs", [], owner), "invalid");
+      await expectCode(core.setAreaPaths("ship", "docs", [" "], owner), "invalid");
+      await expectCode(core.setAreaPaths("ship", "docs", ["../out"], owner), "invalid");
+      await expectCode(core.setAreaPaths("ship", "docs", ["a/../../out"], owner), "invalid");
+      await expectCode(core.setAreaPaths("ship", "docs", ["/etc"], owner), "invalid");
+      await expectCode(core.setAreaPaths("ship", "ghost", ["x"], owner), "invalid");
+      expect((await areaOf("docs"))!.paths).toEqual(["docs"]);
+    });
+
+    it("writes nothing when the paths would not change", async () => {
+      const before = (await core.listActivity({ projectId: "ship" })).length;
+      await core.setAreaPaths("ship", "docs", ["docs"], owner);
+      expect((await core.listActivity({ projectId: "ship" })).length).toBe(before);
+    });
+  });
+});

@@ -100,7 +100,7 @@ During Relearn or Shape the system proposes the areas and a tier for each, with 
 
 ### Earned, and asymmetric
 
-- **Loosening always needs the owner.** The system can propose it, for example after many proposals of a kind were accepted unchanged. Only the owner, in the web app, can accept it.
+- **Loosening always needs the owner.** The system can propose it, for example after many proposals of a kind were accepted unchanged. Only the owner, in the web app, can accept it. One exception, chosen by the owner: after a merge, each new file is added by its exact path to the area it inherited, or to the tier 1 area "no mapped", so it is not left at tier 3.
 - **Tightening is automatic.** After an agent-caused incident, or when an automatically accepted entry turns out to be wrong, the tier is tightened at once and the owner is told.
 
 The system can therefore never grant itself more freedom.

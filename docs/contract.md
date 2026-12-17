@@ -73,7 +73,7 @@ The yard is a git repository. The core creates it (and runs `git init`) if it do
 3. **Accepting.**
    - Memory kinds: write a `MemoryEntry` (using edited title/body if given).
    - `area`: add the area to `policy.codeAreas` with `tierInEffect: 0`. If an area with that id exists, replace its name, paths and description and keep its tiers.
-   - `tier`: apply the change. Loosening is only ever applied through an accepted `tier` item. A knowledge tier can never go below (looser than) its `cap`: reject with `invalid`.
+   - `tier`: apply the change. Loosening is only ever applied through an accepted `tier` item, apart from the automatic mapping of new files after a merge (see "New files are mapped after a merge"). A knowledge tier can never go below (looser than) its `cap`: reject with `invalid`.
    - `drift`, `budget`: no side effect yet beyond the status.
 4. **Tightening is automatic.** The core exposes an internal `tighten(projectId, target, reason, actor)` used by jobs later; it applies at once and logs `policy.tightened`. (Not on the public interface yet; export it from `src/core/index.ts`.)
 5. **Every mutation** appends to `activity.jsonl` and commits.
@@ -300,7 +300,7 @@ These override anything above that disagrees. Types: `BuildConfig`, `Project.bui
 
 The governing tier of a change is `changeTier(files, checks)`: the most restrictive among its files, and never 1 unless at least one check ran and all passed. Nothing happens at all unless the project's access is `act`.
 
-A new path in no area can inherit a tier from the rest of its change. `classifyPaths(policy, paths, specAreaIds)` is given the whole change. Its source is the strictest of the areas the accepted spec names (those that exist in the policy) and the governing areas of the change's `modified` and `deleted` paths; on a tie the first named area wins, then the first modified path in diff order. Every `added` or `renamed` path that matches no area, at any depth and at the repo root, then takes the source's area and tier and is marked `inherited: true`. There is no inheritance, and such paths stay in no area at tier 3, when there is no source, when the source is tier 0, or when any modified or deleted path (the old path of a rename included) is in no area. A new path that matches an area keeps that area's tier, so new files never lower a change's tier: a change that modifies a tier 3 file stays tier 3, and a change of only new files under a spec naming no area stays tier 3. Every `classifyPaths` call of the core passes the spec's `areaIds`, so the tier is the same when the change is decided. The card's required attention lists every inherited file.
+A new path in no area can inherit a tier from the rest of its change. `classifyPaths(policy, paths, specAreaIds)` is given the whole change. Its source is the strictest of the areas the accepted spec names (those that exist in the policy) and the governing areas of the change's `modified` and `deleted` paths; on a tie the first named area wins, then the first modified path in diff order. Every `added` or `renamed` path that matches no area, at any depth and at the repo root, then takes the source's area and tier and is marked `inherited: true`. There is no inheritance, and such paths stay in no area at tier 3, when there is no source, when the source is tier 0, or when any modified or deleted path (the old path of a rename included) is in no area. A new path that matches an area keeps that area's tier, so new files never lower a change's tier: a change that modifies a tier 3 file stays tier 3, and a change of only new files under a spec naming no area stays tier 3. Every `classifyPaths` call of the core passes the spec's `areaIds`, so the tier is the same when the change is decided. The card's required attention lists every inherited file. After the merge, each new file is mapped into an area by its exact path (see "New files are mapped after a merge").
 
 ### Where a build works
 
@@ -613,7 +613,7 @@ The shipyard can run the `intake` job ("Check GitHub") by itself, on a timer, fo
 
 ## The owner sets a code area's tier
 
-The owner can change the tier in effect of a code area from Edit project, without waiting for the policy pass to propose a `tier` item. Adding, renaming, removing or changing the paths of code areas still goes through `area` items, and knowledge-area tiers can still only change through `tier` items and `tighten`.
+The owner can change the tier in effect of a code area from Edit project, without waiting for the policy pass to propose a `tier` item. Adding, renaming or removing code areas still goes through `area` items (the owner changes an area's paths directly, see "New files are mapped after a merge"), and knowledge-area tiers can still only change through `tier` items and `tighten`.
 
 ### Core
 
@@ -636,6 +636,33 @@ The body is checked before the core is called (400 otherwise). It acts as the ow
 ### Web
 
 - **Edit project**: a "Code area tiers" section with one 0–3 selector per code area, showing the tier in effect and the proposed tier, if any. Raising a tier above its current value, or loosening it, shows a warning and needs a confirmation tick before saving. On save, after the project update, the page sends one tier request per changed area.
+
+## New files are mapped after a merge
+
+The owner chose this as a deliberate exception to "loosening always needs the owner" and to "policy changes are always tier 3": a new file is governed by an area, not by tier 3, from the change after the one that added it.
+
+### Core
+
+- After every merge the shipyard records, in the shipyard (`change.merged`) or on GitHub (`change.merged-outside`, from the GitHub check or from an Accept that finds the pull request merged), the core classifies the change's files again with `classifyPaths` against the current policy and the spec's `areaIds`.
+- An `added` or `renamed` file marked `inherited` gets its exact repo path added to the paths of its `areaId`.
+- Any other `added` or `renamed` file still in no area (no source, a tier 0 source, or a modified path in no area) gets its exact path added to the area `no-mapped`, name "no mapped". When that area is missing it is created at `tierInEffect: 1`; an existing one keeps the tier it has, also one the owner changed.
+- Only exact paths are added. Existing patterns are never widened or removed, and paths of deleted or renamed files stay. An exact path is the most specific pattern, so it outranks broader patterns in `matchArea`. A file name containing `*` or `?` is read as a glob.
+- The policy is saved in the same commit as the merge's records, and each changed area logs `policy.area-updated` or `policy.area-added` with the system actor `{ kind: "system", id: "policy" }`. No queue item is created. A merge that adds no unmapped file leaves `policy.yaml` unchanged.
+
+### The owner's remap
+
+- `setAreaPaths(projectId, areaId, paths, actor): Promise<Policy>` on `ShipyardCore` replaces a code area's paths.
+- Only a `human` via `web` (`forbidden` otherwise). An unknown project is `not_found`. An unknown area, no paths, an empty path, or a path that escapes the repository (absolute, or `..` above the root) is `invalid`. Paths are trimmed and duplicates dropped.
+- It saves the policy, logs `policy.area-updated` with the new paths and commits. Paths that would not change write nothing.
+- No MCP tool calls it.
+
+| Route | Body | Returns |
+|---|---|---|
+| `POST /api/projects/:id/areas/:areaId/paths` | `{ paths: string[] }` (at least one, none empty) | `{ policy: Policy }` |
+
+The body is checked before the core is called (400 otherwise). It acts as the owner.
+
+- **Project page**, Policy tab: each code area has an "Edit paths" editor, one path or glob per line.
 
 ## Answering a spec's open questions
 
