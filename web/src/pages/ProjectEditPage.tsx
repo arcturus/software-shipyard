@@ -67,6 +67,17 @@ function parseMinutes(text: string): number | undefined {
   return text.trim() !== "" && Number.isSafeInteger(value) && value >= MIN_SCHEDULE_MINUTES ? value : undefined;
 }
 
+/** A host the sandbox may reach: an exact name or a leading wildcard. Mirrors the core's check. */
+const SANDBOX_DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+/** One host per line or separated by commas; empty entries are dropped. */
+function parseDomains(text: string): string[] {
+  return text
+    .split(/[\n,]/)
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 function parseLabels(text: string): string[] {
   return text
     .split(",")
@@ -128,6 +139,8 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const [autoLearn, setAutoLearn] = useState(project.automation?.learnAfterMerge?.enabled ?? false);
   const [autoLearnBudget, setAutoLearnBudget] = useState(budgetText(project.automation?.learnAfterMerge?.budgetUsd));
   const [concurrency, setConcurrency] = useState(project.concurrency ?? 1);
+  const [sandboxOn, setSandboxOn] = useState(project.sandbox?.enabled ?? false);
+  const [sandboxDomains, setSandboxDomains] = useState((project.sandbox?.allowedDomains ?? []).join("\n"));
   const [scheduleOn, setScheduleOn] = useState(project.schedule?.intake?.enabled ?? false);
   const [scheduleMinutes, setScheduleMinutes] = useState(
     project.schedule?.intake ? String(project.schedule.intake.everyMinutes) : "",
@@ -181,6 +194,15 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     return before.enabled !== after.enabled || (after.enabled && before.budgetUsd !== after.budgetUsd);
   });
 
+  const domainList = parseDomains(sandboxDomains);
+  const badDomains = domainList.filter((d) => !SANDBOX_DOMAIN.test(d));
+  const sandboxError = badDomains.length
+    ? `Not a host name: ${badDomains.join(", ")}. Give names such as registry.npmjs.org or *.npmjs.org, without a scheme, path or port.`
+    : undefined;
+  const sandboxChanged =
+    sandboxOn !== (project.sandbox?.enabled ?? false) ||
+    domainList.join("\n") !== (project.sandbox?.allowedDomains ?? []).join("\n");
+
   const scheduleEvery = parseMinutes(scheduleMinutes);
   const scheduleError =
     scheduleOn && scheduleEvery === undefined ? `Give a whole number of minutes, at least ${MIN_SCHEDULE_MINUTES}.` : undefined;
@@ -211,7 +233,8 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     !autoBuildError &&
     !autoShapeError &&
     !autoLearnError &&
-    !scheduleError;
+    !scheduleError &&
+    !sandboxError;
 
   function setSignal(i: number, patch: Partial<SignalRow>) {
     setSignals(signals.map((s, j) => (j === i ? { ...s, ...patch } : s)));
@@ -248,6 +271,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     if (automationChanged) input.automation = nextAutomation;
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
     if (scheduleChanged) input.schedule = { intake: nextIntakeSchedule };
+    if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList };
     setBusy(true);
     setError(undefined);
     try {
@@ -660,8 +684,8 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
               <strong>These commands run on this machine with your rights, on code an agent wrote, before anyone has reviewed it.</strong>
             </p>
             <p>
-              A test run executes whatever the agent put in the code and the tests. The agent itself has no shell, but
-              these commands give its code one. Only list commands you would be willing to run on an unread change,
+              A test run executes whatever the agent put in the code and the tests. The agent itself has no shell
+              outside the sandbox below, but these commands run its code outside any sandbox. Only list commands you would be willing to run on an unread change,
               and keep secrets out of the environment the shipyard runs in. Only you can set these, and only here.
             </p>
           </div>
@@ -694,6 +718,56 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           {buildChanged ? (
             <p className="note note-info">You have changed the build commands. They take effect from the next build.</p>
           ) : null}
+        </fieldset>
+
+        <fieldset className="sandbox">
+          <legend>Shell for build agents</legend>
+          <p className="field-hint">
+            Off by default. When it is on, build and revise agents get a shell whose commands run in a sandbox
+            (bubblewrap and socat on Linux), so they can add a dependency and run the type check and tests while they
+            work. The setup and check commands above still run outside it, as before. Review and shaping agents never
+            get a shell.
+          </p>
+          <label className="radio">
+            <input type="checkbox" checked={sandboxOn} onChange={(e) => setSandboxOn(e.target.checked)} />
+            <span>
+              <strong>Give build and revise agents a sandboxed shell</strong>
+              <span className="field-hint">
+                If the sandbox cannot start on this machine, the job fails and says what is missing; commands never run
+                outside it.
+              </span>
+            </span>
+          </label>
+          <Field
+            label="Hosts the commands may reach"
+            hint="One per line: an exact name such as registry.npmjs.org, or a leading wildcard such as *.npmjs.org. Empty means no network at all."
+            error={show(sandboxError)}
+          >
+            <textarea
+              rows={Math.max(2, domainList.length + 1)}
+              value={sandboxDomains}
+              onChange={(e) => setSandboxDomains(e.target.value)}
+              placeholder="registry.npmjs.org"
+              spellCheck={false}
+            />
+          </Field>
+          <div className="note note-info">
+            <p>
+              <strong>What the commands can reach.</strong> They can write only in the build's worktree and in{" "}
+              <code>/tmp</code>. They can read the worktree, the Node installation and the system folders, but not the
+              rest of your home folder: not <code>~/.ssh</code>, <code>~/.claude</code>, the yard or other projects'
+              checkouts. Their environment has no GitHub token, Claude credential or owner token. They reach only the
+              hosts listed here.
+            </p>
+          </div>
+          <div className="note note-warn">
+            <p>
+              <strong>A listed host that accepts uploads can be used to send your source code out.</strong> The
+              commands can read the whole worktree, so list only hosts you need, such as a package registry, and
+              never a host where anyone can publish or paste. A change in which the agent adds a package or changes a
+              version in a <code>package.json</code> says so on its card and never merges without a person.
+            </p>
+          </div>
         </fieldset>
 
         <fieldset className="automation">

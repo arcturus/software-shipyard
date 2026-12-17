@@ -102,6 +102,7 @@ import {
   type ReviewInput,
   type ReviewKind,
   type ReviewRound,
+  type SandboxSettings,
   type ScheduleSettings,
   type SentBack,
   type SettleAssumptionInput,
@@ -550,6 +551,7 @@ export class Core implements ShipyardCore {
     const automation = input.automation !== undefined ? checkAutomation(input.automation) : undefined;
     const concurrency = input.concurrency !== undefined ? checkConcurrency(input.concurrency) : undefined;
     const schedule = input.schedule !== undefined ? checkSchedule(input.schedule) : undefined;
+    const sandbox = input.sandbox !== undefined ? checkSandbox(input.sandbox) : undefined;
 
     // A project that already has a checkout is never cloned again.
     const cloned = next.repo !== undefined && !this.loadProject(projectId).repo.path ? await this.cloneFor(projectId, next.repo) : undefined;
@@ -579,6 +581,7 @@ export class Core implements ShipyardCore {
         const merged: ScheduleSettings = { ...project.schedule, ...schedule };
         set("schedule", Object.keys(merged).length > 0 ? merged : undefined);
       }
+      if (sandbox !== undefined) set("sandbox", sandbox);
       if (input.mode !== undefined) {
         if (!input.mode || typeof input.mode !== "object") throw new ShipyardError("invalid", "The mode must be an object.");
         set("mode", checkMode({ ...project.mode, ...clean({ storage: input.mode.storage, access: input.mode.access }) }));
@@ -2721,7 +2724,10 @@ export class Core implements ShipyardCore {
         );
       }
       const outsideSpec = this.outsideSpec(project.id, work.id, files);
-      const tier = changeTier(files, checks);
+      const dependencies = await newDependencies(record.path, baseCommit, headCommit, files).catch(() => ({ added: [], changed: [] }));
+      const computedTier = changeTier(files, checks);
+      // A new or changed dependency brings code nobody in the shipyard read: it never merges without a person.
+      const tier: Tier = computedTier === 1 && dependencies.added.length + dependencies.changed.length > 0 ? 2 : computedTier;
       const ref = { type: "work" as const, id: work.id };
       const round = first || !existing ? 0 : roundsUsed(existing);
       const spec = this.specOf(project.id, work.id);
@@ -2745,7 +2751,7 @@ export class Core implements ShipyardCore {
           outsideSpec,
           escalated: first ? undefined : existing?.escalated,
           assumptions: specAssumptions(spec?.assumptions, spec?.assumptionRecords).filter((entry) => entry.state === "kept").length,
-          dependencies: await newDependencies(record.path, baseCommit, headCommit, files).catch(() => []),
+          dependencies,
         }),
         first,
       });
@@ -5790,7 +5796,7 @@ function requiredAttention(input: {
   outsideSpec: string[];
   escalated: string | undefined;
   assumptions: number;
-  dependencies: string[];
+  dependencies: { added: string[]; changed: string[] };
 }): string[] {
   const lines: string[] = [];
   if (input.escalated) lines.push(`${ESCALATED_PREFIX}${oneLine(input.escalated)}`);
@@ -5806,7 +5812,8 @@ function requiredAttention(input: {
   if (input.assumptions > 0) lines.push(`Built on ${input.assumptions} assumption(s) of the shaping agent.`);
   const deleted = input.files.filter((file) => file.status === "deleted").map((file) => `\`${file.path}\``);
   if (deleted.length) lines.push(`Deletes ${shortList(deleted)}.`);
-  if (input.dependencies.length) lines.push(`New dependency: ${shortList(input.dependencies)}.`);
+  if (input.dependencies.added.length) lines.push(`New dependency: ${shortList(input.dependencies.added)}.`);
+  if (input.dependencies.changed.length) lines.push(`Changed dependency version: ${shortList(input.dependencies.changed)}.`);
   return lines;
 }
 
@@ -5865,11 +5872,18 @@ async function lineCounts(cwd: string, base: string, head: string): Promise<{ ad
 const DEPENDENCY_LISTS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] as const;
 
 /**
- * Packages a change adds to the dependency lists of a `package.json`: a name in one of the lists at
- * `head` that was in none of them at `base`. Other manifests are not looked at.
+ * Packages a change adds to the dependency lists of a `package.json` (a name in one of the lists at
+ * `head` that was in none of them at `base`), and packages whose version specifier it alters in a
+ * list. Lockfiles and other manifests are not looked at.
  */
-async function newDependencies(cwd: string, base: string, head: string, files: ChangedFile[]): Promise<string[]> {
-  const found: string[] = [];
+async function newDependencies(
+  cwd: string,
+  base: string,
+  head: string,
+  files: ChangedFile[],
+): Promise<{ added: string[]; changed: string[] }> {
+  const added: string[] = [];
+  const changed: string[] = [];
   for (const file of files) {
     if (file.status === "deleted" || !(file.path === "package.json" || file.path.endsWith("/package.json"))) continue;
     const after = await jsonAt(cwd, head, file.path);
@@ -5877,12 +5891,16 @@ async function newDependencies(cwd: string, base: string, head: string, files: C
     const before = await jsonAt(cwd, base, file.path);
     const known = new Set(DEPENDENCY_LISTS.flatMap((list) => Object.keys(objectOf(before?.[list]))));
     for (const list of DEPENDENCY_LISTS) {
-      for (const name of Object.keys(objectOf(after[list]))) {
-        if (!known.has(name)) found.push(`\`${name}\` in \`${file.path}\``);
+      const was = objectOf(before?.[list]);
+      for (const [name, spec] of Object.entries(objectOf(after[list]))) {
+        if (!known.has(name)) added.push(`\`${name}\` in \`${file.path}\``);
+        else if (Object.hasOwn(was, name) && JSON.stringify(was[name]) !== JSON.stringify(spec)) {
+          changed.push(`\`${name}\` (\`${String(was[name])}\` to \`${String(spec)}\`) in \`${file.path}\``);
+        }
       }
     }
   }
-  return [...new Set(found)];
+  return { added: [...new Set(added)], changed: [...new Set(changed)] };
 }
 
 /** A JSON object stored at `file` in `commit`, or undefined when there is none. */
@@ -6081,6 +6099,31 @@ function checkSchedule(schedule: unknown): ScheduleSettings {
     result.intake = { enabled: entry.enabled, everyMinutes: entry.everyMinutes };
   }
   return result;
+}
+
+/** A host name of letters, digits and dashes, optionally after a leading `*.`; nothing else. */
+const SANDBOX_DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+/** The sandbox setting: enabled, and hosts that are exact names or a leading wildcard. No scheme, path, port or bare `*`. */
+function checkSandbox(sandbox: unknown): SandboxSettings {
+  const entry = sandbox as { enabled?: unknown; allowedDomains?: unknown } | null;
+  if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") {
+    throw new ShipyardError("invalid", "The sandbox setting needs enabled (true or false) and allowedDomains.");
+  }
+  const domains = entry.allowedDomains ?? [];
+  if (!Array.isArray(domains) || !domains.every((domain) => typeof domain === "string")) {
+    throw new ShipyardError("invalid", "The sandbox's allowed domains must be a list of host names.");
+  }
+  const cleaned = domains.map((domain: string) => domain.trim().toLowerCase()).filter(Boolean);
+  for (const domain of cleaned) {
+    if (domain.length > 253 || !SANDBOX_DOMAIN.test(domain)) {
+      throw new ShipyardError(
+        "invalid",
+        `"${domain}" is not an allowed domain. Give a host name such as registry.npmjs.org, or a leading wildcard such as *.npmjs.org, without a scheme, path or port.`,
+      );
+    }
+  }
+  return { enabled: entry.enabled, allowedDomains: [...new Set(cleaned)] };
 }
 
 /** Whole minutes since 1970-01-01 UTC. */

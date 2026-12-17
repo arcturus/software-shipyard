@@ -16,7 +16,18 @@ import {
   type WorkItem,
   type WorkSpec,
 } from "../core/types.js";
-import { buildOutputSchema, cardInstruction, findingLine, list, memoryBlock, memoryForSpec, type BuildDeps } from "./build.js";
+import {
+  SANDBOX_CLAIMS,
+  buildOutputSchema,
+  cardInstruction,
+  findingLine,
+  list,
+  memoryBlock,
+  memoryForSpec,
+  sandboxLines,
+  sandboxOf,
+  type BuildDeps,
+} from "./build.js";
 import {
   LENGTH_RULE,
   cardSchema,
@@ -148,13 +159,7 @@ export function reviseInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...(checks.length
-      ? [
-          "You cannot run anything. After you finish, the shipyard runs these commands again, and each must succeed:",
-          "",
-          ...checks.map((command) => `- \`${command}\``),
-        ]
-      : ["The project has no checks configured, so nothing will be run on your revision. Read your own work carefully."]),
+    ...checksSection(project, checks),
     "",
     "## What to return",
     "",
@@ -166,10 +171,34 @@ export function reviseInstructions(input: {
     "- `answers`: one entry for each blocking finding, with its title copied from the review, `fixed` or `declined`, and what you changed and where, or the evidence that the finding is wrong. Add an entry for any suggestion you acted on.",
     "- `notes`: anything the next reviewer should know. Empty if none.",
     "",
-    "The change will be reviewed again, against the code. Do not claim that tests pass or that anything was run: you cannot run them.",
+    claimLine(project),
   ]
     .filter((line, index, lines) => !(line === "" && lines[index - 1] === ""))
     .join("\n");
+}
+
+/** The "Checks" section of a revision: the shell when the sandbox is on, then the commands the shipyard runs. */
+function checksSection(project: Project, checks: string[]): string[] {
+  const sandbox = sandboxOf(project);
+  return [
+    ...(sandbox ? sandboxLines(sandbox) : []),
+    ...(checks.length
+      ? [
+          sandbox
+            ? "After you finish, the shipyard also runs these commands again, outside the sandbox, and each must succeed:"
+            : "You cannot run anything. After you finish, the shipyard runs these commands again, and each must succeed:",
+          "",
+          ...checks.map((command) => `- \`${command}\``),
+        ]
+      : ["The project has no checks configured, so nothing will be run on your revision. Read your own work carefully."]),
+  ];
+}
+
+/** The last line of a revision's instructions. */
+function claimLine(project: Project): string {
+  return `The change will be reviewed again, against the code. ${
+    sandboxOf(project) ? SANDBOX_CLAIMS : "Do not claim that tests pass or that anything was run: you cannot run them."
+  }`;
 }
 
 /**
@@ -264,13 +293,7 @@ export function updateReviseInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...(checks.length
-      ? [
-          "You cannot run anything. After you finish, the shipyard runs these commands again, and each must succeed:",
-          "",
-          ...checks.map((command) => `- \`${command}\``),
-        ]
-      : ["The project has no checks configured, so nothing will be run on your revision. Read your own work carefully."]),
+    ...checksSection(project, checks),
     "",
     "## What to return",
     "",
@@ -282,7 +305,7 @@ export function updateReviseInstructions(input: {
     `- \`answers\`: one entry for each ${sentBack.reason === "conflict" ? "conflicting file, with its path" : "failing command, with the command"} as \`finding\`, \`fixed\`, and what you did.`,
     "- `notes`: anything the next reviewer should know. Empty if none.",
     "",
-    "The change will be reviewed again, against the code. Do not claim that tests pass or that anything was run: you cannot run them.",
+    claimLine(project),
   ]
     .filter((line, index, lines) => !(line === "" && lines[index - 1] === ""))
     .join("\n");
@@ -385,6 +408,7 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
       // The revising agent is a build agent: it gets the build guides, after the shipyard's own instructions.
       instructions = withGuides(instructions, ctx.guides, "build");
       const writeGuard = writeGuardFor(ctx, workspace, deps.isIgnored);
+      const sandbox = sandboxOf(ctx.project);
 
       const runAgent = async (text: string, repairRound?: number): Promise<ReviseOutput> => {
         const { output } = await runWorkerTask(ctx, {
@@ -396,6 +420,7 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
           what: "an account of the revision",
           access: "write",
           writeGuard,
+          ...(sandbox ? { sandbox } : {}),
           ...(repairRound ? { repairRound } : {}),
         });
         return output;

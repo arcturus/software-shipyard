@@ -17,6 +17,7 @@ import {
   type GuideRole,
   type JobContext,
   type LengthOverrun,
+  type SandboxSettings,
   type SubmitOptions,
   type WorkChange,
   type WorkerResult,
@@ -79,6 +80,8 @@ export async function runWorkerTask<T>(
     /** Default read-only. "write" is for a build, with `cwd` a build worktree. */
     access?: "read-only" | "write";
     writeGuard?: (relativePath: string) => string | undefined;
+    /** write only: the project's sandbox setting, giving the agent a sandboxed shell when it is on. */
+    sandbox?: SandboxSettings;
     /** Set for a repair round after failing checks: it is named in the transcript's task marker. */
     repairRound?: number;
   },
@@ -93,6 +96,7 @@ export async function runWorkerTask<T>(
       cwd: options.cwd,
       access: options.access ?? "read-only",
       ...(options.writeGuard ? { writeGuard: options.writeGuard } : {}),
+      ...(options.sandbox && options.access === "write" ? { sandbox: options.sandbox } : {}),
       outputSchema: options.jsonSchema,
       budgetUsd: ctx.remainingBudgetUsd(),
       maxTurns: options.maxTurns,

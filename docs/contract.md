@@ -306,7 +306,7 @@ A new path in no area can inherit a tier. `classifyPaths(policy, paths, specArea
 
 - The project's checkout (`repo.path`) must be a git repository. A build never touches its working tree.
 - Each build gets a git worktree at `<yard>/.state/worktrees/<projectId>/<workItemId>` on a new branch `shipyard/<workItemId>`, created from the tip of the default branch (`repo.defaultBranch`, or the checkout's current branch when unset). A leftover worktree or branch of the same name from an earlier attempt is removed first.
-- The agent has file tools only and can write only inside the worktree. It has no shell, no git and no network. The shipyard makes the commits, as `Shipyard <shipyard@localhost>`, and runs the checks.
+- The agent has file tools only and can write only inside the worktree. It has no shell, no git and no network, unless the project's sandbox is on (see "Sandboxed shell for build and revise agents"). The shipyard makes the commits, as `Shipyard <shipyard@localhost>`, and runs the checks.
 - The shipyard does not push anything. Merging is local; pushing stays with the owner.
 
 ### Core
@@ -824,3 +824,39 @@ The shipyard keeps a local copy of a project that only has a remote. Checkouts l
 
 - **New project**: with a remote and no path, a note says the project is added only once the clone exists.
 - **Edit project**: a Checkout section, for a project with a path and a remote, with "Take to main branch" and a "Discard local changes" checkbox.
+
+## Sandboxed shell for build and revise agents
+
+These override anything above that disagrees, in particular "no shell, no git and no network" for a build agent. Types: `SandboxSettings`, `Project.sandbox`, `UpdateProjectInput.sandbox`, `WorkerTask.sandbox`.
+
+### Setting
+
+- `Project.sandbox?: { enabled: boolean; allowedDomains: string[] }`. Absent means off. Only the owner sets it, through `updateProject` (`forbidden` otherwise); `createProject` ignores it. `PATCH /api/projects/:id` accepts `sandbox`, replacing the stored one. There is no MCP tool for it.
+- `allowedDomains`: exact host names (`registry.npmjs.org`) or a leading wildcard (`*.npmjs.org`), stored lower-case without duplicates. Anything else is `invalid`: a scheme, a path, a port, a bare `*`. Empty means no network.
+
+### Jobs
+
+- `build` and `revise` pass the setting as `WorkerTask.sandbox`, only on their `access: "write"` runs and only when it is on. Their shorten rounds, and every other job (review, shape, learn, relearn), get no shell.
+- With the setting on, the instructions replace "you cannot run anything" with a description of the sandbox and an instruction to run the project's type check and tests before finishing and report what they printed. The shipyard still runs setup and checks afterwards, on the host, outside the sandbox, as before.
+- A build with the shell does not fail for files git ignores (an install's `node_modules`, test output): the agent's commands make them, as setup does. Writes with Write, Edit and the delete tool keep every rule, including the refusal of ignored paths.
+
+### Worker
+
+- With `WorkerTask.sandbox.enabled` on a write task, `claudeOptions` adds `Bash` to the tools, takes it off `disallowedTools`, uses a system prompt that describes the sandbox, and sets the SDK's `sandbox` option (`sandboxSettings` in `src/worker/sandbox.ts`): `failIfUnavailable: true`, `allowUnsandboxedCommands: false`, `autoAllowBashIfSandboxed: false` (every command still goes to the gate), `network.allowedDomains` from the setting, writes allowed only to the worktree and `/tmp` (the worktree's `.git` is denied), reads of the home folder denied. The worktree, and the Node installation (found from `process.execPath`) or npm's prefix (`npm_config_prefix`) when they sit under the home folder, are added back as readable. Without the setting, or off, the options are exactly as before and Bash stays denied.
+- The Claude Code process, and so every command, gets a filtered `env` (`sandboxEnv`): no variable whose name looks like a secret (token, secret, password, credential, key, auth), none starting with `SHIPYARD_`, `GH_` or `GITHUB_`, and `npm_config_cache=/tmp/shipyard-npm-cache`, because the home folder's npm cache is neither readable nor writable inside. Claude Code then signs in from its login on disk; a login kept only in `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` does not reach it.
+- `writeGate(root, writeGuard, sandboxed)` allows `Bash` only when `sandboxed`, and refuses a call with `dangerouslyDisableSandbox` or `run_in_background` set, or without a command. A prompt for anything else, including a host that is not listed, is denied, so a headless run never widens the sandbox.
+- Before starting, the worker checks that the sandbox can run (`sandboxUnavailable`): on Linux `bwrap` (bubblewrap) and `socat` must be on the `PATH`; macOS has its own; other platforms are refused. When it cannot, the run throws a `WorkerError` naming what is missing and the job fails; no command runs. A start failure inside the SDK is also a `WorkerError`.
+- The job log shows each command as `Running <command>`.
+- Not covered: the yard or checkouts outside the home folder stay readable to commands; the host needs `bubblewrap`, `socat` and `ripgrep` installed by the owner.
+
+### Change tier
+
+- `newDependencies` lists packages a change adds to a `package.json` dependency list and packages whose version specifier it alters. Lockfiles and other manifests do not count. The card says `New dependency: …` and `Changed dependency version: …`, and a change that would be tier 1 with any of them is tier 2.
+
+### Tests
+
+- `SHIPYARD_SANDBOX_SMOKE=1 npx vitest run test/worker.test.ts` runs real commands through the real worker and sandbox (it costs money, like `SHIPYARD_SMOKE`): writes in and out of the worktree, reads of `~/.ssh` and a yard under the home folder, `node --version` and `npm --version`, the network with no host, with `registry.npmjs.org` and with `*.npmjs.org`, the environment, and this repository's `npx tsc --noEmit` and `npm test`.
+
+### Web
+
+- **Edit project**: a "Shell for build agents" section with the switch and the hosts, what the commands can and cannot reach, and a warning that a listed host that accepts uploads can be used to send source code out.

@@ -13,6 +13,7 @@ import {
   type Project,
   type QueueItem,
   type ReviewFinding,
+  type SandboxSettings,
   type SpecAssumptionRecord,
   type SpecQuestion,
   type WorkItem,
@@ -149,6 +150,7 @@ export function buildInstructions(input: {
 }): string {
   const { project, item, spec, areas, cited, decisions, rejected } = input;
   const checks = project.build?.checks ?? [];
+  const sandbox = sandboxOf(project);
   const closed = areas.filter((area) => area.tierInEffect === 0);
   const citedIds = new Set(cited.map(({ entry }) => `${entry.kind}/${entry.id}`));
   const otherDecisions = decisions.filter((entry) => !citedIds.has(`decision/${entry.id}`));
@@ -289,9 +291,12 @@ export function buildInstructions(input: {
       : []),
     "## Checks",
     "",
+    ...(sandbox ? sandboxLines(sandbox) : []),
     ...(checks.length
       ? [
-          "You cannot run anything. After you finish, the shipyard runs these commands in this working copy, and each must succeed:",
+          sandbox
+            ? "After you finish, the shipyard also runs these commands in this working copy, outside the sandbox, and each must succeed:"
+            : "You cannot run anything. After you finish, the shipyard runs these commands in this working copy, and each must succeed:",
           "",
           ...checks.map((command) => `- \`${command}\``),
           "",
@@ -316,13 +321,34 @@ export function buildInstructions(input: {
     "- `criteria`: one entry for each acceptance criterion, with its text copied exactly, whether the change meets it, and how (the file and test) or why not. Say `met: false` when you are not sure.",
     "- `notes`: anything the reviewer should know: what you left undone, a write that was refused, a doubt, a risk, an open question you met. Empty if none.",
     "",
-    "Do not claim that tests pass or that anything was run: you cannot run them.",
+    sandbox ? SANDBOX_CLAIMS : "Do not claim that tests pass or that anything was run: you cannot run them.",
   ]
     .filter((line, index, lines) => !(line === "" && lines[index - 1] === ""))
     .join("\n");
 }
 
 // ----------------------------------------------------------------- helpers
+
+/** The project's sandbox setting when it is on; undefined when it is absent or off. */
+export function sandboxOf(project: Project): SandboxSettings | undefined {
+  return project.sandbox?.enabled === true ? project.sandbox : undefined;
+}
+
+/** What a build or revise agent with the sandboxed shell is told under "Checks", in place of "you cannot run anything". */
+export function sandboxLines(sandbox: SandboxSettings): string[] {
+  const hosts = sandbox.allowedDomains.length
+    ? `only these hosts: ${sandbox.allowedDomains.map((domain) => `\`${domain}\``).join(", ")}`
+    : "no host at all";
+  return [
+    `You have a shell, the Bash tool. Its commands run in a sandbox: they can write only in this working copy and \`/tmp\`, cannot read the rest of the home folder, have no secrets in their environment, and can reach ${hosts}. Do not try to get around it; when a command is refused, work without it and say so in \`notes\`.`,
+    "",
+    "Before you finish, run the project's type check and tests with it, and fix what fails. Report what they actually printed in `notes`.",
+    "",
+  ];
+}
+
+/** The last line of the instructions for an agent with the sandboxed shell. */
+export const SANDBOX_CLAIMS = "Report only results of commands you actually ran, as they printed them. Do not claim that anything passes that you did not run.";
 
 /** One finding on one line: title, place, detail. */
 export function findingLine(finding: ReviewFinding): string {
@@ -443,6 +469,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
       );
 
       const writeGuard = writeGuardFor(ctx, workspace, deps.isIgnored);
+      const sandbox = sandboxOf(ctx.project);
 
       const runAgent = async (instructions: string, repairRound?: number): Promise<BuildOutput> => {
         const { output } = await runWorkerTask(ctx, {
@@ -454,6 +481,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
           what: "an account of the change",
           access: "write",
           writeGuard,
+          ...(sandbox ? { sandbox } : {}),
           ...(repairRound ? { repairRound } : {}),
         });
         return output;
@@ -467,7 +495,8 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
         instructions: base,
         runAgent,
         commitMessage: `${item.title}\n\nBuilt by the shipyard for work item ${workItemId}.`,
-        freshWorktree: true,
+        // With the shell, the agent's own commands (an install, a test run) leave ignored files, as setup does.
+        freshWorktree: !sandbox,
       });
 
       // The change goes to review. The core computes files, tier and outsideSpec from git and the policy,

@@ -87,6 +87,8 @@ export interface Project {
    * Absent, or a role absent, means none.
    */
   guides?: ProjectGuides;
+  /** A sandboxed shell for build and revise agents. Owner only. Absent means off. */
+  sandbox?: SandboxSettings;
   /** How the project entered: shape (new) or relearn (existing). */
   entry: "shape" | "relearn";
   createdAt: string;
@@ -103,6 +105,19 @@ export interface BuildConfig {
   setup: string[];
   /** Each must exit 0 for the change to be proposed, e.g. `npm run typecheck`, `npm test`. */
   checks: string[];
+}
+
+/**
+ * When `enabled`, build and revise agents get a shell (Bash) whose commands run inside the sandbox
+ * runtime of the Claude Agent SDK (bubblewrap and socat on Linux). The commands can write only to
+ * the worktree and `/tmp`, cannot read the home folder (except the worktree and a Node installation
+ * under it), get no secrets in their environment, and reach only `allowedDomains`: exact host names
+ * (`registry.npmjs.org`) or a leading wildcard (`*.npmjs.org`). Empty means no network. A job whose
+ * sandbox cannot start fails; commands never run unsandboxed.
+ */
+export interface SandboxSettings {
+  enabled: boolean;
+  allowedDomains: string[];
 }
 
 /** One automation switch. `budgetUsd` is the budget of each job it starts; it must be > 0 when on. */
@@ -200,6 +215,8 @@ export interface UpdateProjectInput {
   concurrency?: number;
   /** Each setting given replaces the stored one; a setting not given is left as it is. */
   schedule?: ScheduleSettings;
+  /** Replaces the stored sandbox setting. */
+  sandbox?: SandboxSettings;
 }
 
 /** The range of `Project.concurrency`. */
@@ -1400,7 +1417,8 @@ export function tooLongMessage(overruns: readonly LengthOverrun[]): string {
 /**
  * A task given to an agent.
  * - read-only: read and search tools only, inside `cwd`.
- * - write: also create and edit files, inside `cwd` only. Still no commands, no git, no network.
+ * - write: also create and edit files, inside `cwd` only. No commands, no git, no network, unless
+ *   `sandbox` is on: then commands run in the sandbox it describes.
  *   `cwd` must be a build worktree, never a project's own checkout.
  */
 export interface WorkerTask {
@@ -1414,6 +1432,11 @@ export interface WorkerTask {
    * The worker itself always refuses paths outside `cwd` and anything under `.git`.
    */
   writeGuard?: (relativePath: string) => string | undefined;
+  /**
+   * write only: the project's sandbox setting. When it is enabled the agent also gets a shell whose
+   * commands run in the sandbox (see `SandboxSettings`). Absent or off: no shell, as before.
+   */
+  sandbox?: SandboxSettings;
   /** JSON Schema the final output must match. */
   outputSchema: Record<string, unknown>;
   budgetUsd: number;
