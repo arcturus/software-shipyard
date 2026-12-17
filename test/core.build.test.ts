@@ -463,13 +463,13 @@ describe("proposing a change", () => {
     await expectCode(core.propose("ship", { kind: "change", title: "t", body: "b", payload: { workItemId, checks: [] } }, agent), "forbidden");
     await expectCode(core.propose("ship", { kind: "change", title: "t", body: "b", payload: { workItemId, checks: [] } }, owner), "forbidden");
 
-    const { job, item } = await build(workItemId, { "src/hello.ts": "export const hello = 1;\n", "extra.txt": "x\n" });
+    const { job, item } = await build(workItemId, { "src/hello.ts": "export const hello = 1;\n", "loose.txt": "changed\n" });
     expect(job.status).toBe("succeeded");
     const payload = item!.payload as ChangePayload;
     expect(payload.branch).toBe(`shipyard/${workItemId}`);
     expect(payload.baseCommit).toBe(git(["rev-parse", "main"]));
     expect(payload.headCommit).toBe(git(["rev-parse", `shipyard/${workItemId}`]));
-    expect(payload.files.map((file) => `${file.path}:${file.tier}`).sort()).toEqual(["extra.txt:3", "src/hello.ts:2"]);
+    expect(payload.files.map((file) => `${file.path}:${file.tier}`).sort()).toEqual(["loose.txt:3", "src/hello.ts:2"]);
     expect(payload.tier).toBe(3); // a path in no area is governed as tier 3
     expect(item).toMatchObject({ kind: "change", status: "pending", tier: 3 });
     expect(payload.outsideSpec).toEqual(["(no area)"]);
@@ -639,43 +639,70 @@ describe("changes built from an automatically accepted spec", () => {
     expect(fs.readFileSync(path.join(repoPath, "loose.txt"), "utf8")).toBe("loose\n");
   });
 
-  it("are held when a new file sits in a folder no area pattern names directly", async () => {
+  it("merge with no person when new files in a new subfolder or at the root take the tier of the rest of the change", async () => {
     const workItemId = await autoReadyWork(["docs"]);
-    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "docs-extra/x.md": "x\n" });
-    expect(item).toMatchObject({ status: "pending" });
-    expect(change!.files.find((file) => file.path === "docs-extra/x.md")).toMatchObject({ areaId: null, tier: 3 });
-    expect(change!.escalated).toContain("(no area)");
-    expect(await status(workItemId)).toBe("change-review");
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "docs-extra/sub/x.md": "x\n", "top.txt": "x\n" });
+    expect(item).toMatchObject({ status: "accepted", tier: 1, decision: { mode: "auto", by: { kind: "system" } } });
+    expect(change!.files.find((file) => file.path === "docs-extra/sub/x.md")).toEqual({ path: "docs-extra/sub/x.md", status: "added", areaId: "docs", tier: 1, inherited: true });
+    expect(change!.files.find((file) => file.path === "top.txt")).toEqual({ path: "top.txt", status: "added", areaId: "docs", tier: 1, inherited: true });
+    expect(change!.escalated).toBeUndefined();
+    expect(await status(workItemId)).toBe("done");
   });
 
-  it("merge with no person when a new file takes the tier 1 area of its folder, and the card lists it", async () => {
+  it("merge with no person when a new test sits in a folder that mixes tiers and the rest of the change is tier 1", async () => {
+    await area("core-tests", ["test/core.test.ts"], 3);
+    const workItemId = await autoReadyWork(["docs"]);
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "test/new.test.ts": "it();\n" });
+    expect(item).toMatchObject({ status: "accepted", tier: 1, decision: { mode: "auto", by: { kind: "system" } } });
+    expect(change!.files.find((file) => file.path === "test/new.test.ts")).toEqual({ path: "test/new.test.ts", status: "added", areaId: "docs", tier: 1, inherited: true });
+    expect(change!.card!.attention).toContain("New paths in no area that took the tier of the rest of the change: `test/new.test.ts` (docs, tier 1).");
+    expect(await status(workItemId)).toBe("done");
+  });
+
+  it("merge with no person when a new file takes the tier 1 area the spec names, and the card lists it", async () => {
     await area("tests", ["test/existing.test.ts"], 1);
     const workItemId = await autoReadyWork(["tests"]);
     const { item, change } = await build(workItemId, { "test/new.test.ts": "it();\n" });
     expect(item).toMatchObject({ status: "accepted", tier: 1, decision: { mode: "auto", by: { kind: "system" } } });
     expect(change!.files).toEqual([{ path: "test/new.test.ts", status: "added", areaId: "tests", tier: 1, inherited: true }]);
     expect(change!.escalated).toBeUndefined();
-    expect(change!.card!.attention).toContain("New paths in no area that took the area and tier of their folder: `test/new.test.ts` (tests, tier 1).");
+    expect(change!.card!.attention).toContain("New paths in no area that took the tier of the rest of the change: `test/new.test.ts` (tests, tier 1).");
     expect(await status(workItemId)).toBe("done");
   });
 
-  it("new files inherit only beside an area pattern, at the strictest tier there; other unmapped paths stay tier 3", async () => {
-    write(repoPath, "test/old.test.ts", "old\n");
-    write(repoPath, "test/gone.test.ts", "gone\n");
+  it("are held when a new file matches a tier 3 area, which it keeps without inheriting", async () => {
+    await area("strict", ["strict"], 3);
+    const workItemId = await autoReadyWork(["docs"]);
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "strict/new.md": "x\n" });
+    expect(change!.files.find((file) => file.path === "strict/new.md")).toEqual({ path: "strict/new.md", status: "added", areaId: "strict", tier: 3 });
+    expect(change!.tier).toBe(3);
+    expect(item).toMatchObject({ status: "pending", tier: 3 });
+    expect(await status(workItemId)).toBe("change-review");
+  });
+
+  it("are held when the change modifies a path in no area: new files then stay in no area", async () => {
+    const workItemId = await autoReadyWork(["docs"]);
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "loose.txt": "changed\n", "docs-extra/x.md": "x\n" });
+    expect(change!.files.find((file) => file.path === "docs-extra/x.md")).toEqual({ path: "docs-extra/x.md", status: "added", areaId: null, tier: 3 });
+    expect(item).toMatchObject({ status: "pending" });
+    expect(await status(workItemId)).toBe("change-review");
+  });
+
+  it("new files take the strictest tier of the rest of the change; they never lower it", async () => {
+    write(repoPath, "lib/core.ts", "core\n");
     git(["add", "-A"]);
     git(["commit", "-q", "-m", "more"]);
     await area("tests", ["test/existing.test.ts"], 1);
-    await area("lib-tests", ["lib/helper.test.ts"], 1);
     await area("lib-core", ["lib/core.ts"], 3);
     // "app" keeps the spec from being accepted automatically: the owner accepts it.
-    const workItemId = await readyWork(["tests", "lib-tests", "app"]);
+    const workItemId = await readyWork(["tests", "docs", "app"]);
     run = async (ctx) => {
       const workspace = await ctx.openWorkspace(workItemId);
       write(workspace.path, "top.txt", "x\n");
-      write(workspace.path, "test/old.test.ts", "changed\n");
-      fs.rmSync(path.join(workspace.path, "test/gone.test.ts"));
-      fs.renameSync(path.join(workspace.path, "loose.txt"), path.join(workspace.path, "test/moved.test.ts"));
-      write(workspace.path, "lib/new.ts", "x\n");
+      write(workspace.path, "lib/core.ts", "changed\n");
+      fs.mkdirSync(path.join(workspace.path, "test"));
+      fs.renameSync(path.join(workspace.path, "docs/readme.md"), path.join(workspace.path, "test/moved.test.ts"));
+      write(workspace.path, "lib/deep/new.ts", "x\n");
       await ctx.commitWorkspace(workItemId, "Build");
       await ctx.submitChange(workItemId, { account: "Done.", checks: passed });
       return { summary: "built" };
@@ -685,16 +712,25 @@ describe("changes built from an automatically accepted spec", () => {
     await settle();
     const change = await changeOf(workItemId);
     const byPath = Object.fromEntries(change.files.map((file) => [file.path, file]));
-    expect(byPath["top.txt"]).toEqual({ path: "top.txt", status: "added", areaId: null, tier: 3 });
-    expect(byPath["test/old.test.ts"]).toEqual({ path: "test/old.test.ts", status: "modified", areaId: null, tier: 3 });
-    expect(byPath["test/gone.test.ts"]).toEqual({ path: "test/gone.test.ts", status: "deleted", areaId: null, tier: 3 });
-    expect(byPath["loose.txt"]).toEqual({ path: "loose.txt", status: "deleted", areaId: null, tier: 3 });
-    expect(byPath["test/moved.test.ts"]).toEqual({ path: "test/moved.test.ts", status: "renamed", areaId: "tests", tier: 1, inherited: true });
-    expect(byPath["lib/new.ts"]).toEqual({ path: "lib/new.ts", status: "added", areaId: "lib-core", tier: 3, inherited: true });
+    expect(byPath["lib/core.ts"]).toEqual({ path: "lib/core.ts", status: "modified", areaId: "lib-core", tier: 3 });
+    expect(byPath["docs/readme.md"]).toEqual({ path: "docs/readme.md", status: "deleted", areaId: "docs", tier: 1 });
+    expect(byPath["top.txt"]).toEqual({ path: "top.txt", status: "added", areaId: "lib-core", tier: 3, inherited: true });
+    expect(byPath["test/moved.test.ts"]).toEqual({ path: "test/moved.test.ts", status: "renamed", areaId: "lib-core", tier: 3, inherited: true });
+    expect(byPath["lib/deep/new.ts"]).toEqual({ path: "lib/deep/new.ts", status: "added", areaId: "lib-core", tier: 3, inherited: true });
     expect(change.tier).toBe(3);
-    const line = change.card!.attention.find((entry) => entry.startsWith("New paths in no area that took the area and tier of their folder:"));
-    expect(line).toContain("`test/moved.test.ts` (tests, tier 1)");
-    expect(line).toContain("`lib/new.ts` (lib-core, tier 3)");
+    const line = change.card!.attention.find((entry) => entry.startsWith("New paths in no area that took the tier of the rest of the change:"));
+    expect(line).toContain("`top.txt` (lib-core, tier 3)");
+    expect(line).toContain("`test/moved.test.ts` (lib-core, tier 3)");
+  });
+
+  it("new files stay in no area at tier 3 when the change has only new files and the spec names no area", async () => {
+    const workItemId = await readyWork([]);
+    const { change } = await build(workItemId, { "fresh/a.ts": "x\n", "b.txt": "x\n" });
+    expect(change!.files).toEqual([
+      { path: "b.txt", status: "added", areaId: null, tier: 3 },
+      { path: "fresh/a.ts", status: "added", areaId: null, tier: 3 },
+    ]);
+    expect(change!.tier).toBe(3);
   });
 
   it("are held for a person when they touch a path at a tier other than 1", async () => {

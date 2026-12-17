@@ -5808,7 +5808,7 @@ function requiredAttention(input: {
   if (unmapped.length) lines.push(`Paths in ${NO_AREA}, governed as tier 3: ${shortList(unmapped)}.`);
   // Every one is listed: each is a tier the policy did not set.
   const inherited = input.files.filter((file) => file.inherited).map((file) => `\`${file.path}\` (${file.areaId}, tier ${file.tier})`);
-  if (inherited.length) lines.push(`New paths in no area that took the area and tier of their folder: ${inherited.join(", ")}.`);
+  if (inherited.length) lines.push(`New paths in no area that took the tier of the rest of the change: ${inherited.join(", ")}.`);
   if (input.assumptions > 0) lines.push(`Built on ${input.assumptions} assumption(s) of the shaping agent.`);
   const deleted = input.files.filter((file) => file.status === "deleted").map((file) => `\`${file.path}\``);
   if (deleted.length) lines.push(`Deletes ${shortList(deleted)}.`);

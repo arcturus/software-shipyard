@@ -78,53 +78,51 @@ export function governingTier(policy: Policy, repoPath: string): { areaId: strin
   return match ? { areaId: match.area.id, tier: match.area.tierInEffect } : { areaId: null, tier: 3 };
 }
 
-/** The folder a pattern names its entry in, when that folder is written without wildcards. */
-function literalParent(pattern: string): string | undefined {
-  const cleaned = normalizePath(pattern);
-  const slash = cleaned.lastIndexOf("/");
-  if (slash <= 0) return undefined;
-  const parent = cleaned.slice(0, slash);
-  return /[*?]/.test(parent) ? undefined : parent;
-}
-
 /**
- * The area a new path in no area inherits: one whose pattern sits directly in the path's folder.
- * Inheritance needs such an area that the spec names or that is at tier 1; the strictest area
- * with a pattern in that folder then governs. Never at the repo root, and never tier 0.
+ * The area and tier new paths in no area inherit: the strictest among the spec's named areas
+ * (those in the policy) and the areas of the modified and deleted paths. On a tie the first
+ * named area wins, then the first modified path. None when there is no such area, when a
+ * modified or deleted path is in no area, or when the strictest is tier 0.
  */
-function inheritedArea(policy: Policy, repoPath: string, specAreaIds: readonly string[]): { areaId: string; tier: Tier } | undefined {
-  const target = resolveRepoPath(repoPath);
-  if (target === undefined) return undefined;
-  const folder = nodePath.posix.dirname(target);
-  if (folder === ".") return undefined;
-  const neighbours = policy.codeAreas.filter((area) => area.paths.some((raw) => literalParent(raw) === folder));
-  if (!neighbours.some((area) => specAreaIds.includes(area.id) || area.tierInEffect === 1)) return undefined;
-  let strictest = neighbours[0]!;
-  for (const area of neighbours) if (RESTRICTIVENESS[area.tierInEffect] > RESTRICTIVENESS[strictest.tierInEffect]) strictest = area;
+function inheritedSource(
+  policy: Policy,
+  governed: { status: ChangedFile["status"]; areaId: string | null; tier: Tier }[],
+  specAreaIds: readonly string[],
+): { areaId: string; tier: Tier } | undefined {
+  const sources: { areaId: string; tier: Tier }[] = [];
+  for (const id of specAreaIds) {
+    const area = policy.codeAreas.find((entry) => entry.id === id);
+    if (area) sources.push({ areaId: area.id, tier: area.tierInEffect });
+  }
+  for (const file of governed) {
+    if (file.status !== "modified" && file.status !== "deleted") continue;
+    if (file.areaId === null) return undefined;
+    sources.push({ areaId: file.areaId, tier: file.tier });
+  }
+  let strictest = sources[0];
+  for (const source of sources) if (RESTRICTIVENESS[source.tier] > RESTRICTIVENESS[strictest!.tier]) strictest = source;
   // Tier 0 handling stays as it was: such a path remains in no area, at tier 3.
-  if (strictest.tierInEffect === 0) return undefined;
-  return { areaId: strictest.id, tier: strictest.tierInEffect };
+  if (!strictest || strictest.tier === 0) return undefined;
+  return strictest;
 }
 
 /**
- * Classifies the paths of a change against the policy. An added or renamed path in no area may
- * inherit the area of its folder (see `inheritedArea`), and is then marked `inherited`.
+ * Classifies the paths of a change against the policy. The caller passes the whole change: an
+ * added or renamed path in no area takes the tier of the rest of the change (see
+ * `inheritedSource`), and is then marked `inherited`.
  */
 export function classifyPaths(
   policy: Policy,
   paths: { path: string; status: ChangedFile["status"] }[],
   specAreaIds: readonly string[] = [],
 ): ChangedFile[] {
-  return paths.map((entry) => {
-    const governed = governingTier(policy, entry.path);
-    const inherited =
-      governed.areaId === null && (entry.status === "added" || entry.status === "renamed")
-        ? inheritedArea(policy, entry.path, specAreaIds)
-        : undefined;
-    return inherited
-      ? { path: entry.path, status: entry.status, ...inherited, inherited: true }
-      : { path: entry.path, status: entry.status, ...governed };
-  });
+  const governed = paths.map((entry) => ({ path: entry.path, status: entry.status, ...governingTier(policy, entry.path) }));
+  const source = inheritedSource(policy, governed, specAreaIds);
+  return governed.map((file) =>
+    source && file.areaId === null && (file.status === "added" || file.status === "renamed") && resolveRepoPath(file.path) !== undefined
+      ? { ...file, ...source, inherited: true }
+      : file,
+  );
 }
 
 /**
