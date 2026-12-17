@@ -5889,13 +5889,15 @@ async function newDependencies(
     const after = await jsonAt(cwd, head, file.path);
     if (!after) continue;
     const before = await jsonAt(cwd, base, file.path);
-    const known = new Set(DEPENDENCY_LISTS.flatMap((list) => Object.keys(objectOf(before?.[list]))));
-    for (const list of DEPENDENCY_LISTS) {
-      const was = objectOf(before?.[list]);
+    const beforeLists = DEPENDENCY_LISTS.map((list) => objectOf(before?.[list]));
+    for (const [index, list] of DEPENDENCY_LISTS.entries()) {
+      const was = beforeLists[index]!;
       for (const [name, spec] of Object.entries(objectOf(after[list]))) {
-        if (!known.has(name)) added.push(`\`${name}\` in \`${file.path}\``);
-        else if (Object.hasOwn(was, name) && JSON.stringify(was[name]) !== JSON.stringify(spec)) {
-          changed.push(`\`${name}\` (\`${String(was[name])}\` to \`${String(spec)}\`) in \`${file.path}\``);
+        // Same list at base first; a package moved from another list is compared with its spec there.
+        const prior = Object.hasOwn(was, name) ? [was[name]] : beforeLists.filter((other) => Object.hasOwn(other, name)).map((other) => other[name]);
+        if (prior.length === 0) added.push(`\`${name}\` in \`${file.path}\``);
+        else if (!prior.some((old) => JSON.stringify(old) === JSON.stringify(spec))) {
+          changed.push(`\`${name}\` (\`${String(prior[0])}\` to \`${String(spec)}\`) in \`${file.path}\``);
         }
       }
     }

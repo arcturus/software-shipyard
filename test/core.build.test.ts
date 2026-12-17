@@ -1698,6 +1698,12 @@ describe("the decision card and the accounts of a change", () => {
     expect(changed.change!.card!.attention).toContain("Changed dependency version: `yaml` (`^2.0.0` to `^2.9.0`) in `docs/package.json`.");
     expect(changed.item).toMatchObject({ status: "pending", tier: 2 });
 
+    const moved = await build(await readyWork(["docs"]), {
+      "docs/package.json": JSON.stringify({ dependencies: {}, devDependencies: { tsx: "4", yaml: "^3.0.0" } }),
+    });
+    expect(moved.change!.tier).toBe(2);
+    expect(moved.change!.card!.attention).toContain("Changed dependency version: `yaml` (`^2.0.0` to `^3.0.0`) in `docs/package.json`.");
+
     const lockOnly = await build(await readyWork(["docs"]), {
       "docs/package-lock.json": JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/yaml": { version: "2.9.1" } } }),
     });

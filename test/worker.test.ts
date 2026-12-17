@@ -714,7 +714,7 @@ describe("sandboxed shell: options and gate", () => {
       failIfUnavailable: true,
       allowUnsandboxedCommands: false,
       autoAllowBashIfSandboxed: false,
-      network: { allowedDomains: ["registry.npmjs.org"] },
+      network: { allowedDomains: ["registry.npmjs.org"], strictAllowlist: true },
     });
     expect(sandbox.filesystem.allowWrite).toEqual([root, "/tmp"]);
     expect(sandbox.filesystem.denyWrite).toEqual([path.join(root, ".git")]);

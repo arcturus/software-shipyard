@@ -16,7 +16,8 @@ export interface WorkerSandbox {
   allowUnsandboxedCommands: boolean;
   /** Every command still goes to the worker's gate (`writeGate`). */
   autoAllowBashIfSandboxed: boolean;
-  network: { allowedDomains: string[] };
+  /** `strictAllowlist`: unlisted hosts are denied outright, never put to a prompt. */
+  network: { allowedDomains: string[]; strictAllowlist: boolean };
   filesystem: { allowWrite: string[]; denyWrite: string[]; denyRead: string[]; allowRead: string[] };
 }
 
@@ -36,7 +37,8 @@ export function sandboxSettings(root: string, settings: SandboxSettings, home: s
     failIfUnavailable: true,
     allowUnsandboxedCommands: false,
     autoAllowBashIfSandboxed: false,
-    network: { allowedDomains: [...settings.allowedDomains] },
+    // The gate also denies the network prompt; strictAllowlist means no prompt is ever raised.
+    network: { allowedDomains: [...settings.allowedDomains], strictAllowlist: true },
     filesystem: {
       allowWrite: [root, "/tmp"],
       // The worktree's `.git` points at the checkout's git data; rewriting it could make the shipyard's own git run hooks.
