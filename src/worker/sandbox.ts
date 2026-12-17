@@ -94,13 +94,15 @@ export function sandboxUnavailable(platform: NodeJS.Platform = process.platform,
   if (platform === "darwin") return undefined;
   if (platform !== "linux") return `The sandbox for agents' commands is not supported on ${platform}, so the job cannot give the agent a shell.`;
   const missing = [
-    { command: "bwrap", name: "bubblewrap (bwrap)" },
-    { command: "socat", name: "socat" },
+    { command: "bwrap", name: "bubblewrap (bwrap)", apt: "bubblewrap" },
+    { command: "socat", name: "socat", apt: "socat" },
   ].filter(({ command }) => !onPath(command, pathEnv));
   if (missing.length === 0) return undefined;
   return `The sandbox for agents' commands cannot start: ${missing.map((entry) => entry.name).join(" and ")} ${
     missing.length === 1 ? "is" : "are"
-  } not installed. Install ${missing.length === 1 ? "it" : "them"} (on Debian: sudo apt install bubblewrap socat), or turn the project's sandbox off. No command was run.`;
+  } not installed. Install ${missing.length === 1 ? "it" : "them"} (on Debian: sudo apt install ${missing
+    .map((entry) => entry.apt)
+    .join(" ")}), or turn the project's sandbox off. No command was run.`;
 }
 
 function onPath(command: string, pathEnv: string): boolean {
