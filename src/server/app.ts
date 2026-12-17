@@ -108,6 +108,8 @@ const setAreaTierSchema = z.object({
   note: z.string().optional(),
 });
 
+const setAreaPathsSchema = z.object({ paths: z.array(z.string().trim().min(1)).min(1) });
+
 const updateCheckoutSchema = z.object({ discardLocal: z.boolean().optional() });
 
 const queueQuerySchema = z.object({
@@ -280,6 +282,12 @@ export function createApp(options: AppOptions): Hono {
     const { id, areaId } = c.req.param();
     const { to, note } = parse(setAreaTierSchema, await jsonBody(c));
     return c.json({ policy: await core.setAreaTier(id, areaId, to, note, OWNER) });
+  });
+
+  api.post("/projects/:id/areas/:areaId/paths", async (c) => {
+    const { id, areaId } = c.req.param();
+    const { paths } = parse(setAreaPathsSchema, await jsonBody(c));
+    return c.json({ policy: await core.setAreaPaths(id, areaId, paths, OWNER) });
   });
 
   api.get("/projects/:id/work", async (c) => {

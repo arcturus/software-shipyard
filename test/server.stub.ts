@@ -292,6 +292,19 @@ export function createStubCore(): StubCore {
       if (area.proposedTier === to) delete area.proposedTier;
       return policy;
     },
+    async setAreaPaths(projectId, areaId, paths, actor) {
+      record("setAreaPaths", projectId, areaId, paths, actor);
+      needProject(projectId);
+      ownerOnly(actor);
+      const policy = policies.get(projectId);
+      const area = policy?.codeAreas.find((a) => a.id === areaId);
+      if (!policy || !area) throw new ShipyardError("invalid", `No code area "${areaId}" in the policy.`);
+      if (paths.length === 0 || paths.some((p) => p.trim() === "" || p.startsWith("/") || p.split("/").includes(".."))) {
+        throw new ShipyardError("invalid", "The area needs paths inside the repository.");
+      }
+      area.paths = paths.map((p) => p.trim());
+      return policy;
+    },
     async propose(projectId, input: ProposeInput, actor: Actor) {
       record("propose", projectId, input, actor);
       needProject(projectId);

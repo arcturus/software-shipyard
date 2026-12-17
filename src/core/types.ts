@@ -1673,6 +1673,12 @@ export interface ShipyardCore {
    * or `policy.tier-changed`. Writes nothing when the tier would not change.
    */
   setAreaTier(projectId: string, areaId: string, to: Tier, note: string | undefined, actor: Actor): Promise<Policy>;
+  /**
+   * Owner only, from the web app: replaces a code area's paths (non-empty, none escaping the
+   * repository). Logs `policy.area-updated`. Writes nothing when the paths would not change.
+   * No MCP tool calls it.
+   */
+  setAreaPaths(projectId: string, areaId: string, paths: string[], actor: Actor): Promise<Policy>;
 
   propose(projectId: string, input: ProposeInput, actor: Actor): Promise<QueueItem>;
   /** Without projectId: across all projects. Newest first. */

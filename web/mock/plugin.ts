@@ -1075,6 +1075,22 @@ function createApi(state: MockState) {
       return [200, { project: p }];
     }
 
+    // The owner replaces a code area's paths.
+    if (a === "projects" && b && c === "areas" && d && e === "paths" && parts.length === 5 && method === "POST") {
+      project(b);
+      const pol = policy(b);
+      const area = pol.codeAreas.find((x) => x.id === d);
+      if (!area) throw new HttpError(400, "invalid", `No code area “${d}” in the policy.`);
+      const raw = (body as { paths?: unknown } | undefined)?.paths;
+      const paths = Array.isArray(raw) ? raw.map((x) => (typeof x === "string" ? x.trim() : "")) : [];
+      if (paths.length === 0 || paths.some((x) => x === "" || x.startsWith("/") || x.split("/").includes(".."))) {
+        throw new HttpError(400, "invalid", "The area needs paths inside the repository.");
+      }
+      area.paths = paths;
+      log({ actor: OWNER, projectId: b, action: "policy.area-updated", subject: area.id, detail: `${area.name}: ${paths.join(", ")}`, ref: { type: "project", id: b } });
+      return [200, { policy: pol }];
+    }
+
     // The owner sets a code area's tier: a tier item proposed and accepted by the owner in one step.
     if (a === "projects" && b && c === "areas" && d && e === "tier" && parts.length === 5 && method === "POST") {
       project(b);

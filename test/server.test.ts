@@ -1225,6 +1225,35 @@ describe("setting a code area's tier", () => {
   });
 });
 
+describe("setting a code area's paths", () => {
+  it("sets the paths as the owner and returns the policy", async () => {
+    const res = await call("POST", "/api/projects/mike/areas/backend/paths", { paths: ["src/**", " lib/x.ts "] });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.policy.codeAreas.find((a: { id: string }) => a.id === "backend").paths).toEqual(["src/**", "lib/x.ts"]);
+    expect(lastCall("setAreaPaths")!.args).toEqual(["mike", "backend", ["src/**", "lib/x.ts"], OWNER]);
+  });
+
+  it("refuses an agent token without calling the core", async () => {
+    for (const token of [MANAGER_TOKEN, null]) {
+      const res = await call("POST", "/api/projects/mike/areas/backend/paths", { paths: ["src/**"] }, token);
+      expect(res.status).toBe(401);
+    }
+    expect(lastCall("setAreaPaths")).toBeUndefined();
+  });
+
+  it("returns 400 for no paths, an empty path or a path outside the repository", async () => {
+    for (const paths of [[], [""], ["  "], "src/**"]) {
+      const res = await call("POST", "/api/projects/mike/areas/backend/paths", { paths });
+      expect(res.status, JSON.stringify(paths)).toBe(400);
+    }
+    expect(lastCall("setAreaPaths")).toBeUndefined();
+    const escaping = await call("POST", "/api/projects/mike/areas/backend/paths", { paths: ["../outside"] });
+    expect(escaping.status).toBe(400);
+    expect((await escaping.json()).error.code).toBe("invalid");
+  });
+});
+
 describe("updating a checkout", () => {
   it("passes discardLocal as the owner and returns what happened", async () => {
     const res = await call("POST", "/api/projects/mike/checkout", { discardLocal: true });

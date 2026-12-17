@@ -222,6 +222,8 @@ const BUILD_GIT = [
   "-c",
   "core.hooksPath=/dev/null",
 ];
+/** The area automatic mapping puts new files in when no area covers them. */
+const NO_MAPPED_AREA = "no-mapped";
 /** Who starts a job when an automation setting does, not a person. */
 const AUTOMATION_ACTOR: Actor = { kind: "system", id: "automation", via: "job" };
 /** Who starts a job when a project's schedule does, not a person. */
@@ -796,6 +798,41 @@ export class Core implements ShipyardCore {
         this.record({ actor, projectId, action: policyChange.action, subject: policyChange.subject, ref, detail: policyChange.detail });
       }
       await this.yard.commit(`item.accepted ${projectId}/${item.id} by ${describe(actor)}`);
+      return policy;
+    });
+  }
+
+  /**
+   * The owner replaces a code area's paths from the web app. Each path must be non-empty and stay
+   * inside the repository. Saves the policy and logs `policy.area-updated`. Writes nothing when the
+   * paths would not change.
+   */
+  async setAreaPaths(projectId: string, areaId: string, paths: string[], actor: Actor): Promise<Policy> {
+    ownerOnly(actor, "change a code area's paths");
+    this.loadProject(projectId);
+    if (typeof areaId !== "string" || !SAFE_ID.test(areaId)) {
+      throw new ShipyardError("invalid", `No code area "${String(areaId)}" in the policy.`);
+    }
+    if (!Array.isArray(paths) || paths.length === 0 || !paths.every(isText)) {
+      throw new ShipyardError("invalid", "The area needs at least one path.");
+    }
+    const cleaned = [...new Set(paths.map((entry) => entry.trim()))];
+    const escaping = cleaned.filter((entry) => {
+      const resolved = path.posix.normalize(entry.replace(/\\/g, "/"));
+      return path.posix.isAbsolute(resolved) || resolved === "." || resolved === ".." || resolved.startsWith("../");
+    });
+    if (escaping.length > 0) {
+      throw new ShipyardError("invalid", `These paths are not inside the repository: ${escaping.join(", ")}.`);
+    }
+
+    return this.yard.exclusive(async () => {
+      const policy = this.loadPolicy(projectId);
+      const area = this.findTarget(policy, { type: "code", areaId }) as CodeArea;
+      if (area.paths.length === cleaned.length && area.paths.every((entry, i) => entry === cleaned[i])) return policy;
+      area.paths = cleaned;
+      this.savePolicy(policy, this.iso());
+      this.record({ actor, projectId, action: "policy.area-updated", subject: areaId, ref: { type: "project", id: projectId }, detail: `${area.name}: ${cleaned.join(", ")}` });
+      await this.yard.commit(`policy.area-updated ${projectId}/${areaId} by ${describe(actor)}`);
       return policy;
     });
   }
@@ -3479,11 +3516,53 @@ export class Core implements ShipyardCore {
         ref: { type: "work", id: work.id },
         detail: `${where} (${change.files.length} file(s), tier ${accepted.tier})`,
       });
+      this.mapNewFiles(project.id, policy, change);
     } catch (error) {
       await undo?.();
       throw error;
     }
     if (kept && !remoteGone) await this.deleteKeptRemote(project, work.id, kept, actor);
+  }
+
+  /**
+   * After a merge: adds the exact path of each new file to an area, so later changes to it are not
+   * governed as tier 3. An `inherited` file goes to the area it inherited; any other added or renamed
+   * file still in no area goes to `no-mapped`, created at tier 1 when missing (an existing one keeps its
+   * tier). Never widens or removes a pattern and creates no queue item: the owner chose this exception
+   * to "loosening always needs the owner". Saves the policy and logs; the caller commits. Hold the lock.
+   */
+  private mapNewFiles(projectId: string, policy: Policy, change: WorkChange): void {
+    const additions = new Map<string, string[]>();
+    for (const file of classifyPaths(policy, change.files, this.specAreas(projectId, change.workItemId))) {
+      if (file.status !== "added" && file.status !== "renamed") continue;
+      const areaId = file.inherited ? file.areaId : file.areaId === null ? NO_MAPPED_AREA : null;
+      if (!areaId) continue;
+      if (policy.codeAreas.find((area) => area.id === areaId)?.paths.includes(file.path)) continue;
+      const paths = additions.get(areaId) ?? [];
+      if (!paths.includes(file.path)) paths.push(file.path);
+      additions.set(areaId, paths);
+    }
+    if (additions.size === 0) return;
+    const actor: Actor = { kind: "system", id: "policy", via: "job" };
+    const ref = { type: "work" as const, id: change.workItemId };
+    for (const [areaId, paths] of additions) {
+      let area = policy.codeAreas.find((entry) => entry.id === areaId);
+      const existed = area !== undefined;
+      if (!area) {
+        area = { id: areaId, name: "no mapped", paths: [], description: "New files no area covered, mapped automatically after a merge.", tierInEffect: 1 };
+        policy.codeAreas.push(area);
+      }
+      area.paths.push(...paths);
+      this.record({
+        actor,
+        projectId,
+        action: existed ? "policy.area-updated" : "policy.area-added",
+        subject: areaId,
+        ref,
+        detail: `${area.name}: mapped ${paths.join(", ")} after a merge (tier ${area.tierInEffect})`,
+      });
+    }
+    this.savePolicy(policy, this.iso());
   }
 
   /** After a merge on GitHub: fast-forwards the local default branch when that is safe. Returns why not, if not. */
@@ -3599,6 +3678,7 @@ export class Core implements ShipyardCore {
             ref,
             detail: `${change.pr.url} was merged on GitHub as ${mergeCommit.slice(0, 12)}${note ? `; ${note}` : ""}`,
           });
+          this.mapNewFiles(projectId, this.loadPolicy(projectId), change);
           await this.yard.commit(`change.merged-outside ${projectId}/${work.id}`);
           await this.removeWorkspace(project, work.id);
           if (kept) {

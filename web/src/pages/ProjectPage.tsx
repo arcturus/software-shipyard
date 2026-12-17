@@ -1,7 +1,7 @@
-import { Button, Table, Tabs } from "@mantine/core";
+import { Button, Table, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import type { Job, JobType, MemoryKind, PendingAutoStart, Policy, Project } from "../../../src/core/types";
+import type { CodeArea, Job, JobType, MemoryKind, PendingAutoStart, Policy, Project } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api } from "../api";
 import {
@@ -262,9 +262,10 @@ export function ProjectPage() {
         <h2>Autonomy policy</h2>
         <p className="section-lead">
           The system proposes tiers with its evidence; a proposal has no effect until you accept it in the review
-          queue. Tightening can happen automatically. Loosening always needs you.
+          queue. Tightening can happen automatically. Loosening needs you, with one exception: after a merge, each new
+          file is added by its exact path to the area it inherited, or to the tier 1 area "no mapped".
         </p>
-        <PolicyView policy={policy} project={project} />
+        <PolicyView policy={policy} project={project} onChanged={() => void detail.reload()} />
       </section>
 
       </Tabs.Panel>
@@ -788,7 +789,7 @@ function Intake({
   );
 }
 
-function PolicyView({ policy, project }: { policy: Policy; project: Project }) {
+function PolicyView({ policy, project, onChanged }: { policy: Policy; project: Project; onChanged: () => void }) {
   return (
     <>
       <h3>Code areas</h3>
@@ -826,6 +827,7 @@ function PolicyView({ policy, project }: { policy: Policy; project: Project }) {
                         <li key={p}>{p}</li>
                       ))}
                     </ul>
+                    <AreaPathsEditor key={area.paths.join("\n")} projectId={project.id} area={area} onSaved={onChanged} />
                   </Table.Td>
                   <Table.Td>
                     <TierBadge tier={area.tierInEffect} context="code" />
@@ -925,5 +927,50 @@ function PolicyView({ policy, project }: { policy: Policy; project: Project }) {
       </div>
       <TierLegend context="review" />
     </>
+  );
+}
+
+/** Owner only: replaces one code area's paths, one path or glob per line. */
+function AreaPathsEditor({ projectId, area, onSaved }: { projectId: string; area: CodeArea; onSaved: () => void }) {
+  const [text, setText] = useState(area.paths.join("\n"));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  const paths = text.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  const unchanged = paths.join("\n") === area.paths.join("\n");
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (paths.length === 0 || unchanged) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api.setAreaPaths(projectId, area.id, paths);
+      onSaved();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <details>
+      <summary>Edit paths</summary>
+      <form onSubmit={submit}>
+        <Textarea
+          label={`Paths of ${area.name}`}
+          description="One path or glob per line, relative to the repository root."
+          autosize
+          minRows={2}
+          className="mono"
+          value={text}
+          onChange={(event) => setText(event.currentTarget.value)}
+        />
+        <Button type="submit" size="xs" mt="xs" disabled={busy || paths.length === 0 || unchanged}>
+          {busy ? "Saving…" : "Save paths"}
+        </Button>
+        {error ? <ErrorNote error={error} /> : null}
+      </form>
+    </details>
   );
 }

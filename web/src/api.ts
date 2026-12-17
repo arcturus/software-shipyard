@@ -194,6 +194,13 @@ export const api = {
       `/api/projects/${enc(projectId)}/areas/${enc(areaId)}/tier`,
       input,
     ).then((r) => r.policy),
+  /** Owner only: replaces a code area's paths. Logged as `policy.area-updated`. */
+  setAreaPaths: (projectId: string, areaId: string, paths: string[]) =>
+    request<{ policy: Policy }>(
+      "POST",
+      `/api/projects/${enc(projectId)}/areas/${enc(areaId)}/paths`,
+      { paths },
+    ).then((r) => r.policy),
 
   listWork: (projectId: string, filter: { status?: WorkStatus } = {}) =>
     request<{ items: WorkItem[] }>("GET", `/api/projects/${enc(projectId)}/work${query(filter)}`).then(
