@@ -1,3 +1,4 @@
+import { Button } from "@mantine/core";
 import { useState } from "react";
 import { api } from "../api";
 import type { TranscriptLine } from "../../../src/core/types";
@@ -63,13 +64,13 @@ export function TranscriptSection({ jobId }: { jobId: string }) {
           </ol>
           <p className="transcript-actions">
             {loaded.lines.length < loaded.total ? (
-              <button type="button" className="button" disabled={busy} onClick={() => void load(loaded.lines.length, loaded.lines)}>
+              <Button variant="default" disabled={busy} onClick={() => void load(loaded.lines.length, loaded.lines)}>
                 {busy ? "Loading…" : `Load more (${loaded.total - loaded.lines.length} left)`}
-              </button>
+              </Button>
             ) : null}
-            <button type="button" className="link-button" disabled={busy} onClick={() => void load(0, [])}>
+            <Button variant="subtle" size="compact-sm" disabled={busy} onClick={() => void load(0, [])}>
               Load again
-            </button>
+            </Button>
           </p>
         </>
       ) : null}
@@ -164,9 +165,9 @@ function CutText({ text }: { text: string }) {
     <>
       <pre className="transcript-pre">{long && !all ? lines.slice(0, CUT_LINES).join("\n") : text}</pre>
       {long ? (
-        <button type="button" className="link-button" onClick={() => setAll(!all)}>
+        <Button variant="subtle" size="compact-sm" onClick={() => setAll(!all)}>
           {all ? "Show less" : `Show all (${lines.length} lines)`}
-        </button>
+        </Button>
       ) : null}
     </>
   );

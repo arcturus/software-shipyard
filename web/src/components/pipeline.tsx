@@ -1,7 +1,9 @@
+import { Button, Table } from "@mantine/core";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import type { ChangeTask, Job, Project, QueueItem, WorkChange, WorkItem } from "../../../src/core/types";
 import { api } from "../api";
+import type { Tone } from "../theme";
 import {
   CHANGE_TASK_HELP,
   CHANGE_TASK_LABEL,
@@ -15,7 +17,7 @@ import {
   isJobActive,
 } from "../lib/model";
 import { PullRequestLink, reviewsOf } from "./change";
-import { ErrorNote } from "./ui";
+import { BudgetInput, ErrorNote, isBudget, Note, Tag } from "./ui";
 
 type Step = ChangeTask | "build";
 const STEPS: readonly Step[] = ["build", "open-pr", "review", "revise", "merge", "adopt"];
@@ -35,13 +37,13 @@ const ROW_STATE_LABEL: Record<RowState, string> = {
   waiting: "Waiting for you",
 };
 
-const ROW_STATE_BADGE: Record<RowState, string> = {
-  done: "badge status status-accepted",
-  running: "badge pipeline-running",
-  failed: "badge status status-rejected",
-  next: "badge kind",
-  held: "badge unreviewed",
-  waiting: "badge pipeline-waiting",
+const ROW_STATE_TONE: Record<RowState, Tone> = {
+  done: "ok",
+  running: "accent",
+  failed: "danger",
+  next: "neutral",
+  held: "warn",
+  waiting: "accent",
 };
 
 export interface PipelineRow {
@@ -234,9 +236,9 @@ export function ChangePipeline({
     <div className="pipeline">
       {change?.pr ? (
         <p className="pipeline-pr">
-          <a className="button" href={change.pr.url} target="_blank" rel="noreferrer noopener">
+          <Button component="a" variant="default" href={change.pr.url} target="_blank" rel="noreferrer noopener">
             Pull request {change.pr.repo} #{change.pr.number} ↗
-          </a>{" "}
+          </Button>{" "}
           <span className="muted">Opened by the shipyard. Reviews and revisions are posted there as comments.</span>
         </p>
       ) : change ? (
@@ -253,42 +255,42 @@ export function ChangePipeline({
         <p className="muted">No task has run yet.</p>
       ) : (
         <div className="table-wrap">
-          <table className="pipeline-table">
-            <thead>
-              <tr>
-                <th>Task</th>
-                <th>State</th>
-                <th>What happened</th>
-                <th className="num">Cost</th>
-              </tr>
-            </thead>
-            <tbody>
+          <Table className="pipeline-table">
+            <Table.Thead>
+              <Table.Tr>
+                <Table.Th>Task</Table.Th>
+                <Table.Th>State</Table.Th>
+                <Table.Th>What happened</Table.Th>
+                <Table.Th className="num">Cost</Table.Th>
+              </Table.Tr>
+            </Table.Thead>
+            <Table.Tbody>
               {rows.map((row) => (
-                <tr key={row.key} className={`pipeline-row pipeline-${row.state}`}>
-                  <td>
+                <Table.Tr key={row.key} className={`pipeline-row pipeline-${row.state}`}>
+                  <Table.Td>
                     <strong title={row.help}>{row.label}</strong>
                     {row.job?.startedBy.kind === "system" && row.job.startedBy.id === "pipeline" ? null : row.job ? (
                       <div className="muted pipeline-by">started by {actorLabel(row.job.startedBy)}</div>
                     ) : null}
-                  </td>
-                  <td>
-                    <span className={ROW_STATE_BADGE[row.state]}>{row.stateLabel ?? ROW_STATE_LABEL[row.state]}</span>
-                  </td>
-                  <td>
+                  </Table.Td>
+                  <Table.Td>
+                    <Tag tone={ROW_STATE_TONE[row.state]}>{row.stateLabel ?? ROW_STATE_LABEL[row.state]}</Tag>
+                  </Table.Td>
+                  <Table.Td>
                     {row.detail ? <div className="pipeline-detail">{row.detail}</div> : null}
                     {row.job ? (
                       <div>
                         <Link to={`/projects/${row.job.projectId}/jobs/${row.job.id}`}>{isJobActive(row.job.status) ? "Follow the job" : "Job log"}</Link>
                       </div>
                     ) : null}
-                  </td>
-                  <td className="num nowrap">
+                  </Table.Td>
+                  <Table.Td className="num nowrap">
                     {row.job ? (row.free ? <span className="muted">No cost</span> : formatUsd(row.job.spentUsd)) : ""}
-                  </td>
-                </tr>
+                  </Table.Td>
+                </Table.Tr>
               ))}
-            </tbody>
-          </table>
+            </Table.Tbody>
+          </Table>
         </div>
       )}
 
@@ -350,7 +352,7 @@ function SendBackNotes({ change }: { change: WorkChange }) {
   return (
     <>
       {current ? (
-        <div className="note note-warn" role="alert">
+        <Note tone="warn" role="alert">
           <p>
             <strong>
               Sent back before merging:{" "}
@@ -378,7 +380,7 @@ function SendBackNotes({ change }: { change: WorkChange }) {
               <pre className="preserve">{c.outputTail}</pre>
             </details>
           ))}
-        </div>
+        </Note>
       ) : null}
       {update && !current ? (
         <p className="muted">
@@ -429,7 +431,7 @@ function StartTask({
   const [error, setError] = useState<Error | undefined>(undefined);
 
   const amount = Number(budget);
-  const valid = free || (budget.trim() !== "" && Number.isFinite(amount) && amount > 0);
+  const valid = free || isBudget(budget);
   const left = Math.max(0, change.budgetUsd - change.spentUsd);
   const label = CHANGE_TASK_LABEL[task].toLowerCase();
 
@@ -452,7 +454,7 @@ function StartTask({
   }
 
   return (
-    <div className={change.held ? "note note-warn pipeline-held" : "note note-info pipeline-held"} role={change.held ? "alert" : undefined}>
+    <Note tone={change.held ? "warn" : "info"} className="pipeline-held" role={change.held ? "alert" : undefined}>
       {change.held ? (
         <>
           <p>
@@ -479,31 +481,26 @@ function StartTask({
       ) : (
         <form className="start-job plain" onSubmit={submit}>
           {free ? null : (
-            <label className="field">
-              <span className="field-label">Budget to add (US dollars)</span>
-              <input
-                type="number"
-                min="0.5"
-                step="0.5"
-                inputMode="decimal"
-                value={budget}
-                onChange={(e) => setBudget(e.target.value)}
-              />
-              <span className="field-hint">
-                Added to the change's budget, of which {formatUsd(left)} is left. This task and the ones after it draw
-                on the total.
-              </span>
-            </label>
+            <BudgetInput
+              label="Budget to add (US dollars)"
+              value={budget}
+              onChange={setBudget}
+              hint={
+                <>
+                  Added to the change's budget, of which {formatUsd(left)} is left. This task and the ones after it
+                  draw on the total.
+                </>
+              }
+            />
           )}
-          <button type="submit" className="button primary" disabled={busy || !valid}>
+          <Button type="submit" disabled={busy || !valid}>
             {busy ? "Starting…" : `Start: ${label}`}
-          </button>
+          </Button>
           {free ? <span className="field-hint">This task calls no agent and costs nothing.</span> : null}
-          {!valid ? <span className="field-error">Enter an amount above zero.</span> : null}
           {error ? <ErrorNote error={error} /> : null}
         </form>
       )}
-    </div>
+    </Note>
   );
 }
 

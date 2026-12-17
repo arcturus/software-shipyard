@@ -1,9 +1,10 @@
+import { Button, Progress } from "@mantine/core";
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, type JobItemSummary } from "../api";
 import { GuideCommit } from "../components/guides";
 import { TranscriptSection } from "../components/transcript";
-import { ActorText, ErrorNote, JobStatusBadge, Loading, PageHeader, StatusBadge } from "../components/ui";
+import { ActorText, ErrorNote, JobStatusBadge, Loading, Note, PageHeader, StatusBadge } from "../components/ui";
 import { FREE_JOB_TYPES, JOB_TYPE_LABEL, KIND_LABEL, formatDateTime, formatUsd, isJobActive, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
@@ -90,24 +91,19 @@ export function JobPage() {
   return (
     <div className="page narrow">
       <PageHeader
-        crumbs={
-          <>
-            <Link to="/">Projects</Link> /{" "}
-            <Link to={`/projects/${j.projectId}`}>{project.data?.name ?? j.projectId}</Link>
-          </>
-        }
+        crumbs={[<Link to="/">Projects</Link>, <Link to={`/projects/${j.projectId}`}>{project.data?.name ?? j.projectId}</Link>]}
         title={JOB_TYPE_LABEL[j.type] ?? j.type}
         actions={
           active ? (
-            <button type="button" className="button danger" onClick={() => void cancel()} disabled={cancelling}>
+            <Button color="danger" variant="outline" onClick={() => void cancel()} disabled={cancelling}>
               {cancelling ? "Cancelling…" : "Cancel job"}
-            </button>
+            </Button>
           ) : undefined
         }
       />
       {cancelError ? <ErrorNote error={cancelError} /> : null}
       {job.error ? (
-        <p className="note note-warn">Couldn't refresh the job just now: {job.error.message}</p>
+        <Note tone="warn">Couldn't refresh the job just now: {job.error.message}</Note>
       ) : null}
 
       <div className="item-badges">
@@ -117,14 +113,14 @@ export function JobPage() {
       </div>
 
       {j.status === "stopped-budget" ? (
-        <p className="note note-warn">
+        <Note tone="warn">
           The job reached its budget and stopped. A “continue or not” item is in the review queue.
-        </p>
+        </Note>
       ) : null}
       {j.status === "failed" && j.error ? (
-        <p className="note note-error" role="alert">
+        <Note tone="error" role="alert">
           {j.error}
-        </p>
+        </Note>
       ) : null}
       {j.summary ? <p className="job-summary">{j.summary}</p> : null}
 
@@ -142,16 +138,13 @@ export function JobPage() {
       ) : (
       <section className="panel">
         <h3>Spend</h3>
-        <div
-          className="meter"
-          role="meter"
-          aria-valuemin={0}
-          aria-valuemax={j.budgetUsd}
-          aria-valuenow={j.spentUsd}
+        <Progress
+          value={share * 100}
+          color={share >= 1 ? "warn" : "accent"}
+          size="lg"
           aria-label="Spend against budget"
-        >
-          <div className={share >= 1 ? "meter-fill full" : "meter-fill"} style={{ width: `${share * 100}%` }} />
-        </div>
+          my="sm"
+        />
         <p>
           <strong>{formatUsd(j.spentUsd)}</strong> of {formatUsd(j.budgetUsd)} budget
         </p>

@@ -1,13 +1,17 @@
+import { Button, Table, Tabs } from "@mantine/core";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { Job, JobType, MemoryKind, PendingAutoStart, Policy, Project } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api } from "../api";
 import {
+  BudgetInput,
   Empty,
   ErrorNote,
+  isBudget,
   JobStatusBadge,
   Loading,
+  Note,
   PageHeader,
   TierBadge,
   TierLegend,
@@ -30,6 +34,10 @@ import { ACCESS_LABEL, ENTRY_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
 export function ProjectPage() {
   const { projectId = "" } = useParams();
+  const [search, setSearch] = useSearchParams();
+  const tabParam = search.get("tab");
+  const tab = OVERVIEW_TABS.some((t) => t.value === tabParam) ? tabParam! : "work";
+  const setTab = (value: string) => setSearch(value === "work" ? {} : { tab: value }, { replace: true });
   const detail = useAsync(() => api.getProject(projectId), [projectId]);
   const jobs = useAsync(() => api.listJobs(projectId), [projectId], {
     pollMs: 3000,
@@ -61,7 +69,7 @@ export function ProjectPage() {
   if (detail.error) {
     return (
       <div className="page">
-        <PageHeader crumbs={<Link to="/">Projects</Link>} title="Project" />
+        <PageHeader crumbs={[<Link to="/">Projects</Link>]} title="Project" />
         <ErrorNote error={detail.error} onRetry={() => void detail.reload()} />
       </div>
     );
@@ -92,21 +100,13 @@ export function ProjectPage() {
   return (
     <div className="page">
       <PageHeader
-        crumbs={<Link to="/">Projects</Link>}
+        crumbs={[<Link to="/">Projects</Link>]}
         title={project.name}
         lead={project.description}
         actions={
-          <>
-            <Link className="button" to={`/projects/${project.id}/edit`}>
-              Edit project
-            </Link>
-            <Link className="button" to={`/projects/${project.id}/memory`}>
-              Collective memory
-            </Link>
-            <Link className="button" to={`/projects/${project.id}/activity`}>
-              Activity
-            </Link>
-          </>
+          <Button component={Link} variant="default" to={`/projects/${project.id}/edit`}>
+            Edit project
+          </Button>
         }
       />
 
@@ -130,19 +130,24 @@ export function ProjectPage() {
         <div className="stat">
           <span className="stat-value">{jobs.data ? formatUsd(totalSpentUsd(jobs.data)) : "…"}</span>
           <span className="stat-label">spent so far</span>
-          <button type="button" className="button" onClick={() => void jobs.reload()}>
+          <Button variant="subtle" size="compact-sm" onClick={() => void jobs.reload()}>
             Recalculate
-          </button>
+          </Button>
         </div>
       </div>
 
-      <section className="section">
-        <h2>Definition</h2>
-        <Definition project={project} />
-      </section>
+      <Tabs value={tab} onChange={(value) => setTab(value ?? "work")} mt="xl">
+        <Tabs.List mb="md">
+          {OVERVIEW_TABS.map((t) => (
+            <Tabs.Tab key={t.value} value={t.value}>
+              {t.label}
+            </Tabs.Tab>
+          ))}
+        </Tabs.List>
 
+      <Tabs.Panel value="work">
       {activeJobs.length > 0 || waiting.length > 0 ? (
-        <section className="section">
+        <section>
           <h2>Running now</h2>
           <RunningNow
             project={project}
@@ -153,7 +158,7 @@ export function ProjectPage() {
         </section>
       ) : null}
 
-      <section className="section">
+      <section>
         <div className="section-head">
           <h2>Work</h2>
           <Link to={`/projects/${project.id}/work/new`}>Add a work item</Link>
@@ -188,29 +193,32 @@ export function ProjectPage() {
         ) : null}
       </section>
 
-      <section className="section">
+      </Tabs.Panel>
+
+      <Tabs.Panel value="relearn">
+      <section>
         <h2>Relearn</h2>
         <p className="section-lead">
           Relearn reads the project in passes and proposes what it finds. Each pass ends in a review small enough
           to read properly.
         </p>
         {!project.repo.path ? (
-          <p className="note note-info">
+          <Note tone="info">
             A Relearn pass needs a local checkout to read, and this project has no checkout path set.{" "}
             <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to add one.
-          </p>
+          </Note>
         ) : full ? (
-          <p className="note note-info">
+          <Note tone="info">
             {activeJobs.length === 1 ? (
               <>
                 A job is running for this project. <Link to={`/projects/${project.id}/jobs/${activeJobs[0]!.id}`}>Follow it</Link>.
               </>
             ) : (
-              <>{activeJobs.length} jobs are running for this project (see Running now above).</>
+              <>{activeJobs.length} jobs are running for this project (see Running now on the Work tab).</>
             )}{" "}
             This project runs {limit === 1 ? "one job" : `up to ${limit} jobs`} at a time; you can change that under{" "}
             <Link to={`/projects/${project.id}/edit`}>Edit project</Link>.
-          </p>
+          </Note>
         ) : (
           <div className="pass-list">
             <StartJob
@@ -247,7 +255,10 @@ export function ProjectPage() {
         {jobs.data && jobs.data.length > 0 ? <JobsTable key={project.id} jobs={jobs.data} /> : null}
       </section>
 
-      <section className="section">
+      </Tabs.Panel>
+
+      <Tabs.Panel value="policy">
+      <section>
         <h2>Autonomy policy</h2>
         <p className="section-lead">
           The system proposes tiers with its evidence; a proposal has no effect until you accept it in the review
@@ -256,7 +267,10 @@ export function ProjectPage() {
         <PolicyView policy={policy} project={project} />
       </section>
 
-      <section className="section">
+      </Tabs.Panel>
+
+      <Tabs.Panel value="memory">
+      <section>
         <div className="section-head">
           <h2>Collective memory</h2>
           <Link to={`/projects/${project.id}/memory`}>Open memory</Link>
@@ -267,7 +281,7 @@ export function ProjectPage() {
             <p>
               Entries appear here when you accept items in the review queue.{" "}
               {project.repo.path
-                ? "Start a Relearn map pass above to get the first proposals."
+                ? "Start a Relearn map pass under Relearn and jobs to get the first proposals."
                 : "Agents can also propose what they learn while working."}
             </p>
           </Empty>
@@ -285,9 +299,28 @@ export function ProjectPage() {
           </ul>
         ) : null}
       </section>
+      </Tabs.Panel>
+
+      <Tabs.Panel value="definition">
+        <section>
+          <h2>Definition</h2>
+          <Definition project={project} />
+        </section>
+      </Tabs.Panel>
+      </Tabs>
     </div>
   );
 }
+
+/** The overview's tabs, kept in `?tab=`. Work is shown first: it is what changes most. */
+const OVERVIEW_TABS = [
+  { value: "work", label: "Work" },
+  { value: "relearn", label: "Relearn and jobs" },
+  { value: "policy", label: "Autonomy policy" },
+  { value: "memory", label: "Memory" },
+  { value: "definition", label: "Definition" },
+] as const;
+
 
 const JOBS_PAGE_SIZE = 5;
 
@@ -305,26 +338,26 @@ function JobsTable({ jobs }: { jobs: Job[] }) {
   return (
     <>
       <div className="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Job</th>
-              <th>Status</th>
-              <th>Spent</th>
-              <th>Proposed</th>
-              <th>Started</th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table>
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th>Job</Table.Th>
+              <Table.Th>Status</Table.Th>
+              <Table.Th>Spent</Table.Th>
+              <Table.Th>Proposed</Table.Th>
+              <Table.Th>Started</Table.Th>
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
             {shown.map((job) => (
-              <tr key={job.id}>
-                <td>
+              <Table.Tr key={job.id}>
+                <Table.Td>
                   <Link to={`/projects/${job.projectId}/jobs/${job.id}`}>{JOB_TYPE_LABEL[job.type] ?? job.type}</Link>
-                </td>
-                <td>
+                </Table.Td>
+                <Table.Td>
                   <JobStatusBadge status={job.status} />
-                </td>
-                <td>
+                </Table.Td>
+                <Table.Td>
                   {FREE_JOB_TYPES.includes(job.type) ? (
                     <span className="muted">No cost</span>
                   ) : (
@@ -332,15 +365,15 @@ function JobsTable({ jobs }: { jobs: Job[] }) {
                       {formatUsd(job.spentUsd)} of {formatUsd(job.budgetUsd)}
                     </>
                   )}
-                </td>
-                <td>
+                </Table.Td>
+                <Table.Td>
                   {job.itemIds.length} {job.itemIds.length === 1 ? "item" : "items"}
-                </td>
-                <td>{formatDateTime(job.startedAt ?? job.createdAt)}</td>
-              </tr>
+                </Table.Td>
+                <Table.Td>{formatDateTime(job.startedAt ?? job.createdAt)}</Table.Td>
+              </Table.Tr>
             ))}
-          </tbody>
-        </table>
+          </Table.Tbody>
+        </Table>
       </div>
       {jobs.length > JOBS_PAGE_SIZE ? (
         <div className="pager">
@@ -348,22 +381,18 @@ function JobsTable({ jobs }: { jobs: Job[] }) {
             Showing {start + 1}–{start + shown.length} of {jobs.length}
           </span>
           <div className="pager-buttons">
-            <button
-              type="button"
-              className="button"
+            <Button variant="default"
               onClick={() => setPage(Math.max(0, current - 1))}
               disabled={current === 0}
             >
               Newer
-            </button>
-            <button
-              type="button"
-              className="button"
+            </Button>
+            <Button variant="default"
               onClick={() => setPage(Math.min(lastPage, current + 1))}
               disabled={current >= lastPage}
             >
               Older
-            </button>
+            </Button>
           </div>
         </div>
       ) : null}
@@ -622,7 +651,7 @@ function StartJob({
   const [error, setError] = useState<Error | undefined>(undefined);
 
   const amount = Number(budget);
-  const valid = budget.trim() !== "" && Number.isFinite(amount) && amount > 0;
+  const valid = isBudget(budget);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -646,23 +675,15 @@ function StartJob({
         <span className="field-hint">{help}</span>
         {disabledReason ? <span className="start-job-blocked">{disabledReason}</span> : null}
       </div>
-      <label className="field">
-        <span className="field-label">Budget (US dollars)</span>
-        <input
-          type="number"
-          min="0.5"
-          step="0.5"
-          inputMode="decimal"
-          value={budget}
-          onChange={(e) => setBudget(e.target.value)}
-          disabled={!!disabledReason}
-          title="The job stops when it reaches this amount and asks you whether to continue."
-        />
-      </label>
-      <button type="submit" className="button primary" disabled={busy || !valid || !!disabledReason}>
+      <BudgetInput
+        value={budget}
+        onChange={setBudget}
+        disabled={!!disabledReason}
+        title="The job stops when it reaches this amount and asks you whether to continue."
+      />
+      <Button type="submit" disabled={busy || !valid || !!disabledReason}>
         {busy ? "Starting…" : button}
-      </button>
-      {!valid ? <span className="field-error">Enter an amount above zero.</span> : null}
+      </Button>
       {error ? <ErrorNote error={error} /> : null}
     </form>
   );
@@ -693,10 +714,10 @@ function Intake({
   const ownRepo = project.mode.access === "act" ? githubRepoOf(project.repo.remote) : undefined;
   if (githubRepos.length === 0 && !ownRepo) {
     return (
-      <p className="note note-info">
+      <Note tone="info">
         This project has no GitHub signal, so work items are only added by hand.{" "}
         <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to pick up open issues from a repository.
-      </p>
+      </Note>
     );
   }
 
@@ -720,14 +741,12 @@ function Intake({
   return (
     <div className="intake">
       <div className="intake-row">
-        <button
-          type="button"
-          className="button primary"
+        <Button
           onClick={() => void check()}
           disabled={running || (activeJob !== undefined && activeJob.id !== startedId)}
         >
           {running ? "Checking…" : "Check GitHub"}
-        </button>
+        </Button>
         <span className="field-hint">
           {githubRepos.length > 0 ? (
             <>
@@ -758,12 +777,12 @@ function Intake({
       ) : null}
       {error ? <ErrorNote error={error} /> : null}
       {mine && !isJobActive(mine.status) ? (
-        <p className={mine.status === "succeeded" ? "note note-ok" : "note note-error"} role="status">
+        <Note tone={mine.status === "succeeded" ? "ok" : "error"} role="status">
           {mine.status === "succeeded"
             ? (mine.summary ?? "Checked GitHub.")
             : `The check did not finish: ${mine.error ?? mine.status}.`}{" "}
           <Link to={`/projects/${mine.projectId}/jobs/${mine.id}`}>Details</Link>
-        </p>
+        </Note>
       ) : null}
     </div>
   );
@@ -774,9 +793,9 @@ function PolicyView({ policy, project }: { policy: Policy; project: Project }) {
     <>
       <h3>Code areas</h3>
       {project.mode.access === "observe" ? (
-        <p className="note note-info">
+        <Note tone="info">
           This project is observe-only. Whatever the tiers say, agents never write to it.
-        </p>
+        </Note>
       ) : null}
       {policy.codeAreas.length === 0 ? (
         <p className="muted">
@@ -784,34 +803,34 @@ function PolicyView({ policy, project }: { policy: Policy; project: Project }) {
         </p>
       ) : (
         <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Area</th>
-                <th>Paths</th>
-                <th>Tier in effect</th>
-                <th>Proposed tier</th>
-              </tr>
-            </thead>
-            <tbody>
+          <Table>
+            <Table.Thead>
+              <Table.Tr>
+                <Table.Th>Area</Table.Th>
+                <Table.Th>Paths</Table.Th>
+                <Table.Th>Tier in effect</Table.Th>
+                <Table.Th>Proposed tier</Table.Th>
+              </Table.Tr>
+            </Table.Thead>
+            <Table.Tbody>
               {policy.codeAreas.map((area) => (
-                <tr key={area.id}>
-                  <td>
+                <Table.Tr key={area.id}>
+                  <Table.Td>
                     <strong>{area.name}</strong>
                     <div className="muted">{area.description}</div>
                     <Link to={`/projects/${project.id}/memory?area=${area.id}`}>Memory for this area</Link>
-                  </td>
-                  <td>
+                  </Table.Td>
+                  <Table.Td>
                     <ul className="plain-list mono">
                       {area.paths.map((p) => (
                         <li key={p}>{p}</li>
                       ))}
                     </ul>
-                  </td>
-                  <td>
+                  </Table.Td>
+                  <Table.Td>
                     <TierBadge tier={area.tierInEffect} context="code" />
-                  </td>
-                  <td>
+                  </Table.Td>
+                  <Table.Td>
                     {area.proposedTier === undefined ? (
                       <span className="muted">None yet</span>
                     ) : (
@@ -831,11 +850,11 @@ function PolicyView({ policy, project }: { policy: Policy; project: Project }) {
                         )}
                       </>
                     )}
-                  </td>
-                </tr>
+                  </Table.Td>
+                </Table.Tr>
               ))}
-            </tbody>
-          </table>
+            </Table.Tbody>
+          </Table>
         </div>
       )}
       <TierLegend context="code" />
@@ -843,29 +862,29 @@ function PolicyView({ policy, project }: { policy: Policy; project: Project }) {
       <h3>Knowledge areas</h3>
       <p className="section-lead">Who may decide each kind of review item. The cap is the loosest tier a kind can ever reach.</p>
       <div className="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Kind</th>
-              <th>Tier in effect</th>
-              <th>Loosest allowed</th>
-              <th>Proposed tier</th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table>
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th>Kind</Table.Th>
+              <Table.Th>Tier in effect</Table.Th>
+              <Table.Th>Loosest allowed</Table.Th>
+              <Table.Th>Proposed tier</Table.Th>
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
             {policy.knowledgeAreas.map((area) => (
-              <tr key={area.kind}>
-                <td>
+              <Table.Tr key={area.kind}>
+                <Table.Td>
                   <strong>{KIND_LABEL[area.kind]}</strong>
                   <div className="muted">{KIND_HELP[area.kind]}</div>
-                </td>
-                <td>
+                </Table.Td>
+                <Table.Td>
                   <TierBadge tier={area.tierInEffect} context="review" />
-                </td>
-                <td>
+                </Table.Td>
+                <Table.Td>
                   <TierBadge tier={area.cap} context="review" />
-                </td>
-                <td>
+                </Table.Td>
+                <Table.Td>
                   {area.proposedTier === undefined ? (
                     <span className="muted">None</span>
                   ) : (
@@ -883,26 +902,26 @@ function PolicyView({ policy, project }: { policy: Policy; project: Project }) {
                       ) : null}
                     </>
                   )}
-                </td>
-              </tr>
+                </Table.Td>
+              </Table.Tr>
             ))}
-            <tr>
-              <td>
+            <Table.Tr>
+              <Table.Td>
                 <strong>Policy and ownership</strong>
                 <div className="muted">Code areas, tier changes and the owner.</div>
-              </td>
-              <td>
+              </Table.Td>
+              <Table.Td>
                 <TierBadge tier={3} context="review" />
-              </td>
-              <td>
+              </Table.Td>
+              <Table.Td>
                 <TierBadge tier={3} context="review" />
-              </td>
-              <td>
+              </Table.Td>
+              <Table.Td>
                 <span className="muted">Fixed; can't be earned</span>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+              </Table.Td>
+            </Table.Tr>
+          </Table.Tbody>
+        </Table>
       </div>
       <TierLegend context="review" />
     </>

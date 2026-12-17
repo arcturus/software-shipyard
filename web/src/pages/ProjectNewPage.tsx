@@ -1,8 +1,9 @@
+import { Button, Fieldset, Radio, Select, Stack, Textarea, TextInput } from "@mantine/core";
 import { useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { CreateProjectInput, Project } from "../../../src/core/types";
 import { ApiError, api } from "../api";
-import { ErrorNote, Field, PageHeader } from "../components/ui";
+import { ErrorNote, Note, PageHeader } from "../components/ui";
 import { PROJECT_ID_PATTERN, slugify } from "../lib/model";
 import { ACCESS_LABEL, ENTRY_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
@@ -98,207 +99,167 @@ export function ProjectNewPage() {
   return (
     <div className="page narrow">
       <PageHeader
-        crumbs={<Link to="/">Projects</Link>}
+        crumbs={[<Link to="/">Projects</Link>]}
         title="Add a project"
         lead="A project starts with no code areas and a cautious knowledge policy. Areas and tiers are proposed later and wait for your review."
       />
       <form onSubmit={submit} className="form" noValidate>
-        <fieldset>
-          <legend>Identity</legend>
-          <Field label="Name" error={show(nameError)}>
-            <input type="text" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
-          </Field>
-          <Field
+        <Fieldset legend="Identity">
+          <TextInput label="Name" error={show(nameError)} value={name} onChange={(e) => setName(e.target.value)} autoFocus
+/>
+          <TextInput
             label="Id"
-            hint="Used as the folder name in the yard. It can't be changed later."
-            error={show(idError)}
-          >
-            <input
-              type="text"
-              className="mono"
+            description="Used as the folder name in the yard. It can't be changed later."
+            error={show(idError)} classNames={{ input: "mono" }}
               value={effectiveId}
               onChange={(e) => {
                 setIdTouched(true);
                 setId(e.target.value);
               }}
               spellCheck={false}
-            />
-          </Field>
-          <Field label="Description (optional)">
-            <textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
-          </Field>
-        </fieldset>
+/>
+          <Textarea label="Description (optional)" rows={2} value={description} onChange={(e) => setDescription(e.target.value)}
+/>
+        </Fieldset>
 
-        <fieldset>
-          <legend>How it enters</legend>
-          <div className="radio-group">
-            {(["relearn", "shape"] as const).map((value) => (
-              <label key={value} className="radio">
-                <input type="radio" name="entry" checked={entry === value} onChange={() => setEntry(value)} />
-                <span>
-                  <strong>{ENTRY_LABEL[value]}</strong>
-                  <span className="field-hint">
-                    {value === "relearn"
+        <Fieldset legend="How it enters">
+          <Radio.Group value={entry} onChange={(value) => setEntry(value as Project["entry"])} aria-label="How it enters">
+            <Stack gap="sm">
+              {(["relearn", "shape"] as const).map((value) => (
+                <Radio
+                  key={value}
+                  value={value}
+                  label={<strong>{ENTRY_LABEL[value]}</strong>}
+                  description={
+                    value === "relearn"
                       ? "The code already exists. A Relearn pass reads it and proposes its areas and system map."
-                      : "The project is new. It starts from a spec, and areas are refined once there is code."}
-                  </span>
-                </span>
-              </label>
-            ))}
-          </div>
-        </fieldset>
+                      : "The project is new. It starts from a spec, and areas are refined once there is code."
+                  }
+                />
+              ))}
+            </Stack>
+          </Radio.Group>
+        </Fieldset>
 
-        <fieldset>
-          <legend>People</legend>
+        <Fieldset legend="People">
           <p className="field-hint">Accountability is always human: one named person answers for the project.</p>
           <div className="form-row">
-            <Field label="Owner" error={show(ownerError)}>
-              <input type="text" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
-            </Field>
-            <Field label="Owner contact (optional)">
-              <input type="text" value={ownerContact} onChange={(e) => setOwnerContact(e.target.value)} />
-            </Field>
+            <TextInput label="Owner" error={show(ownerError)} value={ownerName} onChange={(e) => setOwnerName(e.target.value)}
+/>
+            <TextInput label="Owner contact (optional)" value={ownerContact} onChange={(e) => setOwnerContact(e.target.value)}
+/>
           </div>
           <span className="field-label">Other people (optional)</span>
           <p className="field-hint">People whose work the shipyard must not disrupt.</p>
           {people.map((person, i) => (
             <div className="form-row repeat" key={i}>
-              <input
-                type="text"
+              <TextInput
                 aria-label={`Person ${i + 1} name`}
                 placeholder="Name"
                 value={person.name}
                 onChange={(e) => setPeople(people.map((p, j) => (j === i ? { ...p, name: e.target.value } : p)))}
               />
-              <input
-                type="text"
+              <TextInput
                 aria-label={`Person ${i + 1} role`}
                 placeholder="Role"
                 value={person.role}
                 onChange={(e) => setPeople(people.map((p, j) => (j === i ? { ...p, role: e.target.value } : p)))}
               />
-              <button type="button" className="link-button" onClick={() => setPeople(people.filter((_, j) => j !== i))}>
+              <Button variant="subtle" size="compact-sm" onClick={() => setPeople(people.filter((_, j) => j !== i))}>
                 Remove
-              </button>
+              </Button>
             </div>
           ))}
-          <button type="button" className="button" onClick={() => setPeople([...people, { name: "", role: "" }])}>
+          <Button variant="default" onClick={() => setPeople([...people, { name: "", role: "" }])}>
             Add a person
-          </button>
-        </fieldset>
+          </Button>
+        </Fieldset>
 
-        <fieldset>
-          <legend>Repository</legend>
-          <Field
+        <Fieldset legend="Repository">
+          <TextInput
             label="Local checkout path (optional)"
-            hint="Absolute path of a checkout the worker can read. A Relearn pass needs it. Leave it empty with a remote and the shipyard clones the remote into its checkouts folder."
-            error={pathError}
-          >
-            <input
-              type="text"
-              className="mono"
+            description="Absolute path of a checkout the worker can read. A Relearn pass needs it. Leave it empty with a remote and the shipyard clones the remote into its checkouts folder."
+            error={pathError} classNames={{ input: "mono" }}
               value={repoPath}
               onChange={(e) => setRepoPath(e.target.value)}
               placeholder="/home/you/code/project"
               spellCheck={false}
-            />
-          </Field>
+/>
           <div className="form-row">
-            <Field label="Remote (optional)">
-              <input
-                type="text"
-                className="mono"
+            <TextInput label="Remote (optional)" classNames={{ input: "mono" }}
                 value={repoRemote}
                 onChange={(e) => setRepoRemote(e.target.value)}
                 spellCheck={false}
-              />
-            </Field>
-            <Field label="Default branch (optional)">
-              <input
-                type="text"
-                className="mono"
+/>
+            <TextInput label="Default branch (optional)" classNames={{ input: "mono" }}
                 value={repoBranch}
                 onChange={(e) => setRepoBranch(e.target.value)}
                 placeholder="main"
                 spellCheck={false}
-              />
-            </Field>
+/>
           </div>
           {repoRemote.trim() && !repoPath.trim() ? (
-            <p className="note note-info">
+            <Note tone="info">
               The project is added only once the remote has been cloned. For a large repository that can take minutes.
               If the clone fails, nothing is added.
-            </p>
+            </Note>
           ) : null}
-        </fieldset>
+        </Fieldset>
 
-        <fieldset>
-          <legend>Signals</legend>
+        <Fieldset legend="Signals">
           <p className="field-hint">Where bugs, incidents and errors come from. This can stay empty for now.</p>
           {signals.map((signal, i) => (
             <div className="form-row repeat" key={i}>
-              <select
+              <Select
                 aria-label={`Signal ${i + 1} source`}
                 value={signal.kind}
-                onChange={(e) =>
-                  setSignals(signals.map((s, j) => (j === i ? { ...s, kind: e.target.value as Signal["kind"] } : s)))
+                onChange={(value) =>
+                  setSignals(signals.map((s, j) => (j === i ? { ...s, kind: value as Signal["kind"] } : s)))
                 }
-              >
-                {SIGNAL_KINDS.map((k) => (
-                  <option key={k} value={k}>
-                    {SIGNAL_LABEL[k]}
-                  </option>
-                ))}
-              </select>
-              <input
-                type="text"
+                data={SIGNAL_KINDS.map((k) => ({ value: k, label: SIGNAL_LABEL[k] }))}
+                allowDeselect={false}
+              />
+              <TextInput
                 aria-label={`Signal ${i + 1} reference`}
                 placeholder="Reference, e.g. a project key or URL"
                 value={signal.ref}
                 onChange={(e) => setSignals(signals.map((s, j) => (j === i ? { ...s, ref: e.target.value } : s)))}
               />
-              <input
-                type="text"
+              <TextInput
                 aria-label={`Signal ${i + 1} note`}
                 placeholder="Note"
                 value={signal.note}
                 onChange={(e) => setSignals(signals.map((s, j) => (j === i ? { ...s, note: e.target.value } : s)))}
               />
-              <button type="button" className="link-button" onClick={() => setSignals(signals.filter((_, j) => j !== i))}>
+              <Button variant="subtle" size="compact-sm" onClick={() => setSignals(signals.filter((_, j) => j !== i))}>
                 Remove
-              </button>
+              </Button>
             </div>
           ))}
-          <button
-            type="button"
-            className="button"
+          <Button variant="default"
             onClick={() => setSignals([...signals, { kind: "jira", ref: "", note: "" }])}
           >
             Add a signal
-          </button>
-        </fieldset>
+          </Button>
+        </Fieldset>
 
-        <fieldset>
-          <legend>Mode</legend>
-          <Field label="Where shipyard files live">
-            <select value={storage} onChange={(e) => setStorage(e.target.value as typeof storage)}>
-              {(["overlay", "in-repo"] as const).map((v) => (
-                <option key={v} value={v}>
-                  {STORAGE_LABEL[v]}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field label="What agents may do">
-            <select value={access} onChange={(e) => setAccess(e.target.value as typeof access)}>
-              {(["observe", "act"] as const).map((v) => (
-                <option key={v} value={v}>
-                  {ACCESS_LABEL[v]}
-                </option>
-              ))}
-            </select>
-          </Field>
-        </fieldset>
+        <Fieldset legend="Mode">
+          <Select
+            label="Where shipyard files live"
+            value={storage}
+            onChange={(value) => setStorage(value as typeof storage)}
+            data={(["overlay", "in-repo"] as const).map((v) => ({ value: v, label: STORAGE_LABEL[v] }))}
+            allowDeselect={false}
+          />
+          <Select
+            label="What agents may do"
+            value={access}
+            onChange={(value) => setAccess(value as typeof access)}
+            data={(["observe", "act"] as const).map((v) => ({ value: v, label: ACCESS_LABEL[v] }))}
+            allowDeselect={false}
+            mt="sm"
+          />
+        </Fieldset>
 
         {error ? <ErrorNote error={error} /> : null}
         {submitted && !valid ? (
@@ -307,9 +268,9 @@ export function ProjectNewPage() {
           </p>
         ) : null}
         <div className="form-actions">
-          <button type="submit" className="button primary" disabled={busy}>
+          <Button type="submit" disabled={busy}>
             {busy ? (repoRemote.trim() && !repoPath.trim() ? "Cloning and adding…" : "Adding…") : "Add project"}
-          </button>
+          </Button>
           <Link to="/">Cancel</Link>
         </div>
       </form>

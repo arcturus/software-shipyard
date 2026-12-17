@@ -1,10 +1,14 @@
+import { Button, Group, Select, TextInput } from "@mantine/core";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { MemoryEntry, MemoryKind } from "../../../src/core/types";
 import { api } from "../api";
-import { Empty, ErrorNote, Loading, PageHeader } from "../components/ui";
+import { Empty, ErrorNote, Loading, PageHeader, Tag } from "../components/ui";
 import { ACCEPTANCE_LABEL, KIND_HELP, KIND_PLURAL, MEMORY_KINDS, formatDate, isMemoryKind } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
+
+/** The "all" choice of a filter. Not a valid kind or area id, so it never collides with one. */
+const ANY = "*";
 
 export function MemoryPage() {
   const { projectId = "" } = useParams();
@@ -47,59 +51,51 @@ export function MemoryPage() {
   return (
     <div className="page">
       <PageHeader
-        crumbs={
-          <>
-            <Link to="/">Projects</Link> / <Link to={`/projects/${projectId}`}>{projectName}</Link>
-          </>
-        }
+        crumbs={[<Link to="/">Projects</Link>, <Link to={`/projects/${projectId}`}>{projectName}</Link>]}
         title="Collective memory"
         lead="What the team knows about this project and why it is the way it is. Each entry says when it was true and how it was accepted."
       />
 
-      <div className="filters">
-        <label>
-          <span>Kind</span>
-          <select value={kind} onChange={(e) => setParam("kind", e.target.value)}>
-            <option value="">All kinds</option>
-            {MEMORY_KINDS.map((k) => (
-              <option key={k} value={k}>
-                {KIND_PLURAL[k]}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          <span>Code area</span>
-          <select value={areaId} onChange={(e) => setParam("area", e.target.value)}>
-            <option value="">All areas</option>
-            {areas.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
-            {areaId && !areas.some((a) => a.id === areaId) ? <option value={areaId}>{areaId}</option> : null}
-          </select>
-        </label>
+      <Group className="filters" role="group" aria-label="Filters" align="flex-end">
+        <Select
+          label="Kind"
+          value={kind || ANY}
+          onChange={(value) => setParam("kind", !value || value === ANY ? "" : value)}
+          data={[{ value: ANY, label: "All kinds" }, ...MEMORY_KINDS.map((k) => ({ value: k, label: KIND_PLURAL[k] }))]}
+          allowDeselect={false}
+          w={200}
+        />
+        <Select
+          label="Code area"
+          value={areaId || ANY}
+          onChange={(value) => setParam("area", !value || value === ANY ? "" : value)}
+          data={[
+            { value: ANY, label: "All areas" },
+            ...areas.map((a) => ({ value: a.id, label: a.name })),
+            ...(areaId && !areas.some((a) => a.id === areaId) ? [{ value: areaId, label: areaId }] : []),
+          ]}
+          allowDeselect={false}
+          w={220}
+        />
         <form onSubmit={submitSearch} className="search" role="search">
-          <label>
-            <span>Search</span>
-            <input
-              type="search"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              placeholder="Words in a title or text"
-            />
-          </label>
-          <button type="submit" className="button">
+          <TextInput
+            type="search"
+            label="Search"
+            value={draft}
+            onChange={(e) => setDraft(e.currentTarget.value)}
+            placeholder="Words in a title or text"
+            w={260}
+          />
+          <Button variant="default" type="submit">
             Search
-          </button>
+          </Button>
         </form>
         {entries.data ? (
           <span className="filters-count muted">
             {entries.data.length} {entries.data.length === 1 ? "entry" : "entries"}
           </span>
         ) : null}
-      </div>
+      </Group>
 
       {entries.error ? <ErrorNote error={entries.error} onRetry={() => void entries.reload()} /> : null}
       {entries.loading && !entries.data ? <Loading what="Loading memory" /> : null}
@@ -139,9 +135,7 @@ export function MemoryPage() {
                 <span className="entry-meta">
                   {entry.areaId ? <span>{areaName(entry.areaId)}</span> : null}
                   <span>True as of {formatDate(entry.anchor.date)}</span>
-                  {entry.acceptance.mode === "auto" ? (
-                    <span className="badge unreviewed">{ACCEPTANCE_LABEL.auto}</span>
-                  ) : null}
+                  {entry.acceptance.mode === "auto" ? <Tag tone="warn">{ACCEPTANCE_LABEL.auto}</Tag> : null}
                 </span>
               </li>
             ))}

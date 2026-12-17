@@ -1,3 +1,4 @@
+import { Button, Fieldset, Select } from "@mantine/core";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import type { Guide, GuidePayload, GuideRole, Project, ProjectGuides } from "../../../src/core/types";
@@ -5,7 +6,7 @@ import { api } from "../api";
 import { GUIDE_ROLE_HELP, GUIDE_ROLES, guideCommitUrl, guideFileUrl, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 import { parseDiff } from "./change";
-import { ErrorNote, Loading } from "./ui";
+import { ErrorNote, Loading, Note, Tag } from "./ui";
 
 export const GUIDE_ROLE_LABEL: Record<GuideRole, string> = {
   build: "Build guide",
@@ -20,9 +21,7 @@ export function isGuidePayload(payload: unknown): payload is GuidePayload {
 
 export function GuideRoleBadge({ role }: { role: GuideRole }) {
   return (
-    <span className="badge kind" title={GUIDE_ROLE_HELP[role]}>
-      {GUIDE_ROLE_LABEL[role]}
-    </span>
+    <Tag title={GUIDE_ROLE_HELP[role]}>{GUIDE_ROLE_LABEL[role]}</Tag>
   );
 }
 
@@ -53,7 +52,7 @@ export function GuideSourceText({ repo, path, commit, licence }: { repo: string;
 export function GuideDiff({ diff }: { diff: string }) {
   const files = useMemo(() => parseDiff(diff), [diff]);
   const lines = files.flatMap((f) => f.lines);
-  if (lines.length === 0) return <p className="note note-warn">The diff is empty.</p>;
+  if (lines.length === 0) return <Note tone="warn">The diff is empty.</Note>;
   return (
     <div className="diff">
       <div className="diff-scroll">
@@ -128,15 +127,14 @@ export function ProjectGuidesSection({ project }: { project: Project }) {
   }
 
   return (
-    <section className="form guides-settings" aria-labelledby="project-guides">
-      <fieldset>
-        <legend id="project-guides">Guides</legend>
+    <section className="form guides-settings" aria-label="Guides">
+      <Fieldset legend="Guides">
         <p className="field-hint">
           Guides are files from public GitHub repositories, pinned to a commit and accepted by you on the{" "}
           <Link to="/guides">Guides page</Link>. A build guide is added to the build and revise agents' instructions,
           a review guide to the review agent's, after the shipyard's own instructions, which always come first. Each
-          job records the guides and commits it used. Saved here, on its own: the Save changes button above does not
-          save guides.
+          job records the guides and commits it used. Saved here, on its own: the Save changes button of the other tabs
+          does not save guides.
         </p>
         {all.error ? <ErrorNote error={all.error} onRetry={() => void all.reload()} /> : null}
         {!all.data && !all.error ? <Loading what="Loading the guides" /> : null}
@@ -153,47 +151,39 @@ export function ProjectGuidesSection({ project }: { project: Project }) {
                     {chosen[role].map((id, i) => (
                       <li key={id}>
                         <GuideName guide={byId.get(id)} id={id} />{" "}
-                        <button type="button" className="link-button" onClick={() => move(role, i, -1)} disabled={i === 0}>
+                        <Button variant="subtle" size="compact-sm" onClick={() => move(role, i, -1)} disabled={i === 0}>
                           Up
-                        </button>{" "}
-                        <button
-                          type="button"
-                          className="link-button"
+                        </Button>{" "}
+                        <Button variant="subtle" size="compact-sm"
                           onClick={() => move(role, i, 1)}
                           disabled={i === chosen[role].length - 1}
                         >
                           Down
-                        </button>{" "}
-                        <button
-                          type="button"
-                          className="link-button"
+                        </Button>{" "}
+                        <Button variant="subtle" size="compact-sm"
                           onClick={() => {
                             setChosen({ ...chosen, [role]: chosen[role].filter((x) => x !== id) });
                             setMessage(undefined);
                           }}
                         >
                           Turn off
-                        </button>
+                        </Button>
                       </li>
                     ))}
                   </ol>
                   {available.length > 0 ? (
-                    <select
+                    <Select
                       aria-label={`Turn on a ${role} guide`}
-                      value=""
-                      onChange={(e) => {
-                        if (!e.target.value) return;
-                        setChosen({ ...chosen, [role]: [...chosen[role], e.target.value] });
+                      placeholder={`Turn on a ${role} guide…`}
+                      value={null}
+                      onChange={(value) => {
+                        if (!value) return;
+                        setChosen({ ...chosen, [role]: [...chosen[role], value] });
                         setMessage(undefined);
                       }}
-                    >
-                      <option value="">Turn on a {role} guide…</option>
-                      {available.map((g) => (
-                        <option key={g.id} value={g.id}>
-                          {g.title} ({g.id})
-                        </option>
-                      ))}
-                    </select>
+                      data={available.map((g) => ({ value: g.id, label: `${g.title} (${g.id})` }))}
+                      maw={420}
+                    />
                   ) : all.data!.guides.every((g) => g.role !== role) ? (
                     <p className="field-hint">
                       The yard has no {role} guides yet. Add one on the <Link to="/guides">Guides page</Link>.
@@ -205,16 +195,16 @@ export function ProjectGuidesSection({ project }: { project: Project }) {
           : null}
         {error ? <ErrorNote error={error} /> : null}
         {message ? (
-          <p className="note note-info" role="status">
+          <Note tone="info" role="status">
             {message}
-          </p>
+          </Note>
         ) : null}
         <div className="form-actions">
-          <button type="button" className="button" onClick={() => void save()} disabled={busy || !changed || !all.data}>
+          <Button variant="default" onClick={() => void save()} disabled={busy || !changed || !all.data}>
             {busy ? "Saving…" : "Save guides"}
-          </button>
+          </Button>
         </div>
-      </fieldset>
+      </Fieldset>
     </section>
   );
 }

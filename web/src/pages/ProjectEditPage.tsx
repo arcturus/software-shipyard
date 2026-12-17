@@ -1,9 +1,10 @@
+import { Button, Checkbox, Fieldset, Radio, Select, Stack, Tabs, Textarea, TextInput } from "@mantine/core";
 import { useState, type FormEvent } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { AutomationSettings, CodeArea, Policy, Project, Signal, Tier, UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
 import { ProjectGuidesSection } from "../components/guides";
-import { ErrorNote, Field, Loading, PageHeader } from "../components/ui";
+import { ErrorNote, Loading, Note, PageHeader, Tag } from "../components/ui";
 import {
   DEFAULT_EXCLUDE_LABELS,
   GITHUB_REPO_PATTERN,
@@ -92,7 +93,7 @@ export function ProjectEditPage() {
   if (detail.error) {
     return (
       <div className="page narrow">
-        <PageHeader crumbs={<Link to="/">Projects</Link>} title="Edit project" />
+        <PageHeader crumbs={[<Link to="/">Projects</Link>]} title="Edit project" />
         <ErrorNote error={detail.error} onRetry={() => void detail.reload()} />
       </div>
     );
@@ -107,8 +108,27 @@ export function ProjectEditPage() {
   return <EditForm project={detail.data.project} policy={detail.data.policy} />;
 }
 
+/** The edit page's tabs. The first three are one form with one Save; guides and the checkout save on their own. */
+const EDIT_TABS = [
+  { value: "general", label: "General" },
+  { value: "agents", label: "Agents" },
+  { value: "build", label: "Build and sandbox" },
+  { value: "guides", label: "Guides" },
+  { value: "checkout", label: "Checkout" },
+] as const;
+type EditTab = (typeof EDIT_TABS)[number]["value"];
+
 function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const navigate = useNavigate();
+  const [search, setSearch] = useSearchParams();
+  const hasCheckout = !!(project.repo.path && project.repo.remote);
+  const tabParam = search.get("tab");
+  const tab: EditTab =
+    EDIT_TABS.some((t) => t.value === tabParam) && (tabParam !== "checkout" || hasCheckout)
+      ? (tabParam as EditTab)
+      : "general";
+  const setTab = (value: string) => setSearch(value === "general" ? {} : { tab: value }, { replace: true });
+  const formTab = tab === "general" || tab === "agents" || tab === "build";
   const [name, setName] = useState(project.name);
   const [description, setDescription] = useState(project.description ?? "");
   const [ownerName, setOwnerName] = useState(project.owner.name);
@@ -288,274 +308,15 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   }
 
   const show = (message: string | undefined) => (submitted ? message : undefined);
-
-  return (
-    <div className="page narrow">
-      <PageHeader
-        crumbs={
-          <>
-            <Link to="/">Projects</Link> / <Link to={`/projects/${project.id}`}>{project.name}</Link>
-          </>
-        }
-        title="Edit project"
-        lead="Only the owner can change a project's definition, and only here. Agents cannot. Every change is recorded in the activity log."
-      />
-      <form onSubmit={submit} className="form" noValidate>
-        <fieldset>
-          <legend>Identity</legend>
-          <Field label="Name" error={show(nameError)}>
-            <input type="text" value={name} onChange={(e) => setName(e.target.value)} />
-          </Field>
-          <Field label="Id" hint="The id is the folder name in the yard and can't be changed.">
-            <input type="text" className="mono" value={project.id} readOnly disabled />
-          </Field>
-          <Field label="Description (optional)">
-            <textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
-          </Field>
-        </fieldset>
-
-        <fieldset>
-          <legend>People</legend>
-          <div className="form-row">
-            <Field label="Owner" error={show(ownerError)}>
-              <input type="text" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
-            </Field>
-            <Field label="Owner contact (optional)">
-              <input type="text" value={ownerContact} onChange={(e) => setOwnerContact(e.target.value)} />
-            </Field>
-          </div>
-          {ownerChanged && ownerName.trim() ? (
-            <p className="note note-warn">
-              You are changing who answers for this project, from {project.owner.name} to {ownerName.trim()}.
-            </p>
-          ) : null}
-          <span className="field-label">Other people (optional)</span>
-          <p className="field-hint">People whose work the shipyard must not disrupt.</p>
-          {people.map((person, i) => (
-            <div className="form-row repeat" key={i}>
-              <input
-                type="text"
-                aria-label={`Person ${i + 1} name`}
-                placeholder="Name"
-                value={person.name}
-                onChange={(e) => setPeople(people.map((p, j) => (j === i ? { ...p, name: e.target.value } : p)))}
-              />
-              <input
-                type="text"
-                aria-label={`Person ${i + 1} role`}
-                placeholder="Role"
-                value={person.role}
-                onChange={(e) => setPeople(people.map((p, j) => (j === i ? { ...p, role: e.target.value } : p)))}
-              />
-              <button type="button" className="link-button" onClick={() => setPeople(people.filter((_, j) => j !== i))}>
-                Remove
-              </button>
-            </div>
-          ))}
-          <button type="button" className="button" onClick={() => setPeople([...people, { name: "", role: "" }])}>
-            Add a person
-          </button>
-        </fieldset>
-
-        <fieldset>
-          <legend>Repository</legend>
-          <Field
-            label="Local checkout path (optional)"
-            hint="Absolute path of a checkout the worker can read. Relearn and Shape need it. Left empty with a remote, saving clones the remote first, which can take minutes."
-            error={pathError}
-          >
-            <input
-              type="text"
-              className="mono"
-              value={repoPath}
-              onChange={(e) => setRepoPath(e.target.value)}
-              placeholder="/home/you/code/project"
-              spellCheck={false}
-            />
-          </Field>
-          <div className="form-row">
-            <Field label="Remote (optional)">
-              <input type="text" className="mono" value={repoRemote} onChange={(e) => setRepoRemote(e.target.value)} spellCheck={false} />
-            </Field>
-            <Field label="Default branch (optional)">
-              <input
-                type="text"
-                className="mono"
-                value={repoBranch}
-                onChange={(e) => setRepoBranch(e.target.value)}
-                placeholder="main"
-                spellCheck={false}
-              />
-            </Field>
-          </div>
-        </fieldset>
-
-        <fieldset>
-          <legend>Signals</legend>
-          <p className="field-hint">
-            Where work and problems come from. Open issues in a GitHub repository become work items when you check
-            GitHub. Picking up issues only reads from GitHub. Pull requests are a separate matter: see "What agents
-            may do" below.
-          </p>
-          {signals.map((signal, i) => (
-            <div className="signal-row" key={i}>
-              <div className="form-row repeat">
-                <select
-                  aria-label={`Signal ${i + 1} source`}
-                  value={signal.kind}
-                  onChange={(e) => setSignal(i, { kind: e.target.value as Signal["kind"] })}
-                >
-                  {SIGNAL_KINDS.map((k) => (
-                    <option key={k} value={k}>
-                      {SIGNAL_LABEL[k]}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  className={signal.kind === "github" ? "mono" : undefined}
-                  aria-label={`Signal ${i + 1} reference`}
-                  placeholder={signal.kind === "github" ? "owner/repo" : "Reference, e.g. a project key or URL"}
-                  value={signal.ref}
-                  onChange={(e) => setSignal(i, { ref: e.target.value })}
-                  spellCheck={false}
-                />
-                <input
-                  type="text"
-                  aria-label={`Signal ${i + 1} note`}
-                  placeholder="Note"
-                  value={signal.note}
-                  onChange={(e) => setSignal(i, { note: e.target.value })}
-                />
-                <button type="button" className="link-button" onClick={() => setSignals(signals.filter((_, j) => j !== i))}>
-                  Remove
-                </button>
-              </div>
-              {signalError(signal) ? (
-                <span className="field-error" role="alert">
-                  {signalError(signal)}
-                </span>
-              ) : null}
-              {signal.kind === "github" ? (
-                <Field
-                  label="Labels left for people"
-                  hint={
-                    parseLabels(signal.excludeLabels).length === 0
-                      ? "No labels listed: every open issue becomes a work item."
-                      : "Comma-separated. An open issue carrying any of these labels never becomes a work item. Every other open issue does."
-                  }
-                >
-                  <input
-                    type="text"
-                    aria-label={`Signal ${i + 1} excluded labels`}
-                    value={signal.excludeLabels}
-                    onChange={(e) => setSignal(i, { excludeLabels: e.target.value })}
-                    placeholder="human-needed"
-                    spellCheck={false}
-                  />
-                </Field>
-              ) : null}
-            </div>
-          ))}
-          <button
-            type="button"
-            className="button"
-            onClick={() =>
-              setSignals([...signals, { kind: "github", ref: "", note: "", excludeLabels: DEFAULT_EXCLUDE_LABELS.join(", ") }])
-            }
-          >
-            Add a signal
-          </button>
-        </fieldset>
-
-        <fieldset className="schedule">
-          <legend>Scheduled check</legend>
-          <p className="field-hint">
-            Without a schedule, GitHub is only checked when you press Check GitHub on the project page. With one, the
-            shipyard runs that same check by itself at the interval you set. The check costs nothing and writes nothing
-            to GitHub. Each project's check falls at its own fixed minute inside the interval, so projects with the same
-            interval do not all check at once. When the time comes while a check is still running, or every job slot of
-            the project is taken, that check is skipped (the activity log says so) and the next one runs on time.
-          </p>
-          <label className="radio">
-            <input type="checkbox" checked={scheduleOn} onChange={(e) => setScheduleOn(e.target.checked)} />
-            <span>
-              <strong>Check GitHub on a schedule</strong>
-              <span className="field-hint">
-                Picks up new open issues from the GitHub signals above, and notices pull requests merged or closed on
-                GitHub.
-              </span>
-            </span>
-          </label>
-          {scheduleOn ? (
-            <>
-              <Field
-                label="Check every, in minutes"
-                hint={
-                  scheduleEvery !== undefined
-                    ? `If saved now, the next check is due about ${formatDateTime(nextScheduledTurn(project.id, scheduleEvery, new Date()).toISOString())}.`
-                    : `A whole number, at least ${MIN_SCHEDULE_MINUTES}.`
-                }
-                error={show(scheduleError)}
-              >
-                <input
-                  type="number"
-                  min={MIN_SCHEDULE_MINUTES}
-                  step="1"
-                  value={scheduleMinutes}
-                  onChange={(e) => setScheduleMinutes(e.target.value)}
-                  placeholder="60"
-                />
-              </Field>
-              {autoShape ? (
-                <div className="note note-warn">
-                  <p>
-                    <strong>With "Shape new work items as they arrive" on, a scheduled check can spend money.</strong> Each
-                    new issue it finds starts a shaping job with that switch's budget, without you clicking anything.
-                  </p>
-                </div>
-              ) : null}
-            </>
-          ) : null}
-        </fieldset>
-
-        <fieldset>
-          <legend>Mode</legend>
-          <Field label="Where shipyard files live">
-            <select value={storage} onChange={(e) => setStorage(e.target.value as typeof storage)}>
-              {(["overlay", "in-repo"] as const).map((v) => (
-                <option key={v} value={v}>
-                  {STORAGE_LABEL[v]}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <span className="field-label">What agents may do</span>
-          <div className="radio-group">
-            {(["observe", "act"] as const).map((value) => (
-              <label key={value} className="radio">
-                <input
-                  type="radio"
-                  name="access"
-                  checked={access === value}
-                  onChange={() => {
-                    setAccess(value);
-                    setConfirmAct(false);
-                  }}
-                />
-                <span>
-                  <strong>{ACCESS_LABEL[value]}</strong>
-                  <span className="field-hint">
-                    {value === "observe"
-                      ? "Agents read and record. Whatever the tiers say, nothing is written to the project."
-                      : "Agents may write to the project, as far as each code area's tier allows."}
-                  </span>
-                </span>
-              </label>
-            ))}
-          </div>
-          <p className={access === "act" && githubRepo ? "note note-info" : "field-hint"}>
-            {githubRepo ? (
+  // Which tab holds a field that stops saving, so its tab can say so.
+  const attention: Record<EditTab, boolean> = {
+    general: !!(nameError || ownerError || pathError || !signalsValid || scheduleError),
+    agents: !!(needsConfirm || needsTierConfirmTick || autoBuildError || autoShapeError || autoLearnError),
+    build: !!(buildError || sandboxError),
+    guides: false,
+    checkout: false,
+  };
+  const githubNote = githubRepo ? (
               <>
                 <strong>Acting also means writing to GitHub.</strong> This project's repository is{" "}
                 <code>{githubRepo}</code>. In act mode the shipyard pushes a branch for each change it builds, opens a
@@ -570,10 +331,250 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
                 With a GitHub address (<code>https://github.com/owner/repo</code>) it would push branches, open pull
                 requests, comment on them and, for tier 1 changes that pass review, merge them.
               </>
-            )}
+  );
+
+  return (
+    <div className="page narrow">
+      <PageHeader
+        crumbs={[<Link to="/">Projects</Link>, <Link to={`/projects/${project.id}`}>{project.name}</Link>]}
+        title="Edit project"
+        lead="Only the owner can change a project's definition, and only here. Agents cannot. Every change is recorded in the activity log."
+      />
+      <Tabs value={tab} onChange={(value) => setTab(value ?? "general")}>
+        <Tabs.List mb="md">
+          {EDIT_TABS.filter((t) => t.value !== "checkout" || hasCheckout).map((t) => (
+            <Tabs.Tab
+              key={t.value}
+              value={t.value}
+              rightSection={submitted && attention[t.value] ? <Tag tone="danger">Check</Tag> : undefined}
+            >
+              {t.label}
+            </Tabs.Tab>
+          ))}
+        </Tabs.List>
+      <form onSubmit={submit} className="form" noValidate>
+        <Tabs.Panel value="general">
+        <Fieldset legend="Identity">
+          <TextInput label="Name" error={show(nameError)} value={name} onChange={(e) => setName(e.target.value)}
+/>
+          <TextInput label="Id" description="The id is the folder name in the yard and can't be changed." classNames={{ input: "mono" }} value={project.id} readOnly disabled
+/>
+          <Textarea label="Description (optional)" rows={2} value={description} onChange={(e) => setDescription(e.target.value)}
+/>
+        </Fieldset>
+
+        <Fieldset legend="People">
+          <div className="form-row">
+            <TextInput label="Owner" error={show(ownerError)} value={ownerName} onChange={(e) => setOwnerName(e.target.value)}
+/>
+            <TextInput label="Owner contact (optional)" value={ownerContact} onChange={(e) => setOwnerContact(e.target.value)}
+/>
+          </div>
+          {ownerChanged && ownerName.trim() ? (
+            <Note tone="warn">
+              You are changing who answers for this project, from {project.owner.name} to {ownerName.trim()}.
+            </Note>
+          ) : null}
+          <span className="field-label">Other people (optional)</span>
+          <p className="field-hint">People whose work the shipyard must not disrupt.</p>
+          {people.map((person, i) => (
+            <div className="form-row repeat" key={i}>
+              <TextInput
+                aria-label={`Person ${i + 1} name`}
+                placeholder="Name"
+                value={person.name}
+                onChange={(e) => setPeople(people.map((p, j) => (j === i ? { ...p, name: e.target.value } : p)))}
+              />
+              <TextInput
+                aria-label={`Person ${i + 1} role`}
+                placeholder="Role"
+                value={person.role}
+                onChange={(e) => setPeople(people.map((p, j) => (j === i ? { ...p, role: e.target.value } : p)))}
+              />
+              <Button variant="subtle" size="compact-sm" onClick={() => setPeople(people.filter((_, j) => j !== i))}>
+                Remove
+              </Button>
+            </div>
+          ))}
+          <Button variant="default" onClick={() => setPeople([...people, { name: "", role: "" }])}>
+            Add a person
+          </Button>
+        </Fieldset>
+
+        <Fieldset legend="Repository">
+          <TextInput
+            label="Local checkout path (optional)"
+            description="Absolute path of a checkout the worker can read. Relearn and Shape need it. Left empty with a remote, saving clones the remote first, which can take minutes."
+            error={pathError} classNames={{ input: "mono" }}
+              value={repoPath}
+              onChange={(e) => setRepoPath(e.target.value)}
+              placeholder="/home/you/code/project"
+              spellCheck={false}
+/>
+          <div className="form-row">
+            <TextInput label="Remote (optional)" classNames={{ input: "mono" }} value={repoRemote} onChange={(e) => setRepoRemote(e.target.value)} spellCheck={false}
+/>
+            <TextInput label="Default branch (optional)" classNames={{ input: "mono" }}
+                value={repoBranch}
+                onChange={(e) => setRepoBranch(e.target.value)}
+                placeholder="main"
+                spellCheck={false}
+/>
+          </div>
+        </Fieldset>
+
+        <Fieldset legend="Signals">
+          <p className="field-hint">
+            Where work and problems come from. Open issues in a GitHub repository become work items when you check
+            GitHub. Picking up issues only reads from GitHub. Pull requests are a separate matter: see "What agents
+            may do" under Agents.
           </p>
+          {signals.map((signal, i) => (
+            <div className="signal-row" key={i}>
+              <div className="form-row repeat">
+                <Select
+                  aria-label={`Signal ${i + 1} source`}
+                  value={signal.kind}
+                  onChange={(value) => setSignal(i, { kind: value as Signal["kind"] })}
+                  data={SIGNAL_KINDS.map((k) => ({ value: k, label: SIGNAL_LABEL[k] }))}
+                  allowDeselect={false}
+                />
+                <TextInput
+                  classNames={{ input: signal.kind === "github" ? "mono" : undefined }}
+                  aria-label={`Signal ${i + 1} reference`}
+                  placeholder={signal.kind === "github" ? "owner/repo" : "Reference, e.g. a project key or URL"}
+                  value={signal.ref}
+                  onChange={(e) => setSignal(i, { ref: e.target.value })}
+                  spellCheck={false}
+                />
+                <TextInput
+                  aria-label={`Signal ${i + 1} note`}
+                  placeholder="Note"
+                  value={signal.note}
+                  onChange={(e) => setSignal(i, { note: e.target.value })}
+                />
+                <Button variant="subtle" size="compact-sm" onClick={() => setSignals(signals.filter((_, j) => j !== i))}>
+                  Remove
+                </Button>
+              </div>
+              {signalError(signal) ? (
+                <span className="field-error" role="alert">
+                  {signalError(signal)}
+                </span>
+              ) : null}
+              {signal.kind === "github" ? (
+                <TextInput
+                  label="Labels left for people"
+                  description={
+                    parseLabels(signal.excludeLabels).length === 0
+                      ? "No labels listed: every open issue becomes a work item."
+                      : "Comma-separated. An open issue carrying any of these labels never becomes a work item. Every other open issue does."
+                  }
+                    aria-label={`Signal ${i + 1} excluded labels`}
+                    value={signal.excludeLabels}
+                    onChange={(e) => setSignal(i, { excludeLabels: e.target.value })}
+                    placeholder="human-needed"
+                    spellCheck={false}
+/>
+              ) : null}
+            </div>
+          ))}
+          <Button variant="default"
+            onClick={() =>
+              setSignals([...signals, { kind: "github", ref: "", note: "", excludeLabels: DEFAULT_EXCLUDE_LABELS.join(", ") }])
+            }
+          >
+            Add a signal
+          </Button>
+        </Fieldset>
+
+        <Fieldset className="schedule" legend="Scheduled check">
+          <p className="field-hint">
+            Without a schedule, GitHub is only checked when you press Check GitHub on the project page. With one, the
+            shipyard runs that same check by itself at the interval you set. The check costs nothing and writes nothing
+            to GitHub. Each project's check falls at its own fixed minute inside the interval, so projects with the same
+            interval do not all check at once. When the time comes while a check is still running, or every job slot of
+            the project is taken, that check is skipped (the activity log says so) and the next one runs on time.
+          </p>
+          <Checkbox
+ checked={scheduleOn}
+ onChange={(e) => setScheduleOn(e.currentTarget.checked)}
+ label={<strong>Check GitHub on a schedule</strong>}
+ description={<>Picks up new open issues from the GitHub signals above, and notices pull requests merged or closed on
+                GitHub.</>}
+ my="sm"
+/>
+          {scheduleOn ? (
+            <>
+              <TextInput
+                label="Check every, in minutes"
+                description={
+                  scheduleEvery !== undefined
+                    ? `If saved now, the next check is due about ${formatDateTime(nextScheduledTurn(project.id, scheduleEvery, new Date()).toISOString())}.`
+                    : `A whole number, at least ${MIN_SCHEDULE_MINUTES}.`
+                }
+                error={show(scheduleError)}
+                  type="number"
+                  min={MIN_SCHEDULE_MINUTES}
+                  step="1"
+                  value={scheduleMinutes}
+                  onChange={(e) => setScheduleMinutes(e.target.value)}
+                  placeholder="60"
+/>
+              {autoShape ? (
+                <Note tone="warn">
+                  <p>
+                    <strong>With "Shape new work items as they arrive" on, a scheduled check can spend money.</strong> Each
+                    new issue it finds starts a shaping job with that switch's budget, without you clicking anything.
+                  </p>
+                </Note>
+              ) : null}
+            </>
+          ) : null}
+        </Fieldset>
+
+        </Tabs.Panel>
+
+        <Tabs.Panel value="agents">
+        <Fieldset legend="Mode">
+          <Select
+            label="Where shipyard files live"
+            value={storage}
+            onChange={(value) => setStorage(value as typeof storage)}
+            data={(["overlay", "in-repo"] as const).map((v) => ({ value: v, label: STORAGE_LABEL[v] }))}
+            allowDeselect={false}
+          />
+          <Radio.Group
+            label="What agents may do"
+            value={access}
+            onChange={(value) => {
+              setAccess(value as typeof access);
+              setConfirmAct(false);
+            }}
+            mt="sm"
+          >
+            <Stack gap="sm" mt="xs">
+              {(["observe", "act"] as const).map((value) => (
+                <Radio
+                  key={value}
+                  value={value}
+                  label={<strong>{ACCESS_LABEL[value]}</strong>}
+                  description={
+                    value === "observe"
+                      ? "Agents read and record. Whatever the tiers say, nothing is written to the project."
+                      : "Agents may write to the project, as far as each code area's tier allows."
+                  }
+                />
+              ))}
+            </Stack>
+          </Radio.Group>
+          {access === "act" && githubRepo ? (
+            <Note tone="info">{githubNote}</Note>
+          ) : (
+            <p className="field-hint">{githubNote}</p>
+          )}
           {turningOnAct ? (
-            <div className="note note-warn" role="alert">
+            <Note tone="warn" role="alert">
               <p>
                 <strong>You are about to let agents write to this project.</strong>
               </p>
@@ -598,21 +599,22 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
                 Check the tiers in effect on the <Link to={`/projects/${project.id}`}>project page</Link> first. You
                 can switch back to observe at any time.
               </p>
-              <label className="radio">
-                <input type="checkbox" checked={confirmAct} onChange={(e) => setConfirmAct(e.target.checked)} />
-                <span>I understand, and I want agents to be able to write to {project.name}.</span>
-              </label>
+              <Checkbox
+ checked={confirmAct}
+ onChange={(e) => setConfirmAct(e.currentTarget.checked)}
+ label={<>I understand, and I want agents to be able to write to {project.name}.</>}
+ my="sm"
+/>
               {submitted && needsConfirm ? (
                 <span className="field-error" role="alert">
                   Tick the box to confirm, or switch back to observe only.
                 </span>
               ) : null}
-            </div>
+            </Note>
           ) : null}
-        </fieldset>
+        </Fieldset>
 
-        <fieldset className="area-tiers">
-          <legend>Code area tiers</legend>
+        <Fieldset className="area-tiers" legend="Code area tiers">
           <p className="field-hint">
             The tier in effect of each code area: who accepts a change there after the agent review. Saving a changed
             tier records it as a tier item you proposed and accepted, and the activity log shows it. Adding or changing
@@ -622,34 +624,28 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
             <p className="field-hint">This project has no code areas yet. The policy pass proposes them.</p>
           ) : (
             policy.codeAreas.map((area) => (
-              <Field
+              <Select
                 key={area.id}
                 label={area.name}
-                hint={
+                description={
                   area.proposedTier !== undefined
                     ? `Proposed: tier ${area.proposedTier}. In effect now: tier ${area.tierInEffect}.`
                     : `In effect now: tier ${area.tierInEffect}. No tier proposed.`
                 }
-              >
-                <select
-                  aria-label={`Tier of ${area.name}`}
-                  value={tierOf(area)}
-                  onChange={(e) => {
-                    setTiers({ ...tiers, [area.id]: Number(e.target.value) as Tier });
-                    setConfirmTiers(false);
-                  }}
-                >
-                  {TIERS.map((t) => (
-                    <option key={t} value={t}>
-                      {TIER_LABEL[t]}
-                    </option>
-                  ))}
-                </select>
-              </Field>
+                aria-label={`Tier of ${area.name}`}
+                value={String(tierOf(area))}
+                onChange={(value) => {
+                  setTiers({ ...tiers, [area.id]: Number(value) as Tier });
+                  setConfirmTiers(false);
+                }}
+                data={TIERS.map((t) => ({ value: String(t), label: TIER_LABEL[t] }))}
+                allowDeselect={false}
+                mb="sm"
+              />
             ))
           )}
           {raisedAreas.length > 0 ? (
-            <div className="note note-warn" role="alert">
+            <Note tone="warn" role="alert">
               <p>
                 <strong>You are changing the tier of {raisedAreas.map((area) => area.name).join(", ")}.</strong>
               </p>
@@ -659,119 +655,22 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
                 pass. A tier item the policy pass proposed for the same area stays pending; accepting it later would
                 replace the tier you set here.
               </p>
-              <label className="radio">
-                <input type="checkbox" checked={confirmTiers} onChange={(e) => setConfirmTiers(e.target.checked)} />
-                <span>I understand, and I want these tiers to take effect for {project.name}.</span>
-              </label>
+              <Checkbox
+ checked={confirmTiers}
+ onChange={(e) => setConfirmTiers(e.currentTarget.checked)}
+ label={<>I understand, and I want these tiers to take effect for {project.name}.</>}
+ my="sm"
+/>
               {submitted && needsTierConfirmTick ? (
                 <span className="field-error" role="alert">
                   Tick the box to confirm, or put the tiers back.
                 </span>
               ) : null}
-            </div>
+            </Note>
           ) : null}
-        </fieldset>
+        </Fieldset>
 
-        <fieldset className="build-commands">
-          <legend>Build commands</legend>
-          <p className="field-hint">
-            What the shipyard runs after an agent has built a change, in that build's own worktree. Setup runs once
-            (for example <code>npm ci</code>); then every check must pass for the change to be proposed (for example{" "}
-            <code>npm run typecheck</code> and <code>npm test</code>).
-          </p>
-          <div className="note note-warn">
-            <p>
-              <strong>These commands run on this machine with your rights, on code an agent wrote, before anyone has reviewed it.</strong>
-            </p>
-            <p>
-              A test run executes whatever the agent put in the code and the tests. The agent itself has no shell
-              outside the sandbox below, but these commands run its code outside any sandbox. Only list commands you would be willing to run on an unread change,
-              and keep secrets out of the environment the shipyard runs in. Only you can set these, and only here.
-            </p>
-          </div>
-          <Field label="Setup commands (optional)" hint="One per line. A failing setup command fails the build.">
-            <textarea
-              rows={Math.max(2, setupCommands.length + 1)}
-              value={buildSetup}
-              onChange={(e) => setBuildSetup(e.target.value)}
-              placeholder="npm ci"
-              spellCheck={false}
-            />
-          </Field>
-          <Field
-            label="Check commands (optional)"
-            hint={
-              checkCommands.length === 0
-                ? "One per line. With no checks, nothing tests a change before it reaches you, and no change can merge on its own, whatever its tier."
-                : "One per line. Each must exit with 0. A change that only touches tier 1 areas merges on its own when all of these pass."
-            }
-            error={buildError}
-          >
-            <textarea
-              rows={Math.max(2, checkCommands.length + 1)}
-              value={buildChecks}
-              onChange={(e) => setBuildChecks(e.target.value)}
-              placeholder={"npm run typecheck\nnpm test"}
-              spellCheck={false}
-            />
-          </Field>
-          {buildChanged ? (
-            <p className="note note-info">You have changed the build commands. They take effect from the next build.</p>
-          ) : null}
-        </fieldset>
-
-        <fieldset className="sandbox">
-          <legend>Shell for build agents</legend>
-          <p className="field-hint">
-            Off by default. When it is on, build and revise agents get a shell whose commands run in a sandbox
-            (bubblewrap and socat on Linux), so they can add a dependency and run the type check and tests while they
-            work. The setup and check commands above still run outside it, as before. Review and shaping agents never
-            get a shell.
-          </p>
-          <label className="radio">
-            <input type="checkbox" checked={sandboxOn} onChange={(e) => setSandboxOn(e.target.checked)} />
-            <span>
-              <strong>Give build and revise agents a sandboxed shell</strong>
-              <span className="field-hint">
-                If the sandbox cannot start on this machine, the job fails and says what is missing; commands never run
-                outside it.
-              </span>
-            </span>
-          </label>
-          <Field
-            label="Hosts the commands may reach"
-            hint="One per line: an exact name such as registry.npmjs.org, or a leading wildcard such as *.npmjs.org. Empty means no network at all."
-            error={show(sandboxError)}
-          >
-            <textarea
-              rows={Math.max(2, domainList.length + 1)}
-              value={sandboxDomains}
-              onChange={(e) => setSandboxDomains(e.target.value)}
-              placeholder="registry.npmjs.org"
-              spellCheck={false}
-            />
-          </Field>
-          <div className="note note-info">
-            <p>
-              <strong>What the commands can reach.</strong> They can write only in the build's worktree and in{" "}
-              <code>/tmp</code>. They can read the worktree, the Node installation and the system folders, but not the
-              rest of your home folder: not <code>~/.ssh</code>, <code>~/.claude</code>, the yard or other projects'
-              checkouts. Their environment has no GitHub token, Claude credential or owner token. They reach only the
-              hosts listed here.
-            </p>
-          </div>
-          <div className="note note-warn">
-            <p>
-              <strong>A listed host that accepts uploads can be used to send your source code out.</strong> The
-              commands can read the whole worktree, so list only hosts you need, such as a package registry, and
-              never a host where anyone can publish or paste. A change in which the agent adds a package or changes a
-              version in a <code>package.json</code> says so on its card and never merges without a person.
-            </p>
-          </div>
-        </fieldset>
-
-        <fieldset className="automation">
-          <legend>Automatic steps</legend>
+        <Fieldset className="automation" legend="Automatic steps">
           <p className="field-hint">
             Without these, every work item waits for you to start shaping it and, once you accept its spec, to start
             building it. Each switch lets the shipyard start that step by itself, with the budget you set here. A
@@ -780,161 +679,142 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
             below): when it is full, an automatic start waits its turn, oldest work item first. A failed or cancelled
             automatic job is not retried; you decide what happens next.
           </p>
-          <label className="radio">
-            <input type="checkbox" checked={autoShape} onChange={(e) => setAutoShape(e.target.checked)} />
-            <span>
-              <strong>Shape new work items as they arrive</strong>
-              <span className="field-hint">
-                When a work item is created (from a GitHub issue when you check GitHub, by you here, or by an agent),
-                an agent drafts its spec for you to review. Shaping only reads the project.
-              </span>
-            </span>
-          </label>
+          <Checkbox
+ checked={autoShape}
+ onChange={(e) => setAutoShape(e.currentTarget.checked)}
+ label={<strong>Shape new work items as they arrive</strong>}
+ description={<>When a work item is created (from a GitHub issue when you check GitHub, by you here, or by an agent),
+                an agent drafts its spec for you to review. Shaping only reads the project.</>}
+ my="sm"
+/>
           {autoShape ? (
             <>
-              <Field label="Budget for each shaping job, in US dollars" error={show(autoShapeError)}>
-                <input
+              <TextInput label="Budget for each shaping job, in US dollars" error={show(autoShapeError)}
                   type="number"
                   min="0"
                   step="0.5"
                   value={autoShapeBudget}
                   onChange={(e) => setAutoShapeBudget(e.target.value)}
                   placeholder="2"
-                />
-              </Field>
-              <div className="note note-warn">
+/>
+              <Note tone="warn">
                 <p>
                   <strong>This spends money on every new issue.</strong> Each work item that arrives starts its own
                   shaping job, up to {autoShapeUsd !== undefined ? `$${autoShapeUsd}` : "the budget above"} each. Checking
                   GitHub when it has twenty open issues can spend twenty times that, without you clicking anything
                   else. Use the labels left for people under Signals to keep issues out.
                 </p>
-              </div>
+              </Note>
             </>
           ) : null}
-          <label className="radio">
-            <input type="checkbox" checked={autoBuild} onChange={(e) => setAutoBuild(e.target.checked)} />
-            <span>
-              <strong>Build when a spec is accepted</strong>
-              <span className="field-hint">
-                When you accept a spec, an agent starts building the change at once, on its own branch, and the change
+          <Checkbox
+ checked={autoBuild}
+ onChange={(e) => setAutoBuild(e.currentTarget.checked)}
+ label={<strong>Build when a spec is accepted</strong>}
+ description={<>When you accept a spec, an agent starts building the change at once, on its own branch, and the change
                 then goes through review as usual. Accepting a spec is still yours alone, unless the switch below
-                accepts it for you; this only saves the second click.
-              </span>
-            </span>
-          </label>
+                accepts it for you; this only saves the second click.</>}
+ my="sm"
+/>
           {autoBuild ? (
             <>
-              <Field
+              <TextInput
                 label="Budget for each build, in US dollars"
-                hint="One budget covers the build and the review and revisions that follow it."
+                description="One budget covers the build and the review and revisions that follow it."
                 error={show(autoBuildError)}
-              >
-                <input
                   type="number"
                   min="0"
                   step="0.5"
                   value={autoBuildBudget}
                   onChange={(e) => setAutoBuildBudget(e.target.value)}
                   placeholder="5"
-                />
-              </Field>
+/>
               {access !== "act" ? (
-                <p className="note note-info">
+                <Note tone="info">
                   This project is in observe mode, so agents may not write to it and this switch has no effect. It
                   starts builds only once the project is acting.
-                </p>
+                </Note>
               ) : null}
             </>
           ) : null}
-          <label className="radio">
-            <input type="checkbox" checked={autoAccept} onChange={(e) => setAutoAccept(e.target.checked)} />
-            <span>
-              <strong>Accept specs that stay in tier 1 areas</strong>
-              <span className="field-hint">
-                Work in autonomous (tier 1) areas can then go from spec to merge without anyone being asked. A spec is
+          <Checkbox
+ checked={autoAccept}
+ onChange={(e) => setAutoAccept(e.currentTarget.checked)}
+ label={<strong>Accept specs that stay in tier 1 areas</strong>}
+ description={<>Work in autonomous (tier 1) areas can then go from spec to merge without anyone being asked. A spec is
                 accepted by the shipyard only if every area it names is at tier 1 now and it has no open questions;
-                any other spec waits for you, and a change that goes beyond its spec is held for you.
-              </span>
-            </span>
-          </label>
+                any other spec waits for you, and a change that goes beyond its spec is held for you.</>}
+ my="sm"
+/>
           {autoAccept ? (
             <>
-              <p className="note note-info">
+              <Note tone="info">
                 It applies to specs proposed from now on; specs already waiting stay with you. It starts no job and
                 needs no budget. Whether a build then starts depends on Build when a spec is accepted.
-              </p>
+              </Note>
               {access !== "act" ? (
-                <p className="note note-info">
+                <Note tone="info">
                   This project is in observe mode, so this switch has no effect: no spec is accepted automatically.
-                </p>
+                </Note>
               ) : null}
             </>
           ) : null}
-          <label className="radio">
-            <input type="checkbox" checked={autoAssume} onChange={(e) => setAutoAssume(e.target.checked)} />
-            <span>
-              <strong>Let the agent decide open points itself in tier 1 work</strong>
-              <span className="field-hint">
-                The shaping agent may settle small open points itself, as assumptions it records in the spec with its
+          <Checkbox
+ checked={autoAssume}
+ onChange={(e) => setAutoAssume(e.currentTarget.checked)}
+ label={<strong>Let the agent decide open points itself in tier 1 work</strong>}
+ description={<>The shaping agent may settle small open points itself, as assumptions it records in the spec with its
                 reasons, instead of asking you. The shipyard keeps them only in specs whose areas are all at tier 1;
                 in any other spec they come back to you as open questions. Conflicts with a decision, vague requests,
-                anything hard to undo and anything that widens the work always stay questions for you.
-              </span>
-            </span>
-          </label>
+                anything hard to undo and anything that widens the work always stay questions for you.</>}
+ my="sm"
+/>
           {autoAssume ? (
-            <p className="note note-warn">
+            <Note tone="warn">
               Together with Accept specs that stay in tier 1 areas, a spec whose only open points are assumptions is
               accepted with nobody asked. The agent decides what counts as an assumption and can get it wrong; you can
               still replace an assumption while a spec waits. It starts no job and needs no budget.
-            </p>
+            </Note>
           ) : null}
-          <label className="radio">
-            <input type="checkbox" checked={autoLearn} onChange={(e) => setAutoLearn(e.target.checked)} />
-            <span>
-              <strong>Learn from answers after a merge</strong>
-              <span className="field-hint">
-                When a work item's change is merged, an agent reads how you settled its spec (the questions you
+          <Checkbox
+ checked={autoLearn}
+ onChange={(e) => setAutoLearn(e.currentTarget.checked)}
+ label={<strong>Learn from answers after a merge</strong>}
+ description={<>When a work item's change is merged, an agent reads how you settled its spec (the questions you
                 answered or discarded, the assumptions you replaced, your notes on rejected drafts and changes) and
                 proposes decisions and system map entries for what is likely to come up again, so the next shaping
                 agent does not ask the same thing. Nothing is written to memory until you accept a proposal in the
-                review queue. A work item with nothing you said to learn from starts no job.
-              </span>
-            </span>
-          </label>
+                review queue. A work item with nothing you said to learn from starts no job.</>}
+ my="sm"
+/>
           {autoLearn ? (
-            <Field label="Budget for each learn job, in US dollars" error={show(autoLearnError)}>
-              <input
+            <TextInput label="Budget for each learn job, in US dollars" error={show(autoLearnError)}
                 type="number"
                 min="0"
                 step="0.5"
                 value={autoLearnBudget}
                 onChange={(e) => setAutoLearnBudget(e.target.value)}
                 placeholder="1"
-              />
-            </Field>
+/>
           ) : null}
-        </fieldset>
+        </Fieldset>
 
-        <fieldset className="concurrency">
-          <legend>Jobs at a time</legend>
+        <Fieldset className="concurrency" legend="Jobs at a time">
           <p className="field-hint">
             How many jobs of this project may run at once. With 1, work items are built one after another, each going
             through its whole review before the next starts. With more, several work items build and go through review
             side by side. The steps of one work item never overlap, a map, policy or GitHub check runs at most once at a
             time, and merges still happen one at a time.
           </p>
-          <Field label="Jobs at a time">
-            <select value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))}>
-              {[1, 2, 3, 4].map((n) => (
-                <option key={n} value={n}>
-                  {n === 1 ? "1 (one job at a time)" : String(n)}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <div className={concurrency > 1 ? "note note-warn" : "note note-info"}>
+          <Select
+            label="Jobs at a time"
+            value={String(concurrency)}
+            onChange={(value) => setConcurrency(Number(value))}
+            data={[1, 2, 3, 4].map((n) => ({ value: String(n), label: n === 1 ? "1 (one job at a time)" : String(n) }))}
+            allowDeselect={false}
+            maw={260}
+          />
+          <Note tone={concurrency > 1 ? "warn" : "info"}>
             <p>
               <strong>What a higher number costs.</strong> Several agents work at once, so the usage allowance is used up
               that many times faster, though each change keeps its own budget. Each build also runs the setup and check
@@ -946,27 +826,133 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
               change and runs the checks again. A conflict or a failing check sends the change back for a revision and
               a new review, which also costs from its budget.
             </p>
-          </div>
+          </Note>
           {concurrency < (project.concurrency ?? 1) ? (
-            <p className="note note-info">Jobs already running finish. Only new starts wait for the lower number.</p>
+            <Note tone="info">Jobs already running finish. Only new starts wait for the lower number.</Note>
           ) : null}
-        </fieldset>
+        </Fieldset>
 
-        {error ? <ErrorNote error={error} /> : null}
-        {submitted && !valid ? (
-          <p className="field-error" role="alert">
-            Some fields need attention before the changes can be saved.
+        </Tabs.Panel>
+
+        <Tabs.Panel value="build">
+        <Fieldset className="build-commands" legend="Build commands">
+          <p className="field-hint">
+            What the shipyard runs after an agent has built a change, in that build's own worktree. Setup runs once
+            (for example <code>npm ci</code>); then every check must pass for the change to be proposed (for example{" "}
+            <code>npm run typecheck</code> and <code>npm test</code>).
           </p>
+          <Note tone="warn">
+            <p>
+              <strong>These commands run on this machine with your rights, on code an agent wrote, before anyone has reviewed it.</strong>
+            </p>
+            <p>
+              A test run executes whatever the agent put in the code and the tests. The agent itself has no shell
+              outside the sandbox below, but these commands run its code outside any sandbox. Only list commands you would be willing to run on an unread change,
+              and keep secrets out of the environment the shipyard runs in. Only you can set these, and only here.
+            </p>
+          </Note>
+          <Textarea label="Setup commands (optional)" description="One per line. A failing setup command fails the build."
+              rows={Math.max(2, setupCommands.length + 1)}
+              value={buildSetup}
+              onChange={(e) => setBuildSetup(e.target.value)}
+              placeholder="npm ci"
+              spellCheck={false}
+/>
+          <Textarea
+            label="Check commands (optional)"
+            description={
+              checkCommands.length === 0
+                ? "One per line. With no checks, nothing tests a change before it reaches you, and no change can merge on its own, whatever its tier."
+                : "One per line. Each must exit with 0. A change that only touches tier 1 areas merges on its own when all of these pass."
+            }
+            error={buildError}
+              rows={Math.max(2, checkCommands.length + 1)}
+              value={buildChecks}
+              onChange={(e) => setBuildChecks(e.target.value)}
+              placeholder={"npm run typecheck\nnpm test"}
+              spellCheck={false}
+/>
+          {buildChanged ? (
+            <Note tone="info">You have changed the build commands. They take effect from the next build.</Note>
+          ) : null}
+        </Fieldset>
+
+        <Fieldset className="sandbox" legend="Shell for build agents">
+          <p className="field-hint">
+            Off by default. When it is on, build and revise agents get a shell whose commands run in a sandbox
+            (bubblewrap and socat on Linux), so they can add a dependency and run the type check and tests while they
+            work. The setup and check commands above still run outside it, as before. Review and shaping agents never
+            get a shell.
+          </p>
+          <Checkbox
+ checked={sandboxOn}
+ onChange={(e) => setSandboxOn(e.currentTarget.checked)}
+ label={<strong>Give build and revise agents a sandboxed shell</strong>}
+ description={<>If the sandbox cannot start on this machine, the job fails and says what is missing; commands never run
+                outside it.</>}
+ my="sm"
+/>
+          <Textarea
+            label="Hosts the commands may reach"
+            description="One per line: an exact name such as registry.npmjs.org, or a leading wildcard such as *.npmjs.org. Empty means no network at all."
+            error={show(sandboxError)}
+              rows={Math.max(2, domainList.length + 1)}
+              value={sandboxDomains}
+              onChange={(e) => setSandboxDomains(e.target.value)}
+              placeholder="registry.npmjs.org"
+              spellCheck={false}
+/>
+          <Note tone="info">
+            <p>
+              <strong>What the commands can reach.</strong> They can write only in the build's worktree and in{" "}
+              <code>/tmp</code>. They can read the worktree, the Node installation and the system folders, but not the
+              rest of your home folder: not <code>~/.ssh</code>, <code>~/.claude</code>, the yard or other projects'
+              checkouts. Their environment has no GitHub token, Claude credential or owner token. They reach only the
+              hosts listed here.
+            </p>
+          </Note>
+          <Note tone="warn">
+            <p>
+              <strong>A listed host that accepts uploads can be used to send your source code out.</strong> The
+              commands can read the whole worktree, so list only hosts you need, such as a package registry, and
+              never a host where anyone can publish or paste. A change in which the agent adds a package or changes a
+              version in a <code>package.json</code> says so on its card and never merges without a person.
+            </p>
+          </Note>
+        </Fieldset>
+
+        </Tabs.Panel>
+
+        {formTab ? (
+          <>
+            {error ? <ErrorNote error={error} /> : null}
+            {submitted && !valid ? (
+              <p className="field-error" role="alert">
+                Some fields need attention before the changes can be saved:{" "}
+                {EDIT_TABS.filter((t) => attention[t.value])
+                  .map((t) => t.label)
+                  .join(", ")}
+                .
+              </p>
+            ) : null}
+            <div className="form-actions">
+              <Button type="submit" disabled={busy}>
+                {busy ? "Saving…" : "Save changes"}
+              </Button>
+              <Link to={`/projects/${project.id}`}>Cancel</Link>
+            </div>
+          </>
         ) : null}
-        <div className="form-actions">
-          <button type="submit" className="button primary" disabled={busy}>
-            {busy ? "Saving…" : "Save changes"}
-          </button>
-          <Link to={`/projects/${project.id}`}>Cancel</Link>
-        </div>
       </form>
-      {project.repo.path && project.repo.remote ? <CheckoutSection project={project} /> : null}
-      <ProjectGuidesSection project={project} />
+        <Tabs.Panel value="guides">
+          <ProjectGuidesSection project={project} />
+        </Tabs.Panel>
+        {hasCheckout ? (
+          <Tabs.Panel value="checkout">
+            <CheckoutSection project={project} />
+          </Tabs.Panel>
+        ) : null}
+      </Tabs>
     </div>
   );
 }
@@ -997,32 +983,29 @@ function CheckoutSection({ project }: { project: Project }) {
   }
 
   return (
-    <section className="form" aria-labelledby="project-checkout">
-      <fieldset>
-        <legend id="project-checkout">Checkout</legend>
+    <section className="form" aria-label="Checkout">
+      <Fieldset legend="Checkout">
         <p className="field-hint">
           Fetches <code>{project.repo.path}</code> and fast-forwards it to the remote tip of its default branch. It is
           refused while a job of this project is queued or running or a build worktree exists, and when the checkout
           has uncommitted changes or commits that are not on the remote.
         </p>
-        <label className="radio">
-          <input type="checkbox" checked={discardLocal} onChange={(e) => setDiscardLocal(e.target.checked)} />
-          <span>
-            <strong>Discard local changes</strong>
-            <span className="field-hint">
-              Resets the checkout to the remote tip and deletes untracked files (ignored files stay). Uncommitted work and
-              local commits on the default branch are lost.
-            </span>
-          </span>
-        </label>
+        <Checkbox
+ checked={discardLocal}
+ onChange={(e) => setDiscardLocal(e.currentTarget.checked)}
+ label={<strong>Discard local changes</strong>}
+ description={<>Resets the checkout to the remote tip and deletes untracked files (ignored files stay). Uncommitted work and
+              local commits on the default branch are lost.</>}
+ my="sm"
+/>
         {error ? <ErrorNote error={error} /> : null}
-        {message ? <p className="note note-info">{message}</p> : null}
+        {message ? <Note tone="info">{message}</Note> : null}
         <div className="form-actions">
-          <button type="button" className="button" disabled={busy} onClick={() => void update()}>
+          <Button variant="default" disabled={busy} onClick={() => void update()}>
             {busy ? "Updating…" : "Take to main branch"}
-          </button>
+          </Button>
         </div>
-      </fieldset>
+      </Fieldset>
     </section>
   );
 }

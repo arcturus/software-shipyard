@@ -1,8 +1,9 @@
+import { Button, Group, Modal, Textarea, TextInput } from "@mantine/core";
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import type { MemoryEntry } from "../../../src/core/types";
 import { api } from "../api";
-import { ActorText, AnchorText, ErrorNote, KindBadge, Loading, Markdown, PageHeader } from "../components/ui";
+import { ActorText, AnchorText, ErrorNote, KindBadge, Loading, Markdown, Note, PageHeader, Tag } from "../components/ui";
 import { ACCEPTANCE_LABEL, KIND_LABEL, formatDateTime, isMemoryKind } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
@@ -25,12 +26,7 @@ export function MemoryEntryPage() {
   const [saved, setSaved] = useState<MemoryEntry | undefined>(undefined);
 
   const projectName = detail.data?.project.name ?? projectId;
-  const crumbs = (
-    <>
-      <Link to="/">Projects</Link> / <Link to={`/projects/${projectId}`}>{projectName}</Link> /{" "}
-      <Link to={`/projects/${projectId}/memory`}>Collective memory</Link>
-    </>
-  );
+  const crumbs = [<Link to="/">Projects</Link>, <Link to={`/projects/${projectId}`}>{projectName}</Link>, <Link to={`/projects/${projectId}/memory`}>Collective memory</Link>];
 
   if (loaded.error) {
     return (
@@ -108,26 +104,26 @@ export function MemoryEntryPage() {
         actions={
           mode === "view" ? (
             <>
-              <button type="button" className="button" onClick={startEdit}>
+              <Button variant="default" onClick={startEdit}>
                 Edit
-              </button>
-              <button type="button" className="button danger" onClick={startRetire}>
+              </Button>
+              <Button color="danger" variant="outline" onClick={startRetire}>
                 Retire
-              </button>
+              </Button>
             </>
           ) : undefined
         }
       />
       <div className="item-badges">
         <KindBadge kind={entry.kind} />
-        {unreviewed ? <span className="badge unreviewed">{ACCEPTANCE_LABEL.auto}</span> : null}
+        {unreviewed ? <Tag tone="warn">{ACCEPTANCE_LABEL.auto}</Tag> : null}
       </div>
 
       {unreviewed ? (
-        <p className="note note-warn">
+        <Note tone="warn">
           This entry was accepted automatically under a tier 1 rule. No person has read it. Treat it as
           unconfirmed until someone checks it against the source.
-        </p>
+        </Note>
       ) : null}
 
       <dl className="meta">
@@ -181,45 +177,36 @@ export function MemoryEntryPage() {
         </div>
       </dl>
 
-      {mode === "retire" ? (
-        <section className="decision">
-          <h3>Retire this entry</h3>
-          <p>
-            Retiring removes the entry from the collective memory, so agents and briefings stop using it. The
-            yard's git history keeps the text.
-          </p>
-          {unreviewed ? (
-            <p className="note note-warn">
-              This entry was accepted automatically. Retiring it tightens the autonomy policy for{" "}
-              {KIND_LABEL[entry.kind].toLowerCase()} entries by one tier at once, so the next ones wait for a
-              person. Only you can loosen it again.
-            </p>
-          ) : null}
-          <label className="field">
-            <span className="field-label">Reason</span>
-            <textarea
-              rows={3}
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              placeholder="What is wrong with it, or why it no longer applies. Kept in the activity log."
-            />
-          </label>
-          {actionError ? <ErrorNote error={actionError} /> : null}
-          <div className="decision-buttons">
-            <button
-              type="button"
-              className="button danger"
-              disabled={busy || reason.trim() === ""}
-              onClick={() => void retire()}
-            >
-              {busy ? "Retiring…" : "Retire entry"}
-            </button>
-            <button type="button" className="button" disabled={busy} onClick={() => setMode("view")}>
-              Keep entry
-            </button>
-          </div>
-        </section>
-      ) : null}
+      <Modal opened={mode === "retire"} onClose={() => setMode("view")} title="Retire this entry" size="lg">
+        <p>
+          Retiring removes the entry from the collective memory, so agents and briefings stop using it. The yard's
+          git history keeps the text.
+        </p>
+        {unreviewed ? (
+          <Note tone="warn">
+            This entry was accepted automatically. Retiring it tightens the autonomy policy for{" "}
+            {KIND_LABEL[entry.kind].toLowerCase()} entries by one tier at once, so the next ones wait for a person.
+            Only you can loosen it again.
+          </Note>
+        ) : null}
+        <Textarea
+          label="Reason"
+          rows={3}
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+          placeholder="What is wrong with it, or why it no longer applies. Kept in the activity log."
+          data-autofocus
+        />
+        {actionError ? <ErrorNote error={actionError} /> : null}
+        <Group justify="flex-end" mt="md">
+          <Button variant="default" disabled={busy} onClick={() => setMode("view")}>
+            Keep entry
+          </Button>
+          <Button color="danger" disabled={busy || reason.trim() === ""} onClick={() => void retire()}>
+            {busy ? "Retiring…" : "Retire entry"}
+          </Button>
+        </Group>
+      </Modal>
 
       {mode === "edit" ? (
         <section>
@@ -228,20 +215,15 @@ export function MemoryEntryPage() {
             Saving records the entry as reviewed and edited by you. Its “true as of” date and commit do not
             change.
           </p>
-          <label className="field">
-            <span className="field-label">Title</span>
-            <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} />
-          </label>
+          <TextInput label="Title" value={title} onChange={(e) => setTitle(e.target.value)} />
           <div className="edit-split">
-            <label className="field">
-              <span className="field-label">Markdown</span>
-              <textarea
-                className="mono body-editor"
-                value={body}
-                onChange={(e) => setBody(e.target.value)}
-                rows={Math.min(30, Math.max(10, body.split("\n").length + 2))}
-              />
-            </label>
+            <Textarea
+              label="Markdown"
+              classNames={{ input: "mono body-editor" }}
+              value={body}
+              onChange={(e) => setBody(e.target.value)}
+              rows={Math.min(30, Math.max(10, body.split("\n").length + 2))}
+            />
             <div>
               <span className="field-label">Preview</span>
               <div className="body-box">
@@ -251,17 +233,15 @@ export function MemoryEntryPage() {
           </div>
           {actionError ? <ErrorNote error={actionError} /> : null}
           <div className="decision-buttons">
-            <button
-              type="button"
-              className="button primary"
+            <Button
               disabled={busy || editInvalid || !(titleChanged || bodyChanged)}
               onClick={() => void saveEdit()}
             >
               {busy ? "Saving…" : "Save changes"}
-            </button>
-            <button type="button" className="button" disabled={busy} onClick={() => setMode("view")}>
+            </Button>
+            <Button variant="default" disabled={busy} onClick={() => setMode("view")}>
               Discard edits
-            </button>
+            </Button>
           </div>
         </section>
       ) : (
