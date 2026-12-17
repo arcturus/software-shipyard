@@ -1,3 +1,4 @@
+import { Button, Card, Group, SimpleGrid, Title } from "@mantine/core";
 import { Link } from "react-router-dom";
 import { api } from "../api";
 import { Empty, ErrorNote, Loading, PageHeader } from "../components/ui";
@@ -22,9 +23,9 @@ export function ProjectsPage() {
         title="Projects"
         lead="Each project has one accountable owner, a collective memory and an autonomy policy."
         actions={
-          <Link className="button primary" to="/projects/new">
+          <Button component={Link} to="/projects/new">
             Add a project
-          </Link>
+          </Button>
         }
       />
       {projects.error ? <ErrorNote error={projects.error} onRetry={() => void projects.reload()} /> : null}
@@ -36,22 +37,22 @@ export function ProjectsPage() {
             which reads it and proposes its areas and system map for you to review.
           </p>
           <p>
-            <Link className="button primary" to="/projects/new">
+            <Button component={Link} to="/projects/new">
               Add a project
-            </Link>
+            </Button>
           </p>
         </Empty>
       ) : null}
       {projects.data && projects.data.length > 0 ? (
-        <ul className="card-list">
+        <SimpleGrid component="ul" className="card-list" cols={{ base: 1, md: 2 }} spacing="md">
           {projects.data.map(({ project, counts }) => (
-            <li key={project.id} className="card">
-              <div className="card-head">
-                <h2>
+            <Card component="li" key={project.id} withBorder radius="lg" padding="lg">
+              <Group gap="sm" align="baseline" wrap="wrap">
+                <Title order={2} size="h3">
                   <Link to={`/projects/${project.id}`}>{project.name}</Link>
-                </h2>
+                </Title>
                 <code>{project.id}</code>
-              </div>
+              </Group>
               {project.description ? <p>{project.description}</p> : null}
               <dl className="meta">
                 <div>
@@ -99,9 +100,9 @@ export function ProjectsPage() {
                   </dd>
                 </div>
               </dl>
-            </li>
+            </Card>
           ))}
-        </ul>
+        </SimpleGrid>
       ) : null}
     </div>
   );

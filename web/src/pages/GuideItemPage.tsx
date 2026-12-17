@@ -1,9 +1,10 @@
+import { Button, Textarea } from "@mantine/core";
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../api";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { GuideCommit, GuideDiff, GuideRoleBadge, GuideSourceText, isGuidePayload } from "../components/guides";
-import { ActorText, ErrorNote, Field, Loading, PageHeader, StatusBadge } from "../components/ui";
+import { ActorText, ErrorNote, Loading, Note, PageHeader, StatusBadge } from "../components/ui";
 import { GUIDE_ROLE_HELP, acceptEffect, formatDateTime } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
@@ -14,7 +15,7 @@ export function GuideItemPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
 
-  const crumbs = <Link to="/guides">Guides</Link>;
+  const crumbs = [<Link to="/guides">Guides</Link>];
   if (loaded.error && !loaded.data) {
     return (
       <div className="page narrow">
@@ -98,31 +99,30 @@ export function GuideItemPage() {
           )}
         </>
       ) : (
-        <p className="note note-warn">This item carries no guide details.</p>
+        <Note tone="warn">This item carries no guide details.</Note>
       )}
 
       {item.decision ? (
-        <p className="note note-info">
+        <Note tone="info">
           {item.status === "accepted" ? "Accepted" : "Rejected"} by <ActorText actor={item.decision.by} /> on{" "}
           {formatDateTime(item.decision.at)}
           {item.decision.note ? <>: {item.decision.note}</> : "."}
-        </p>
+        </Note>
       ) : null}
 
       {item.status === "pending" ? (
         <section className="form" aria-label="Decision">
           <p className="field-hint">{acceptEffect("guide")}</p>
-          <Field label="Note (optional)">
-            <textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} />
-          </Field>
+          <Textarea label="Note (optional)" rows={2} value={note} onChange={(e) => setNote(e.target.value)}
+/>
           {error ? <ErrorNote error={error} /> : null}
           <div className="form-actions">
-            <button type="button" className="button primary" onClick={() => void decide("accept")} disabled={busy || !payload}>
+            <Button onClick={() => void decide("accept")} disabled={busy || !payload}>
               Accept
-            </button>
-            <button type="button" className="button" onClick={() => void decide("reject")} disabled={busy}>
+            </Button>
+            <Button variant="default" onClick={() => void decide("reject")} disabled={busy}>
               Reject
-            </button>
+            </Button>
           </div>
         </section>
       ) : null}

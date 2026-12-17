@@ -1,3 +1,4 @@
+import { Button, Group, Select } from "@mantine/core";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { Empty, ErrorNote, Loading, PageHeader } from "../components/ui";
@@ -31,26 +32,30 @@ export function WorkPage() {
         title="Work"
         lead="Each work item is one piece of work on a project, from intent to merged change. It is shaped into a spec, and nothing is built until you accept that spec."
         actions={
-          <Link className="button primary" to={`/projects/${projectId}/work/new`}>
+          <Button component={Link} to={`/projects/${projectId}/work/new`}>
             Add a work item
-          </Link>
+          </Button>
         }
       />
 
-      <div className="filters" role="group" aria-label="Filters">
-        <label>
-          <span>Show</span>
-          <select value={showAll ? "all" : ""} onChange={(e) => setParam("show", e.target.value)}>
-            <option value="">Open work</option>
-            <option value="all">All, including done and dropped</option>
-          </select>
-        </label>
+      <Group className="filters" role="group" aria-label="Filters" align="flex-end">
+        <Select
+          label="Show"
+          value={showAll ? "all" : "open"}
+          onChange={(value) => setParam("show", value === "all" ? "all" : "")}
+          data={[
+            { value: "open", label: "Open work" },
+            { value: "all", label: "All, including done and dropped" },
+          ]}
+          allowDeselect={false}
+          w={280}
+        />
         {loaded.data ? (
           <span className="filters-count muted">
             {items.length} {items.length === 1 ? "item" : "items"}
           </span>
         ) : null}
-      </div>
+      </Group>
 
       {loaded.error ? <ErrorNote error={loaded.error} onRetry={() => void loaded.reload()} /> : null}
       {loaded.loading && !loaded.data ? <Loading what="Loading work items" /> : null}

@@ -1,3 +1,4 @@
+import { Button, Checkbox, Group, Select, Table } from "@mantine/core";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { Activity } from "../../../src/core/types";
 import { api } from "../api";
@@ -115,17 +116,15 @@ export function ActivityPage() {
     <div className="pager">
       <span className="muted">Page {page}</span>
       <div className="pager-buttons">
-        <button
-          type="button"
-          className="button"
+        <Button variant="default"
           disabled={page <= 1}
           onClick={() => setParam("page", page - 1 > 1 ? String(page - 1) : "")}
         >
           Previous
-        </button>
-        <button type="button" className="button" disabled={!hasNext} onClick={() => setParam("page", String(page + 1))}>
+        </Button>
+        <Button variant="default" disabled={!hasNext} onClick={() => setParam("page", String(page + 1))}>
           Next
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -136,30 +135,27 @@ export function ActivityPage() {
         title="Activity"
         lead="Every action is recorded with who did it: you in the web app, an agent through MCP, a job, or the pipeline, which starts the next task of a change on its own."
         actions={
-          <button type="button" className="button" onClick={() => void activity.reload()}>
+          <Button variant="default" onClick={() => void activity.reload()}>
             Refresh
-          </button>
+          </Button>
         }
       />
-      <div className="filters">
-        <label>
-          <span>Per page</span>
-          <select
-            value={size}
-            onChange={(e) => setParam("size", e.target.value === String(DEFAULT_PAGE_SIZE) ? "" : e.target.value)}
-          >
-            {PAGE_SIZES.map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="filters-check">
-          <input type="checkbox" checked={showAll} onChange={(e) => setParam("all", e.target.checked ? "1" : "")} />
-          <span>Show all, including checks that found nothing</span>
-        </label>
-      </div>
+      <Group className="filters" role="group" aria-label="Filters" align="flex-end">
+        <Select
+          label="Per page"
+          value={String(size)}
+          onChange={(value) => setParam("size", value === String(DEFAULT_PAGE_SIZE) || !value ? "" : value)}
+          data={PAGE_SIZES.map(String)}
+          allowDeselect={false}
+          w={120}
+        />
+        <Checkbox
+          label="Show all, including checks that found nothing"
+          checked={showAll}
+          onChange={(e) => setParam("all", e.currentTarget.checked ? "1" : "")}
+          mb={8}
+        />
+      </Group>
 
       {activity.error ? <ErrorNote error={activity.error} onRetry={() => void activity.reload()} /> : null}
       {activity.loading && !activity.data ? <Loading what="Loading activity" /> : null}
@@ -178,23 +174,23 @@ export function ActivityPage() {
       ) : null}
       {rows && rows.length > 0 ? (
         <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>When</th>
-                <th>Who</th>
-                <th>What</th>
-                <th>Project</th>
-              </tr>
-            </thead>
-            <tbody>
+          <Table>
+            <Table.Thead>
+              <Table.Tr>
+                <Table.Th>When</Table.Th>
+                <Table.Th>Who</Table.Th>
+                <Table.Th>What</Table.Th>
+                <Table.Th>Project</Table.Th>
+              </Table.Tr>
+            </Table.Thead>
+            <Table.Tbody>
               {rows.map((a, i) => (
-                <tr key={`${a.at}-${i}`} className={ATTENTION.has(a.action) ? "row-attention" : undefined}>
-                  <td className="nowrap">{formatDateTime(a.at)}</td>
-                  <td>
+                <Table.Tr key={`${a.at}-${i}`} className={ATTENTION.has(a.action) ? "row-attention" : undefined}>
+                  <Table.Td className="nowrap">{formatDateTime(a.at)}</Table.Td>
+                  <Table.Td>
                     <ActorText actor={a.actor} />
-                  </td>
-                  <td>
+                  </Table.Td>
+                  <Table.Td>
                     <strong>{ACTION_LABEL[a.action] ?? a.action}</strong>
                     {a.subject ?? a.ref?.id ? (
                       <>
@@ -209,18 +205,18 @@ export function ActivityPage() {
                       </>
                     ) : null}
                     {a.detail ? <div className="muted">{a.detail}</div> : null}
-                  </td>
-                  <td>
+                  </Table.Td>
+                  <Table.Td>
                     {a.projectId ? (
                       <Link to={`/projects/${a.projectId}`}>{projectName(a.projectId)}</Link>
                     ) : (
                       <span className="muted">None</span>
                     )}
-                  </td>
-                </tr>
+                  </Table.Td>
+                </Table.Tr>
               ))}
-            </tbody>
-          </table>
+            </Table.Tbody>
+          </Table>
         </div>
       ) : null}
       {rows && (rows.length > 0 || page > 1) ? pager : null}

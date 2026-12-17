@@ -1,3 +1,4 @@
+import { Button, Table, Textarea, TextInput } from "@mantine/core";
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import type {
@@ -10,6 +11,7 @@ import type {
   WorkStatus,
 } from "../../../src/core/types";
 import { api } from "../api";
+import type { Tone } from "../theme";
 import {
   KIND_LABEL,
   QUESTION_STATE_LABEL,
@@ -22,13 +24,25 @@ import {
   specQuestionsOf,
 } from "../lib/model";
 import { OverLimitMark, overrunsOf } from "./change";
-import { ActorText, ErrorNote, TierBadge } from "./ui";
+import { ActorText, ErrorNote, Note, Tag, TierBadge } from "./ui";
+
+const WORK_TONE: Record<WorkStatus, Tone> = {
+  new: "neutral",
+  shaping: "neutral",
+  building: "neutral",
+  "in-review": "neutral",
+  "spec-review": "accent",
+  "change-review": "accent",
+  ready: "ok",
+  done: "ok",
+  dropped: "neutral",
+};
 
 export function WorkStatusBadge({ status }: { status: WorkStatus }) {
   return (
-    <span className={`badge work work-${status}`} title={WORK_STATUS_HELP[status]}>
+    <Tag tone={WORK_TONE[status]} title={WORK_STATUS_HELP[status]} strike={status === "dropped"}>
       {WORK_STATUS_LABEL[status]}
-    </span>
+    </Tag>
   );
 }
 
@@ -80,40 +94,40 @@ export function WorkTable({
 }) {
   return (
     <div className="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Work item</th>
-            <th>Status</th>
-            <th>Source</th>
-            {projectName ? <th>Project</th> : null}
-            <th>Added</th>
-          </tr>
-        </thead>
-        <tbody>
+      <Table>
+        <Table.Thead>
+          <Table.Tr>
+            <Table.Th>Work item</Table.Th>
+            <Table.Th>Status</Table.Th>
+            <Table.Th>Source</Table.Th>
+            {projectName ? <Table.Th>Project</Table.Th> : null}
+            <Table.Th>Added</Table.Th>
+          </Table.Tr>
+        </Table.Thead>
+        <Table.Tbody>
           {items.map((item) => (
-            <tr key={`${item.projectId}/${item.id}`}>
-              <td>
+            <Table.Tr key={`${item.projectId}/${item.id}`}>
+              <Table.Td>
                 <Link to={`/projects/${item.projectId}/work/${item.id}`}>
                   <strong>{item.title}</strong>
                 </Link>
-              </td>
-              <td>
+              </Table.Td>
+              <Table.Td>
                 <WorkStatusBadge status={item.status} />
-              </td>
-              <td>
+              </Table.Td>
+              <Table.Td>
                 <WorkSourceText source={item.source} />
-              </td>
+              </Table.Td>
               {projectName ? (
-                <td>
+                <Table.Td>
                   <Link to={`/projects/${item.projectId}`}>{projectName(item.projectId)}</Link>
-                </td>
+                </Table.Td>
               ) : null}
-              <td className="nowrap">{formatDate(item.createdAt)}</td>
-            </tr>
+              <Table.Td className="nowrap">{formatDate(item.createdAt)}</Table.Td>
+            </Table.Tr>
           ))}
-        </tbody>
-      </table>
+        </Table.Tbody>
+      </Table>
     </div>
   );
 }
@@ -155,7 +169,7 @@ export function SpecDetails({
         <section>
           <h4>Acceptance criteria</h4>
           {spec.acceptanceCriteria.length === 0 ? (
-            <p className="note note-warn">This spec has no acceptance criteria, so there is nothing to check the work against.</p>
+            <Note tone="warn">This spec has no acceptance criteria, so there is nothing to check the work against.</Note>
           ) : (
             <ol className="criteria">
               {spec.acceptanceCriteria.map((c, i) => (
@@ -270,8 +284,9 @@ export function SpecDetails({
 }
 
 function QuestionStateBadge({ state }: { state: SpecQuestion["state"] }) {
-  const tone = state === "answered" ? "status-accepted" : state === "discarded" ? "kind" : "status-pending";
-  return <span className={`badge status ${tone}`}>{QUESTION_STATE_LABEL[state]}</span>;
+  return (
+    <Tag tone={state === "answered" ? "ok" : state === "discarded" ? "neutral" : "accent"}>{QUESTION_STATE_LABEL[state]}</Tag>
+  );
 }
 
 /** What the owner said about one question, and who settled it when. */
@@ -414,44 +429,42 @@ function QuestionControls({
     <div className="question-controls">
       {mode === "answer" ? (
         <form className="plain" onSubmit={submitAnswer}>
-          <label className="field">
-            <span className="field-label">Your answer</span>
-            <textarea rows={2} value={answer} onChange={(e) => setAnswer(e.target.value)} />
-          </label>
-          <button type="submit" className="button primary" disabled={busy || !answer.trim()}>
+          <Textarea
+ label="Your answer" rows={2} value={answer} onChange={(e) => setAnswer(e.target.value)}
+/>
+          <Button type="submit" disabled={busy || !answer.trim()}>
             {busy ? "Saving…" : "Save the answer"}
-          </button>{" "}
-          <button type="button" className="link-button" onClick={() => setMode("idle")} disabled={busy}>
+          </Button>{" "}
+          <Button variant="subtle" size="compact-sm" onClick={() => setMode("idle")} disabled={busy}>
             Cancel
-          </button>
+          </Button>
         </form>
       ) : mode === "discard" ? (
         <form className="plain" onSubmit={submitDiscard}>
-          <label className="field">
-            <span className="field-label">Why it needs no answer (optional)</span>
-            <input type="text" value={reason} onChange={(e) => setReason(e.target.value)} />
-          </label>
-          <button type="submit" className="button" disabled={busy}>
+          <TextInput
+ label="Why it needs no answer (optional)" value={reason} onChange={(e) => setReason(e.target.value)}
+/>
+          <Button variant="default" type="submit" disabled={busy}>
             {busy ? "Saving…" : "Discard the question"}
-          </button>{" "}
-          <button type="button" className="link-button" onClick={() => setMode("idle")} disabled={busy}>
+          </Button>{" "}
+          <Button variant="subtle" size="compact-sm" onClick={() => setMode("idle")} disabled={busy}>
             Cancel
-          </button>
+          </Button>
         </form>
       ) : (
         <div className="question-buttons">
-          <button type="button" className="button" onClick={() => setMode("answer")} disabled={busy}>
+          <Button variant="default" onClick={() => setMode("answer")} disabled={busy}>
             {question.state === "answered" ? "Change the answer" : "Answer"}
-          </button>{" "}
+          </Button>{" "}
           {question.state !== "discarded" ? (
-            <button type="button" className="button" onClick={() => setMode("discard")} disabled={busy}>
+            <Button variant="default" onClick={() => setMode("discard")} disabled={busy}>
               Discard
-            </button>
+            </Button>
           ) : null}{" "}
           {question.state !== "open" ? (
-            <button type="button" className="link-button" onClick={() => void settle({ state: "open" })} disabled={busy}>
+            <Button variant="subtle" size="compact-sm" onClick={() => void settle({ state: "open" })} disabled={busy}>
               {busy ? "Reopening…" : "Reopen"}
-            </button>
+            </Button>
           ) : null}
         </div>
       )}
@@ -466,9 +479,9 @@ function AssumptionBody({ entry }: { entry: SpecAssumptionRecord }) {
     <>
       <div className="question-head">
         <span>{entry.question}</span>{" "}
-        <span className={`badge status ${entry.state === "replaced" ? "status-accepted" : "kind"}`}>
+        <Tag tone={entry.state === "replaced" ? "ok" : "neutral"}>
           {entry.state === "replaced" ? "Replaced by you" : "Agent's assumption"}
-        </span>
+        </Tag>
       </div>
       <p className={entry.state === "replaced" ? "question-answer muted" : "question-answer"}>
         <strong>Assumed:</strong> {entry.assumption} <span className="muted">({entry.reason})</span>
@@ -590,26 +603,25 @@ function AssumptionControls({
     <div className="question-controls">
       {replacing ? (
         <form className="plain" onSubmit={submit}>
-          <label className="field">
-            <span className="field-label">Your answer, in place of the assumption</span>
-            <textarea rows={2} value={answer} onChange={(e) => setAnswer(e.target.value)} />
-          </label>
-          <button type="submit" className="button primary" disabled={busy || !answer.trim()}>
+          <Textarea
+ label="Your answer, in place of the assumption" rows={2} value={answer} onChange={(e) => setAnswer(e.target.value)}
+/>
+          <Button type="submit" disabled={busy || !answer.trim()}>
             {busy ? "Saving…" : "Replace the assumption"}
-          </button>{" "}
-          <button type="button" className="link-button" onClick={() => setReplacing(false)} disabled={busy}>
+          </Button>{" "}
+          <Button variant="subtle" size="compact-sm" onClick={() => setReplacing(false)} disabled={busy}>
             Cancel
-          </button>
+          </Button>
         </form>
       ) : (
         <div className="question-buttons">
-          <button type="button" className="button" onClick={() => setReplacing(true)} disabled={busy}>
+          <Button variant="default" onClick={() => setReplacing(true)} disabled={busy}>
             {entry.state === "replaced" ? "Change the answer" : "Replace"}
-          </button>{" "}
+          </Button>{" "}
           {entry.state === "replaced" ? (
-            <button type="button" className="link-button" onClick={() => void settle({ state: "kept" })} disabled={busy}>
+            <Button variant="subtle" size="compact-sm" onClick={() => void settle({ state: "kept" })} disabled={busy}>
               {busy ? "Putting back…" : "Put the assumption back"}
-            </button>
+            </Button>
           ) : null}
         </div>
       )}

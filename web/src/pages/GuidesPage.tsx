@@ -1,10 +1,11 @@
+import { Button, Card, Group, Modal, Select, TextInput, Title } from "@mantine/core";
 import { useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { Guide, GuideRole } from "../../../src/core/types";
 import { api, type GuideUse } from "../api";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { GUIDE_ROLE_LABEL, GuideRoleBadge, GuideSourceText, isGuidePayload } from "../components/guides";
-import { Empty, ErrorNote, Field, Loading, PageHeader } from "../components/ui";
+import { Empty, ErrorNote, Loading, Note, PageHeader } from "../components/ui";
 import { GITHUB_REPO_PATTERN, GUIDE_ROLE_HELP, GUIDE_ROLES, MAX_GUIDE_CHARS, formatDate, formatDateTime } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
@@ -111,10 +112,10 @@ function GuideCard({ guide, usedBy, onChanged }: { guide: Guide; usedBy: GuideUs
   }
 
   return (
-    <article className="card" aria-labelledby={`guide-${guide.id}`}>
-      <h3 id={`guide-${guide.id}`}>
+    <Card component="article" withBorder radius="lg" padding="lg" mb="md" aria-labelledby={`guide-${guide.id}`}>
+      <Title order={3} id={`guide-${guide.id}`}>
         {guide.title} <GuideRoleBadge role={guide.role} />
-      </h3>
+      </Title>
       <p>
         <code>{guide.id}</code> · <GuideSourceText repo={guide.repo} path={guide.path} commit={guide.commit} {...(guide.licence ? { licence: guide.licence } : {})} />
       </p>
@@ -144,34 +145,35 @@ function GuideCard({ guide, usedBy, onChanged }: { guide: Guide; usedBy: GuideUs
         <pre className="transcript-pre">{guide.text}</pre>
       </details>
       {message ? (
-        <p className="note note-info" role="status">
+        <Note tone="info" role="status">
           {message}
-        </p>
+        </Note>
       ) : null}
       {error ? <ErrorNote error={error} /> : null}
       <div className="form-actions">
-        <button type="button" className="button" onClick={() => void check()} disabled={busy}>
+        <Button variant="default" onClick={() => void check()} disabled={busy}>
           {busy ? "Checking…" : "Check for update"}
-        </button>
-        {confirmRemove ? (
-          <>
-            <span>
-              Remove it from the yard{usedBy.length > 0 ? ` and from ${usedBy.length === 1 ? "1 project" : `${usedBy.length} projects`}` : ""}?
-            </span>
-            <button type="button" className="button danger" onClick={() => void remove()} disabled={busy}>
-              Remove
-            </button>
-            <button type="button" className="link-button" onClick={() => setConfirmRemove(false)} disabled={busy}>
-              Keep it
-            </button>
-          </>
-        ) : (
-          <button type="button" className="link-button" onClick={() => setConfirmRemove(true)} disabled={busy}>
-            Remove…
-          </button>
-        )}
+        </Button>
+        <Button variant="subtle" color="danger" size="compact-sm" onClick={() => setConfirmRemove(true)} disabled={busy}>
+          Remove…
+        </Button>
       </div>
-    </article>
+      <Modal opened={confirmRemove} onClose={() => setConfirmRemove(false)} title={`Remove ${guide.title}?`}>
+        <p>
+          Remove it from the yard
+          {usedBy.length > 0 ? ` and from ${usedBy.length === 1 ? "1 project" : `${usedBy.length} projects`}` : ""}?
+        </p>
+        {error ? <ErrorNote error={error} /> : null}
+        <Group justify="flex-end" mt="md">
+          <Button variant="default" onClick={() => setConfirmRemove(false)} disabled={busy}>
+            Keep it
+          </Button>
+          <Button color="danger" onClick={() => void remove()} disabled={busy}>
+            Remove
+          </Button>
+        </Group>
+      </Modal>
+    </Card>
   );
 }
 
@@ -222,32 +224,28 @@ function AddGuideForm() {
       </p>
       <form className="form" onSubmit={submit} noValidate>
         <div className="form-row">
-          <Field label="Repository" error={show(repoError)}>
-            <input type="text" className="mono" value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/repo" spellCheck={false} />
-          </Field>
-          <Field label="File path" error={show(pathError)}>
-            <input type="text" className="mono" value={path} onChange={(e) => setPath(e.target.value)} placeholder="skills/example/SKILL.md" spellCheck={false} />
-          </Field>
+          <TextInput label="Repository" error={show(repoError)} classNames={{ input: "mono" }} value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/repo" spellCheck={false}
+/>
+          <TextInput label="File path" error={show(pathError)} classNames={{ input: "mono" }} value={path} onChange={(e) => setPath(e.target.value)} placeholder="skills/example/SKILL.md" spellCheck={false}
+/>
         </div>
         <div className="form-row">
-          <Field label="Role" hint={GUIDE_ROLE_HELP[role]}>
-            <select value={role} onChange={(e) => setRole(e.target.value as GuideRole)}>
-              {GUIDE_ROLES.map((r) => (
-                <option key={r} value={r}>
-                  {GUIDE_ROLE_LABEL[r]}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field label="Commit (optional)" hint="Leave empty for the latest commit." error={show(commitError)}>
-            <input type="text" className="mono" value={commit} onChange={(e) => setCommit(e.target.value)} spellCheck={false} />
-          </Field>
+          <Select
+            label="Role"
+            description={GUIDE_ROLE_HELP[role]}
+            value={role}
+            onChange={(value) => setRole(value as GuideRole)}
+            data={GUIDE_ROLES.map((r) => ({ value: r, label: GUIDE_ROLE_LABEL[r] }))}
+            allowDeselect={false}
+          />
+          <TextInput label="Commit (optional)" description="Leave empty for the latest commit." error={show(commitError)} classNames={{ input: "mono" }} value={commit} onChange={(e) => setCommit(e.target.value)} spellCheck={false}
+/>
         </div>
         {error ? <ErrorNote error={error} /> : null}
         <div className="form-actions">
-          <button type="submit" className="button primary" disabled={busy}>
+          <Button type="submit" disabled={busy}>
             {busy ? "Fetching…" : "Fetch and review"}
-          </button>
+          </Button>
         </div>
       </form>
     </section>

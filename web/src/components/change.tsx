@@ -18,7 +18,7 @@ import type {
 import { api } from "../api";
 import { MAX_REVIEW_ROUNDS, TIER_CHANGE_HELP, formatDateTime, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
-import { ErrorNote, Loading, Markdown, TierBadge } from "./ui";
+import { ErrorNote, Loading, Markdown, Note, Tag, TierBadge } from "./ui";
 
 // ---------------------------------------------------------- length limits
 
@@ -47,9 +47,9 @@ export function OverLimitMark({ overruns, field }: { overruns: readonly LengthOv
   if (matching.length === 0) return null;
   const title = `${matching.map(overrunText).join(". ")}. The agent's text was kept as written after the shorten rounds.`;
   return (
-    <span className="badge over-limit" title={title}>
+    <Tag tone="warn" title={title}>
       over the length limit
-    </span>
+    </Tag>
   );
 }
 
@@ -201,7 +201,7 @@ export function ChangeAlerts({ change }: { change: Pick<ChangePayload, "escalate
   const hand = change.handResolution;
   if (hand?.state === "adopted" && hand.reviewedAt && change.escalated) {
     return (
-      <div className="note note-warn" role="alert">
+      <Note tone="warn" role="alert">
         <p>
           <strong>This change has commits that no shipyard agent wrote.</strong> {change.escalated}
         </p>
@@ -209,12 +209,12 @@ export function ChangeAlerts({ change }: { change: Pick<ChangePayload, "escalate
           It came to you for that reason, whatever its tier, and it will not merge on its own. The commits are listed
           below with their authors.
         </p>
-      </div>
+      </Note>
     );
   }
   if (change.conflict?.byHand && change.escalated) {
     return (
-      <div className="note note-error" role="alert">
+      <Note tone="error" role="alert">
         <p>
           <strong>The conflicts must be resolved by hand.</strong> {change.escalated}
         </p>
@@ -223,14 +223,14 @@ export function ChangeAlerts({ change }: { change: Pick<ChangePayload, "escalate
           {change.conflict.files.length === 1 ? "the conflicting file" : `the ${change.conflict.files.length} conflicting files`}{" "}
           yourself, or reject the change.
         </p>
-      </div>
+      </Note>
     );
   }
   if (!change.escalated) return null;
   const last = reviewsOf(change).at(-1);
   const blocking = last ? last.findings.filter((f) => f.severity === "blocking").length : 0;
   return (
-    <div className="note note-error" role="alert">
+    <Note tone="error" role="alert">
       <p>
         <strong>This change did not pass the agent review.</strong> {change.escalated}
       </p>
@@ -240,7 +240,7 @@ export function ChangeAlerts({ change }: { change: Pick<ChangePayload, "escalate
           ? `Read the ${blocking === 1 ? "open blocking finding" : `${blocking} open blocking findings`} of the last review round below before deciding.`
           : "Read the review rounds below before deciding."}
       </p>
-    </div>
+    </Note>
   );
 }
 
@@ -273,9 +273,9 @@ export function blocksAccept(state: BranchState | undefined): boolean {
  */
 export function BranchStateNote({ state, branch }: { state: BranchState; branch: string }) {
   const target = state.target ? <code>{state.target}</code> : "the default branch";
-  const tone = blocksAccept(state) ? "note-warn" : state.kind === "unknown" ? "note-info" : "note-ok";
+  const tone = blocksAccept(state) ? "warn" : state.kind === "unknown" ? "info" : "ok";
   return (
-    <div className={`note ${tone} branch-state`} role="status" aria-label="Branch state">
+    <Note tone={tone} className="branch-state" role="status" aria-label="Branch state">
       <p>
         <strong>Branch {BRANCH_STATE_LABEL[state.kind]}.</strong>{" "}
         {state.kind === "up-to-date" ? (
@@ -319,7 +319,7 @@ export function BranchStateNote({ state, branch }: { state: BranchState; branch:
         </ul>
       ) : null}
       <p className="muted">Read {formatDateTime(state.checkedAt)}.</p>
-    </div>
+    </Note>
   );
 }
 
@@ -329,9 +329,7 @@ function FindingRow({ finding }: { finding: ReviewFinding }) {
   return (
     <li className={`finding finding-${finding.severity}`}>
       <div className="finding-head">
-        <span className={finding.severity === "blocking" ? "badge status status-rejected" : "badge kind"}>
-          {SEVERITY_LABEL[finding.severity]}
-        </span>
+        <Tag tone={finding.severity === "blocking" ? "danger" : "neutral"}>{SEVERITY_LABEL[finding.severity]}</Tag>
         <strong>{finding.title}</strong>
         {finding.file ? (
           <code>
@@ -355,9 +353,7 @@ export function ReviewRoundView({ round, open, jobLink }: { round: ReviewRound; 
   return (
     <details className={round.passed ? "review-round review-passed" : "review-round review-failed"} open={open}>
       <summary>
-        <span className={round.passed ? "badge status status-accepted" : "badge status status-rejected"}>
-          {round.passed ? "Passed" : "Changes requested"}
-        </span>
+        <Tag tone={round.passed ? "ok" : "danger"}>{round.passed ? "Passed" : "Changes requested"}</Tag>
         <strong>Round {round.round}</strong>
         <span className="muted">
           {formatDateTime(round.at)} · reviewed commit <code title={round.headCommit}>{shortCommit(round.headCommit)}</code>
@@ -386,9 +382,7 @@ export function ReviewRoundView({ round, open, jobLink }: { round: ReviewRound; 
           <ul className="review-criteria">
             {round.criteria.map((c, i) => (
               <li key={i}>
-                <span className={c.met ? "badge status status-accepted" : "badge status status-rejected"}>
-                  {c.met ? "Met" : "Not met"}
-                </span>
+                <Tag tone={c.met ? "ok" : "danger"}>{c.met ? "Met" : "Not met"}</Tag>
                 <span>
                   {c.criterion}
                   {c.evidence ? <span className="muted review-evidence"> {c.evidence}</span> : null}
@@ -422,10 +416,10 @@ export function ReviewRounds({ change }: { change: Pick<ChangePayload, "reviews"
             met. After {MAX_REVIEW_ROUNDS} rounds without a pass, the change goes to a person.
           </p>
           {last && last.headCommit !== change.headCommit ? (
-            <p className="note note-warn">
+            <Note tone="warn">
               The last round reviewed commit <code>{shortCommit(last.headCommit)}</code>, but the change is now at{" "}
               <code>{shortCommit(change.headCommit)}</code>. What changed since has not been reviewed by an agent.
-            </p>
+            </Note>
           ) : null}
           {rounds.map((round, i) => (
             <ReviewRoundView key={round.round} round={round} open={i === rounds.length - 1} />
@@ -481,7 +475,7 @@ export function ChangeDetails({ change, areas }: { change: ChangePayload; areas:
   return (
     <div className="change-details">
       {outside.size > 0 ? (
-        <div className="note note-warn" role="alert">
+        <Note tone="warn" role="alert">
           <p>
             <strong>This change goes beyond the accepted spec.</strong>
           </p>
@@ -490,7 +484,7 @@ export function ChangeDetails({ change, areas }: { change: ChangePayload; areas:
             {outside.size === 1 ? "it" : "them"}: {[...outside].map(areaLabel).join(", ")}. Check that this is work you
             authorised before accepting.
           </p>
-        </div>
+        </Note>
       ) : null}
 
       <HandResolutionNotes change={change} />
@@ -509,7 +503,7 @@ export function ChangeDetails({ change, areas }: { change: ChangePayload; areas:
           . The shipyard worked out the areas
           and tiers from git and the policy; the agent cannot set them.
         </p>
-        {change.files.length === 0 ? <p className="note note-warn">This change lists no files.</p> : null}
+        {change.files.length === 0 ? <Note tone="warn">This change lists no files.</Note> : null}
         {groups.map((group) => {
           const key = group.areaId ?? NO_AREA;
           return (
@@ -523,7 +517,7 @@ export function ChangeDetails({ change, areas }: { change: ChangePayload; areas:
                       <strong>{names.get(group.areaId) ?? group.areaId}</strong> <code>{group.areaId}</code>
                     </>
                   )}
-                  {outside.has(key) ? <span className="badge unreviewed change-outside">Not in the spec</span> : null}
+                  {outside.has(key) ? <Tag tone="warn">Not in the spec</Tag> : null}
                 </span>
                 <TierBadge tier={group.tier} context="change" />
               </div>
@@ -558,10 +552,10 @@ export function ChangeDetails({ change, areas }: { change: ChangePayload; areas:
       <section>
         <h3>Checks</h3>
         {change.checks.length === 0 ? (
-          <p className="note note-warn">
+          <Note tone="warn">
             No checks ran: this project has no check commands. Nothing but your reading stands between this change and
             the default branch.
-          </p>
+          </Note>
         ) : (
           <>
             <p className="muted">
@@ -597,7 +591,7 @@ function HandResolutionNotes({ change }: { change: ChangePayload }) {
   return (
     <>
       {failed ? (
-        <div className="note note-error" role="alert">
+        <Note tone="error" role="alert">
           <p>
             <strong>The branch you resolved by hand was not adopted.</strong> {failed.failure}
           </p>
@@ -616,16 +610,16 @@ function HandResolutionNotes({ change }: { change: ChangePayload }) {
             resolved it by hand” again, or reject the change.
           </p>
           <OutsideCommitList commits={failed.commits} />
-        </div>
+        </Note>
       ) : null}
       {hand?.state === "checking" ? (
-        <div className="note note-info">
+        <Note tone="info">
           <p>
             You said the branch was resolved by hand, at <code title={hand.tip}>{shortCommit(hand.tip)}</code>. The
             shipyard runs the checks on it; the result comes back to the review queue after an agent review.
           </p>
           <OutsideCommitList commits={hand.commits} />
-        </div>
+        </Note>
       ) : null}
       {commits.length > 0 ? (
         <section>
@@ -636,10 +630,10 @@ function HandResolutionNotes({ change }: { change: ChangePayload }) {
             agent review was told which they are. This change does not merge without a person.
           </p>
           {hand?.state === "adopted" && hand.pastRoundLimit ? (
-            <p className="note note-warn">
+            <Note tone="warn">
               The change had used all {MAX_REVIEW_ROUNDS} review rounds. The limit was waived this once because a person
               did the work; it cannot be waived again for this change.
-            </p>
+            </Note>
           ) : null}
           <OutsideCommitList commits={commits} />
         </section>
@@ -656,7 +650,7 @@ function OutsideCommitList({ commits }: { commits: NonNullable<ChangePayload["ou
         <li key={commit.sha}>
           <code title={commit.sha}>{shortCommit(commit.sha)}</code> {commit.subject}{" "}
           <span className="muted">by {commit.author}</span>{" "}
-          <span className="badge unreviewed">Not written by a shipyard agent</span>
+          <Tag tone="warn">Not written by a shipyard agent</Tag>
         </li>
       ))}
     </ul>
@@ -668,9 +662,7 @@ function CheckRow({ check }: { check: CheckResult }) {
     <li className={check.ok ? "check check-ok" : "check check-failed"}>
       <details open={!check.ok}>
         <summary>
-          <span className={check.ok ? "badge status status-accepted" : "badge status status-rejected"}>
-            {check.ok ? "Passed" : "Failed"}
-          </span>
+          <Tag tone={check.ok ? "ok" : "danger"}>{check.ok ? "Passed" : "Failed"}</Tag>
           <code>{check.command}</code>
           <span className="muted">
             {formatDuration(check.durationMs)}
@@ -803,13 +795,13 @@ export function ChangeDiffView({
 
   if (!loaded.data.available) {
     return (
-      <p className="note note-info">
+      <Note tone="info">
         The diff is no longer available. The branch was removed and its commits can no longer be found, which is
         normal after a change is rejected or its pull request is closed.
-      </p>
+      </Note>
     );
   }
-  if (files.length === 0) return <p className="note note-warn">The diff is empty.</p>;
+  if (files.length === 0) return <Note tone="warn">The diff is empty.</Note>;
 
   const added = files.reduce((n, f) => n + f.added, 0);
   const removed = files.reduce((n, f) => n + f.removed, 0);
@@ -820,16 +812,16 @@ export function ChangeDiffView({
         <span className="diff-removed-count">−{removed}</span> lines.
       </p>
       {loaded.data.truncated ? (
-        <p className="note note-warn" role="alert">
+        <Note tone="warn" role="alert">
           <strong>This diff was cut short because it is very large.</strong> What is shown below is not the whole
           change. Read the rest in the branch itself before accepting.
-        </p>
+        </Note>
       ) : null}
       {files.map((file, i) => (
         <details className="diff-file" key={`${file.path}-${i}`} open={file.lines.length <= COLLAPSE_OVER_LINES}>
           <summary>
             <code>{file.path}</code>
-            {file.note ? <span className="badge kind">{file.note}</span> : null}
+            {file.note ? <Tag>{file.note}</Tag> : null}
             {file.oldPath && file.oldPath !== file.path ? <span className="muted">was {file.oldPath}</span> : null}
             <span className="diff-counts">
               <span className="diff-added-count">+{file.added}</span>{" "}

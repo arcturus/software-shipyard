@@ -1,5 +1,6 @@
+import { Button, Group, Modal, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useState, type FormEvent } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { Job, PendingAutoStart, Project, WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api, type WorkDetail } from "../api";
@@ -20,12 +21,16 @@ import { ChangePipeline } from "../components/pipeline";
 import {
   ActorText,
   AnchorText,
+  BudgetInput,
   ErrorNote,
+  isBudget,
   JobStatusBadge,
   Loading,
   Markdown,
+  Note,
   PageHeader,
   StatusBadge,
+  Tag,
   TierBadge,
 } from "../components/ui";
 import {
@@ -52,6 +57,7 @@ import { useAsync } from "../lib/useAsync";
 
 export function WorkItemPage() {
   const { projectId = "", workItemId = "" } = useParams();
+  const [search, setSearch] = useSearchParams();
   const work = useAsync(() => api.getWorkItem(projectId, workItemId), [projectId, workItemId], {
     pollMs: 2500,
     // In review, tasks follow one another on their own, so the page keeps up with them.
@@ -76,7 +82,7 @@ export function WorkItemPage() {
   if (work.error && !work.data) {
     return (
       <div className="page narrow">
-        <PageHeader crumbs={<Link to={`/projects/${projectId}/work`}>Work</Link>} title="Work item" />
+        <PageHeader crumbs={[<Link to={`/projects/${projectId}/work`}>Work</Link>]} title="Work item" />
         <ErrorNote error={work.error} onRetry={() => void work.reload()} />
       </div>
     );
@@ -113,16 +119,26 @@ export function WorkItemPage() {
     void jobs.reload();
   };
   const lastRound = change ? reviewsOf(change).at(-1) : undefined;
+  // The lower half in tabs, kept in `?tab=`; the first one there is shown by default.
+  const tabs = [
+    ...(change && inFlight
+      ? [
+          { value: "pipeline", label: "From build to merge" },
+          { value: "change", label: "The change" },
+        ]
+      : []),
+    ...(change && !inFlight && change.next === null ? [{ value: "last", label: "Last attempt" }] : []),
+    ...(spec ? [{ value: "spec", label: "Accepted spec" }] : []),
+    { value: "intent", label: "Intent" },
+  ];
+  const tabParam = search.get("tab");
+  const tab = tabs.some((t) => t.value === tabParam) ? tabParam! : tabs[0]!.value;
+  const setTab = (value: string) => setSearch(value === tabs[0]!.value ? {} : { tab: value }, { replace: true });
 
   return (
     <div className="page narrow">
       <PageHeader
-        crumbs={
-          <>
-            <Link to="/">Projects</Link> / <Link to={`/projects/${projectId}`}>{project?.name ?? projectId}</Link>{" "}
-            / <Link to={`/projects/${projectId}/work`}>Work</Link>
-          </>
-        }
+        crumbs={[<Link to="/">Projects</Link>, <Link to={`/projects/${projectId}`}>{project?.name ?? projectId}</Link>, <Link to={`/projects/${projectId}/work`}>Work</Link>]}
         title={item.title}
       />
 
@@ -151,9 +167,7 @@ export function WorkItemPage() {
             <dt>Labels</dt>
             <dd>
               {item.source.labels.map((l) => (
-                <span key={l} className="badge label">
-                  {l}
-                </span>
+                <Tag key={l}>{l}</Tag>
               ))}
             </dd>
           </div>
@@ -174,7 +188,7 @@ export function WorkItemPage() {
         </div>
       </dl>
 
-      {work.error ? <p className="note note-warn">Couldn't refresh just now: {work.error.message}</p> : null}
+      {work.error ? <Note tone="warn">Couldn't refresh just now: {work.error.message}</Note> : null}
 
       {item.keptBranch && !closed ? (
         <section className="panel kept-branch">
@@ -233,9 +247,9 @@ export function WorkItemPage() {
           </p>
           {shapeJob ? (
             <p>
-              <Link className="button" to={`/projects/${shapeJob.projectId}/jobs/${shapeJob.id}`}>
+              <Button component={Link} variant="default" to={`/projects/${shapeJob.projectId}/jobs/${shapeJob.id}`}>
                 Follow the job
-              </Link>
+              </Button>
             </p>
           ) : null}
         </section>
@@ -250,12 +264,12 @@ export function WorkItemPage() {
           </p>
           {item.specItemId ? (
             <p>
-              <Link className="button primary" to={`/projects/${projectId}/queue/${item.specItemId}`}>
+              <Button component={Link} to={`/projects/${projectId}/queue/${item.specItemId}`}>
                 Review the spec
-              </Link>
+              </Button>
             </p>
           ) : (
-            <p className="note note-warn">The review item for this spec could not be found.</p>
+            <Note tone="warn">The review item for this spec could not be found.</Note>
           )}
         </section>
       ) : null}
@@ -301,9 +315,9 @@ export function WorkItemPage() {
           </p>
           {buildJob ? (
             <p>
-              <Link className="button" to={`/projects/${buildJob.projectId}/jobs/${buildJob.id}`}>
+              <Button component={Link} variant="default" to={`/projects/${buildJob.projectId}/jobs/${buildJob.id}`}>
                 Follow the job
-              </Link>{" "}
+              </Button>{" "}
               <span className="muted">
                 {isJobActive(buildJob.status)
                   ? `${formatUsd(buildJob.spentUsd)} of ${formatUsd(buildJob.budgetUsd)} spent so far`
@@ -328,7 +342,7 @@ export function WorkItemPage() {
               Governing tier so far: <TierBadge tier={change.tier} context="change" />
             </p>
           ) : (
-            <p className="note note-warn">The record of this change could not be found.</p>
+            <Note tone="warn">The record of this change could not be found.</Note>
           )}
         </section>
       ) : null}
@@ -357,12 +371,12 @@ export function WorkItemPage() {
           ) : null}
           {item.changeItemId ? (
             <p>
-              <Link className="button primary" to={`/projects/${projectId}/queue/${item.changeItemId}`}>
+              <Button component={Link} to={`/projects/${projectId}/queue/${item.changeItemId}`}>
                 Review the change
-              </Link>
+              </Button>
             </p>
           ) : (
-            <p className="note note-warn">The review item for this change could not be found.</p>
+            <Note tone="warn">The review item for this change could not be found.</Note>
           )}
         </section>
       ) : null}
@@ -397,12 +411,12 @@ export function WorkItemPage() {
             <p className="muted">
               {changeItem.decision.mode === "auto" ? (
                 <>
-                  <span className="badge unreviewed">Not reviewed by a person</span> Merged automatically: every file
+                  <Tag tone="warn">Not reviewed by a person</Tag> Merged automatically: every file
                   was in a tier 1 area, the checks passed and a second agent's review passed
                 </>
               ) : changeItem.decision.mode === "outside" ? (
                 <>
-                  <span className="badge unreviewed">Decided on GitHub</span> The pull request was merged on GitHub, not
+                  <Tag tone="warn">Decided on GitHub</Tag> The pull request was merged on GitHub, not
                   through the shipyard, so the tier rules were not applied to that decision. The shipyard noticed and
                   recorded it
                 </>
@@ -439,9 +453,19 @@ export function WorkItemPage() {
         </section>
       ) : null}
 
+      <Tabs value={tab} onChange={(value) => setTab(value ?? tabs[0]!.value)} mt="xl">
+        <Tabs.List mb="md">
+          {tabs.map((t) => (
+            <Tabs.Tab key={t.value} value={t.value}>
+              {t.label}
+            </Tabs.Tab>
+          ))}
+        </Tabs.List>
+
       {change && inFlight ? (
         <>
-          <section className="section">
+          <Tabs.Panel value="pipeline">
+          <section>
             <h2>From build to merge</h2>
             <p className="section-lead">Every task this change went through, each one a job with its own log.</p>
             {item.status === "in-review" ? <ChangeAlerts change={change} /> : null}
@@ -455,7 +479,9 @@ export function WorkItemPage() {
               onStarted={reload}
             />
           </section>
-          <section className="section">
+          </Tabs.Panel>
+          <Tabs.Panel value="change">
+          <section>
             <h2>The change</h2>
             <p className="section-lead">
               {item.status === "change-review" && change.itemId ? (
@@ -486,13 +512,14 @@ export function WorkItemPage() {
               </section>
             </FoldedDetails>
           </section>
+          </Tabs.Panel>
         </>
       ) : null}
 
       {change && !inFlight && change.next === null ? (
-        <section className="section">
-          <details className="last-attempt">
-            <summary>The last attempt at this work item</summary>
+        <Tabs.Panel value="last">
+        <section>
+            <h2>The last attempt at this work item</h2>
             <ChangePipeline
               item={item}
               change={change}
@@ -508,16 +535,17 @@ export function WorkItemPage() {
                 round's findings and the rejection note.
               </p>
             ) : null}
-          </details>
         </section>
+        </Tabs.Panel>
       ) : null}
 
       {spec ? (
-        <section className="section">
+        <Tabs.Panel value="spec">
+        <section>
           <h2>Accepted spec</h2>
           {spec.acceptance.mode === "auto" ? (
-            <p className="note note-warn">
-              <span className="badge unreviewed">Not reviewed by a person</span> Spec accepted automatically on{" "}
+            <Note tone="warn">
+              <Tag tone="warn">Not reviewed by a person</Tag> Spec accepted automatically on{" "}
               {formatDateTime(spec.acceptance.at)}
               {spec.acceptance.setting ? (
                 <>
@@ -527,7 +555,7 @@ export function WorkItemPage() {
                 </>
               ) : null}
               . A change that goes beyond the areas it names, or past tier 1, is held for you.
-            </p>
+            </Note>
           ) : null}
           {cardOf(spec) ? <DecisionCardView card={cardOf(spec)!} overruns={overrunsOf(spec)} /> : null}
           {cardOf(spec) ? (
@@ -595,9 +623,11 @@ export function WorkItemPage() {
           />
           </FoldedDetails>
         </section>
+        </Tabs.Panel>
       ) : null}
 
-      <section className="section">
+      <Tabs.Panel value="intent">
+      <section>
         <h2>Intent</h2>
         <p className="section-lead">
           What was asked for, in the requester's words
@@ -607,6 +637,8 @@ export function WorkItemPage() {
           <Markdown text={item.intent} />
         </div>
       </section>
+      </Tabs.Panel>
+      </Tabs>
 
       {!closed ? <DropForm item={item} onDropped={() => void work.reload()} /> : null}
     </div>
@@ -652,7 +684,7 @@ function LearnSection({
   });
 
   const amount = Number(budget);
-  const valid = budget.trim() !== "" && Number.isFinite(amount) && amount > 0;
+  const valid = isBudget(budget);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -709,30 +741,22 @@ function LearnSection({
       ) : null}
       {details.error ? <ErrorNote error={details.error} onRetry={() => void details.reload()} /> : null}
       {project && !project.repo.path ? (
-        <p className="note note-info">
+        <Note tone="info">
           Learn needs a local checkout to read, and this project has no checkout path set.{" "}
           <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to add one.
-        </p>
+        </Note>
       ) : activeJob ? (
         <BusyNote job={activeJob} item={item} project={project} />
       ) : (
         <form className="start-job plain" onSubmit={submit}>
-          <label className="field">
-            <span className="field-label">Budget (US dollars)</span>
-            <input
-              type="number"
-              min="0.5"
-              step="0.5"
-              inputMode="decimal"
-              value={budget}
-              onChange={(e) => setBudget(e.target.value)}
-            />
-            <span className="field-hint">The job stops when it reaches this amount and asks you whether to continue.</span>
-          </label>
-          <button type="submit" className="button" disabled={busy || !valid}>
+          <BudgetInput
+            value={budget}
+            onChange={setBudget}
+            hint="The job stops when it reaches this amount and asks you whether to continue."
+          />
+          <Button variant="default" type="submit" disabled={busy || !valid}>
             {busy ? "Starting…" : "Learn"}
-          </button>
-          {!valid ? <span className="field-error">Enter an amount above zero.</span> : null}
+          </Button>
           {error ? <ErrorNote error={error} /> : null}
         </form>
       )}
@@ -745,19 +769,19 @@ function BusyNote({ job, item, project }: { job: Job; item: WorkItem; project: P
   const limit = project?.concurrency ?? 1;
   if (job.params?.workItemId === item.id) {
     return (
-      <p className="note note-info">
+      <Note tone="info">
         A {job.type} job is running for this work item. <Link to={`/projects/${job.projectId}/jobs/${job.id}`}>Follow it</Link>. A work item
         runs one job at a time.
-      </p>
+      </Note>
     );
   }
   return (
-    <p className="note note-info">
+    <Note tone="info">
       Another job is running for this project. <Link to={`/projects/${job.projectId}/jobs/${job.id}`}>Follow it</Link>.{" "}
       {limit === 1
         ? "Only one job runs per project at a time."
         : `This project runs up to ${limit} jobs at a time and all of them are in use.`}
-    </p>
+    </Note>
   );
 }
 
@@ -844,7 +868,7 @@ function AutomationNote({
     <section className="panel">
       <h3>Automatic steps</h3>
       {waiting ? (
-        <p className="note note-info">
+        <Note tone="info">
           {STEP_LABEL[waiting.type] ?? waiting.type} will start by itself, with a budget of {formatUsd(waiting.budgetUsd)},
           as soon as a slot is free (setting “{AUTOMATION_SETTING_LABEL[waiting.setting]}”, asked{" "}
           {formatDateTime(waiting.requestedAt)}).{" "}
@@ -856,7 +880,7 @@ function AutomationNote({
           ) : (
             "Waiting work items start oldest first."
           )}
-        </p>
+        </Note>
       ) : null}
       {automatic.length > 0 ? (
         <ul>
@@ -893,7 +917,7 @@ function NextStepNew({
   const [error, setError] = useState<Error | undefined>(undefined);
 
   const amount = Number(budget);
-  const valid = budget.trim() !== "" && Number.isFinite(amount) && amount > 0;
+  const valid = isBudget(budget);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -913,7 +937,7 @@ function NextStepNew({
     <section className="panel">
       <h3>Next step: Shape</h3>
       {lastSpec && lastSpec.status === "rejected" ? (
-        <div className="note note-warn">
+        <Note tone="warn">
           <p>
             The last drafted spec was rejected
             {lastSpec.decision?.note ? (
@@ -928,48 +952,40 @@ function NextStepNew({
             <Link to={`/projects/${item.projectId}/queue/${lastSpec.id}?status=all`}>See that draft</Link>. A new Shape run
             is given the rejection note.
           </p>
-        </div>
+        </Note>
       ) : lastSpec && lastSpec.status === "replaced" ? (
-        <p className="note note-info">
+        <Note tone="info">
           You asked for the last draft to be redrafted with your answers to its open questions.{" "}
           <Link to={`/projects/${item.projectId}/queue/${lastSpec.id}?status=all`}>See that draft</Link>. The Shape run that
           request started was given those answers; a Shape run started here is not.
-        </p>
+        </Note>
       ) : null}
       {lastShapeJob && lastShapeJob.status === "failed" ? (
-        <p className="note note-error">
+        <Note tone="error">
           The last Shape run failed. <Link to={`/projects/${lastShapeJob.projectId}/jobs/${lastShapeJob.id}`}>See what happened</Link>.
-        </p>
+        </Note>
       ) : null}
       <p>
         Shape asks an agent to read the collective memory and the code, then draft a short spec with acceptance
         criteria, the areas it touches and any questions it could not answer. The draft waits for your review.
       </p>
       {project && !project.repo.path ? (
-        <p className="note note-info">
+        <Note tone="info">
           Shape needs a local checkout to read, and this project has no checkout path set.{" "}
           <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to add one.
-        </p>
+        </Note>
       ) : activeJob ? (
         <BusyNote job={activeJob} item={item} project={project} />
       ) : (
         <form className="start-job plain" onSubmit={submit}>
-          <label className="field">
-            <span className="field-label">Budget (US dollars)</span>
-            <input
-              type="number"
-              min="0.5"
-              step="0.5"
-              inputMode="decimal"
-              value={budget}
-              onChange={(e) => setBudget(e.target.value)}
-            />
-            <span className="field-hint">The job stops when it reaches this amount and asks you whether to continue.</span>
-          </label>
-          <button type="submit" className="button primary" disabled={busy || !valid}>
+          <BudgetInput
+            value={budget}
+            onChange={setBudget}
+            hint="The job stops when it reaches this amount and asks you whether to continue."
+          />
+          <Button type="submit" disabled={busy || !valid}>
             {busy ? "Starting…" : "Shape this work item"}
-          </button>
-          {!valid ? <span className="field-error">Enter an amount above zero.</span> : null}
+          </Button>
           {error ? <ErrorNote error={error} /> : null}
         </form>
       )}
@@ -997,7 +1013,7 @@ function NextStepBuild({
   const [error, setError] = useState<Error | undefined>(undefined);
 
   const amount = Number(budget);
-  const valid = budget.trim() !== "" && Number.isFinite(amount) && amount > 0;
+  const valid = isBudget(budget);
   const checks = project?.build?.checks ?? [];
 
   async function submit(event: FormEvent) {
@@ -1018,7 +1034,7 @@ function NextStepBuild({
     <section className="panel">
       <h3>Next step: Build</h3>
       {lastChange && lastChange.status === "rejected" ? (
-        <div className="note note-warn">
+        <Note tone="warn">
           <p>
             The last built change was rejected
             {lastChange.decision?.note ? (
@@ -1034,14 +1050,14 @@ function NextStepBuild({
             {item.keptBranch ? " continues from the kept branch" : " starts from a fresh branch"} and is given the
             rejection note.
           </p>
-        </div>
+        </Note>
       ) : null}
       {lastBuildJob && (lastBuildJob.status === "failed" || lastBuildJob.status === "cancelled") ? (
-        <p className="note note-error">
+        <Note tone="error">
           The last build {lastBuildJob.status === "failed" ? "failed" : "was cancelled"}
           {item.keptBranch ? ". The kept branch stays." : ", and its branch was removed."}{" "}
           <Link to={`/projects/${lastBuildJob.projectId}/jobs/${lastBuildJob.id}`}>See what happened</Link>.
-        </p>
+        </Note>
       ) : null}
       <p>
         Build asks an agent to implement the accepted spec on its own branch, in a separate worktree. The agent can
@@ -1051,25 +1067,25 @@ function NextStepBuild({
         second agent's review. The budget you give covers the whole change: build, reviews and revisions.
       </p>
       {!project ? null : project.mode.access !== "act" ? (
-        <p className="note note-info">
+        <Note tone="info">
           <strong>This project is observe-only, so nothing can be built.</strong> Agents write nothing to it, whatever
           the tiers say. To allow building, <Link to={`/projects/${project.id}/edit`}>edit the project</Link> and
           switch what agents may do to acting.
-        </p>
+        </Note>
       ) : !project.repo.path ? (
-        <p className="note note-info">
+        <Note tone="info">
           Build needs a local git checkout, and this project has no checkout path set.{" "}
           <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to add one.
-        </p>
+        </Note>
       ) : activeJob ? (
         <BusyNote job={activeJob} item={item} project={project} />
       ) : (
         <>
           {checks.length === 0 ? (
-            <p className="note note-warn">
+            <Note tone="warn">
               This project has no check commands, so nothing will test the change before it reaches you, and no change
               can merge on its own. <Link to={`/projects/${project.id}/edit`}>Edit the project</Link> to add them.
-            </p>
+            </Note>
           ) : (
             <p className="muted">
               Checks that will run: {checks.map((c, i) => (
@@ -1082,25 +1098,14 @@ function NextStepBuild({
             </p>
           )}
           <form className="start-job plain" onSubmit={submit}>
-            <label className="field">
-              <span className="field-label">Budget (US dollars)</span>
-              <input
-                type="number"
-                min="0.5"
-                step="0.5"
-                inputMode="decimal"
-                value={budget}
-                onChange={(e) => setBudget(e.target.value)}
-              />
-              <span className="field-hint">
-                One budget for the whole change, from build to merge. If the build itself reaches it, its branch is
-                removed. If a later task would exceed it, the chain stops and waits for you.
-              </span>
-            </label>
-            <button type="submit" className="button primary" disabled={busy || !valid}>
+            <BudgetInput
+              value={budget}
+              onChange={setBudget}
+              hint="One budget for the whole change, from build to merge. If the build itself reaches it, its branch is removed. If a later task would exceed it, the chain stops and waits for you."
+            />
+            <Button type="submit" disabled={busy || !valid}>
               {busy ? "Starting…" : "Build this work item"}
-            </button>
-            {!valid ? <span className="field-error">Enter an amount above zero.</span> : null}
+            </Button>
             {error ? <ErrorNote error={error} /> : null}
           </form>
         </>
@@ -1138,19 +1143,17 @@ function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }
     }
   }
 
-  if (!open) {
-    return (
-      <section className="section danger-zone">
-        <button type="button" className="link-button" onClick={() => setOpen(true)}>
-          Drop this work item
-        </button>
-      </section>
-    );
-  }
+  const close = () => {
+    setConfirmKept(false);
+    setOpen(false);
+  };
   return (
     <section className="section danger-zone">
-      <form className="panel" onSubmit={submit}>
-        <h3>Drop this work item</h3>
+      <Button variant="subtle" color="danger" size="compact-sm" onClick={() => setOpen(true)}>
+        Drop this work item
+      </Button>
+      <Modal opened={open} onClose={close} title="Drop this work item" size="lg">
+      <form onSubmit={submit}>
         <p>
           Dropping means this work will not be done. The item is kept with your reason
           {item.status === "spec-review" ? ", and the spec waiting for review is rejected" : ""}
@@ -1159,12 +1162,9 @@ function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }
           {item.status === "change-review" ? ", and the change waiting for review is rejected, its branch removed and its pull request closed" : ""}
           {item.source.type === "github-issue" ? ". The GitHub issue is not changed, and it will not be picked up again" : ""}.
         </p>
-        <label className="field">
-          <span className="field-label">Reason</span>
-          <textarea rows={2} value={reason} onChange={(e) => setReason(e.target.value)} autoFocus />
-        </label>
+        <Textarea label="Reason" rows={2} value={reason} onChange={(e) => setReason(e.target.value)} data-autofocus />
         {kept && confirmKept ? (
-          <div className="note note-warn" role="alertdialog" aria-label="Confirm the drop">
+          <Note tone="warn" role="alert">
             <p>
               <strong>
                 Dropping deletes the kept branch <code>{kept.branch}</code>
@@ -1172,25 +1172,19 @@ function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }
               </strong>{" "}
               The work on it is lost unless you copied it elsewhere.
             </p>
-          </div>
+          </Note>
         ) : null}
         {error ? <ErrorNote error={error} /> : null}
-        <div className="decision-buttons">
-          <button type="submit" className="button danger" disabled={busy || !reason.trim()}>
-            {busy ? "Dropping…" : kept && confirmKept ? "Drop and delete the branch" : "Drop work item"}
-          </button>
-          <button
-            type="button"
-            className="link-button"
-            onClick={() => {
-              setConfirmKept(false);
-              setOpen(false);
-            }}
-          >
+        <Group justify="flex-end" mt="md">
+          <Button variant="default" onClick={close}>
             Keep it
-          </button>
-        </div>
+          </Button>
+          <Button color="danger" type="submit" disabled={busy || !reason.trim()}>
+            {busy ? "Dropping…" : kept && confirmKept ? "Drop and delete the branch" : "Drop work item"}
+          </Button>
+        </Group>
       </form>
+      </Modal>
     </section>
   );
 }

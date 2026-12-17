@@ -1,16 +1,35 @@
+import {
+  AppShell,
+  Badge,
+  Burger,
+  Button,
+  Center,
+  Group,
+  NavLink,
+  Paper,
+  PasswordInput,
+  Stack,
+  Switch,
+  Text,
+  Title,
+  useComputedColorScheme,
+  useMantineColorScheme,
+} from "@mantine/core";
+import { useDisclosure, useMediaQuery } from "@mantine/hooks";
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import {
-  NavLink,
+  Link,
   Navigate,
   Outlet,
   Route,
   Routes,
   useLocation,
+  useMatch,
   useParams,
   useSearchParams,
 } from "react-router-dom";
 import { UNAUTHORIZED_EVENT, api, clearToken, getToken, setToken } from "./api";
-import { ErrorNote, Loading, PageHeader } from "./components/ui";
+import { Empty, ErrorNote, Loading, PageHeader } from "./components/ui";
 import { checkActivity, notificationPermission, notifyQueue, requestNotificationPermission } from "./lib/notify";
 import { useAsync } from "./lib/useAsync";
 import { ActivityPage } from "./pages/ActivityPage";
@@ -46,11 +65,12 @@ export function App() {
     setAuthorised(false);
   };
   const notFound = (
-    <div className="empty">
-      <h2>Page not found</h2>
-      <p>
-        <NavLink to="/">Go to the projects</NavLink>
-      </p>
+    <div className="page">
+      <Empty title="Page not found">
+        <p>
+          <Link to="/">Go to the projects</Link>
+        </p>
+      </Empty>
     </div>
   );
 
@@ -91,16 +111,31 @@ export function App() {
 }
 
 function Shell({ sidebar }: { sidebar: ReactNode }) {
+  const [opened, { toggle, close }] = useDisclosure(false);
+  // Below the sidebar's breakpoint it folds away behind a menu button, and closes when a link is followed.
+  const narrow = useMediaQuery("(max-width: 48em)") ?? false;
+  const { pathname } = useLocation();
+  useEffect(close, [pathname, close]);
   return (
-    <div className="shell">
+    <AppShell
+      header={{ height: 52, collapsed: !narrow }}
+      navbar={{ width: 240, breakpoint: "sm", collapsed: { mobile: !opened } }}
+      padding={0}
+    >
       <a className="skip-link" href="#main">
         Skip to the content
       </a>
+      <AppShell.Header px="md" hiddenFrom="sm">
+        <Group h="100%" gap="sm">
+          <Burger opened={opened} onClick={toggle} size="sm" aria-label={opened ? "Close the menu" : "Open the menu"} />
+          <Brand />
+        </Group>
+      </AppShell.Header>
       {sidebar}
-      <main className="main" id="main" tabIndex={-1}>
+      <AppShell.Main className="main" id="main" tabIndex={-1}>
         <Outlet />
-      </main>
-    </div>
+      </AppShell.Main>
+    </AppShell>
   );
 }
 
@@ -170,40 +205,83 @@ function useSidebarRefresh(sidebarRefresh: () => void) {
 
 function CountBadge({ value, label, quiet }: { value: number | undefined; label: string; quiet?: boolean }) {
   return value !== undefined && value > 0 ? (
-    <span className={quiet ? "count quiet" : "count"} aria-label={`${value} ${label}`}>
+    <Badge component="span" variant={quiet ? "light" : "filled"} color={quiet ? "neutral" : "accent"} radius="xl" aria-label={`${value} ${label}`}>
       {value}
-    </span>
+    </Badge>
   ) : null;
+}
+
+function Brand() {
+  return (
+    <Group gap={10} className="brand" wrap="nowrap">
+      <svg className="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+        <rect width="24" height="24" rx="6" fill="currentColor" />
+        <path className="brand-mark-cut" d="M5 14h14l-2.4 4.5H7.4zM11 5.5v7H6.5zM12.5 7.5l4.5 5h-4.5z" />
+      </svg>
+      Shipyard
+    </Group>
+  );
+}
+
+/** A sidebar link, marked current while its page (or a page under it, unless `end`) is open. */
+function SideLink({ to, end, label, right }: { to: string; end?: boolean; label: ReactNode; right?: ReactNode }) {
+  const active = useMatch({ path: to, end: !!end }) !== null;
+  return (
+    <NavLink
+      component={Link}
+      to={to}
+      label={label}
+      active={active}
+      aria-current={active ? "page" : undefined}
+      rightSection={right}
+      variant="light"
+    />
+  );
+}
+
+/** Flips light and dark. Until it is used the app follows the OS; after, the choice is kept in this browser. */
+function ColorSchemeSwitch() {
+  const { setColorScheme } = useMantineColorScheme();
+  const scheme = useComputedColorScheme("light");
+  return (
+    <Switch
+      size="sm"
+      label="Dark theme"
+      checked={scheme === "dark"}
+      onChange={(e) => setColorScheme(e.currentTarget.checked ? "dark" : "light")}
+    />
+  );
 }
 
 function SidebarFrame({ label, onSignOut, children }: { label: string; onSignOut: () => void; children: ReactNode }) {
   const [permission, setPermission] = useState(notificationPermission);
   return (
-    <nav className="sidebar" aria-label={label}>
-      <div className="brand">
-        <svg className="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
-          <rect width="24" height="24" rx="6" fill="currentColor" />
-          <path className="brand-mark-cut" d="M5 14h14l-2.4 4.5H7.4zM11 5.5v7H6.5zM12.5 7.5l4.5 5h-4.5z" />
-        </svg>
-        Shipyard
-      </div>
-      {children}
-      <div className="sidebar-foot">
-        {permission === "default" ? (
-          <button
-            type="button"
-            className="link-button"
-            onClick={() => void requestNotificationPermission().then(setPermission)}
-          >
-            Turn on notifications
-          </button>
-        ) : null}
-        <span className="muted">Signed in as owner</span>
-        <button type="button" className="link-button" onClick={onSignOut}>
-          Forget token
-        </button>
-      </div>
-    </nav>
+    <AppShell.Navbar p="sm" component="nav" aria-label={label} className="sidebar">
+      <AppShell.Section visibleFrom="sm" pb="md" px={6}>
+        <Brand />
+      </AppShell.Section>
+      <AppShell.Section grow>{children}</AppShell.Section>
+      <AppShell.Section className="sidebar-foot">
+        <Stack gap={6} align="flex-start">
+          <ColorSchemeSwitch />
+          {permission === "default" ? (
+            <Button
+              variant="subtle"
+              size="compact-sm"
+              onClick={() => void requestNotificationPermission().then(setPermission)}
+            >
+              Turn on notifications
+            </Button>
+          ) : null}
+          <Text size="sm" c="dimmed">
+            Signed in as owner
+          </Text>
+          <Button variant="subtle" size="compact-sm" onClick={onSignOut}>
+            Forget token
+          </Button>
+        </Stack>
+      </AppShell.Section>
+    </AppShell.Navbar>
   );
 }
 
@@ -221,22 +299,9 @@ function YardSidebar({ onSignOut }: { onSignOut: () => void }) {
 
   return (
     <SidebarFrame label="Main" onSignOut={onSignOut}>
-      <ul>
-        <li>
-          <NavLink to="/" end>
-            Projects
-          </NavLink>
-        </li>
-        <li>
-          <NavLink to="/guides">
-            Guides
-            <CountBadge value={guides} label="waiting" />
-          </NavLink>
-        </li>
-        <li>
-          <NavLink to="/activity">Activity</NavLink>
-        </li>
-      </ul>
+      <SideLink to="/" end label="Projects" />
+      <SideLink to="/guides" label="Guides" right={<CountBadge value={guides} label="waiting" />} />
+      <SideLink to="/activity" label="Activity" />
     </SidebarFrame>
   );
 }
@@ -271,37 +336,15 @@ function ProjectSidebar({ onSignOut }: { onSignOut: () => void }) {
   const base = `/projects/${projectId}`;
   return (
     <SidebarFrame label="Project" onSignOut={onSignOut}>
-      <p className="sidebar-back">
-        <NavLink to="/" end>
-          ← All projects
-        </NavLink>
-      </p>
-      <h2 className="sidebar-project">{name ?? projectId}</h2>
-      <ul>
-        <li>
-          <NavLink to={base} end>
-            Overview
-          </NavLink>
-        </li>
-        <li>
-          <NavLink to={`${base}/queue`}>
-            Review queue
-            <CountBadge value={pending} label="pending" />
-          </NavLink>
-        </li>
-        <li>
-          <NavLink to={`${base}/work`}>
-            Work
-            <CountBadge value={work} label="open" quiet />
-          </NavLink>
-        </li>
-        <li>
-          <NavLink to={`${base}/memory`}>Memory</NavLink>
-        </li>
-        <li>
-          <NavLink to={`${base}/activity`}>Activity</NavLink>
-        </li>
-      </ul>
+      <NavLink component={Link} to="/" label="All projects" leftSection="←" className="sidebar-back" />
+      <Title order={2} size="h5" className="sidebar-project">
+        {name ?? projectId}
+      </Title>
+      <SideLink to={base} end label="Overview" />
+      <SideLink to={`${base}/queue`} label="Review queue" right={<CountBadge value={pending} label="pending" />} />
+      <SideLink to={`${base}/work`} label="Work" right={<CountBadge value={work} label="open" quiet />} />
+      <SideLink to={`${base}/memory`} label="Memory" />
+      <SideLink to={`${base}/activity`} label="Activity" />
     </SidebarFrame>
   );
 }
@@ -330,38 +373,35 @@ function TokenGate({ onReady }: { onReady: () => void }) {
   }
 
   return (
-    <div className="gate">
-      <form className="gate-card" onSubmit={submit}>
-        <h1>Shipyard</h1>
-        <p>
-          {hadToken
-            ? "The stored owner token was not accepted. Enter the current one to continue."
-            : "Enter the owner token to continue."}
-        </p>
-        <p className="muted">
-          The server prints a link containing the token when it starts. You can open that link, or paste the
-          token here. It is kept in this browser only.
-        </p>
-        <label className="field">
-          <span className="field-label">Owner token</span>
-          <input
-            type="password"
+    <Center className="gate" mih="100vh" p="md">
+      <Paper component="form" onSubmit={submit} withBorder radius="lg" p="xl" w="100%" maw={420}>
+        <Stack gap="sm">
+          <Title order={1} size="h2">
+            Shipyard
+          </Title>
+          <Text>
+            {hadToken
+              ? "The stored owner token was not accepted. Enter the current one to continue."
+              : "Enter the owner token to continue."}
+          </Text>
+          <Text size="sm" c="dimmed">
+            The server prints a link containing the token when it starts. You can open that link, or paste the token
+            here. It is kept in this browser only.
+          </Text>
+          <PasswordInput
+            label="Owner token"
             value={value}
-            onChange={(e) => setValue(e.target.value)}
+            onChange={(e) => setValue(e.currentTarget.value)}
             autoFocus
             autoComplete="off"
             spellCheck={false}
+            error={error}
           />
-        </label>
-        {error ? (
-          <p className="field-error" role="alert">
-            {error}
-          </p>
-        ) : null}
-        <button type="submit" className="button primary" disabled={busy || !value.trim()}>
-          {busy ? "Checking…" : "Continue"}
-        </button>
-      </form>
-    </div>
+          <Button type="submit" disabled={busy || !value.trim()}>
+            {busy ? "Checking…" : "Continue"}
+          </Button>
+        </Stack>
+      </Paper>
+    </Center>
   );
 }

@@ -1,3 +1,4 @@
+import { Button, Group, Modal, Select, Textarea, TextInput } from "@mantine/core";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type {
@@ -20,13 +21,17 @@ import { api } from "../api";
 import {
   ActorText,
   AnchorText,
+  BudgetInput,
   Empty,
   ErrorNote,
+  isBudget,
   KindBadge,
   Loading,
   Markdown,
+  Note,
   PageHeader,
   StatusBadge,
+  Tag,
   TierBadge,
 } from "../components/ui";
 import {
@@ -81,6 +86,9 @@ const STATUS_FILTERS: { value: StatusFilter; label: string }[] = [
   { value: "replaced", label: "Replaced" },
   { value: "all", label: "All" },
 ];
+
+/** The "all kinds" choice of the kind filter; not a review kind. */
+const ANY_KIND = "*";
 
 function isAreaPayload(payload: QueueItem["payload"]): payload is AreaPayload {
   const p = payload as Partial<AreaPayload> | undefined;
@@ -193,35 +201,33 @@ export function QueuePage() {
         lead="Everything agents and jobs propose waits here until it is decided. Nothing reaches the collective memory or the autonomy policy without passing through this queue."
       />
 
-      <div className="filters" role="group" aria-label="Filters">
-        <label>
-          <span>Status</span>
-          <select value={status} onChange={(e) => setFilter("status", e.target.value)}>
-            {STATUS_FILTERS.map((s) => (
-              <option key={s.value} value={s.value}>
-                {s.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          <span>Kind</span>
-          <select value={kindFilter} onChange={(e) => setFilter("kind", e.target.value)}>
-            <option value="">All kinds</option>
-            {/* Guide items belong to the yard, not to a project: they are on the Guides page. */}
-            {REVIEW_KINDS.filter((k) => k !== "guide").map((k) => (
-              <option key={k} value={k}>
-                {KIND_LABEL[k]}
-              </option>
-            ))}
-          </select>
-        </label>
+      <Group className="filters" role="group" aria-label="Filters" align="flex-end">
+        <Select
+          label="Status"
+          value={status}
+          onChange={(value) => setFilter("status", value ?? "pending")}
+          data={STATUS_FILTERS.map((s) => ({ value: s.value, label: s.label }))}
+          allowDeselect={false}
+          w={160}
+        />
+        <Select
+          label="Kind"
+          value={kindFilter || ANY_KIND}
+          onChange={(value) => setFilter("kind", !value || value === ANY_KIND ? "" : value)}
+          data={[
+            { value: ANY_KIND, label: "All kinds" },
+            // Guide items belong to the yard, not to a project: they are on the Guides page.
+            ...REVIEW_KINDS.filter((k) => k !== "guide").map((k) => ({ value: k, label: KIND_LABEL[k] })),
+          ]}
+          allowDeselect={false}
+          w={220}
+        />
         {items ? (
           <span className="filters-count muted">
             {items.length} {items.length === 1 ? "item" : "items"}
           </span>
         ) : null}
-      </div>
+      </Group>
 
       {queue.error ? <ErrorNote error={queue.error} onRetry={() => void queue.reload()} /> : null}
       {queue.loading && !items ? <Loading what="Loading the queue" /> : null}
@@ -229,9 +235,9 @@ export function QueuePage() {
       {items && items.length === 0 && !selectedItem ? (
         <>
           {flash ? (
-            <p className="note note-ok" role="status">
+            <Note tone="ok" role="status">
               {flash}
-            </p>
+            </Note>
           ) : null}
           {filtered ? (
             <Empty title="Nothing matches these filters">
@@ -277,7 +283,7 @@ export function QueuePage() {
                   >
                     <KindBadge kind={item.kind} />
                     <span className="queue-link-title">{item.title}</span>
-                    {branchMark ? <span className="badge branch-state-mark">Branch {branchMark}</span> : null}
+                    {branchMark ? <Tag tone="warn">Branch {branchMark}</Tag> : null}
                     {headline ?<span className="queue-link-headline">{headline}</span> : null}
                     <span className="queue-link-meta">
                       {KIND_LABEL[item.kind]} · {projectName(item.projectId)}
@@ -293,9 +299,9 @@ export function QueuePage() {
 
           <section className="queue-detail" aria-live="polite">
             {flash ? (
-              <p className="note note-ok" role="status">
+              <Note tone="ok" role="status">
                 {flash}
-              </p>
+              </Note>
             ) : null}
             {selectedProject && selectedItem ? (
               <ItemReview
@@ -532,18 +538,17 @@ function ItemReviewLoaded({
       {change && branchState ? <BranchStateNote state={branchState} branch={change.branch} /> : null}
       {change?.pr ? (
         <p className="pipeline-pr">
-          <a className="button" href={change.pr.url} target="_blank" rel="noreferrer noopener">
+          <Button component="a" variant="default" href={change.pr.url} target="_blank" rel="noreferrer noopener">
             Pull request {change.pr.repo} #{change.pr.number} ↗
-          </a>{" "}
+          </Button>{" "}
           <span className="muted">The same change on GitHub, with the agent review posted as comments.</span>
         </p>
       ) : null}
 
       {editing ? (
-        <label className="field">
-          <span className="field-label">Title</span>
-          <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} />
-        </label>
+        <TextInput
+ label="Title" value={title} onChange={(e) => setTitle(e.target.value)}
+/>
       ) : (
         <h2 className="item-title">{item.title}</h2>
       )}
@@ -590,10 +595,10 @@ function ItemReviewLoaded({
       </dl>
 
       {item.kind === "spec" && item.autoAcceptSkipped ? (
-        <p className="note note-info">
+        <Note tone="info">
           The setting "Accept specs that stay in tier 1 areas" is on, but this spec waits for you.{" "}
           {item.autoAcceptSkipped}
-        </p>
+        </Note>
       ) : null}
 
       {item.kind === "spec" || isChange ? (
@@ -620,15 +625,15 @@ function ItemReviewLoaded({
                   </details>
                 </>
               ) : workItem.error ? (
-                <p className="note note-warn">The work item could not be loaded: {workItem.error.message}</p>
+                <Note tone="warn">The work item could not be loaded: {workItem.error.message}</Note>
               ) : null}
             </>
           ) : (
-            <p className="note note-warn">
+            <Note tone="warn">
               {isChange
                 ? "This item does not carry the details of a change (branch, commits, files), so there is nothing here to check or merge."
                 : "This item does not say which work item it is for, so accepting it cannot mark anything ready."}
-            </p>
+            </Note>
           )}
           {isChange && specWorkId ? (
             <p className="muted">
@@ -644,25 +649,20 @@ function ItemReviewLoaded({
           <h3>Proposed code area</h3>
           {editing ? (
             <div className="form-grid">
-              <label className="field">
-                <span className="field-label">Name</span>
-                <input type="text" value={areaName} onChange={(e) => setAreaName(e.target.value)} />
-              </label>
-              <label className="field">
-                <span className="field-label">Paths</span>
-                <textarea
+              <TextInput
+ label="Name" value={areaName} onChange={(e) => setAreaName(e.target.value)}
+/>
+              <Textarea
+ label="Paths"
                   rows={Math.max(3, editedPaths.length + 1)}
                   value={areaPaths}
                   onChange={(e) => setAreaPaths(e.target.value)}
-                  spellCheck={false}
-                  className="mono"
-                />
-                <span className="field-hint">One path or glob per line, relative to the repository root.</span>
-              </label>
-              <label className="field">
-                <span className="field-label">Description</span>
-                <textarea rows={3} value={areaDescription} onChange={(e) => setAreaDescription(e.target.value)} />
-              </label>
+                  spellCheck={false} classNames={{ input: "mono" }}
+ description="One path or glob per line, relative to the repository root."
+/>
+              <Textarea
+ label="Description" rows={3} value={areaDescription} onChange={(e) => setAreaDescription(e.target.value)}
+/>
             </div>
           ) : (
             <dl className="meta meta-stacked">
@@ -694,7 +694,7 @@ function ItemReviewLoaded({
       {tierChange ? (
         <section className="panel">
           <h3>Proposed tier change</h3>
-          <p>
+          <div className="tier-change">
             {tierChange.target.type === "code" ? (
               <>
                 Code area <code>{tierChange.target.areaId}</code>
@@ -705,21 +705,22 @@ function ItemReviewLoaded({
             : from <TierBadge tier={tierChange.from} context={tierChange.target.type === "code" ? "code" : "review"} />{" "}
             to{" "}
             {editing ? (
-              <select
+              <Select
                 aria-label="Target tier"
-                value={tierTo ?? tierChange.to}
-                onChange={(e) => setTierTo(Number(e.target.value) as Tier)}
-              >
-                {tierOptions.map((t) => (
-                  <option key={t} value={t}>
-                    Tier {t} ({TIER_NAME[t]}){t === tierChange.to ? " (proposed)" : ""}
-                  </option>
-                ))}
-              </select>
+                value={String(tierTo ?? tierChange.to)}
+                onChange={(value) => setTierTo(Number(value) as Tier)}
+                data={tierOptions.map((t) => ({
+                  value: String(t),
+                  label: `Tier ${t} (${TIER_NAME[t]})${t === tierChange.to ? " (proposed)" : ""}`,
+                }))}
+                allowDeselect={false}
+                display="inline-block"
+                w={280}
+              />
             ) : (
               <TierBadge tier={tierChange.to} context={tierChange.target.type === "code" ? "code" : "review"} />
             )}
-          </p>
+          </div>
           {editing && tierChange.target.type === "knowledge" ? (
             <p className="field-hint">
               {knowledgeCap !== undefined
@@ -792,10 +793,10 @@ function ItemReviewLoaded({
               </p>
             </>
           ) : (
-            <p className="note note-warn">
+            <Note tone="warn">
               This item does not say which job stopped or what budget a new run would get, so accepting it only
               records your decision.
-            </p>
+            </Note>
           )}
         </section>
       ) : null}
@@ -816,27 +817,24 @@ function ItemReviewLoaded({
           </h3>
           {canEdit ? (
             editing ? (
-              <button type="button" className="link-button" onClick={discardEdits}>
+              <Button variant="subtle" size="compact-sm" onClick={discardEdits}>
                 Discard edits
-              </button>
+              </Button>
             ) : (
-              <button type="button" className="link-button" onClick={() => setEditing(true)}>
+              <Button variant="subtle" size="compact-sm" onClick={() => setEditing(true)}>
                 Edit before accepting
-              </button>
+              </Button>
             )
           ) : null}
         </div>
         {editing ? (
           <div className="edit-split">
-            <label className="field">
-              <span className="field-label">Markdown</span>
-              <textarea
-                className="mono body-editor"
+            <Textarea
+ label="Markdown" classNames={{ input: "mono body-editor" }}
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
                 rows={Math.min(30, Math.max(10, body.split("\n").length + 2))}
-              />
-            </label>
+/>
             <div>
               <span className="field-label">Preview</span>
               <div className="body-box">
@@ -879,25 +877,23 @@ function ItemReviewLoaded({
               <ol className="criteria">
                 {criteria.map((c, i) => (
                   <li key={i}>
-                    <textarea
+                    <Textarea
                       rows={2}
                       aria-label={`Acceptance criterion ${i + 1}`}
                       value={c}
                       onChange={(e) => setCriteria(criteria.map((x, j) => (j === i ? e.target.value : x)))}
                     />
-                    <button
-                      type="button"
-                      className="link-button"
+                    <Button variant="subtle" size="compact-sm"
                       onClick={() => setCriteria(criteria.filter((_, j) => j !== i))}
                     >
                       Remove
-                    </button>
+                    </Button>
                   </li>
                 ))}
               </ol>
-              <button type="button" className="button" onClick={() => setCriteria([...criteria, ""])}>
+              <Button variant="default" onClick={() => setCriteria([...criteria, ""])}>
                 Add a criterion
-              </button>
+              </Button>
             </div>
           ) : null}
           <SpecDetails
@@ -923,7 +919,7 @@ function ItemReviewLoaded({
             ))}
           </ul>
         ) : (
-          <p className="note note-warn">No evidence was given for this item. Check it against the source before accepting.</p>
+          <Note tone="warn">No evidence was given for this item. Check it against the source before accepting.</Note>
         )}
       </section>
       )}
@@ -951,7 +947,7 @@ function ItemReviewLoaded({
           {canDecide ? (
             <>
               {item.kind === "spec" && spec ? (
-                <div className="note note-warn authorise">
+                <Note tone="warn" className="authorise">
                   <p>
                     <strong>Accepting this spec authorises the work.</strong>
                   </p>
@@ -994,9 +990,9 @@ function ItemReviewLoaded({
                   {editing && editedCriteria.length === 0 ? (
                     <p>There are no acceptance criteria left, so there would be nothing to check the work against.</p>
                   ) : null}
-                </div>
+                </Note>
               ) : change ? (
-                <div className="note merge-note">
+                <Note tone="info" className="merge-note">
                   {change.pr ? (
                     <>
                       <p>
@@ -1044,7 +1040,7 @@ function ItemReviewLoaded({
                       </strong>
                     </p>
                   ) : null}
-                </div>
+                </Note>
               ) : (
                 <p>
                   {(item.kind === "budget" && !budget) || (item.kind === "spec" && !spec) || isChange
@@ -1052,25 +1048,23 @@ function ItemReviewLoaded({
                     : acceptEffect(item.kind)}
                 </p>
               )}
-              {changed ? <p className="note note-info">You have edited this item. It will be recorded as edited by you.</p> : null}
-              <label className="field">
-                <span className="field-label">Note (optional)</span>
-                <textarea
+              {changed ? <Note tone="info">You have edited this item. It will be recorded as edited by you.</Note> : null}
+              <Textarea
+ label="Note (optional)"
                   rows={2}
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
                   placeholder="Why you accepted or rejected this. Kept with the item."
-                />
-              </label>
+/>
               {error ? (
                 isChange ? (
-                  <div className="note note-error preserve" role="alert">
+                  <Note tone="error" className="preserve" role="alert">
                     <p>
                       <strong>{decideFailed === "accept" ? "The change was not merged." : "The decision was not recorded."}</strong>{" "}
                       This item is still pending.
                     </p>
                     <p>{error.message}</p>
-                  </div>
+                  </Note>
                 ) : (
                   <ErrorNote error={error} />
                 )
@@ -1078,9 +1072,7 @@ function ItemReviewLoaded({
               <div className="decision-buttons">
                 {/* In conflict or changed outside the shipyard, the branch cannot be accepted as it is. */}
                 {acceptBlocked ? null : (
-                <button
-                  type="button"
-                  className="button primary"
+                <Button
                   disabled={busy !== undefined || invalid || blockedFiles.length > 0}
                   onClick={() => void decide("accept")}
                 >
@@ -1097,20 +1089,25 @@ function ItemReviewLoaded({
                       : changed
                         ? "Accept with edits"
                         : "Accept"}
-                </button>
+                </Button>
                 )}
-                <button
-                  type="button"
-                  className="button danger"
+                <Button
+                  color="danger"
+                  variant="outline"
                   disabled={busy !== undefined || confirmReject}
                   onClick={() => (rejectNeedsConfirm ? setConfirmReject(true) : void decide("reject"))}
                 >
                   {busy === "reject" ? "Rejecting…" : change ? "Reject and discard the branch" : "Reject"}
-                </button>
+                </Button>
                 {invalid ? <span className="field-error">A title{area ? ", a name and at least one path are" : " is"} needed.</span> : null}
               </div>
-              {confirmReject && change ? (
-                <div className="note note-warn" role="alertdialog" aria-label="Confirm the rejection">
+              {change ? (
+                <Modal
+                  opened={confirmReject}
+                  onClose={() => setConfirmReject(false)}
+                  title="Confirm the rejection"
+                  size="lg"
+                >
                   <p>
                     <strong>
                       {lastReviewPassed
@@ -1138,23 +1135,22 @@ function ItemReviewLoaded({
                     {change.pr ? " (locally and on GitHub)" : ""} and its worktree. Building the work item again
                     continues from that branch. The branch is removed when the work item is done or dropped.
                   </p>
-                  <div className="decision-buttons">
-                    <button type="button" className="button danger" disabled={busy !== undefined} onClick={() => void decide("reject")}>
-                      Reject
-                    </button>
-                    <button
-                      type="button"
-                      className="button"
+                  <Group justify="flex-end" mt="md">
+                    <Button variant="subtle" disabled={busy !== undefined} onClick={() => setConfirmReject(false)}>
+                      Cancel
+                    </Button>
+                    <Button
+                      variant="default"
                       disabled={busy !== undefined}
                       onClick={() => void decide("reject", { keepBranch: true })}
                     >
                       Reject and keep the branch
-                    </button>
-                    <button type="button" className="link-button" disabled={busy !== undefined} onClick={() => setConfirmReject(false)}>
-                      Cancel
-                    </button>
-                  </div>
-                </div>
+                    </Button>
+                    <Button color="danger" disabled={busy !== undefined} onClick={() => void decide("reject")}>
+                      Reject
+                    </Button>
+                  </Group>
+                </Modal>
               ) : null}
               {spec && (spec.openQuestions.length > 0 || specAssumptions.length > 0) ? (
                 <RedraftForm
@@ -1169,9 +1165,9 @@ function ItemReviewLoaded({
               ) : null}
             </>
           ) : (
-            <p className="note note-warn" role="status">
+            <Note tone="warn" role="status">
               You can't decide this item here: {permission.reason}
-            </p>
+            </Note>
           )}
           {change && (change.branchMoved || change.handResolution?.state === "failed" || branchState?.kind === "changed-outside") ? (
             <ResolvedByHand
@@ -1212,7 +1208,7 @@ function ItemReviewLoaded({
                 <dt>How</dt>
                 <dd>
                   {item.decision.mode === "auto" ? (
-                    <span className="badge unreviewed">{ACCEPTANCE_LABEL.auto}</span>
+                    <Tag tone="warn">{ACCEPTANCE_LABEL.auto}</Tag>
                   ) : (
                     ACCEPTANCE_LABEL[item.decision.mode]
                   )}
@@ -1287,7 +1283,7 @@ function ResolveConflicts({
   }
 
   return (
-    <div className="note note-warn resolve-conflicts">
+    <Note tone="warn" className="resolve-conflicts">
       <h4>Conflicts with {conflict.target}</h4>
       <p>
         <code>{conflict.target}</code> moved since this change was reviewed, and merging it into the change conflicts in{" "}
@@ -1303,11 +1299,11 @@ function ResolveConflicts({
         review, and comes back here as a new item. If the agent cannot resolve them, the change comes back to you to
         resolve by hand.
       </p>
-      <button type="button" className="button" disabled={disabled || busy} onClick={() => void start()}>
+      <Button variant="default" disabled={disabled || busy} onClick={() => void start()}>
         {busy ? "Starting…" : "Resolve conflicts with an agent"}
-      </button>
+      </Button>
       {error ? <ErrorNote error={error} /> : null}
-    </div>
+    </Note>
   );
 }
 
@@ -1350,7 +1346,7 @@ function ResolvedByHand({
   }
 
   return (
-    <div className="note note-warn resolved-by-hand">
+    <Note tone="warn" className="resolved-by-hand">
       <h4>{moved ? "The branch moved since the review" : outside ? "The branch changed outside the shipyard" : "Try the branch again"}</h4>
       {moved ? (
         <p>
@@ -1376,11 +1372,11 @@ function ResolvedByHand({
         It counts as a review round. When the change has used them all it is still allowed once, because a person did
         the work; the item then says so.
       </p>
-      <button type="button" className="button" disabled={disabled || busy} onClick={() => void start()}>
+      <Button variant="default" disabled={disabled || busy} onClick={() => void start()}>
         {busy ? "Starting…" : "I resolved it by hand"}
-      </button>
+      </Button>
       {error ? <ErrorNote error={error} /> : null}
-    </div>
+    </Note>
   );
 }
 
@@ -1401,7 +1397,7 @@ function RedraftForm({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
   const amount = Number(budget);
-  const valid = budget.trim() !== "" && Number.isFinite(amount) && amount > 0;
+  const valid = isBudget(budget);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -1421,25 +1417,18 @@ function RedraftForm({
   return (
     <form className="start-job plain redraft" onSubmit={submit}>
       <h4>Redraft with these answers</h4>
-      <label className="field">
-        <span className="field-label">Shape budget (US dollars)</span>
-        <input
-          type="number"
-          min="0.5"
-          step="0.5"
-          inputMode="decimal"
-          value={budget}
-          onChange={(e) => setBudget(e.target.value)}
-        />
-        <span className="field-hint">The Shape job that writes the new draft stops when it reaches this amount.</span>
-      </label>
-      <button type="submit" className="button" disabled={disabled || busy || !valid || settled === 0}>
+      <BudgetInput
+        label="Shape budget (US dollars)"
+        value={budget}
+        onChange={setBudget}
+        hint="The Shape job that writes the new draft stops when it reaches this amount."
+      />
+      <Button variant="default" type="submit" disabled={disabled || busy || !valid || settled === 0}>
         {busy ? "Starting…" : "Redraft with these answers"}
-      </button>
+      </Button>
       {settled === 0 ? (
         <span className="field-hint"> Answer or discard at least one question, or replace an assumption, first.</span>
       ) : null}
-      {!valid ? <span className="field-error">Enter an amount above zero.</span> : null}
       {error ? <ErrorNote error={error} /> : null}
     </form>
   );
