@@ -595,7 +595,7 @@ export interface ChangedFile {
   areaId: string | null;
   /** The area's tier in effect. A path in no area is governed as tier 3. */
   tier: Tier;
-  /** True when a new path in no area took the area and tier of its folder (see `classifyPaths`). */
+  /** True when a new path in no area took the area and tier of the rest of the change (see `classifyPaths`). */
   inherited?: boolean;
 }
 
