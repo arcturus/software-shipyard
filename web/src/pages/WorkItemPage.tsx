@@ -1,7 +1,7 @@
 import { Button, Group, Modal, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import type { Job, PendingAutoStart, Project, WorkItem } from "../../../src/core/types";
+import type { IssueReread, Job, PendingAutoStart, Project, WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api, type WorkDetail } from "../api";
 import {
@@ -45,6 +45,7 @@ import {
 } from "../components/work";
 import {
   KIND_LABEL,
+  canRereadIssue,
   MAX_REVIEW_ROUNDS,
   formatDateTime,
   formatUsd,
@@ -189,6 +190,8 @@ export function WorkItemPage() {
       </dl>
 
       {work.error ? <Note tone="warn">Couldn't refresh just now: {work.error.message}</Note> : null}
+
+      {canRereadIssue(item) ? <RereadIssue item={item} onRead={reload} /> : null}
 
       {item.keptBranch && !closed ? (
         <section className="panel kept-branch">
@@ -1110,6 +1113,112 @@ function NextStepBuild({
           </form>
         </>
       )}
+    </section>
+  );
+}
+
+/** Reads the issue again on the owner's request, and shows what changed. It never starts Shape by itself. */
+function RereadIssue({ item, onRead }: { item: WorkItem; onRead: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  const [result, setResult] = useState<IssueReread | undefined>(undefined);
+  const [discarding, setDiscarding] = useState(false);
+  const [budget, setBudget] = useState("2");
+
+  async function reread() {
+    setBusy(true);
+    setError(undefined);
+    setResult(undefined);
+    try {
+      setResult(await api.rereadIssue(item.projectId, item.id));
+      onRead();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // The owner's answer for a pending draft: discard it (a reject sends the item back to new) and shape again from the reread issue.
+  async function discardAndReshape() {
+    if (!item.specItemId || !isBudget(budget)) return;
+    setDiscarding(true);
+    setError(undefined);
+    try {
+      await api.decide(item.projectId, item.specItemId, {
+        decision: "reject",
+        note: "The issue changed on GitHub; the draft is discarded to shape again from the new text.",
+      });
+      // If this start fails, the item is already new and the Shape panel below can start it.
+      await api.startJob(item.projectId, { type: "shape", budgetUsd: Number(budget), params: { workItemId: item.id } });
+      setResult(undefined);
+      onRead();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setDiscarding(false);
+    }
+  }
+
+  const fields = result
+    ? [
+        { label: "Title", before: result.before.title, after: result.after.title },
+        { label: "Text", before: result.before.intent, after: result.after.intent },
+        { label: "Labels", before: result.before.labels.join(", "), after: result.after.labels.join(", ") },
+      ].filter((f) => f.before !== f.after)
+    : [];
+  const status = item.status;
+  return (
+    <section className="section">
+      <Button variant="default" size="compact-sm" onClick={() => void reread()} disabled={busy}>
+        {busy ? "Reading…" : "Read the issue again"}
+      </Button>
+      {error ? <ErrorNote error={error} /> : null}
+      {result && !result.changed ? <Note tone="ok">The issue has not changed since it was read. Nothing was updated.</Note> : null}
+      {result && result.changed ? (
+        <Note tone="ok">
+          <p>The work item now matches the issue. What changed:</p>
+          {fields.map((f) => (
+            <div key={f.label}>
+              <h4>{f.label}</h4>
+              <p className="muted">Before</p>
+              <pre className="transcript-pre">{f.before || "(empty)"}</pre>
+              <p className="muted">Now</p>
+              <pre className="transcript-pre">{f.after || "(empty)"}</pre>
+            </div>
+          ))}
+        </Note>
+      ) : null}
+      {result && result.excludedLabels.length > 0 ? (
+        <Note tone="warn">
+          The issue now carries {result.excludedLabels.join(", ")}, which intake leaves for people. The work item was
+          updated anyway; drop it if it should not be done here.
+        </Note>
+      ) : null}
+      {result?.textChanged && result.canShape ? (
+        <Note>The text changed. Use Shape below to draft a spec that reads the new text.</Note>
+      ) : null}
+      {result?.textChanged && status === "spec-review" && item.specItemId ? (
+        <Note>
+          <p>
+            The draft waiting for review was made from the old text. Discard it and shape this work item again from the
+            issue as read now (title, text and labels; files attached to the issue appear as links in its text).
+          </p>
+          <BudgetInput value={budget} onChange={setBudget} hint="The budget of the new Shape run." />
+          <Button size="compact-sm" onClick={() => void discardAndReshape()} disabled={discarding || !isBudget(budget)}>
+            {discarding ? "Discarding…" : "Discard the draft and shape again"}
+          </Button>
+        </Note>
+      ) : null}
+      {result?.textChanged && status === "shaping" ? (
+        <Note>A Shape run is under way and read the old text. When its draft arrives, reject it in the review queue to shape again from the new text.</Note>
+      ) : null}
+      {result?.textChanged && !result.canShape && status !== "spec-review" && status !== "shaping" ? (
+        <Note>
+          This work item already has an accepted spec{item.changeItemId ? " or a change" : ""}, which the reread did not
+          alter. The new text applies only after shaping again.
+        </Note>
+      ) : null}
     </section>
   );
 }

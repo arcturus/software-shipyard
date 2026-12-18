@@ -22,6 +22,7 @@ import {
   MAX_REVIEW_ROUNDS,
   MAX_TRANSCRIPT_PAGE,
   TRANSCRIPT_KEEP,
+  DEFAULT_EXCLUDE_LABELS,
   MEMORY_KINDS,
   MIN_CONCURRENCY,
   MIN_SCHEDULE_MINUTES,
@@ -76,6 +77,10 @@ import {
   type GuideSource,
   type GuideVersion,
   type HandResolution,
+  type IssueFields,
+  type IssueReader,
+  type IssueReread,
+  type IssueSnapshot,
   type Job,
   type JobContext,
   type JobHandler,
@@ -142,6 +147,8 @@ export interface CoreOptions {
   publicUrl?: string;
   /** Where guides are read from. Read-only. Without one, guides cannot be added or checked for updates. */
   guideSource?: GuideSource;
+  /** Where a work item's GitHub issue is read again from. Read-only. Without one, issues cannot be reread. */
+  issueSource?: IssueReader;
   /**
    * Absolute folder the shipyard clones projects into, as `<checkoutsRoot>/<id>`, when a project
    * has a remote and no `repo.path`. Must be outside the yard. Without one, nothing is cloned.
@@ -265,6 +272,7 @@ export class Core implements ShipyardCore {
   private readonly changeHost: ChangeHost | undefined;
   private readonly publicUrl: string | undefined;
   private readonly guideSource: GuideSource | undefined;
+  private readonly issueSource: IssueReader | undefined;
   /** Build jobs that submitted a change in this process, so their cost and the chain go to that change. */
   private readonly submitted = new Set<string>();
   /** One merge at a time per project: the tail of each project's chain of merges. */
@@ -288,6 +296,7 @@ export class Core implements ShipyardCore {
     this.changeHost = options.changeHost;
     this.publicUrl = isText(options.publicUrl) ? options.publicUrl.trim().replace(/\/+$/, "") : undefined;
     this.guideSource = options.guideSource;
+    this.issueSource = options.issueSource;
     this.git = options.git ?? defaultGit;
     if (options.checkoutsRoot !== undefined) {
       const root = path.resolve(options.checkoutsRoot);
@@ -2234,6 +2243,78 @@ export class Core implements ShipyardCore {
         await this.yard.commit(`work.kept-branch-removed ${projectId}/${item.id}`);
       }
       return item;
+    });
+  }
+
+  async rereadIssue(projectId: string, workItemId: string, actor: Actor): Promise<IssueReread> {
+    ownerOnly(actor, "read a work item's issue again");
+    const project = this.loadProject(projectId);
+    const first = this.loadWork(projectId, workItemId);
+    const source = first.source;
+    if (source.type !== "github-issue") {
+      throw new ShipyardError("invalid", `Work item ${workItemId} did not come from a GitHub issue.`);
+    }
+    if (first.status === "done" || first.status === "dropped") {
+      throw new ShipyardError("conflict", `Work item ${workItemId} is ${first.status}; its issue is not read again.`);
+    }
+    if (!this.issueSource) throw new ShipyardError("invalid", "This shipyard has no way to read GitHub, so the issue cannot be read again.");
+    const where = `${source.repo}#${source.number}`;
+    let issue: IssueSnapshot;
+    try {
+      issue = await this.issueSource.getIssue(source.repo, source.number);
+    } catch (error) {
+      throw new ShipyardError("conflict", `Issue ${where} could not be read, so the work item is unchanged: ${firstLine(errorText(error))}`);
+    }
+    if (issue.state.toUpperCase() !== "OPEN") {
+      throw new ShipyardError("conflict", `Issue ${where} is ${issue.state.toLowerCase()} on GitHub, so the work item is unchanged.`);
+    }
+
+    return this.yard.exclusive(async () => {
+      // Read again under the lock: the item may have moved while GitHub answered.
+      const item = this.loadWork(projectId, workItemId);
+      if (item.source.type !== "github-issue") throw new ShipyardError("conflict", `Work item ${workItemId} changed while its issue was read.`);
+      if (item.status === "done" || item.status === "dropped") {
+        throw new ShipyardError("conflict", `Work item ${workItemId} is ${item.status}; its issue is not read again.`);
+      }
+      const before: IssueFields = { title: item.title, intent: item.intent, labels: [...item.source.labels] };
+      // The same trimming as createWorkItem.
+      const after: IssueFields = { title: issue.title.trim(), intent: trimEnd(issue.body), labels: [...issue.labels] };
+      if (!isText(after.title)) throw new ShipyardError("conflict", `Issue ${where} has no title, so the work item is unchanged.`);
+      const textChanged = before.title !== after.title || before.intent !== after.intent;
+      const labelsChanged = before.labels.length !== after.labels.length || before.labels.some((label, i) => label !== after.labels[i]);
+      const changed = textChanged || labelsChanged;
+      if (changed) {
+        item.title = after.title;
+        item.intent = after.intent;
+        item.source = { ...item.source, labels: after.labels };
+        item.updatedAt = this.iso();
+        this.saveWork(item);
+      }
+      const repo = source.repo.toLowerCase();
+      const exclude = new Set(
+        project.signals
+          .filter((signal) => signal.kind === "github" && signal.ref.trim().toLowerCase() === repo)
+          .flatMap((signal) => signal.excludeLabels ?? DEFAULT_EXCLUDE_LABELS)
+          .map((label) => label.trim().toLowerCase()),
+      );
+      const excludedLabels = after.labels.filter((label) => exclude.has(label.trim().toLowerCase()));
+      const changes = [
+        ...(before.title !== after.title ? ["title"] : []),
+        ...(before.intent !== after.intent ? ["text"] : []),
+        ...(labelsChanged ? ["labels"] : []),
+      ];
+      this.record({
+        actor,
+        projectId,
+        action: "work.issue-reread",
+        subject: item.id,
+        ref: { type: "work", id: item.id },
+        detail: `${where}: ${changes.length > 0 ? `${changes.join(", ")} changed` : "nothing changed"}${
+          excludedLabels.length > 0 ? `; now labelled ${excludedLabels.join(", ")}, which intake excludes` : ""
+        }`,
+      });
+      await this.yard.commit(`work.issue-reread ${projectId}/${item.id} by ${describe(actor)}`);
+      return { item, before, after, changed, textChanged, canShape: item.status === "new", excludedLabels };
     });
   }
 
