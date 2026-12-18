@@ -3554,6 +3554,8 @@ describe("I resolved it by hand", () => {
   let reviewOf: (round: number) => ReviewInput;
   /** Whether the checks the adopt task runs pass. */
   let adoptOk: boolean;
+  /** Whether the revise job edits a file; without it, it commits nothing and gives its own card. */
+  let reviseEdits: boolean;
 
   const wid = (ctx: JobContext): string => String(ctx.job.params?.workItemId);
   const chain: JobHandler[] = [
@@ -3591,6 +3593,11 @@ describe("I resolved it by hand", () => {
       run: async (ctx) => {
         const id = wid(ctx);
         const workspace = await ctx.getWorkspace(id, { reset: true });
+        if (!reviseEdits) {
+          const card = { headline: "No code change: the finding needs your approval.", attention: ["The finding is still open."], notVerified: ["Nothing run."] };
+          await ctx.submitChange(id, { account: "Changed nothing.", checks: passedChecks, card });
+          return { summary: "revised" };
+        }
         fs.appendFileSync(path.join(workspace.path, "docs/notes.md"), "more\n");
         await ctx.commitWorkspace(id, "Revise");
         await ctx.submitChange(id, { account: "Revised.", checks: passedChecks });
@@ -3769,6 +3776,7 @@ describe("I resolved it by hand", () => {
     git(["commit", "-q", "-m", "first"]);
     reviewOf = () => pass;
     adoptOk = true;
+    reviseEdits = true;
     core = await openHandCore();
     await core.createProject({ id: "ship", name: "Ship", owner: { name: "F" }, entry: "relearn", repo: { path: repoPath }, mode: { access: "act" } }, owner);
     await core.updateProject("ship", { build: { setup: [], checks: ["npm test"] } }, owner);
@@ -4009,6 +4017,83 @@ describe("I resolved it by hand", () => {
     expect((item.payload as ChangePayload).branchState).toMatchObject({ kind: "conflict", files: ["docs/readme.md"], target: "main", targetCommit: tip });
     expect((item.payload as ChangePayload).conflict).toMatchObject({ targetCommit: tip, files: ["docs/readme.md"] });
     expect((await changeOf(workItemId)).headCommit).toBe(head);
+  }, 30_000);
+
+  describe.each(["sha1", "sha256"])("with a %s checkout", (format) => {
+    /** Makes the checkout again in the object format, with the same first commit. */
+    function reinit(): void {
+      fs.rmSync(path.join(repoPath, ".git"), { recursive: true, force: true });
+      git(["init", "-q", "-b", "main", `--object-format=${format}`]);
+      git(["add", "-A"]);
+      git(["commit", "-q", "-m", "first"]);
+      expect(git(["rev-parse", "--show-object-format"])).toBe(format);
+    }
+    const scratches = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("shipyard-branch-state-"));
+    const snapshot = () => ({
+      refs: git(["for-each-ref", "--format=%(refname) %(objectname)"]),
+      head: git(["symbolic-ref", "HEAD"]),
+      status: git(["status", "--porcelain"]),
+      objects: git(["count-objects", "-v"]),
+    });
+
+    it("reads the branch state from the local branch, writing nothing and leaving no scratch repository", async () => {
+      reinit();
+      const before = new Set(scratches());
+      const { itemId } = await pending();
+      expect(await core.readBranchState("ship", itemId)).toMatchObject({ kind: "up-to-date", target: "main" });
+      write(repoPath, "docs/readme.md", "# Readme\nfrom main\n");
+      git(["commit", "-q", "-am", "Main moves"]);
+      const tip = git(["rev-parse", "HEAD"]);
+      const checkout = snapshot();
+      expect(await core.readBranchState("ship", itemId)).toMatchObject({ kind: "conflict", files: ["docs/readme.md"], targetCommit: tip });
+      expect(snapshot()).toEqual(checkout);
+      expect(scratches().filter((name) => !before.has(name))).toEqual([]);
+    }, 30_000);
+
+    it("reads the branch state from GitHub, writing nothing and leaving no scratch repository", async () => {
+      reinit();
+      const gh = await useHost();
+      const before = new Set(scratches());
+      const { itemId } = await pending();
+      expect(await core.readBranchState("ship", itemId)).toMatchObject({ kind: "up-to-date", target: "main" });
+      const tip = commitOn(git(["rev-parse", "main"]), "docs/readme.md", "# Readme\nfrom main\n", "Main moves on GitHub");
+      gh.remote.set("main", tip);
+      const checkout = snapshot();
+      expect(await core.readBranchState("ship", itemId)).toMatchObject({ kind: "conflict", files: ["docs/readme.md"], targetCommit: tip });
+      expect(snapshot()).toEqual(checkout);
+      expect(scratches().filter((name) => !before.has(name))).toEqual([]);
+    }, 30_000);
+  });
+
+  it("keeps the card's headline and facts after a round with no new commit, adds the reviser's bullets, and says so in the round's section", async () => {
+    reviewOf = (round) => (round === 1 ? fail : pass);
+    reviseEdits = false;
+    const work = await core.createWorkItem("ship", { title: "Greet", intent: "x" }, owner);
+    const spec = await core.propose(
+      "ship",
+      {
+        kind: "spec",
+        title: "Spec: greet",
+        body: "b",
+        payload: { workItemId: work.id, acceptanceCriteria: ["It greets"], areaIds: ["docs"], tier: 2, openQuestions: [], outOfScope: [], memoryRefs: [] },
+      },
+      agent,
+    );
+    await core.decideQueueItem("ship", spec.id, { decision: "accept" }, owner);
+    await core.startJob({ projectId: "ship", type: "build", budgetUsd: 5, params: { workItemId: work.id } }, owner);
+    const change = await stopped(work.id);
+    expect(change.next).toBe("decision");
+    expect(change.accounts).toHaveLength(2);
+    // The build gave no card: its headline is the core's, and the reviser's does not replace it.
+    expect(change.card!.headline).toBe("Built the change: 1 file(s); checks passed.");
+    expect(change.card!.facts).toMatchObject({ files: 1, linesAdded: 1, linesRemoved: 0, round: 1 });
+    expect(change.card!.attention).toContain("The finding is still open.");
+    expect(change.card!.notVerified).toEqual(["Nothing run."]);
+    expect(change.accounts![1]!.note).toMatch(/No file changed in this round/);
+    const body = (await core.getQueueItem("ship", change.itemId!)).body;
+    const round = body.slice(body.indexOf("### Revision after round 1"));
+    expect(round).toMatch(/No file changed in this round/);
+    expect(round).toContain("Changed nothing.");
   }, 30_000);
 
   it("names the commits made outside the shipyard in the reviewer's instructions", () => {

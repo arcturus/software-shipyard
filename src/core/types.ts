@@ -680,6 +680,8 @@ export interface ChangeAccount {
   account: string;
   /** What the job added beneath it: each acceptance criterion, the answers to findings, notes. */
   details?: string;
+  /** A line the core wrote for this round, such as that no file changed in it. */
+  note?: string;
   at: string;
   jobId: string;
 }
