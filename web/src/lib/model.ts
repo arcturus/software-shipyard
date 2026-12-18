@@ -341,6 +341,11 @@ export const JOB_STATUS_LABEL: Record<JobStatus, string> = {
   cancelled: "Cancelled",
 };
 
+/** "Read the issue again" is offered for a work item from a GitHub issue that is not done or dropped. */
+export function canRereadIssue(item: Pick<WorkItem, "source" | "status">): boolean {
+  return item.source.type === "github-issue" && item.status !== "done" && item.status !== "dropped";
+}
+
 export function isJobActive(status: JobStatus): boolean {
   return status === "queued" || status === "running";
 }

@@ -7,6 +7,7 @@ import { serve } from "@hono/node-server";
 import { createCore, shutdownCore } from "../core/index.js";
 import { createGhChangeHost, createGhGuideSource } from "../host/github.js";
 import { handlers } from "../jobs/index.js";
+import { createGhIssueReader } from "../jobs/issue-reader.js";
 import { createClaudeWorker } from "../worker/claude.js";
 import { createFakeWorker } from "../worker/fake.js";
 import { createApp } from "./app.js";
@@ -70,6 +71,8 @@ async function main(): Promise<void> {
     ...(config.githubWrite ? { changeHost: createGhChangeHost() } : {}),
     // Guides are only read from GitHub, so the source is there whatever SHIPYARD_GITHUB_WRITE says.
     guideSource: createGhGuideSource(),
+    // Issues are read again only when the owner asks, and only read.
+    issueSource: createGhIssueReader(),
   });
   const tokens = await loadOrCreateTokens(config.yardPath);
 

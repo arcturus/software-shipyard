@@ -969,6 +969,9 @@ function createApi(state: MockState) {
     return { item: i, job };
   }
 
+  /** Work items whose issue was already read again: their pretend edit is in. */
+  const reread = new Set<string>();
+
   /** Returns [status, body]. */
   return function route(method: string, url: URL, body: unknown): [number, unknown] {
     const parts = url.pathname.replace(/^\/api\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
@@ -1214,6 +1217,21 @@ function createApi(state: MockState) {
           w.updatedAt = now();
           log({ actor: OWNER, projectId: b, action: "work.dropped", subject: w.id, detail: reason, ref: { type: "work", id: w.id } });
           return [200, { item: w }];
+        }
+        if (e === "reread" && method === "POST") {
+          if (w.source.type !== "github-issue") throw new HttpError(400, "invalid", "This work item did not come from a GitHub issue.");
+          if (w.status === "done" || w.status === "dropped") throw new HttpError(409, "conflict", `This work item is ${w.status}; its issue is not read again.`);
+          const before = { title: w.title, intent: w.intent, labels: [...w.source.labels] };
+          // Pretend the issue was edited once on GitHub: the first reread finds new text, later ones nothing.
+          const after = reread.has(w.id) ? before : { ...before, intent: `${w.intent}\n\nEdited on GitHub: also cover the empty case.`.trim() };
+          reread.add(w.id);
+          const changed = after.intent !== before.intent;
+          if (changed) {
+            w.intent = after.intent;
+            w.updatedAt = now();
+          }
+          log({ actor: OWNER, projectId: b, action: "work.issue-reread", subject: w.id, detail: changed ? "text changed" : "nothing changed", ref: { type: "work", id: w.id } });
+          return [200, { item: w, before, after, changed, textChanged: changed, canShape: w.status === "new", excludedLabels: [] }];
         }
       }
     }

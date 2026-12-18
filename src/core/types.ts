@@ -1137,6 +1137,44 @@ export interface GuideSource {
   latestCommit(repo: string, path: string): Promise<string>;
 }
 
+/** One GitHub issue as it is now. `state` is GitHub's, such as "OPEN" or "CLOSED". */
+export interface IssueSnapshot {
+  number: number;
+  title: string;
+  body: string;
+  url: string;
+  labels: string[];
+  author?: string;
+  state: string;
+}
+
+/** Where one issue is read from, to read a work item's issue again. Read-only. */
+export interface IssueReader {
+  /** Throws, naming the cause, when the issue cannot be read (deleted, no access, network). */
+  getIssue(repo: string, number: number): Promise<IssueSnapshot>;
+}
+
+/** What a work item said about its issue, before or after reading it again. */
+export interface IssueFields {
+  title: string;
+  intent: string;
+  labels: string[];
+}
+
+/** The result of reading a work item's issue again. */
+export interface IssueReread {
+  item: WorkItem;
+  before: IssueFields;
+  after: IssueFields;
+  changed: boolean;
+  /** The title or the intent changed: shaping again would read different text. */
+  textChanged: boolean;
+  /** The work item is `new`, so a shape job can start now and will read the new text. */
+  canShape: boolean;
+  /** Labels the issue now carries that intake excludes. The update is applied anyway. */
+  excludedLabels: string[];
+}
+
 // -------------------------------------------------------------------- jobs
 
 /**
@@ -1789,6 +1827,12 @@ export interface ShipyardCore {
   createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem>;
   /** Owner in the web app only. Not allowed once the item is done. */
   dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem>;
+  /**
+   * Owner in the web app only. Reads a `github-issue` work item's issue again and updates its
+   * title, intent and labels. Never changes its status, spec, change or jobs. Refused for a
+   * closed issue, and for a work item that is done or dropped.
+   */
+  rereadIssue(projectId: string, workItemId: string, actor: Actor): Promise<IssueReread>;
 
   /**
    * The unified diff of a `change` item, base to head. `available` is false once the branch is

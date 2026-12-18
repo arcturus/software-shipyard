@@ -8,6 +8,7 @@ import { z } from "zod";
 import { runWorkerTask } from "../src/jobs/common.js";
 import type { Issue, IssueSource } from "../src/jobs/github.js";
 import { createIntakeHandler } from "../src/jobs/intake.js";
+import { createGhIssueReader, issueViewArgs } from "../src/jobs/issue-reader.js";
 import { createAdoptHandler } from "../src/jobs/pipeline.js";
 import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { reviewInstructions } from "../src/jobs/review.js";
@@ -29,6 +30,7 @@ import {
   tighten,
   type Activity,
   type Actor,
+  type IssueSnapshot,
   type ChangeHost,
   type ChangePayload,
   type CheckResult,
@@ -1701,6 +1703,189 @@ describe("work items", () => {
     const item = await core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system);
     await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
     expect((await core.dropWorkItem("mike", work.id, { reason: "Changed our mind" }, owner)).status).toBe("dropped");
+  });
+});
+
+describe("reading a work item's issue again", () => {
+  const source: WorkSource = {
+    type: "github-issue",
+    repo: "acme/mike",
+    number: 7,
+    url: "https://github.com/acme/mike/issues/7",
+    labels: ["bug"],
+  };
+  let current: IssueSnapshot;
+  let readError: Error | undefined;
+  let reads: Array<[string, number]>;
+
+  beforeEach(async () => {
+    current = { number: 7, title: "Crash", body: "It crashes.", url: source.type === "github-issue" ? source.url : "", labels: ["bug"], state: "OPEN" };
+    readError = undefined;
+    reads = [];
+    await shutdownCore(core);
+    core = await createCore({
+      yardPath,
+      worker: fakeWorker,
+      handlers: [handler, shapeHandler],
+      issueSource: {
+        async getIssue(repo, number) {
+          reads.push([repo, number]);
+          if (readError) throw readError;
+          return structuredClone(current);
+        },
+      },
+    });
+    await core.createProject(
+      { id: "mike", name: "Mike", owner: { name: "Francisco" }, entry: "relearn", repo: { path: repoPath }, signals: [{ kind: "github", ref: "acme/mike" }] },
+      owner,
+    );
+  });
+
+  const create = () => core.createWorkItem("mike", { title: "Crash", intent: "It crashes.", source }, system);
+  const itemFile = (id: string) => fs.readFileSync(path.join(yardPath, "projects/mike/work", id, "item.md"), "utf8");
+  const shapeOnce = (id: string) => {
+    run = async (ctx) => {
+      await ctx.setWorkStatus(id, "shaping");
+      await ctx.propose({ kind: "spec", title: "Spec", body: "b", payload: specPayload(id, { openQuestions: [] }) });
+      return { summary: "shaped" };
+    };
+    return core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: id } }, owner).then((job) => waitForJob(job.id));
+  };
+
+  it("updates the title, intent and labels to the issue's current ones, and the next shape reads them", async () => {
+    const work = await create();
+    current = { ...current, title: " Crash on save ", body: "It crashes when saving.\n\n", labels: ["bug", "urgent"] };
+    const result = await core.rereadIssue("mike", work.id, owner);
+    expect(result).toMatchObject({
+      changed: true,
+      textChanged: true,
+      canShape: true,
+      excludedLabels: [],
+      before: { title: "Crash", intent: "It crashes.", labels: ["bug"] },
+      after: { title: "Crash on save", intent: "It crashes when saving.", labels: ["bug", "urgent"] },
+    });
+    expect(reads).toEqual([["acme/mike", 7]]);
+    const { item } = await core.getWorkItem("mike", work.id);
+    expect(item).toMatchObject({ title: "Crash on save", intent: "It crashes when saving.", status: "new", source: { ...source, labels: ["bug", "urgent"] } });
+    expect(lastCommit()).toContain("work.issue-reread");
+
+    let seen = "";
+    run = async (ctx) => {
+      seen = (await ctx.getWorkItem(work.id)).item.intent;
+      return { summary: "read" };
+    };
+    await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+    expect(seen).toBe("It crashes when saving.");
+  });
+
+  it("leaves the file untouched when nothing changed, and still logs the reread with its actor", async () => {
+    const work = await create();
+    const before = itemFile(work.id);
+    const result = await core.rereadIssue("mike", work.id, owner);
+    expect(result).toMatchObject({ changed: false, textChanged: false });
+    expect(itemFile(work.id)).toBe(before);
+    const entry = (await core.listActivity({ projectId: "mike" })).find((a) => a.action === "work.issue-reread");
+    expect(entry).toMatchObject({ actor: owner, subject: work.id, ref: { type: "work", id: work.id } });
+    expect(entry?.detail).toContain("nothing changed");
+  });
+
+  it("refuses a closed issue or one that cannot be read, and says why", async () => {
+    const work = await create();
+    const before = itemFile(work.id);
+    const activity = activityCount();
+    current = { ...current, title: "Other", state: "CLOSED" };
+    await expect(core.rereadIssue("mike", work.id, owner)).rejects.toThrow(/closed/);
+    readError = new Error("Could not resolve to an issue with the number of 7.");
+    await expect(core.rereadIssue("mike", work.id, owner)).rejects.toThrow(/Could not resolve to an issue/);
+    expect(itemFile(work.id)).toBe(before);
+    expect(activityCount()).toBe(activity);
+  });
+
+  it("only the owner rereads, only a github-issue item, and not once done or dropped", async () => {
+    const work = await create();
+    await expectCode(core.rereadIssue("mike", work.id, agent), "forbidden");
+    await expectCode(core.rereadIssue("mike", work.id, system), "forbidden");
+    const manual = await core.createWorkItem("mike", { title: "M", intent: "" }, owner);
+    await expectCode(core.rereadIssue("mike", manual.id, owner), "invalid");
+    await core.dropWorkItem("mike", work.id, { reason: "no" }, owner);
+    await expectCode(core.rereadIssue("mike", work.id, owner), "conflict");
+    expect(reads).toEqual([]);
+  });
+
+  it("applies a label intake excludes, with a warning", async () => {
+    const work = await create();
+    current = { ...current, labels: ["bug", "human-needed"] };
+    const result = await core.rereadIssue("mike", work.id, owner);
+    expect(result).toMatchObject({ changed: true, textChanged: false, excludedLabels: ["human-needed"] });
+    expect((await core.getWorkItem("mike", work.id)).item.source).toMatchObject({ labels: ["bug", "human-needed"] });
+  });
+
+  it("leaves the status, the accepted spec and a running job alone", async () => {
+    const work = await create();
+    expect((await shapeOnce(work.id)).status).toBe("succeeded");
+    const specItemId = (await core.getWorkItem("mike", work.id)).item.specItemId!;
+    await core.decideQueueItem("mike", specItemId, { decision: "accept" }, owner);
+    const accepted = await core.getWorkItem("mike", work.id);
+    expect(accepted.item.status).toBe("ready");
+
+    current = { ...current, body: "New text." };
+    const result = await core.rereadIssue("mike", work.id, owner);
+    expect(result).toMatchObject({ changed: true, textChanged: true, canShape: false });
+    const after = await core.getWorkItem("mike", work.id);
+    expect(after.item).toMatchObject({ status: "ready", specItemId, intent: "New text." });
+    expect(after.item.changeItemId).toBe(accepted.item.changeItemId);
+    expect(after.spec).toEqual(accepted.spec);
+    expect(after.change).toEqual(accepted.change);
+    expect(await core.getQueueItem("mike", specItemId)).toMatchObject({ status: "accepted" });
+
+    // A job under way keeps running, and its item keeps its status.
+    const other = await core.createWorkItem("mike", { title: "Crash", intent: "", source: { ...source, number: 8 } }, system);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    run = async (ctx) => {
+      await ctx.setWorkStatus(other.id, "shaping");
+      await held;
+      return { summary: "done" };
+    };
+    const job = await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: other.id } }, owner);
+    for (let i = 0; i < 200 && (await core.getWorkItem("mike", other.id)).item.status !== "shaping"; i++) await new Promise((r) => setTimeout(r, 5));
+    current = { ...current, number: 8, title: "Changed" };
+    expect((await core.rereadIssue("mike", other.id, owner)).canShape).toBe(false);
+    expect((await core.getJob(job.id)).status).toBe("running");
+    expect((await core.getWorkItem("mike", other.id)).item).toMatchObject({ status: "shaping", title: "Changed" });
+    release();
+    expect((await waitForJob(job.id)).status).toBe("succeeded");
+  });
+
+  it("the gh reader makes one read-only call and parses its answer", async () => {
+    expect(() => issueViewArgs("not a repo; rm -rf", 1)).toThrow();
+    const calls: string[][] = [];
+    const reader = createGhIssueReader({
+      exec: async (_file, args) => {
+        calls.push(args);
+        return { stdout: JSON.stringify({ number: 7, title: "T", body: null, url: "u", labels: [{ name: "bug" }], author: { login: "ana" }, state: "OPEN" }), stderr: "" };
+      },
+    });
+    expect(await reader.getIssue("acme/mike", 7)).toEqual({ number: 7, title: "T", body: "", url: "u", labels: ["bug"], author: "ana", state: "OPEN" });
+    expect(calls).toEqual([["issue", "view", "7", "--repo", "acme/mike", "--json", "number,title,body,url,labels,author,state"]]);
+    const failing = createGhIssueReader({ exec: async () => Promise.reject(new Error("HTTP 404: Not Found")) });
+    await expect(failing.getIssue("acme/mike", 7)).rejects.toThrow("Could not read issue acme/mike#7: HTTP 404: Not Found");
+  });
+
+  it("intake still skips known issues without reading them again", async () => {
+    const work = await create();
+    await shutdownCore(core);
+    const listed = [{ number: 7, title: "Crash, edited", body: "Edited.", url: "u", labels: [] }];
+    core = await createCore({
+      yardPath,
+      worker: fakeWorker,
+      handlers: [createIntakeHandler({ issues: { listOpenIssues: async () => listed } })],
+      issueSource: { getIssue: async (repo, number) => (reads.push([repo, number]), current) },
+    });
+    expect((await waitForJob((await core.startJob({ projectId: "mike", type: "intake" }, owner)).id)).status).toBe("succeeded");
+    expect(await core.listWorkItems("mike")).toHaveLength(1);
+    expect((await core.getWorkItem("mike", work.id)).item).toMatchObject({ title: "Crash", intent: "It crashes." });
+    expect(reads).toEqual([]);
   });
 });
 

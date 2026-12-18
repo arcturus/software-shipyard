@@ -319,6 +319,11 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ item: await core.dropWorkItem(id, workItemId, input, OWNER) });
   });
 
+  api.post("/projects/:id/work/:workItemId/reread", async (c) => {
+    const { id, workItemId } = c.req.param();
+    return c.json(await core.rereadIssue(id, workItemId, OWNER));
+  });
+
   api.get("/queue", async (c) => {
     const filter = parse(queueQuerySchema, query(c, "status", "projectId", "kind"));
     return c.json({ items: await core.listQueue(compact(filter)) });

@@ -589,6 +589,14 @@ export function createStubCore(): StubCore {
       item.dropReason = input.reason;
       return item;
     },
+    async rereadIssue(projectId, workItemId, actor) {
+      record("rereadIssue", projectId, workItemId, actor);
+      const item = needWork(projectId, workItemId);
+      ownerOnly(actor);
+      if (item.source.type !== "github-issue") throw new ShipyardError("invalid", "Not from a GitHub issue.");
+      const fields = { title: item.title, intent: item.intent, labels: item.source.labels };
+      return { item, before: fields, after: fields, changed: false, textChanged: false, canShape: item.status === "new", excludedLabels: [] };
+    },
 
     async getChangeDiff(projectId, itemId) {
       record("getChangeDiff", projectId, itemId);

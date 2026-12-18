@@ -9,6 +9,7 @@ import type {
   ErrorCode,
   Guide,
   GuideRole,
+  IssueReread,
   Job,
   JobTranscript,
   JobType,
@@ -216,6 +217,9 @@ export const api = {
       `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/drop`,
       input,
     ).then((r) => r.item),
+  /** Owner only: reads a GitHub issue work item's issue again and updates its title, text and labels. */
+  rereadIssue: (projectId: string, workItemId: string) =>
+    request<IssueReread>("POST", `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/reread`),
 
   listQueue: (filter: { status?: QueueStatus; projectId?: string; kind?: ReviewKind } = {}) =>
     request<{ items: QueueItem[] }>("GET", `/api/queue${query(filter)}`).then((r) => r.items),

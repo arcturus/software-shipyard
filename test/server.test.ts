@@ -817,6 +817,14 @@ describe("policy pass, work items and Shape", () => {
     expect((await call("POST", "/api/projects/mike/work/w-done/drop", { reason: "r" })).status).toBe(409);
   });
 
+  it("reads a work item's issue again, as the owner", async () => {
+    const res = await call("POST", "/api/projects/mike/work/w-issue/reread");
+    expect(res.status).toBe(200);
+    expect((await res.json()).changed).toBe(false);
+    expect(lastCall("rereadIssue")!.args).toEqual(["mike", "w-issue", OWNER]);
+    expect((await call("POST", "/api/projects/mike/work/w-done/reread")).status).toBe(400);
+  });
+
   it("starts an intake job with no budget", async () => {
     const res = await call("POST", "/api/projects/mike/jobs", { type: "intake" });
     expect(res.status).toBe(202);
