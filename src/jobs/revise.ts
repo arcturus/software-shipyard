@@ -47,8 +47,14 @@ import { wrapUntrusted } from "./shape.js";
 
 // ------------------------------------------------------------------ output
 
+/** The card's headline describes the whole change against its base; this round's outcome goes in the account and `attention`. */
+export const REVISE_HEADLINE =
+  "the whole change as it now stands against its base, not only this round's edits; leave this round's outcome to `summary` and `attention`";
+
 export const reviseOutputSchema = buildOutputSchema.extend({
-  card: cardSchema("What this revision changed. The shipyard adds the check results itself.").optional(),
+  card: cardSchema(
+    "The whole change as it now stands against its base, not only this round's edits. This round's outcome belongs in summary and attention. The shipyard adds the check results itself.",
+  ).optional(),
   summary: z
     .string()
     .min(1)
@@ -165,7 +171,7 @@ export function reviseInstructions(input: {
     "",
     `The owner reads the card first. ${LENGTH_RULE} The shipyard adds the files, lines, tier and check results to the card itself.`,
     "",
-    cardInstruction("what this revision changed"),
+    cardInstruction(REVISE_HEADLINE),
     `- \`summary\`: your account of this round, markdown, at most ${TEXT_LIMITS.reviserAccountWords} words: only what changed since the previous round and which findings it answers. The accounts of earlier rounds are kept; do not repeat them, and do not describe edits the diff shows.`,
     "- `criteria`: one entry for each acceptance criterion, with its text copied exactly, whether the change meets it, and how.",
     "- `answers`: one entry for each blocking finding, with its title copied from the review, `fixed` or `declined`, and what you changed and where, or the evidence that the finding is wrong. Add an entry for any suggestion you acted on.",
@@ -299,7 +305,7 @@ export function updateReviseInstructions(input: {
     "",
     `The owner reads the card first. ${LENGTH_RULE} The shipyard adds the files, lines, tier and check results to the card itself.`,
     "",
-    cardInstruction("what this revision changed"),
+    cardInstruction(REVISE_HEADLINE),
     `- \`summary\`: your account of this round, markdown, at most ${TEXT_LIMITS.reviserAccountWords} words: only what you changed to bring the change up to date. The accounts of earlier rounds are kept; do not repeat them.`,
     "- `criteria`: one entry for each acceptance criterion, with its text copied exactly, whether the change meets it, and how.",
     `- \`answers\`: one entry for each ${sentBack.reason === "conflict" ? "conflicting file, with its path" : "failing command, with the command"} as \`finding\`, \`fixed\`, and what you did.`,
