@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { ShipyardError, type Signal } from "../src/core/types.js";
 import {
+  IMAGE_HOSTS,
   assertRepoName,
+  attachmentLinks,
   createGhIssueSource,
+  downloadIssueImages,
   isRepoName,
   issueListArgs,
   parseIssues,
@@ -12,7 +15,7 @@ import {
 import { handlers } from "../src/jobs/index.js";
 import { createIntakeHandler } from "../src/jobs/intake.js";
 import { createFakeWorker } from "../src/worker/fake.js";
-import { stubContext, workItem } from "./jobs.stub.js";
+import { PNG, stubContext, workItem } from "./jobs.stub.js";
 
 function issue(number: number, extra: Partial<Issue> = {}): Issue {
   return {
@@ -300,5 +303,125 @@ describe("gh issue source", () => {
     });
     await expect(guarded.listOpenIssues("acme/app --web")).rejects.toThrow(ShipyardError);
     expect(reached).toBe(false);
+  });
+});
+
+describe("images attached to an issue", () => {
+  const ID = "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b";
+  const ATTACHED = `https://github.com/user-attachments/assets/${ID}`;
+  const SIGNED = `https://private-user-images.githubusercontent.com/1/2-${ID}.png?jwt=abc&x=1`;
+
+  /** A fetch that records every URL asked for and answers from `routes`; anything else is a test failure. */
+  function fakeFetch(routes: Record<string, () => Response>) {
+    const requested: string[] = [];
+    const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      requested.push(url);
+      expect(init?.redirect).toBe("manual");
+      const route = routes[url];
+      if (!route) throw new Error(`unexpected request to ${url}`);
+      return route();
+    }) as typeof fetch;
+    return { fetcher, requested };
+  }
+  const redirect = (location: string) => () => new Response(null, { status: 302, headers: { location } });
+  const ok = (bytes: Uint8Array | string) => () => new Response(typeof bytes === "string" ? bytes : new Uint8Array(bytes), { status: 200 });
+  const gh = (html: string) => async () => JSON.stringify({ body_html: html });
+
+  it("finds only links on GitHub's attachment hosts", () => {
+    expect(IMAGE_HOSTS).toEqual(["github.com", "private-user-images.githubusercontent.com", "user-images.githubusercontent.com"]);
+    const body = [
+      `![a](${ATTACHED})`,
+      `<img src="${ATTACHED}">`,
+      "![b](https://user-images.githubusercontent.com/1/b.png)",
+      "![c](https://evil.example.com/c.png) https://github.com/acme/app/blob/main/c.png http://user-images.githubusercontent.com/1/d.png",
+      "https://github.com/user-attachments/files/1/log.txt https://user-images.githubusercontent.com:8443/1/e.png",
+    ].join("\n");
+    expect(attachmentLinks(body)).toEqual([ATTACHED, "https://user-images.githubusercontent.com/1/b.png"]);
+  });
+
+  it("reads a private repository's image through its signed address, and requests no other host", async () => {
+    const { fetcher, requested } = fakeFetch({ [SIGNED]: ok(PNG) });
+    const ghCalls: string[][] = [];
+    const body = `Like this: ![shot](${ATTACHED}) and not ![x](https://evil.example.com/x.png)`;
+    const result = await downloadIssueImages("acme/private", 7, body, {
+      gh: async (args) => (ghCalls.push(args), gh(`<p><a href="${SIGNED.replace("&", "&amp;")}"><img src="${SIGNED.replace("&", "&amp;")}"></a></p>`)()),
+      fetch: fetcher,
+    });
+    expect(ghCalls).toEqual([["api", "repos/acme/private/issues/7", "-H", "Accept: application/vnd.github.full+json"]]);
+    expect(requested).toEqual([SIGNED]);
+    expect(result).toEqual({ images: [{ link: ATTACHED, type: "image/png", data: Buffer.from(PNG) }], skipped: [] });
+  });
+
+  it("follows a redirect only to an attachment host: one that leaves GitHub is never requested", async () => {
+    const away = "https://user-images.githubusercontent.com/1/away.png";
+    const inside = "https://user-images.githubusercontent.com/1/inside.png";
+    const { fetcher, requested } = fakeFetch({
+      [away]: redirect("https://evil.example.com/stolen.png"),
+      [ATTACHED]: redirect(SIGNED),
+      [SIGNED]: ok(PNG),
+      [inside]: redirect("/1/relative.png"),
+      "https://user-images.githubusercontent.com/1/relative.png": ok(PNG),
+    });
+    const result = await downloadIssueImages("acme/app", 1, `${away} ${ATTACHED} ${inside}`, { gh: gh(""), fetch: fetcher });
+    expect(requested).toEqual([away, ATTACHED, SIGNED, inside, "https://user-images.githubusercontent.com/1/relative.png"]);
+    expect(requested.some((url) => url.includes("evil.example.com"))).toBe(false);
+    expect(result!.images.map((image) => image.link)).toEqual([ATTACHED, inside]);
+    expect(result!.skipped).toEqual([{ link: away, reason: expect.stringContaining("evil.example.com, which is not a GitHub attachment host") }]);
+  });
+
+  it("skips and names a file that is not an allowed image, one over a size limit, and one that cannot be read", async () => {
+    const link = (name: string) => `https://user-images.githubusercontent.com/1/${name}`;
+    const gif = new TextEncoder().encode("GIF89a....");
+    const webp = new Uint8Array([...new TextEncoder().encode("RIFF"), 0, 0, 0, 0, ...new TextEncoder().encode("WEBP")]);
+    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+    const { fetcher } = fakeFetch({
+      [link("fake.png")]: ok("<html>not an image</html>"),
+      [link("big.png")]: ok(new Uint8Array([...PNG, ...new Uint8Array(100)])),
+      [link("a.gif")]: ok(gif),
+      [link("a.webp")]: ok(webp),
+      [link("a.jpg")]: ok(jpeg),
+      [link("gone.png")]: () => new Response("no", { status: 404 }),
+    });
+    const body = ["fake.png", "big.png", "a.gif", "a.webp", "a.jpg", "gone.png", "missing.png"].map(link).join("\n");
+    const result = await downloadIssueImages("acme/app", 1, body, { gh: gh(""), fetch: fetcher, maxBytes: 50 });
+    expect(result!.images.map((image) => image.type)).toEqual(["image/gif", "image/webp", "image/jpeg"]);
+    expect(result!.skipped).toEqual([
+      { link: link("fake.png"), reason: "It is not a PNG, JPEG, GIF or WebP image." },
+      { link: link("big.png"), reason: "It could not be read: it is over the size limit of 50 bytes." },
+      { link: link("gone.png"), reason: "It could not be read: GitHub answered 404." },
+      { link: link("missing.png"), reason: expect.stringContaining("It could not be read: unexpected request") },
+    ]);
+    const limited = await downloadIssueImages("acme/app", 1, body, { gh: gh(""), fetch: fetcher, maxImages: 1 });
+    expect(limited!.images).toHaveLength(1);
+    expect(limited!.skipped.at(-1)!.reason).toContain("more than 1 images");
+  });
+
+  it("makes no call at all for an issue without attachment links", async () => {
+    const { fetcher, requested } = fakeFetch({});
+    let ghCalls = 0;
+    const result = await downloadIssueImages("acme/app", 1, "Plain text https://example.com/a.png", { gh: async () => (ghCalls++, ""), fetch: fetcher });
+    expect(result).toBeUndefined();
+    expect(requested).toEqual([]);
+    expect(ghCalls).toBe(0);
+  });
+
+  it("intake gives the images to the work item, and a failed download still creates it, naming the image", async () => {
+    const body = `See ![shot](${ATTACHED})`;
+    const images = { images: [{ link: ATTACHED, type: "image/png" as const, data: PNG }], skipped: [] };
+    const issues: IssueSource = {
+      listOpenIssues: async () => [issue(1, { body }), issue(2, { body }), issue(3)],
+      readImages: async (_repo, read) => {
+        if (read.number === 2) throw new Error("network down");
+        return read.number === 1 ? images : undefined;
+      },
+    };
+    const { ctx, created, logs } = stubContext(createFakeWorker(), { type: "intake", project: { signals: [github("acme/app")] } });
+    await createIntakeHandler({ issues }).run(ctx);
+    expect(created).toHaveLength(3);
+    expect(created[0]!.images).toEqual(images);
+    expect(created[1]!.images).toEqual({ images: [], skipped: [{ link: ATTACHED, reason: "It could not be read: network down." }] });
+    expect(created[2]).not.toHaveProperty("images");
+    expect(logs).toContain(`#2: did not store the image ${ATTACHED}. It could not be read: network down.`);
   });
 });

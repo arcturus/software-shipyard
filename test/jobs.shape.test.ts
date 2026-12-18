@@ -527,3 +527,24 @@ describe("shape prompt", () => {
     expect(prompt).toContain("Not reviewed by a person.");
   });
 });
+
+describe("shape with images attached to the issue", () => {
+  it("lists each image next to its link and lets the agent read it; without images the prompt is unchanged", async () => {
+    const link = "https://github.com/user-attachments/assets/0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b";
+    const tasks: WorkerTask[] = [];
+    const worker = createFakeWorker((seen) => (tasks.push(seen), { output: output(), costUsd: 0.1 }));
+    const item = workItem("w-1", { intent: `See the screenshot:\n\n![shot](${link})` });
+    const withImages = stubContext(worker, { type: "shape", repoPath: repo, params: { workItemId: "w-1" }, workItems: [item], images: { "w-1": [link] } });
+    await shapeHandler.run(withImages.ctx);
+    const staged = tasks[0]!.readFiles!;
+    expect(staged).toHaveLength(1);
+    expect(tasks[0]!.instructions).toContain("## Images attached to the request");
+    expect(tasks[0]!.instructions).toContain(`- \`${staged[0]}\` is the image linked in the request as ${link}`);
+    withImages.cleanup();
+
+    const without = stubContext(worker, { type: "shape", repoPath: repo, params: { workItemId: "w-1" }, workItems: [workItem("w-1", { intent: item.intent })] });
+    await shapeHandler.run(without.ctx);
+    expect(tasks[1]!.readFiles).toBeUndefined();
+    expect(tasks[1]!.instructions).not.toContain("Images attached to the request");
+  });
+});

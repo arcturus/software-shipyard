@@ -735,3 +735,70 @@ describe("a rebuild after a rejected change", () => {
     expect(fresh).toContain("You are starting again from a clean copy.");
   });
 });
+
+describe("images attached to the issue", () => {
+  const LINK = "https://github.com/user-attachments/assets/0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b";
+
+  it("are listed to build, review and revise agents and readable by them, and never reach the change", async () => {
+    const seen: WorkerTask[] = [];
+    const buildWorker = createFakeWorker((task) => {
+      seen.push(task);
+      // The agent opens the image it was given, then writes its change.
+      expect(readFileSync(task.readFiles![0]!).subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      mkdirSync(path.join(task.cwd, "src/api"), { recursive: true });
+      writeFileSync(path.join(task.cwd, "src/api/a.ts"), "x");
+      return { output: { summary: "s", criteria: [], notes: [] } };
+    });
+    const build = stubContext(buildWorker, {
+      type: "build",
+      repoPath: repo,
+      params: { workItemId: "w-1" },
+      workItems: [workItem("w-1", { status: "ready", intent: `Make it look like this:\n\n![shot](${LINK})` })],
+      specs: { "w-1": spec() },
+      codeAreas: [area("api", 2)],
+      project: { mode: { storage: "overlay", access: "act" } },
+      images: { "w-1": [LINK] },
+    });
+    await createBuildHandler({ runner: fakeRunner().runner, isIgnored: () => false }).run(build.ctx);
+    const staged = seen[0]!.readFiles!;
+    expect(staged).toHaveLength(1);
+    expect(seen[0]!.instructions).toContain(`- \`${staged[0]}\` is the image linked in the request as ${LINK}`);
+    // The image lives outside the worktree, so the change, its branch and its pull request cannot carry it.
+    expect(path.relative(build.workspace()!, staged[0]!).startsWith("..")).toBe(true);
+    const files = build.change()!.files.map((file) => file.path);
+    expect(files).toEqual(["src/api/a.ts"]);
+    expect(files.some((file) => /\.(png|jpe?g|gif|webp)$/.test(file))).toBe(false);
+    build.cleanup();
+
+    const reviewSeen: WorkerTask[] = [];
+    const review = setup(
+      createFakeWorker((task) => (reviewSeen.push(task), { output: passing() })),
+      { images: { "w-1": [LINK] } },
+    );
+    await reviewHandler.run(review.ctx);
+    expect(reviewSeen[0]!.readFiles).toHaveLength(1);
+    expect(reviewSeen[0]!.instructions).toContain(`- \`${reviewSeen[0]!.readFiles![0]}\` is the image linked in the request as ${LINK}`);
+    review.cleanup();
+
+    const reviseSeen: WorkerTask[] = [];
+    const revise = setup(writingWorker([{ files: { "src/api/jobs.ts": "fixed" } }], reviseSeen), {
+      type: "revise",
+      change: workChange("w-1", { reviews: [round(1)], next: "revise" }),
+      images: { "w-1": [LINK] },
+    });
+    await createReviseHandler({ runner: fakeRunner().runner, isIgnored: () => false }).run(revise.ctx);
+    expect(reviseSeen[0]!.readFiles).toHaveLength(1);
+    expect(reviseSeen[0]!.instructions).toContain(`is the image linked in the request as ${LINK}`);
+    expect(revise.change()!.files.map((file) => file.path)).toEqual(["src/api/jobs.ts"]);
+    revise.cleanup();
+  });
+
+  it("leave the instructions and the task as they were when there are none", async () => {
+    const seen: WorkerTask[] = [];
+    const stub = setup(createFakeWorker((task) => (seen.push(task), { output: passing() })));
+    await reviewHandler.run(stub.ctx);
+    expect(seen[0]!.readFiles).toBeUndefined();
+    expect(seen[0]!.instructions).not.toContain("Images attached to the request");
+    stub.cleanup();
+  });
+});

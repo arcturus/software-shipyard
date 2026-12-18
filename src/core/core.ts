@@ -3,6 +3,7 @@
  * this and hold no logic of their own.
  */
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +17,7 @@ import {
   DEFAULT_KNOWLEDGE_AREAS,
   DEFAULT_TRANSCRIPT_PAGE,
   GUIDE_ROLES,
+  IMAGE_TYPES,
   JOB_TYPES,
   MAX_CONCURRENCY,
   MAX_GUIDE_CHARS,
@@ -77,7 +79,9 @@ import {
   type GuideSource,
   type GuideVersion,
   type HandResolution,
+  type ImageType,
   type IssueFields,
+  type IssueImages,
   type IssueReader,
   type IssueReread,
   type IssueSnapshot,
@@ -113,6 +117,8 @@ import {
   type SettleAssumptionInput,
   type SettleQuestionInput,
   type ShipyardCore,
+  type SkippedImage,
+  type StagedImage,
   type Signal,
   type SpecAssumption,
   type SpecAssumptionRecord,
@@ -125,6 +131,7 @@ import {
   type TranscriptLine,
   type UpdateProjectInput,
   type WorkChange,
+  type WorkImage,
   type WorkItem,
   type WorkSource,
   type WorkSpec,
@@ -2108,6 +2115,10 @@ export class Core implements ShipyardCore {
       throw new ShipyardError("invalid", "The intent must be text.");
     }
     const source = checkWorkSource(input.source);
+    if (input.images !== undefined && (source.type !== "github-issue" || actor.kind !== "system")) {
+      throw new ShipyardError("invalid", "Only a job creating a work item from a GitHub issue can give it images.");
+    }
+    const found = checkIssueImages(input.images);
 
     return this.yard.exclusive(async () => {
       if (source.type === "github-issue") {
@@ -2131,14 +2142,16 @@ export class Core implements ShipyardCore {
         createdBy: actor,
         updatedAt: at,
       };
+      if (found) Object.assign(item, this.storeImages(item, found));
       this.saveWork(item);
+      const skipped = item.skippedImages?.length ? `; ${item.skippedImages.length} image(s) not stored` : "";
       this.record({
         actor,
         projectId,
         action: "work.created",
         subject: item.id,
         ref: { type: "work", id: item.id },
-        detail: source.type === "github-issue" ? `${item.title} (${source.repo}#${source.number})` : item.title,
+        detail: source.type === "github-issue" ? `${item.title} (${source.repo}#${source.number})${skipped}` : item.title,
       });
       await this.yard.commit(`work.created ${projectId}/${item.id} by ${describe(actor)}`);
       await this.requestAutoStart(this.loadProject(projectId), "shape", item.id, "shapeOnArrival");
@@ -2282,11 +2295,20 @@ export class Core implements ShipyardCore {
       if (!isText(after.title)) throw new ShipyardError("conflict", `Issue ${where} has no title, so the work item is unchanged.`);
       const textChanged = before.title !== after.title || before.intent !== after.intent;
       const labelsChanged = before.labels.length !== after.labels.length || before.labels.some((label, i) => label !== after.labels[i]);
-      const changed = textChanged || labelsChanged;
-      if (changed) {
+      const beforeImages = item.images ?? [];
+      const stored = this.storeImages(item, issue.images ?? { images: [], skipped: [] });
+      const added = (stored.images ?? []).filter((image) => !beforeImages.some((old) => old.link === image.link)).map((image) => image.link);
+      const removed = beforeImages.filter((old) => !(stored.images ?? []).some((image) => image.link === old.link)).map((image) => image.link);
+      const imagesChanged = added.length > 0 || removed.length > 0;
+      const skippedChanged = JSON.stringify(item.skippedImages ?? []) !== JSON.stringify(stored.skippedImages ?? []);
+      const changed = textChanged || labelsChanged || imagesChanged;
+      if (changed || skippedChanged) {
         item.title = after.title;
         item.intent = after.intent;
         item.source = { ...item.source, labels: after.labels };
+        delete item.images;
+        delete item.skippedImages;
+        Object.assign(item, stored);
         item.updatedAt = this.iso();
         this.saveWork(item);
       }
@@ -2302,6 +2324,7 @@ export class Core implements ShipyardCore {
         ...(before.title !== after.title ? ["title"] : []),
         ...(before.intent !== after.intent ? ["text"] : []),
         ...(labelsChanged ? ["labels"] : []),
+        ...(imagesChanged ? [`images (${added.length} added, ${removed.length} removed)`] : []),
       ];
       this.record({
         actor,
@@ -2314,8 +2337,51 @@ export class Core implements ShipyardCore {
         }`,
       });
       await this.yard.commit(`work.issue-reread ${projectId}/${item.id} by ${describe(actor)}`);
-      return { item, before, after, changed, textChanged, canShape: item.status === "new", excludedLabels };
+      return {
+        item,
+        before,
+        after,
+        changed,
+        textChanged,
+        canShape: item.status === "new",
+        excludedLabels,
+        ...(imagesChanged ? { images: { added, removed } } : {}),
+      };
     });
+  }
+
+  async getWorkImage(projectId: string, workItemId: string, file: string): Promise<{ data: Uint8Array; type: ImageType }> {
+    this.loadProject(projectId);
+    // Only a file named in the manifest: nothing else under the work item can be reached this way.
+    const image = this.loadWork(projectId, workItemId).images?.find((entry) => entry.file === file);
+    if (!image) throw new ShipyardError("not_found", `Work item ${workItemId} has no image "${String(file)}".`);
+    return { data: this.yard.readBytes("projects", projectId, "work", workItemId, "images", image.file), type: image.type };
+  }
+
+  /**
+   * Writes an issue's images under the work item and returns its new manifest. An image already
+   * stored for a link that could not be read this time is kept: the link is still in the issue.
+   * Files no longer in the manifest are deleted (git keeps them). Call only while holding the lock.
+   */
+  private storeImages(item: WorkItem, found: IssueImages): { images?: WorkImage[]; skippedImages?: SkippedImage[] } {
+    const images: WorkImage[] = [];
+    const skipped: SkippedImage[] = [];
+    for (const image of found.images) {
+      if (images.some((entry) => entry.link === image.link)) continue;
+      const file = imageFile(image.link, image.type);
+      this.yard.writeBytes(image.data, "projects", item.projectId, "work", item.id, "images", file);
+      images.push({ file, link: image.link, type: image.type });
+    }
+    for (const entry of found.skipped) {
+      if (images.some((image) => image.link === entry.link) || skipped.some((other) => other.link === entry.link)) continue;
+      const kept = item.images?.find((image) => image.link === entry.link);
+      if (kept) images.push(kept);
+      else skipped.push({ link: entry.link, reason: entry.reason });
+    }
+    for (const file of this.yard.list("projects", item.projectId, "work", item.id, "images")) {
+      if (!images.some((image) => image.file === file)) this.yard.remove("projects", item.projectId, "work", item.id, "images", file);
+    }
+    return { ...(images.length ? { images } : {}), ...(skipped.length ? { skippedImages: skipped } : {}) };
   }
 
   /** For the shape job only: new -> shaping, and shaping -> new. */
@@ -5015,6 +5081,8 @@ export class Core implements ShipyardCore {
   private async runJob(job: Job, project: Project, handler: JobHandler): Promise<void> {
     const running = this.active.get(job.id);
     if (!running) return;
+    // Folders of images copied for this job's agents, removed when it ends.
+    const staged: string[] = [];
     try {
       if (job.status !== "queued") return; // cancelled before it started
       const { controller } = running;
@@ -5080,6 +5148,18 @@ export class Core implements ShipyardCore {
         listQueue: (filter) => this.listQueue({ ...filter, projectId: project.id }),
         listWorkItems: (filter) => this.listWorkItems(project.id, filter),
         getWorkItem: (workItemId) => this.getWorkItem(project.id, workItemId),
+        stageImages: async (workItemId): Promise<StagedImage[]> => {
+          const images = this.loadWork(project.id, workItemId).images ?? [];
+          if (images.length === 0) return [];
+          // Outside the yard and every checkout: the agent reads a copy, and nothing can reach a change.
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-images-"));
+          staged.push(dir);
+          return images.map((image) => {
+            const target = path.join(dir, image.file);
+            fs.writeFileSync(target, this.yard.readBytes("projects", project.id, "work", workItemId, "images", image.file));
+            return { path: target, link: image.link };
+          });
+        },
         createWorkItem: (input) => this.createWorkItem(project.id, input, actor),
         setWorkStatus: (workItemId, status) => this.setWorkStatus(project.id, workItemId, status, actor),
         setProposedTier: (areaId, tier, evidence) => this.setProposedTier(project.id, areaId, tier, evidence, actor),
@@ -5170,6 +5250,7 @@ export class Core implements ShipyardCore {
         console.warn(`shipyard: could not save job ${job.id}: ${errorText(error)}`);
       }
       this.active.delete(job.id);
+      for (const dir of staged) fs.rmSync(dir, { recursive: true, force: true });
       this.pruneTranscripts(job.projectId);
       // The slot is free. A chained task started above already holds it again and keeps priority.
       void this.startPending(job.projectId);
@@ -5370,6 +5451,8 @@ export class Core implements ShipyardCore {
       dropReason: item.dropReason,
       specNeedsOwner: item.specNeedsOwner,
       keptBranch: item.keptBranch,
+      images: item.images,
+      skippedImages: item.skippedImages,
       createdAt: item.createdAt,
       createdBy: item.createdBy,
       updatedAt: item.updatedAt,
@@ -6480,6 +6563,30 @@ function checkSpecLimits(body: string, spec: SpecPayload): LengthOverrun[] {
   spec.memoryRefs.forEach((ref, index) => checkWords(overruns, `memoryRefs[${index}].why`, ref.why, TEXT_LIMITS.memoryRefWhyWords));
   if (spec.card) overruns.push(...checkCardLimits(spec.card));
   return overruns;
+}
+
+const IMAGE_EXTENSIONS: Record<ImageType, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
+
+/** A stored image's file name: fixed by its link, so a reread finds the same file. */
+function imageFile(link: string, type: ImageType): string {
+  return `${createHash("sha256").update(link).digest("hex").slice(0, 16)}.${IMAGE_EXTENSIONS[type]}`;
+}
+
+function checkIssueImages(value: unknown): IssueImages | undefined {
+  if (value === undefined) return undefined;
+  const candidate = value as { images?: unknown; skipped?: unknown } | null;
+  if (!candidate || typeof candidate !== "object" || !Array.isArray(candidate.images) || !Array.isArray(candidate.skipped)) {
+    throw new ShipyardError("invalid", "Images must list the images and the skipped links.");
+  }
+  for (const image of candidate.images as { link?: unknown; type?: unknown; data?: unknown }[]) {
+    if (!isText(image?.link) || !(IMAGE_TYPES as readonly unknown[]).includes(image.type) || !(image.data instanceof Uint8Array)) {
+      throw new ShipyardError("invalid", "Each image needs its link, an image type and its bytes.");
+    }
+  }
+  for (const entry of candidate.skipped as { link?: unknown; reason?: unknown }[]) {
+    if (!isText(entry?.link) || !isText(entry.reason)) throw new ShipyardError("invalid", "Each skipped image needs its link and a reason.");
+  }
+  return candidate as IssueImages;
 }
 
 function checkWorkSource(source: unknown): WorkSource {

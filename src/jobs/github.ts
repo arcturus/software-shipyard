@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { z } from "zod";
-import { ShipyardError } from "../core/types.js";
+import { ShipyardError, type ImageType, type IssueImages } from "../core/types.js";
 
 /** An open issue, as the intake job needs it. */
 export interface Issue {
@@ -15,6 +15,8 @@ export interface Issue {
 /** Where open issues come from. The shipyard only ever reads from it. */
 export interface IssueSource {
   listOpenIssues(repo: string): Promise<Issue[]>;
+  /** Downloads the images the issue's text links to on GitHub's attachment hosts (see `downloadIssueImages`). */
+  readImages?(repo: string, issue: Issue): Promise<IssueImages | undefined>;
 }
 
 /** `owner/repo`, each part starting with a letter or digit. Nothing else is ever passed to gh. */
@@ -122,5 +124,147 @@ export function createGhIssueSource(options: { bin?: string; exec?: GhExec } = {
       }
       return parseIssues(stdout);
     },
+    readImages: (repo, issue) => downloadIssueImages(repo, issue.number, issue.body, { gh: (args) => exec(bin, args) }),
   };
+}
+
+// ------------------------------------------------------------------ images
+
+/** The hosts an issue's image is read from. A link or redirect to any other host is never requested. */
+export const IMAGE_HOSTS = ["github.com", "private-user-images.githubusercontent.com", "user-images.githubusercontent.com"] as const;
+
+/** How many redirects one download follows, each checked against `IMAGE_HOSTS`. */
+const MAX_REDIRECTS = 5;
+
+/** True for an https URL on a GitHub attachment host; on github.com only under `/user-attachments/assets/`. */
+export function isAttachmentUrl(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return false;
+  const host = url.hostname.toLowerCase();
+  if (!(IMAGE_HOSTS as readonly string[]).includes(host)) return false;
+  return host !== "github.com" || url.pathname.startsWith("/user-attachments/assets/");
+}
+
+/** The attachment links in an issue's text, in order, each once. Links to other hosts are left out. */
+export function attachmentLinks(body: string): string[] {
+  const links: string[] = [];
+  for (const [raw] of body.matchAll(/https:\/\/[^\s"'<>()[\]]+/g)) {
+    if (isAttachmentUrl(raw) && !links.includes(raw)) links.push(raw);
+  }
+  return links;
+}
+
+/** The image type of `data` by its first bytes, or undefined when it is not a PNG, JPEG, GIF or WebP. */
+export function sniffImage(data: Uint8Array): ImageType | undefined {
+  const starts = (bytes: number[], at = 0) => bytes.every((byte, i) => data[at + i] === byte);
+  const ascii = (text: string) => [...text].map((c) => c.charCodeAt(0));
+  if (starts([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+  if (starts([0xff, 0xd8, 0xff])) return "image/jpeg";
+  if (starts(ascii("GIF87a")) || starts(ascii("GIF89a"))) return "image/gif";
+  if (starts(ascii("RIFF")) && starts(ascii("WEBP"), 8)) return "image/webp";
+  return undefined;
+}
+
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+/**
+ * The signed address GitHub gives an attachment in the issue's rendered HTML, matched by the
+ * attachment's id. A private repository's image can only be read through it, and it expires
+ * within minutes, so it is read just before the download.
+ */
+export function signedUrls(html: string): Map<string, string> {
+  const found = new Map<string, string>();
+  for (const [, raw] of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
+    const url = raw!.replace(/&amp;/g, "&");
+    const id = UUID.exec(url)?.[0]?.toLowerCase();
+    if (id && isAttachmentUrl(url) && new URL(url).hostname === "private-user-images.githubusercontent.com" && !found.has(id)) found.set(id, url);
+  }
+  return found;
+}
+
+/** Reads one URL, following redirects by hand: every hop must be on `IMAGE_HOSTS`. */
+async function fetchImage(start: string, fetcher: typeof fetch, maxBytes: number): Promise<Uint8Array> {
+  let url = start;
+  for (let hop = 0; ; hop++) {
+    // Checked before every request, so no request leaves for another host.
+    if (!isAttachmentUrl(url)) throw new Error(`it leads to ${new URL(url).hostname}, which is not a GitHub attachment host`);
+    const response = await fetcher(url, { redirect: "manual", signal: AbortSignal.timeout(60_000) });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) throw new Error(`GitHub answered ${response.status} without a location`);
+      if (hop >= MAX_REDIRECTS) throw new Error("it redirects too many times");
+      url = new URL(location, url).toString();
+      continue;
+    }
+    if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
+    if (Number(response.headers.get("content-length") ?? 0) > maxBytes) throw new Error(`it is over the size limit of ${maxBytes} bytes`);
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (response.body) {
+      for await (const chunk of response.body) {
+        size += chunk.byteLength;
+        if (size > maxBytes) throw new Error(`it is over the size limit of ${maxBytes} bytes`);
+        chunks.push(chunk);
+      }
+    }
+    return Buffer.concat(chunks);
+  }
+}
+
+export interface ImageDownloadOptions {
+  /** Runs `gh` with these arguments and returns its output, with the shipyard's own login. */
+  gh: (args: string[]) => Promise<string>;
+  fetch?: typeof fetch;
+  /** The owner set no limits; these exist for tests and stay unlimited by default. */
+  maxImages?: number;
+  maxBytes?: number;
+}
+
+/**
+ * Downloads the images an issue's text links to on GitHub's attachment hosts. Never throws: a
+ * link that cannot be read, is not an allowed image type or is over a limit is skipped with its reason.
+ * Only the `gh` call carries the login; the downloads carry no token.
+ */
+export async function downloadIssueImages(repo: string, number: number, body: string, options: ImageDownloadOptions): Promise<IssueImages | undefined> {
+  const links = attachmentLinks(body);
+  if (links.length === 0) return undefined;
+  const fetcher = options.fetch ?? fetch;
+  const maxImages = options.maxImages ?? Infinity;
+  const maxBytes = options.maxBytes ?? Infinity;
+  const result: IssueImages = { images: [], skipped: [] };
+
+  let signed = new Map<string, string>();
+  try {
+    assertRepoName(repo);
+    const json = await options.gh(["api", `repos/${repo}/issues/${number}`, "-H", "Accept: application/vnd.github.full+json"]);
+    const html = (JSON.parse(json) as { body_html?: unknown }).body_html;
+    if (typeof html === "string") signed = signedUrls(html);
+  } catch {
+    // Without the rendered text a public image can still be read from its link; a private one fails below and is named.
+  }
+
+  for (const link of links) {
+    if (result.images.length >= maxImages) {
+      result.skipped.push({ link, reason: `The issue has more than ${maxImages} images; only the first ${maxImages} were read.` });
+      continue;
+    }
+    const id = UUID.exec(link)?.[0]?.toLowerCase();
+    try {
+      const data = await fetchImage((id && signed.get(id)) || link, fetcher, maxBytes);
+      const type = sniffImage(data);
+      if (!type) {
+        result.skipped.push({ link, reason: "It is not a PNG, JPEG, GIF or WebP image." });
+        continue;
+      }
+      result.images.push({ link, type, data });
+    } catch (error) {
+      result.skipped.push({ link, reason: `It could not be read: ${error instanceof Error ? error.message : String(error)}.` });
+    }
+  }
+  return result;
 }

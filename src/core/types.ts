@@ -1148,6 +1148,47 @@ export interface IssueSnapshot {
   labels: string[];
   author?: string;
   state: string;
+  /** The images the body links to on GitHub's attachment hosts, as read now. Absent when it links to none. */
+  images?: IssueImages;
+}
+
+/** The image types an issue's attachment is stored as, checked by content. */
+export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
+export type ImageType = (typeof IMAGE_TYPES)[number];
+
+/** One image downloaded from an issue: `link` is the URL as it appears in the issue's text. */
+export interface IssueImage {
+  link: string;
+  type: ImageType;
+  data: Uint8Array;
+}
+
+/** An attachment link that was not stored, and why (not an image, over a limit, could not be read). */
+export interface SkippedImage {
+  link: string;
+  reason: string;
+}
+
+/** What reading an issue's images gave: the images to store and the links that were skipped. */
+export interface IssueImages {
+  images: IssueImage[];
+  skipped: SkippedImage[];
+}
+
+/**
+ * One stored image of a work item: `projects/<id>/work/<itemId>/images/<file>`, downloaded from
+ * `link`, which appears in the work item's intent.
+ */
+export interface WorkImage {
+  file: string;
+  link: string;
+  type: ImageType;
+}
+
+/** A work item's image copied for one job's agents: `path` is a file they may Read. */
+export interface StagedImage {
+  path: string;
+  link: string;
 }
 
 /** Where one issue is read from, to read a work item's issue again. Read-only. */
@@ -1175,6 +1216,8 @@ export interface IssueReread {
   canShape: boolean;
   /** Labels the issue now carries that intake excludes. The update is applied anyway. */
   excludedLabels: string[];
+  /** Present when stored images were added or removed: their links. Shaping again would see different images. */
+  images?: { added: string[]; removed: string[] };
 }
 
 // -------------------------------------------------------------------- jobs
@@ -1332,6 +1375,10 @@ export interface WorkItem {
    * Cleared when the work item is done or dropped, which removes the branch and its worktree.
    */
   keptBranch?: KeptBranch;
+  /** The images of its issue stored with it, each tied to its link in `intent`. Absent when none. */
+  images?: WorkImage[];
+  /** Image links of its issue that were not stored, with the reason. Absent when none. */
+  skippedImages?: SkippedImage[];
   createdAt: string;
   createdBy: Actor;
   updatedAt: string;
@@ -1386,6 +1433,8 @@ export interface CreateWorkItemInput {
   intent: string;
   /** Defaults to manual. */
   source?: WorkSource;
+  /** For a `github-issue` source created by a job only: the issue's images, stored with the work item. */
+  images?: IssueImages;
 }
 
 // ---------------------------------------------------------------- activity
@@ -1477,6 +1526,11 @@ export interface WorkerTask {
    * commands run in the sandbox (see `SandboxSettings`). Absent or off: no shell, as before.
    */
   sandbox?: SandboxSettings;
+  /**
+   * Absolute paths of files outside `cwd` the agent may also open with Read, such as the work
+   * item's images copied for the job. Nothing else outside `cwd` is opened up.
+   */
+  readFiles?: string[];
   /** JSON Schema the final output must match. */
   outputSchema: Record<string, unknown>;
   budgetUsd: number;
@@ -1555,6 +1609,12 @@ export interface JobContext {
   listQueue(filter?: { status?: QueueStatus; kind?: ReviewKind }): Promise<QueueItem[]>;
   listWorkItems(filter?: { status?: WorkStatus }): Promise<WorkItem[]>;
   getWorkItem(workItemId: string): Promise<{ item: WorkItem; spec?: WorkSpec }>;
+  /**
+   * Copies the work item's stored images into a new folder under the system's temporary folder,
+   * outside every checkout and worktree, for this job's agents to Read. The folder is removed
+   * when the job ends. Empty when it has none.
+   */
+  stageImages?(workItemId: string): Promise<StagedImage[]>;
   /** Creates a work item as this job's actor. */
   createWorkItem(input: CreateWorkItemInput): Promise<WorkItem>;
   /** For the shape job: new -> shaping, and shaping -> new on failure. Other moves belong to the core. */
@@ -1831,10 +1891,12 @@ export interface ShipyardCore {
   dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem>;
   /**
    * Owner in the web app only. Reads a `github-issue` work item's issue again and updates its
-   * title, intent and labels. Never changes its status, spec, change or jobs. Refused for a
+   * title, intent, labels and stored images. Never changes its status, spec, change or jobs. Refused for a
    * closed issue, and for a work item that is done or dropped.
    */
   rereadIssue(projectId: string, workItemId: string, actor: Actor): Promise<IssueReread>;
+  /** One stored image of a work item, by its file name in `item.images`. */
+  getWorkImage(projectId: string, workItemId: string, file: string): Promise<{ data: Uint8Array; type: ImageType }>;
 
   /**
    * The unified diff of a `change` item, base to head. `available` is false once the branch is

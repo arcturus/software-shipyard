@@ -589,6 +589,12 @@ export function createStubCore(): StubCore {
       item.dropReason = input.reason;
       return item;
     },
+    async getWorkImage(projectId, workItemId, file) {
+      record("getWorkImage", projectId, workItemId, file);
+      const image = needWork(projectId, workItemId).images?.find((entry) => entry.file === file);
+      if (!image) throw new ShipyardError("not_found", "No such image.");
+      return { data: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), type: image.type };
+    },
     async rereadIssue(projectId, workItemId, actor) {
       record("rereadIssue", projectId, workItemId, actor);
       const item = needWork(projectId, workItemId);

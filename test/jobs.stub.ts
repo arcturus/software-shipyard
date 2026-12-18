@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
 import { classifyPaths } from "../src/core/paths.js";
@@ -31,6 +31,9 @@ import {
 } from "../src/core/types.js";
 
 /** Not a test file: an in-memory JobContext for the job handler tests. */
+
+/** The first bytes of a PNG file: enough for the type check. */
+export const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 
 export const OWNER: Actor = { kind: "human", id: "owner", via: "web" };
 
@@ -107,6 +110,8 @@ export interface StubOptions {
   submitCheck?: (input: SubmitInput, n: number) => void;
   /** Called with each propose input (`n` counts from 1) before it is recorded; may throw, with the same exception as `submitCheck`. */
   proposeCheck?: (input: ProposeInput, n: number) => void;
+  /** Image links by work item id: stageImages writes one PNG per link into a temp folder, as the core does. */
+  images?: Record<string, string[]>;
 }
 
 export type SubmitInput = Parameters<JobContext["submitChange"]>[1];
@@ -206,6 +211,9 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
   const workspaceRequests: { id: string; reset: boolean }[] = [];
   const calls: string[] = [];
   let lastCommit: WorkspaceChange | undefined;
+  const stagedDirs: string[] = [];
+  /** Every createWorkItem input, in order. */
+  const created: CreateWorkItemInput[] = [];
 
   const requireChange = (): WorkChange => {
     if (!change) throw new ShipyardError("not_found", "This work item has no built change.");
@@ -251,7 +259,19 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
       ),
     listWorkItems: async (filter) => workItems.filter((item) => !filter?.status || item.status === filter.status),
     getWorkItem: async (id) => ({ item: find(id), ...(options.specs?.[id] ? { spec: options.specs[id] } : {}) }),
+    stageImages: async (id) => {
+      const links = options.images?.[id] ?? [];
+      if (links.length === 0) return [];
+      const dir = mkdtempSync(nodePath.join(tmpdir(), "shipyard-images-"));
+      stagedDirs.push(dir);
+      return links.map((link, i) => {
+        const file = nodePath.join(dir, `${i + 1}.png`);
+        writeFileSync(file, PNG);
+        return { path: file, link };
+      });
+    },
     createWorkItem: async (input: CreateWorkItemInput) => {
+      created.push(input);
       const source = input.source ?? { type: "manual" };
       if (source.type === "github-issue" && options.conflictOn?.includes(source.number)) {
         throw new ShipyardError("conflict", "A work item for this issue already exists.");
@@ -409,6 +429,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
     project,
     policy,
     workItems,
+    created,
     statusMoves,
     proposedTiers,
     commits,
@@ -425,6 +446,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
     },
     cleanup: () => {
       if (workspacePath) rmSync(workspacePath, { recursive: true, force: true });
+      for (const dir of stagedDirs) rmSync(dir, { recursive: true, force: true });
     },
   };
 }

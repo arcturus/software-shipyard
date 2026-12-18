@@ -887,3 +887,31 @@ These override anything above that disagrees, in particular "no shell, no git an
 ### Web
 
 - **Edit project**: a "Shell for build agents" section with the switch and the hosts, what the commands can and cannot reach, and a warning that a listed host that accepts uploads can be used to send source code out.
+
+## Images attached to a GitHub issue
+
+When the shipyard reads an issue (intake, and "Read the issue again"), it downloads the images the issue's text links to and stores them with the work item. Comments are not read. Non-image attachments, and images on any other host, stay links in the text.
+
+### Hosts read
+
+- Only `https` links on GitHub's attachment hosts are requested (`IMAGE_HOSTS` and `isAttachmentUrl` in `src/jobs/github.ts`): `github.com` under `/user-attachments/assets/`, `private-user-images.githubusercontent.com` and `user-images.githubusercontent.com`. No port, user or password.
+- Redirects are never followed automatically: each hop is checked against the same list before it is requested, at most 5 hops. A link or a redirect to any other host is never requested; the image is skipped with the reason.
+- A private repository's image is read through the signed address GitHub puts in the issue's rendered HTML, which `gh api repos/<repo>/issues/<n>` with `Accept: application/vnd.github.full+json` returns with the shipyard's own `gh` login. The address expires within minutes, so it is read just before the download. The downloads themselves carry no token, and no token reaches an agent.
+
+### What is stored
+
+- Only PNG, JPEG, GIF and WebP, checked from the first bytes of the file, not its name or the server's type.
+- Limits: none. The owner chose no limit on the number of images per issue or the size of each. `downloadIssueImages` takes `maxImages` and `maxBytes`, both unlimited by default; what is over a limit set there is skipped and named.
+- Files: `projects/<projectId>/work/<workItemId>/images/<16 hex of sha256(link)>.<png|jpg|gif|webp>`, committed with the rest of the yard, so they stay in its git history. `WorkItem.images` (in `item.md`) is the manifest: `{ file, link, type }` per image, `link` being where it appears in the intent. `WorkItem.skippedImages` lists `{ link, reason }` for every link not stored: not an allowed type, over a limit, or not read (a failed download never stops intake; the work item is created and names it).
+- `rereadIssue` downloads them again and compares the manifests by link. An image already stored whose link is still in the text but could not be read this time is kept. Added or removed images make `changed` true, set `IssueReread.images: { added, removed }` and are logged as `images (n added, m removed)` on `work.issue-reread`. Files no longer listed are deleted (git keeps them). An issue without images gives the same work item and result as before.
+
+### Agents
+
+- `JobContext.stageImages(workItemId)` copies the work item's images into a new folder made with `mkdtemp` under the system's temporary folder (`shipyard-images-*`), outside the yard, every checkout and every worktree, and returns `{ path, link }` per image. The core removes the folder when the job ends. Images therefore never reach a change, its `shipyard/` branch or its pull request.
+- Shape, build, revise and review list the images in their instructions ("Images attached to the request"), each file next to the link it came from, and pass the paths as `WorkerTask.readFiles`.
+- `readOnlyGate(root, readFiles)` (and `writeGate`, for its reads) lets `Read` open exactly those files outside the working directory, symlinks followed. Grep, Glob and every other path outside the directory stay refused.
+
+### HTTP API and web
+
+- `GET /api/projects/:id/work/:workItemId/images/:file` (owner token) returns one image listed in the manifest, with its checked `Content-Type` and `X-Content-Type-Options: nosniff`. Any other name is `404`.
+- The work item page shows the images under the intent, each with its link, and the skipped links with their reasons. The reread result shows added and removed images, and an image change offers the same "discard the draft and shape again" as a text change.

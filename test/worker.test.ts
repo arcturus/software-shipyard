@@ -111,6 +111,36 @@ describe("read-only gate", () => {
   });
 });
 
+describe("files outside the working directory given to an agent to read", () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-gate-img-")));
+  const staged = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-images-")));
+  const image = path.join(staged, "a.png");
+  writeFileSync(image, "png");
+  writeFileSync(path.join(staged, "b.png"), "png");
+  const ask = async (gate: ReturnType<typeof readOnlyGate>, tool: string, input: Record<string, unknown>) =>
+    (await gate(tool, input, { signal: new AbortController().signal } as never))?.behavior;
+
+  it("lets Read open exactly the listed files, in read-only and write tasks, and nothing next to them", async () => {
+    for (const gate of [readOnlyGate(root, [image]), writeGate(root, undefined, false, [image])]) {
+      expect(await ask(gate, "Read", { file_path: image })).toBe("allow");
+      expect(await ask(gate, "Read", { file_path: path.join(staged, "b.png") })).toBe("deny");
+      expect(await ask(gate, "Read", { file_path: path.join(staged, "a.png", "..", "b.png") })).toBe("deny");
+      expect(await ask(gate, "Glob", { pattern: "*.png", path: staged })).toBe("deny");
+      expect(await ask(gate, "Grep", { pattern: "png", path: image })).toBe("deny");
+      expect(await ask(gate, "Read", { file_path: "/etc/passwd" })).toBe("deny");
+    }
+    expect(await ask(writeGate(root, undefined, false, [image]), "Write", { file_path: image, content: "x" })).toBe("deny");
+    expect(await ask(readOnlyGate(root), "Read", { file_path: image })).toBe("deny");
+  });
+
+  it("are passed from the task to the gate", async () => {
+    const options = claudeOptions(task({ cwd: root, readFiles: [image] }), root, new AbortController());
+    expect(await ask(options.canUseTool!, "Read", { file_path: image })).toBe("allow");
+    const without = claudeOptions(task({ cwd: root }), root, new AbortController());
+    expect(await ask(without.canUseTool!, "Read", { file_path: image })).toBe("deny");
+  });
+});
+
 describe("write gate", () => {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-wgate-")));
   const outside = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-wgate-out-")));

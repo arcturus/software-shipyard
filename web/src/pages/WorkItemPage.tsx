@@ -1,7 +1,7 @@
 import { Button, Group, Modal, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import type { IssueReread, Job, PendingAutoStart, Project, WorkItem } from "../../../src/core/types";
+import type { IssueReread, Job, PendingAutoStart, Project, WorkImage, WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api, type WorkDetail } from "../api";
 import {
@@ -639,6 +639,7 @@ export function WorkItemPage() {
         <div className="body-box">
           <Markdown text={item.intent} />
         </div>
+        <IssueImages item={item} />
       </section>
       </Tabs.Panel>
       </Tabs>
@@ -1117,6 +1118,68 @@ function NextStepBuild({
   );
 }
 
+/** The images stored from the issue, each with its link in the text, and the links that were not stored, with why. */
+function IssueImages({ item }: { item: WorkItem }) {
+  const images = item.images ?? [];
+  const skipped = item.skippedImages ?? [];
+  if (images.length === 0 && skipped.length === 0) return null;
+  return (
+    <>
+      {images.length > 0 ? (
+        <>
+          <h3>Images from the issue</h3>
+          <p className="section-lead">Downloaded from the issue and given to the agents as files. They never become part of a change.</p>
+          {images.map((image) => (
+            <StoredImage key={image.file} item={item} image={image} />
+          ))}
+        </>
+      ) : null}
+      {skipped.length > 0 ? (
+        <Note tone="warn">
+          <p>These images linked from the issue were not stored, so the agents cannot see them:</p>
+          <ul>
+            {skipped.map((entry) => (
+              <li key={entry.link}>
+                <a href={entry.link} target="_blank" rel="noreferrer">
+                  {entry.link}
+                </a>
+                : {entry.reason}
+              </li>
+            ))}
+          </ul>
+        </Note>
+      ) : null}
+    </>
+  );
+}
+
+function StoredImage({ item, image }: { item: WorkItem; image: WorkImage }) {
+  const [url, setUrl] = useState<string | undefined>(undefined);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  useEffect(() => {
+    let current: string | undefined;
+    let live = true;
+    api.workImageUrl(item.projectId, item.id, image.file).then(
+      (made) => {
+        if (live) setUrl((current = made));
+        else URL.revokeObjectURL(made);
+      },
+      (e: unknown) => live && setError(e instanceof Error ? e : new Error(String(e))),
+    );
+    return () => {
+      live = false;
+      if (current) URL.revokeObjectURL(current);
+    };
+  }, [item.projectId, item.id, image.file]);
+  return (
+    <figure className="body-box">
+      {url ? <img src={url} alt={`Attached to the issue at ${image.link}`} style={{ maxWidth: "100%" }} /> : null}
+      {error ? <ErrorNote error={error} /> : null}
+      <figcaption className="muted">{image.link}</figcaption>
+    </figure>
+  );
+}
+
 /** Reads the issue again on the owner's request, and shows what changed. It never starts Shape by itself. */
 function RereadIssue({ item, onRead }: { item: WorkItem; onRead: () => void }) {
   const [busy, setBusy] = useState(false);
@@ -1167,6 +1230,8 @@ function RereadIssue({ item, onRead }: { item: WorkItem; onRead: () => void }) {
         { label: "Labels", before: result.before.labels.join(", "), after: result.after.labels.join(", ") },
       ].filter((f) => f.before !== f.after)
     : [];
+  // New text or different images: a draft or spec made before no longer matches the issue.
+  const reshape = result ? result.textChanged || result.images !== undefined : false;
   const status = item.status;
   return (
     <section className="section">
@@ -1187,6 +1252,17 @@ function RereadIssue({ item, onRead }: { item: WorkItem; onRead: () => void }) {
               <pre className="transcript-pre">{f.after || "(empty)"}</pre>
             </div>
           ))}
+          {result.images ? (
+            <div>
+              <h4>Images</h4>
+              {result.images.added.map((link) => (
+                <p key={`+${link}`}>Added: {link}</p>
+              ))}
+              {result.images.removed.map((link) => (
+                <p key={`-${link}`}>Removed: {link}</p>
+              ))}
+            </div>
+          ) : null}
         </Note>
       ) : null}
       {result && result.excludedLabels.length > 0 ? (
@@ -1195,14 +1271,14 @@ function RereadIssue({ item, onRead }: { item: WorkItem; onRead: () => void }) {
           updated anyway; drop it if it should not be done here.
         </Note>
       ) : null}
-      {result?.textChanged && result.canShape ? (
-        <Note>The text changed. Use Shape below to draft a spec that reads the new text.</Note>
+      {reshape && result?.canShape ? (
+        <Note>The issue changed. Use Shape below to draft a spec that reads it as it is now.</Note>
       ) : null}
-      {result?.textChanged && status === "spec-review" && item.specItemId ? (
+      {reshape && status === "spec-review" && item.specItemId ? (
         <Note>
           <p>
-            The draft waiting for review was made from the old text. Discard it and shape this work item again from the
-            issue as read now (title, text and labels; files attached to the issue appear as links in its text).
+            The draft waiting for review was made from the old issue. Discard it and shape this work item again from the
+            issue as read now (title, text, labels and attached images; other attachments appear as links in its text).
           </p>
           <BudgetInput value={budget} onChange={setBudget} hint="The budget of the new Shape run." />
           <Button size="compact-sm" onClick={() => void discardAndReshape()} disabled={discarding || !isBudget(budget)}>
@@ -1210,10 +1286,10 @@ function RereadIssue({ item, onRead }: { item: WorkItem; onRead: () => void }) {
           </Button>
         </Note>
       ) : null}
-      {result?.textChanged && status === "shaping" ? (
+      {reshape && status === "shaping" ? (
         <Note>A Shape run is under way and read the old text. When its draft arrives, reject it in the review queue to shape again from the new text.</Note>
       ) : null}
-      {result?.textChanged && !result.canShape && status !== "spec-review" && status !== "shaping" ? (
+      {reshape && !result?.canShape && status !== "spec-review" && status !== "shaping" ? (
         <Note>
           This work item already has an accepted spec{item.changeItemId ? " or a change" : ""}, which the reread did not
           alter. The new text applies only after shaping again.
