@@ -2903,6 +2903,11 @@ export class Core implements ShipyardCore {
         this.record({ actor, projectId: project.id, action: "change.built", subject: work.id, ref, detail: `${files.length} file(s) on ${record.branch}, tier ${tier}` });
       } else {
         const moved = existing.headCommit !== headCommit;
+        if (!moved) {
+          // Nothing changed, so the change as a whole is what it was: its headline stays, the reviser's bullets are added.
+          if (existing.card?.headline) card.headline = existing.card.headline;
+          entry.note = "No file changed in this round: the change is the same as after the previous round.";
+        }
         if (existing.pr && this.changeHost && moved) {
           await this.changeHost.pushBranch(existing.pr.repo, project.repo.path!, existing.branch);
         }
@@ -5805,9 +5810,11 @@ async function branchTip(repoPath: string, branch: string): Promise<string> {
  */
 async function scratchRepository(repoPath: string): Promise<string> {
   const objects = path.resolve(repoPath, (await repoGit(repoPath, ["rev-parse", "--git-path", "objects"])).trim());
+  // A repository in another object format cannot read the checkout's objects (SHA-1 vs SHA-256).
+  const format = (await repoGit(repoPath, ["rev-parse", "--show-object-format"])).trim();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-branch-state-"));
   try {
-    await repoGit(dir, ["init", "-q", "--bare"]);
+    await repoGit(dir, ["init", "-q", "--bare", `--object-format=${format}`]);
     fs.mkdirSync(path.join(dir, "objects", "info"), { recursive: true });
     fs.writeFileSync(path.join(dir, "objects", "info", "alternates"), `${objects}\n`);
     return dir;
@@ -6010,6 +6017,7 @@ function accountsBody(change: WorkChange): string {
       [
         `### ${entry.round === 0 ? "Build" : `Revision after round ${entry.round}`}`,
         "",
+        ...(entry.note ? [`_${entry.note}_`, ""] : []),
         entry.account,
         ...(entry.details ? ["", entry.details] : []),
       ].join("\n"),
