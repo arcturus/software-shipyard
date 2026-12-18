@@ -1123,6 +1123,7 @@ function RereadIssue({ item, onRead }: { item: WorkItem; onRead: () => void }) {
   const [error, setError] = useState<Error | undefined>(undefined);
   const [result, setResult] = useState<IssueReread | undefined>(undefined);
   const [discarding, setDiscarding] = useState(false);
+  const [budget, setBudget] = useState("2");
 
   async function reread() {
     setBusy(true);
@@ -1138,9 +1139,9 @@ function RereadIssue({ item, onRead }: { item: WorkItem; onRead: () => void }) {
     }
   }
 
-  // The owner's way to reshape a pending draft from the new text: reject it, which sends the item back to new.
-  async function discardDraft() {
-    if (!item.specItemId) return;
+  // The owner's answer for a pending draft: discard it (a reject sends the item back to new) and shape again from the reread issue.
+  async function discardAndReshape() {
+    if (!item.specItemId || !isBudget(budget)) return;
     setDiscarding(true);
     setError(undefined);
     try {
@@ -1148,6 +1149,8 @@ function RereadIssue({ item, onRead }: { item: WorkItem; onRead: () => void }) {
         decision: "reject",
         note: "The issue changed on GitHub; the draft is discarded to shape again from the new text.",
       });
+      // If this start fails, the item is already new and the Shape panel below can start it.
+      await api.startJob(item.projectId, { type: "shape", budgetUsd: Number(budget), params: { workItemId: item.id } });
       setResult(undefined);
       onRead();
     } catch (e) {
@@ -1197,9 +1200,13 @@ function RereadIssue({ item, onRead }: { item: WorkItem; onRead: () => void }) {
       ) : null}
       {result?.textChanged && status === "spec-review" && item.specItemId ? (
         <Note>
-          <p>The draft waiting for review was made from the old text. Discard it to shape this work item again from the new text.</p>
-          <Button size="compact-sm" onClick={() => void discardDraft()} disabled={discarding}>
-            {discarding ? "Discarding…" : "Discard the draft"}
+          <p>
+            The draft waiting for review was made from the old text. Discard it and shape this work item again from the
+            issue as read now (title, text and labels; files attached to the issue appear as links in its text).
+          </p>
+          <BudgetInput value={budget} onChange={setBudget} hint="The budget of the new Shape run." />
+          <Button size="compact-sm" onClick={() => void discardAndReshape()} disabled={discarding || !isBudget(budget)}>
+            {discarding ? "Discarding…" : "Discard the draft and shape again"}
           </Button>
         </Note>
       ) : null}
