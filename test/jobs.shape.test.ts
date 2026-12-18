@@ -507,6 +507,31 @@ describe("shape prompt", () => {
     expect(prompt).toContain("entered by hand in the shipyard");
   });
 
+  it("lists the check commands, never setup-only ones, and limits criteria to them", () => {
+    const build = { setup: ["npm install", "npm run build", "npm test"], checks: ["npm run typecheck", "npm test"] };
+    const prompt = buildInstructions({ project: { ...project, build }, item: workItem("w-1"), areas: [], memory: [], rejected: [] });
+    const section = prompt.slice(prompt.indexOf("## The project's checks"), prompt.indexOf("## How to work"));
+    expect(section).toContain("- `npm run typecheck`");
+    expect(section).toContain("- `npm test`");
+    expect(section).toContain("the only command results the reviewer is shown");
+    expect(prompt).not.toContain("npm install");
+    expect(prompt).not.toContain("npm run build");
+    expect(prompt).toContain("A criterion may name a command only if it is listed in \"The project's checks\" above.");
+    expect(prompt).toContain("raise it in `openQuestions` and do not write it as a criterion");
+    expect(prompt).not.toContain("No checks are configured");
+  });
+
+  it("says no checks are configured, and criteria must not name commands, without build or with empty checks", () => {
+    for (const build of [undefined, { setup: ["npm ci"], checks: [] }]) {
+      const prompt = buildInstructions({ project: { ...project, ...(build ? { build } : {}) }, item: workItem("w-1"), areas: [], memory: [], rejected: [] });
+      expect(prompt).toContain("No checks are configured for this project.");
+      expect(prompt).toContain("acceptance criteria must not name commands");
+      expect(prompt).toContain("A criterion must not name a command.");
+      expect(prompt).toContain("raise it in `openQuestions`");
+      expect(prompt).not.toContain("npm ci");
+    }
+  });
+
   it("lists memory by title only once the size limit is reached, and flags entries no person reviewed", () => {
     const big = "x".repeat(Math.floor(MEMORY_CHAR_LIMIT * 0.6));
     const memory = [

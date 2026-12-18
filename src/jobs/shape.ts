@@ -242,6 +242,8 @@ export function buildInstructions(input: {
   const { project, item, areas, memory, rejected, redraft } = input;
   // With the owner's switch off, the prompt says nothing about assumptions.
   const assume = project.automation?.assumeInTier1?.enabled === true;
+  // Setup commands are left out on purpose: their results never reach the reviewer.
+  const checks = project.build?.checks ?? [];
   const source =
     item.source.type === "github-issue"
       ? `GitHub issue #${item.source.number} in ${item.source.repo}${item.source.author ? `, opened by ${item.source.author}` : ""}${
@@ -299,6 +301,16 @@ export function buildInstructions(input: {
     "",
     ...memorySection(memory),
     ...(assume ? assumptionsSection() : []),
+    "## The project's checks",
+    "",
+    ...(checks.length
+      ? [
+          "After the work is built, the shipyard runs these commands, and only these. Their results are the only command results the reviewer is shown:",
+          "",
+          ...checks.map((command) => `- \`${command}\``),
+        ]
+      : ["No checks are configured for this project. The shipyard runs no command the reviewer can see, so acceptance criteria must not name commands."]),
+    "",
     "## How to work",
     "",
     "1. Work out what is actually being asked for and why. If the request is too vague to specify, say what is missing in `openQuestions` and specify only the part that is clear.",
@@ -312,7 +324,11 @@ export function buildInstructions(input: {
     "",
     `- \`card\`: the short card the owner decides from. \`headline\`: one sentence, at most ${TEXT_LIMITS.headlineWords} words, on what will be done. \`attention\`: zero to ${TEXT_LIMITS.attentionItems} bullets, at most ${TEXT_LIMITS.bulletWords} words each, only for what is unusual or risky; empty is a valid and common answer. \`notVerified\`: zero to ${TEXT_LIMITS.notVerifiedItems} bullets, at most ${TEXT_LIMITS.bulletWords} words each, on what you could not check.`,
     `- \`spec\`: markdown, at most ${TEXT_LIMITS.specBodyWords} words: the approach (which parts change and how, naming files) and any risk worth knowing. Nothing that repeats the request or the acceptance criteria. No headings deeper than \`###\`.`,
-    `- \`acceptanceCriteria\`: three to eight statements, at most ${TEXT_LIMITS.criterionWords} words each, each checkable as true or false when the work is done, and each about observable behaviour or a test, not about effort. State each thing once. "Starting a job with a negative budget returns a 400 error" is checkable; "budget validation is improved" is not.`,
+    `- \`acceptanceCriteria\`: three to eight statements, at most ${TEXT_LIMITS.criterionWords} words each, each checkable as true or false when the work is done, and each about observable behaviour or a test, not about effort. State each thing once. "Starting a job with a negative budget returns a 400 error" is checkable; "budget validation is improved" is not. ${
+      checks.length
+        ? 'A criterion may name a command only if it is listed in "The project\'s checks" above.'
+        : "A criterion must not name a command."
+    } If the request needs some other command to verify something, raise it in \`openQuestions\` and do not write it as a criterion.`,
     "- `areaIds`: the ids, from the list above, of the areas the work will touch. Only ids from that list.",
     "- `openQuestions`: what you could not determine from the request, the memory or the code, phrased as questions the owner can answer. Prefer a question to a guess. Empty if there are none.",
     ...(assume
