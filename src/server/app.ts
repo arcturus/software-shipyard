@@ -319,6 +319,13 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ item: await core.dropWorkItem(id, workItemId, input, OWNER) });
   });
 
+  api.get("/projects/:id/work/:workItemId/images/:file", async (c) => {
+    const { id, workItemId, file } = c.req.param();
+    const { data, type } = await core.getWorkImage(id, workItemId, file);
+    // The type was checked from the bytes when the image was stored; the browser must not guess another.
+    return c.body(new Uint8Array(data), 200, { "Content-Type": type, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600" });
+  });
+
   api.post("/projects/:id/work/:workItemId/reread", async (c) => {
     const { id, workItemId } = c.req.param();
     return c.json(await core.rereadIssue(id, workItemId, OWNER));

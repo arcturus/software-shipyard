@@ -1,6 +1,6 @@
-import { DEFAULT_EXCLUDE_LABELS, ShipyardError, type JobContext, type JobHandler } from "../core/types.js";
+import { DEFAULT_EXCLUDE_LABELS, ShipyardError, type IssueImages, type JobContext, type JobHandler } from "../core/types.js";
 import { plural } from "./common.js";
-import { ISSUE_LIMIT, isRepoName, type IssueSource } from "./github.js";
+import { ISSUE_LIMIT, attachmentLinks, isRepoName, type IssueSource } from "./github.js";
 
 function issueKey(repo: string, number: number): string {
   return `${repo.toLowerCase()}#${number}`;
@@ -81,6 +81,18 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
             skippedForLabel++;
             continue;
           }
+          let images: IssueImages | undefined;
+          if (deps.issues.readImages) {
+            // A failed download is named on the work item; it never stops the intake.
+            try {
+              images = await deps.issues.readImages(repo, issue);
+            } catch (error) {
+              const reason = `It could not be read: ${error instanceof Error ? error.message : String(error)}.`;
+              const links = attachmentLinks(issue.body);
+              images = links.length ? { images: [], skipped: links.map((link) => ({ link, reason })) } : undefined;
+            }
+            for (const skipped of images?.skipped ?? []) ctx.log(`#${issue.number}: did not store the image ${skipped.link}. ${skipped.reason}`);
+          }
           try {
             await ctx.createWorkItem({
               title: issue.title.trim() || `Issue #${issue.number}`,
@@ -93,6 +105,7 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
                 labels: issue.labels,
                 ...(issue.author ? { author: issue.author } : {}),
               },
+              ...(images ? { images } : {}),
             });
             known.add(key);
             created++;

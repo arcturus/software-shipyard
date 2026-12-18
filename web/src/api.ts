@@ -115,6 +115,24 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return data as T;
 }
 
+/** A work item's stored image as an object URL for an <img>: the API needs the owner token, which an <img> cannot send. */
+async function imageUrl(path: string): Promise<string> {
+  const token = getToken();
+  if (!token) {
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    throw new ApiError(401, "unauthorized", "No owner token is stored in this browser.");
+  }
+  let response: Response;
+  try {
+    response = await fetch(path, { headers: { Authorization: `Bearer ${token}` } });
+  } catch {
+    throw new ApiError(0, "network", "Could not reach the shipyard server. Is it running?");
+  }
+  if (response.status === 401) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+  if (!response.ok) throw new ApiError(response.status, "unknown", `The server answered ${response.status}.`);
+  return URL.createObjectURL(await response.blob());
+}
+
 function query(params: Record<string, string | number | undefined | null>): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -220,6 +238,9 @@ export const api = {
   /** Owner only: reads a GitHub issue work item's issue again and updates its title, text and labels. */
   rereadIssue: (projectId: string, workItemId: string) =>
     request<IssueReread>("POST", `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/reread`),
+  /** An object URL for one of the work item's stored images; revoke it when done. */
+  workImageUrl: (projectId: string, workItemId: string, file: string) =>
+    imageUrl(`/api/projects/${enc(projectId)}/work/${enc(workItemId)}/images/${enc(file)}`),
 
   listQueue: (filter: { status?: QueueStatus; projectId?: string; kind?: ReviewKind } = {}) =>
     request<{ items: QueueItem[] }>("GET", `/api/queue${query(filter)}`).then((r) => r.items),

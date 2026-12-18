@@ -16,6 +16,7 @@ import {
   type SpecAssumptionRecord,
   type SpecPayload,
   type SpecQuestion,
+  type StagedImage,
   type SubmitOptions,
   type Tier,
   type WorkItem,
@@ -24,10 +25,12 @@ import {
   LENGTH_RULE,
   anchorFor,
   cardSchema,
+  imagesSection,
   plural,
   requireCheckout,
   runWorkerTask,
   shortenInstructions,
+  stageImages,
   submitWithShortening,
   toJsonSchema,
 } from "./common.js";
@@ -232,6 +235,8 @@ export function buildInstructions(input: {
   rejected: RejectedDraft[];
   /** Set for a redraft: the replaced draft and the owner's answers to its questions. */
   redraft?: RedraftSource;
+  /** The work item's images, copied for this job. */
+  images?: readonly StagedImage[];
   marker?: string;
 }): string {
   const { project, item, areas, memory, rejected, redraft } = input;
@@ -259,6 +264,7 @@ export function buildInstructions(input: {
     "",
     wrapUntrusted("REQUEST", `Title: ${item.title}\n\n${item.intent}`, input.marker),
     "",
+    ...imagesSection(input.images),
     ...(rejected.length
       ? [
           "## Earlier drafts the owner rejected",
@@ -403,6 +409,7 @@ export const shapeHandler: JobHandler = {
         }${redraft ? `, redrafting ${String(redraftOf)} with ${plural(redraft.questions.filter((q) => q.state !== "open").length + (redraft.assumptions ?? []).filter((a) => a.state === "replaced").length, "settled point")}` : ""}`,
       );
 
+      const images = await stageImages(ctx, workItemId);
       const instructions = buildInstructions({
         project: ctx.project,
         item,
@@ -410,6 +417,7 @@ export const shapeHandler: JobHandler = {
         memory,
         rejected,
         ...(redraft ? { redraft } : {}),
+        images,
       });
       let cost = 0;
       const ask = async (text: string, what: string): Promise<ShapeOutput> => {
@@ -420,6 +428,7 @@ export const shapeHandler: JobHandler = {
           jsonSchema: shapeJsonSchema,
           maxTurns: 120,
           what,
+          readFiles: images.map((image) => image.path),
         });
         cost += result.costUsd;
         return output;

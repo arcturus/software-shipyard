@@ -1887,6 +1887,104 @@ describe("reading a work item's issue again", () => {
     expect((await core.getWorkItem("mike", work.id)).item).toMatchObject({ title: "Crash", intent: "It crashes." });
     expect(reads).toEqual([]);
   });
+
+  describe("with images", () => {
+    const ID = "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b";
+    const LINK = `https://github.com/user-attachments/assets/${ID}`;
+    const OTHER = "https://user-images.githubusercontent.com/1/other.png";
+    const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    const GIF = new TextEncoder().encode("GIF89a-other");
+    const imagesDir = (id: string) => path.join(yardPath, "projects/mike/work", id, "images");
+    const withImages = (images: { link: string; data: Uint8Array; type: "image/png" | "image/gif" }[], skipped: { link: string; reason: string }[] = []) =>
+      core.createWorkItem("mike", { title: "Crash", intent: `It crashes. ![shot](${LINK})`, source, images: { images, skipped } }, system);
+
+    it("stores an issue's images with the work item, commits them, and serves only the listed files", async () => {
+      const work = await withImages([{ link: LINK, type: "image/png", data: PNG }], [{ link: OTHER, reason: "It is not a PNG, JPEG, GIF or WebP image." }]);
+      expect(work.images).toEqual([{ file: expect.stringMatching(/^[0-9a-f]{16}\.png$/), link: LINK, type: "image/png" }]);
+      expect(work.skippedImages).toEqual([{ link: OTHER, reason: "It is not a PNG, JPEG, GIF or WebP image." }]);
+      const file = work.images![0]!.file;
+      expect(fs.readFileSync(path.join(imagesDir(work.id), file))).toEqual(Buffer.from(PNG));
+      expect(itemFile(work.id)).toContain(LINK);
+      expect(execFileSync("git", ["-C", yardPath, "ls-files", "projects/mike/work"], { encoding: "utf8" })).toContain(`${work.id}/images/${file}`);
+      expect((await core.listActivity({ projectId: "mike" })).find((a) => a.action === "work.created")?.detail).toContain("1 image(s) not stored");
+
+      const image = await core.getWorkImage("mike", work.id, file);
+      expect(image.type).toBe("image/png");
+      expect(Buffer.from(image.data)).toEqual(Buffer.from(PNG));
+      await expectCode(core.getWorkImage("mike", work.id, "item.md"), "not_found");
+      await expectCode(core.getWorkImage("mike", work.id, `../${work.id}/item.md`), "not_found");
+    });
+
+    it("takes images only from a job creating an issue's work item", async () => {
+      const images = { images: [{ link: LINK, type: "image/png" as const, data: PNG }], skipped: [] };
+      await expectCode(core.createWorkItem("mike", { title: "T", intent: "", source, images }, owner), "invalid");
+      await expectCode(core.createWorkItem("mike", { title: "T", intent: "", images }, system), "invalid");
+      await expectCode(
+        core.createWorkItem("mike", { title: "T", intent: "", source, images: { images: [{ link: LINK, type: "text/html", data: PNG }], skipped: [] } } as never, system),
+        "invalid",
+      );
+    });
+
+    it("rereads added and removed images, keeps one that could not be read this time, and logs the change", async () => {
+      const work = await withImages([{ link: LINK, type: "image/png", data: PNG }]);
+      const first = work.images![0]!.file;
+
+      current = { ...current, body: `It crashes. ![shot](${LINK}) ![more](${OTHER})`, images: { images: [{ link: LINK, type: "image/png", data: PNG }, { link: OTHER, type: "image/gif", data: GIF }], skipped: [] } };
+      const added = await core.rereadIssue("mike", work.id, owner);
+      expect(added).toMatchObject({ changed: true, images: { added: [OTHER], removed: [] } });
+      expect(added.item.images!.map((image) => image.link)).toEqual([LINK, OTHER]);
+      expect(fs.readdirSync(imagesDir(work.id)).sort()).toEqual(added.item.images!.map((image) => image.file).sort());
+      const log = async () => (await core.listActivity({ projectId: "mike" })).find((a) => a.action === "work.issue-reread")?.detail;
+      expect(await log()).toContain("images (1 added, 0 removed) changed");
+
+      // The first image could not be read this time, but its link is still there: the stored copy stays.
+      current = { ...current, images: { images: [{ link: OTHER, type: "image/gif", data: GIF }], skipped: [{ link: LINK, reason: "It could not be read: timeout." }] } };
+      const same = await core.rereadIssue("mike", work.id, owner);
+      expect(same).toMatchObject({ changed: false });
+      expect(same.images).toBeUndefined();
+      expect(fs.existsSync(path.join(imagesDir(work.id), first))).toBe(true);
+
+      current = { ...current, body: `It crashes. ![more](${OTHER})`, images: { images: [{ link: OTHER, type: "image/gif", data: GIF }], skipped: [] } };
+      const removed = await core.rereadIssue("mike", work.id, owner);
+      expect(removed).toMatchObject({ changed: true, textChanged: true, images: { added: [], removed: [LINK] } });
+      expect(fs.existsSync(path.join(imagesDir(work.id), first))).toBe(false);
+      expect(await log()).toContain("images (0 added, 1 removed) changed");
+    });
+
+    it("copies the images outside the yard for a job's agents, and removes the copy when the job ends", async () => {
+      const work = await withImages([{ link: LINK, type: "image/png", data: PNG }]);
+      let staged: { path: string; link: string }[] = [];
+      run = async (ctx) => {
+        staged = await ctx.stageImages!(work.id);
+        expect(fs.readFileSync(staged[0]!.path)).toEqual(Buffer.from(PNG));
+        return { summary: "read" };
+      };
+      await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+      expect(staged).toEqual([{ path: expect.stringContaining(path.join(os.tmpdir(), "shipyard-images-")), link: LINK }]);
+      expect(path.relative(yardPath, staged[0]!.path).startsWith("..")).toBe(true);
+      expect(path.relative(repoPath, staged[0]!.path).startsWith("..")).toBe(true);
+      expect(fs.existsSync(path.dirname(staged[0]!.path))).toBe(false);
+    });
+
+    it("the gh reader downloads the images of the issue it reads", async () => {
+      const signed = `https://private-user-images.githubusercontent.com/1/2-${ID}.png?jwt=x`;
+      const calls: string[][] = [];
+      const reader = createGhIssueReader({
+        exec: async (_file, args) => {
+          calls.push(args);
+          const body = `![shot](${LINK})`;
+          return { stdout: args[0] === "api" ? JSON.stringify({ body_html: `<img src="${signed}">` }) : JSON.stringify({ number: 7, title: "T", body, url: "u", labels: [], state: "OPEN" }), stderr: "" };
+        },
+        fetch: (async (url: string) => {
+          expect(url).toBe(signed);
+          return new Response(PNG, { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+      const issue = await reader.getIssue("acme/mike", 7);
+      expect(calls.map((args) => args[0])).toEqual(["issue", "api"]);
+      expect(issue.images).toEqual({ images: [{ link: LINK, type: "image/png", data: Buffer.from(PNG) }], skipped: [] });
+    });
+  });
 });
 
 describe("jobs with work items", () => {

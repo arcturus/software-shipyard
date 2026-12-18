@@ -2,7 +2,7 @@ import { tmpdir } from "node:os";
 import { z } from "zod";
 import type { IssueReader, IssueSnapshot } from "../core/types.js";
 import { execCommand, type Exec } from "../host/github.js";
-import { assertRepoName } from "./github.js";
+import { assertRepoName, downloadIssueImages } from "./github.js";
 
 // shortcut: lives here because src/jobs/github.ts (where the spec puts it) is closed; move it next to listOpenIssues when that opens.
 
@@ -45,8 +45,8 @@ export function parseIssue(json: string): IssueSnapshot {
   };
 }
 
-/** Reads one issue with the `gh` command-line tool and the login it already has. Read-only. */
-export function createGhIssueReader(options: { exec?: Exec } = {}): IssueReader {
+/** Reads one issue and its images with the `gh` command-line tool and the login it already has. Read-only. */
+export function createGhIssueReader(options: { exec?: Exec; fetch?: typeof fetch } = {}): IssueReader {
   const exec = options.exec ?? execCommand;
   return {
     async getIssue(repo, number) {
@@ -57,7 +57,13 @@ export function createGhIssueReader(options: { exec?: Exec } = {}): IssueReader 
       } catch (error) {
         throw new Error(`Could not read issue ${repo}#${number}: ${error instanceof Error ? error.message : String(error)}`);
       }
-      return parseIssue(stdout);
+      const issue = parseIssue(stdout);
+      // Read now, at reread time: a private image's signed address expires within minutes.
+      const images = await downloadIssueImages(repo, number, issue.body, {
+        gh: async (ghArgs) => (await exec("gh", ghArgs, { cwd: tmpdir() })).stdout,
+        ...(options.fetch ? { fetch: options.fetch } : {}),
+      });
+      return images ? { ...issue, images } : issue;
     },
   };
 }

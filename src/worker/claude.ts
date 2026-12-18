@@ -100,8 +100,11 @@ const DENY_OUTSIDE = "Only files inside the working directory can be read.";
  * - Glob: `pattern` (a glob), `path`
  * - Grep: `path`, `glob`. Its `pattern` is a regular expression matched against file contents, not a location.
  * Any other text argument that looks like a location outside the directory is refused as well.
+ * `readFiles` are files outside the directory that Read alone may open, each by its exact path
+ * (symlinks followed on both sides): nothing next to them or above them.
  */
-export function readOnlyGate(root: string): CanUseTool {
+export function readOnlyGate(root: string, readFiles: readonly string[] = []): CanUseTool {
+  const extra = new Set(readFiles.map((file) => realish(path.resolve(file))));
   return async (toolName, input) => {
     if (!(READ_TOOLS as readonly string[]).includes(toolName)) {
       return { behavior: "deny", message: `${toolName} is not available: this worker is read-only.` };
@@ -112,7 +115,8 @@ export function readOnlyGate(root: string): CanUseTool {
     for (const [key, value] of Object.entries(input)) {
       if (typeof value !== "string") continue;
       if (key === "file_path" || key === "path") {
-        if (!isInside(root, value)) return { behavior: "deny", message: DENY_OUTSIDE };
+        const listed = toolName === "Read" && key === "file_path" && extra.has(realish(path.resolve(root, value)));
+        if (!listed && !isInside(root, value)) return { behavior: "deny", message: DENY_OUTSIDE };
         continue;
       }
       if (toolName === "Grep" && key === "pattern") continue;
@@ -137,8 +141,8 @@ const WRITE_FIELDS: Record<string, readonly string[]> = {
  * allowed too, except a command that asks to leave the sandbox (`dangerouslyDisableSandbox`) or
  * to keep running in the background. Every other tool is refused.
  */
-export function writeGate(root: string, writeGuard?: WriteGuard, sandboxed = false): CanUseTool {
-  const readGate = readOnlyGate(root);
+export function writeGate(root: string, writeGuard?: WriteGuard, sandboxed = false, readFiles: readonly string[] = []): CanUseTool {
+  const readGate = readOnlyGate(root, readFiles);
   return async (toolName, input, options) => {
     if (sandboxed && toolName === SHELL_TOOL) {
       const command = input["command"];
@@ -235,7 +239,9 @@ export function claudeOptions(task: WorkerTask, root: string, abortController: A
     // Permissions: nothing is pre-approved; every prompt goes to the gate. In "default" mode the SDK asks
     // before every file write and every tool server call, so no write or deletion happens without passing `writeGate`.
     permissionMode: "default",
-    canUseTool: writing ? writeGate(root, task.writeGuard, sandbox !== undefined) : readOnlyGate(root),
+    canUseTool: writing
+      ? writeGate(root, task.writeGuard, sandbox !== undefined, task.readFiles)
+      : readOnlyGate(root, task.readFiles),
     // The shell's commands run in the SDK's sandbox (see `sandboxSettings`), with no secrets in their environment.
     ...(sandbox
       ? { sandbox: sandboxSettings(root, sandbox) as NonNullable<Options["sandbox"]>, env: sandboxEnv() }

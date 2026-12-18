@@ -825,6 +825,17 @@ describe("policy pass, work items and Shape", () => {
     expect((await call("POST", "/api/projects/mike/work/w-done/reread")).status).toBe(400);
   });
 
+  it("serves a work item's stored image with its checked type, and nothing it does not list", async () => {
+    core.work.find((w) => w.id === "w-issue")!.images = [{ file: "abc.png", link: "https://github.com/user-attachments/assets/x", type: "image/png" }];
+    const res = await call("GET", "/api/projects/mike/work/w-issue/images/abc.png");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(new Uint8Array(await res.arrayBuffer()).slice(0, 4)).toEqual(new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+    expect(lastCall("getWorkImage")!.args).toEqual(["mike", "w-issue", "abc.png"]);
+    expect((await call("GET", "/api/projects/mike/work/w-issue/images/item.md")).status).toBe(404);
+  });
+
   it("starts an intake job with no budget", async () => {
     const res = await call("POST", "/api/projects/mike/jobs", { type: "intake" });
     expect(res.status).toBe(202);

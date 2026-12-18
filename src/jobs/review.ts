@@ -19,6 +19,7 @@ import {
   type ReviewRound,
   type WorkItem,
   type WorkSpec,
+  type StagedImage,
 } from "../core/types.js";
 import {
   answerLines,
@@ -30,7 +31,17 @@ import {
   memoryForSpec,
   questionsByState,
 } from "./build.js";
-import { nextStep, plural, requireCheckout, requireWorkItemId, runWorkerTask, toJsonSchema, withGuides } from "./common.js";
+import {
+  imagesSection,
+  nextStep,
+  plural,
+  requireCheckout,
+  requireWorkItemId,
+  runWorkerTask,
+  stageImages,
+  toJsonSchema,
+  withGuides,
+} from "./common.js";
 import { wrapUntrusted } from "./shape.js";
 
 // ------------------------------------------------------------------ output
@@ -117,6 +128,8 @@ export function reviewInstructions(input: {
   baseCommit: string;
   /** Commits on the change that no shipyard agent wrote (adopted after "I resolved it by hand"). */
   outsideCommits?: OutsideCommit[];
+  /** The work item's images, copied for this job. */
+  images?: readonly StagedImage[];
   marker?: string;
 }): string {
   const { project, item, spec, areas, files, checks, earlier } = input;
@@ -155,6 +168,7 @@ export function reviewInstructions(input: {
     "",
     ...list(spec.outOfScope, "Nothing was listed."),
     "",
+    ...imagesSection(input.images),
     ...(answers.length
       ? [
           "### Answers the owner gave",
@@ -328,6 +342,7 @@ export const reviewHandler: JobHandler = {
     const workspace = await ctx.getWorkspace(workItemId);
     const diff = await ctx.getChangeDiff(workItemId);
     const { cited, decisions } = await memoryForSpec(ctx, spec);
+    const images = await stageImages(ctx, workItemId);
 
     const round = change.reviews.length + 1;
     ctx.log(`Review round ${round} of "${item.title}" at ${change.headCommit.slice(0, 12)}, ${plural(change.files.length, "file")}`);
@@ -349,6 +364,7 @@ export const reviewHandler: JobHandler = {
           earlier: change.reviews,
           baseCommit: change.baseCommit,
           outsideCommits: change.outsideCommits,
+          images,
         }),
         ctx.guides,
         "review",
@@ -358,6 +374,7 @@ export const reviewHandler: JobHandler = {
       jsonSchema: reviewJsonSchema,
       maxTurns: 120,
       what: "a review",
+      readFiles: images.map((image) => image.path),
     });
 
     const review = completeReview(output, spec);

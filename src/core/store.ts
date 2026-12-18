@@ -167,6 +167,15 @@ export class Yard {
     this.write(`${JSON.stringify(value, null, 2)}\n`, ...parts);
   }
 
+  /** Binary files, such as a work item's images. */
+  readBytes(...parts: string[]): Buffer {
+    return fs.readFileSync(this.path(...parts));
+  }
+
+  writeBytes(data: Uint8Array, ...parts: string[]): void {
+    this.write(data, ...parts);
+  }
+
   /** Deletes a file. Git keeps its history. */
   remove(...parts: string[]): void {
     fs.rmSync(this.path(...parts), { force: true });
@@ -188,7 +197,7 @@ export class Yard {
   }
 
   /** Writes through a temporary file so a crash never leaves half a file. */
-  private write(text: string, ...parts: string[]): void {
+  private write(text: string | Uint8Array, ...parts: string[]): void {
     const file = this.path(...parts);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const temp = `${file}.tmp-${process.pid}`;

@@ -18,6 +18,7 @@ import {
   type SpecQuestion,
   type WorkItem,
   type WorkSpec,
+  type StagedImage,
   type Workspace,
 } from "../core/types.js";
 import {
@@ -26,8 +27,10 @@ import {
   nextStep,
   plural,
   requireCheckout,
+  imagesSection,
   runWorkerTask,
   shortenInstructions,
+  stageImages,
   submitWithShortening,
   toJsonSchema,
   withGuides,
@@ -146,6 +149,8 @@ export function buildInstructions(input: {
   /** Every decision of the project, for its title. */
   decisions: MemoryEntry[];
   rejected: RejectedChange[];
+  /** The work item's images, copied for this job. */
+  images?: readonly StagedImage[];
   marker?: string;
 }): string {
   const { project, item, spec, areas, cited, decisions, rejected } = input;
@@ -223,6 +228,7 @@ export function buildInstructions(input: {
     "",
     wrapUntrusted("REQUEST", `Title: ${item.title}\n\n${item.intent}`, input.marker),
     "",
+    ...imagesSection(input.images),
     ...(rejected.length
       ? [
           "## Earlier changes the owner rejected",
@@ -452,6 +458,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
       const rejected = rejectedChanges(await ctx.listQueue({ status: "rejected", kind: "change" }), workItemId);
       // Read again: opening the workspace forgets a kept branch that is no longer there.
       const opened = (await ctx.getWorkItem(workItemId)).item;
+      const images = await stageImages(ctx, workItemId);
 
       // The guides the owner turned on for build agents come last, after the shipyard's own instructions.
       const base = withGuides(
@@ -463,6 +470,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
           cited,
           decisions,
           rejected,
+          images,
         }),
         ctx.guides,
         "build",
@@ -483,6 +491,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
           writeGuard,
           ...(sandbox ? { sandbox } : {}),
           ...(repairRound ? { repairRound } : {}),
+          readFiles: images.map((image) => image.path),
         });
         return output;
       };
