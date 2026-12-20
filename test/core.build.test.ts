@@ -616,16 +616,57 @@ describe("changes built from an automatically accepted spec", () => {
     expect(decisions.filter((entry) => specAndChange.has(entry.subject))).toEqual([]);
   });
 
-  it("are held for a person when they touch a tier 1 area the spec did not name", async () => {
+  it("merge with no person when they also touch a tier 1 area the spec did not name, which is still listed", async () => {
+    const workItemId = await autoReadyWork(["docs"]);
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "guide/start.md": "# Start\n" });
+    expect(item).toMatchObject({ status: "accepted", tier: 1, decision: { mode: "auto", by: { kind: "system" } } });
+    expect(change).toMatchObject({ tier: 1, outsideSpec: ["guide"] });
+    expect(change!.escalated).toBeUndefined();
+    expect((item!.payload as ChangePayload).outsideSpec).toEqual(["guide"]);
+    expect(await status(workItemId)).toBe("done");
+    expect(fs.readFileSync(path.join(repoPath, "guide/start.md"), "utf8")).toBe("# Start\n");
+  });
+
+  it("are held at tier 2 when the area the spec did not name is at tier 2", async () => {
+    const raise = await core.propose(
+      "ship",
+      { kind: "tier", title: "guide tier", body: "", payload: { target: { type: "code", areaId: "guide" }, from: 1, to: 2 } },
+      agent,
+    );
+    if (raise.status === "pending") await core.decideQueueItem("ship", raise.id, { decision: "accept" }, owner);
     const workItemId = await autoReadyWork(["docs"]);
     const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "guide/start.md": "# Start\n" });
     expect(item).toMatchObject({ status: "pending", tier: 2 });
     expect(change).toMatchObject({ next: "decision", tier: 2, outsideSpec: ["guide"] });
-    expect(change!.escalated).toMatch(/accepted automatically/);
-    expect(change!.escalated).toContain("guide");
-    expect((item!.payload as ChangePayload).escalated).toMatch(/accepted automatically/);
+    expect(change!.escalated).toContain("it touches paths not at tier 1: guide at tier 2");
+    expect(change!.escalated).not.toContain("which the spec did not name");
     expect(await status(workItemId)).toBe("change-review");
-    expect(fs.readFileSync(path.join(repoPath, "docs/readme.md"), "utf8")).toBe("# Readme\n");
+  });
+
+  it("are held when they also touch an unnamed tier 1 area and the review did not pass", async () => {
+    const workItemId = await autoReadyWork(["docs"]);
+    reviewOf = () => fail;
+    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "guide/start.md": "# Start\n" });
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(change).toMatchObject({ next: "decision", outsideSpec: ["guide"] });
+    expect(change!.escalated).toMatch(/3 rounds/);
+    expect(change!.escalated).not.toContain("which the spec did not name");
+    expect(await status(workItemId)).toBe("change-review");
+  });
+
+  it("are held at tier 2 when they also touch an unnamed tier 1 area and add a dependency", async () => {
+    write(repoPath, "docs/package.json", JSON.stringify({ dependencies: { yaml: "^2.0.0" } }));
+    git(["add", "-A"]);
+    git(["commit", "-q", "-m", "manifest"]);
+    const workItemId = await autoReadyWork(["docs"]);
+    const { item, change } = await build(workItemId, {
+      "docs/package.json": JSON.stringify({ dependencies: { yaml: "^2.0.0", leftpad: "1" } }),
+      "guide/start.md": "# Start\n",
+    });
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(change).toMatchObject({ next: "decision", tier: 2, outsideSpec: ["guide"] });
+    expect(change!.card!.attention).toContain("New dependency: `leftpad` in `docs/package.json`.");
+    expect(await status(workItemId)).toBe("change-review");
   });
 
   it("are held for a person when they touch a path in no area", async () => {
@@ -762,7 +803,7 @@ describe("changes built from an automatically accepted spec", () => {
 
   it("rejecting one sends the work item back for a new spec, which then waits for the owner", async () => {
     const workItemId = await autoReadyWork(["docs"]);
-    const { item } = await build(workItemId, { "docs/readme.md": "# Better\n", "guide/start.md": "# Start\n" });
+    const { item } = await build(workItemId, { "docs/readme.md": "# Better\n", "loose.txt": "changed\n" });
     await core.decideQueueItem("ship", item!.id, { decision: "reject", note: "too wide" }, owner);
     const { item: work } = await core.getWorkItem("ship", workItemId);
     expect(work.status).toBe("new");
