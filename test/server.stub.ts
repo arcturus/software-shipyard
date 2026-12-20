@@ -306,6 +306,12 @@ export function createStubCore(): StubCore {
       area.paths = paths.map((p) => p.trim());
       return policy;
     },
+    async unmappedFiles(projectId) {
+      record("unmappedFiles", projectId);
+      // Like the core without a checkout; the stub reads no git.
+      if (!needProject(projectId).repo.path) return { files: [], total: 0, reason: `Project ${projectId} has no local git checkout (repo.path) to read.` };
+      return { files: [{ path: "src/schemas.ts", suggestedAreaId: "backend" }, { path: "notes.txt" }], total: 2 };
+    },
     async propose(projectId, input: ProposeInput, actor: Actor) {
       record("propose", projectId, input, actor);
       needProject(projectId);

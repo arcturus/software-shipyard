@@ -1255,6 +1255,37 @@ describe("setting a code area's tier", () => {
   });
 });
 
+describe("files in no area", () => {
+  it("returns 404 for an unknown project", async () => {
+    const res = await call("GET", "/api/projects/ghost/unmapped-files");
+    expect(res.status).toBe(404);
+    expect((await res.json()).error.code).toBe("not_found");
+  });
+
+  it("returns an empty list with a reason for a project without a checkout", async () => {
+    const res = await call("GET", "/api/projects/mike/unmapped-files");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ files: [], total: 0 });
+    expect(body.reason).toContain("checkout");
+    expect(lastCall("unmappedFiles")!.args).toEqual(["mike"]);
+  });
+
+  it("returns the files and the total for a project with a checkout", async () => {
+    core.projects.get("mike")!.repo = { path: "/tmp/mike" };
+    const body = await (await call("GET", "/api/projects/mike/unmapped-files")).json();
+    expect(body).toEqual({ files: [{ path: "src/schemas.ts", suggestedAreaId: "backend" }, { path: "notes.txt" }], total: 2 });
+  });
+
+  it("refuses an agent token without calling the core", async () => {
+    for (const token of [MANAGER_TOKEN, null]) {
+      const res = await call("GET", "/api/projects/mike/unmapped-files", undefined, token);
+      expect(res.status).toBe(401);
+    }
+    expect(lastCall("unmappedFiles")).toBeUndefined();
+  });
+});
+
 describe("setting a code area's paths", () => {
   it("sets the paths as the owner and returns the policy", async () => {
     const res = await call("POST", "/api/projects/mike/areas/backend/paths", { paths: ["src/**", " lib/x.ts "] });

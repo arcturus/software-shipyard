@@ -291,6 +291,8 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ policy: await core.setAreaPaths(id, areaId, paths, OWNER) });
   });
 
+  api.get("/projects/:id/unmapped-files", async (c) => c.json(await core.unmappedFiles(c.req.param("id"))));
+
   api.get("/projects/:id/work", async (c) => {
     const filter = parse(workQuerySchema, query(c, "status"));
     return c.json({ items: await core.listWorkItems(c.req.param("id"), compact(filter)) });

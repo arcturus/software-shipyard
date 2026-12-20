@@ -665,6 +665,29 @@ The body is checked before the core is called (400 otherwise). It acts as the ow
 
 - **Project page**, Policy tab: each code area has an "Edit paths" editor, one path or glob per line.
 
+## Files in no area
+
+Files that existed before new files were mapped after a merge, and that the map pass did not place, stay in no area (tier 3) until the owner maps them. Types: `UnmappedFile`, `UnmappedFiles`, `UNMAPPED_FILES_LIMIT` (500).
+
+### Core
+
+- **`unmappedFiles(projectId): Promise<UnmappedFiles>`** (`{ files: { path, suggestedAreaId? }[], total, reason? }`). An unknown project is `not_found`. When `repo.path` is missing or not a git checkout it returns `{ files: [], total: 0, reason }`.
+- Otherwise it runs `git ls-files -z` in the checkout and keeps the paths for which `matchArea` finds no code area, sorted by path. `git ls-files` reads the index, so a staged but uncommitted file is included; untracked and ignored files never are.
+- The suggestion for a file is the area holding the most tracked files directly in the same folder (`path.posix.dirname`; files at the repository root count as one folder). On a tie it is the area listed first in the policy. A folder with no mapped file gives none.
+- It returns the first 500 files and the full `total`. It is read-only: no lock, no write, no activity. No MCP tool calls it.
+
+### HTTP API
+
+| Route | Body | Returns |
+|---|---|---|
+| `GET /api/projects/:id/unmapped-files` | | `UnmappedFiles` (404 for an unknown project) |
+
+### Web
+
+- **Project page**, Policy tab, section "Files in no area", after the code areas. With none: "Every tracked file belongs to an area." Otherwise the count, a sentence that a change touching one of these files stops for the owner because a file in no area counts as tier 3, and the files grouped by folder. Over the limit it says it shows the first 500 of the total. Without a checkout it shows the reason.
+- Each file has an area selector, preselected to the suggestion, and an "Add" button; each folder has "Add all to…" for its files. A file whose name contains `*` or `?` is listed without one, as `setAreaPaths` would read it as a glob.
+- Adding sends `setAreaPaths` with the area's current paths plus the new exact paths, without duplicates, then reads the list again. Nothing is added automatically and no queue item is created.
+
 ## Answering a spec's open questions
 
 On a spec waiting for review, the owner can answer or discard each open question in the web app, then accept the spec (the builder and the reviewer get the answers as binding direction) or ask for a redraft that folds the answers in. This overrides anything above that disagrees. Types: `SpecQuestion`, `SpecQuestionState`, `SettleQuestionInput`, `specQuestions`, `QueueItem.questions`, `WorkSpec.questions`, the `replaced` value of `QueueStatus`, and the `settleSpecQuestion` and `redraftSpec` methods of `ShipyardCore`.

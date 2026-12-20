@@ -1092,6 +1092,38 @@ function createApi(state: MockState) {
       return [200, { project: p }];
     }
 
+    // Tracked files in no area. The checkouts are invented: paperboat has a few, lantern more than the limit.
+    if (a === "projects" && b && c === "unmapped-files" && !d && method === "GET") {
+      const p = project(b);
+      if (!p.repo.path) return [200, { files: [], total: 0, reason: `Project ${b} has no local git checkout (repo.path) to read.` }];
+      const tracked: Record<string, string[]> = {
+        paperboat: ["README.md", "package.json", "scripts/seed.ts", "scripts/what?.sh", "web/admin/index.ts", "web/schemas.ts", "web/storefront/index.ts"],
+        lantern: ["CHANGELOG.md", "README.md", "docs/guide.md", ...Array.from({ length: 520 }, (_, i) => `app/legacy/f${String(i).padStart(3, "0")}.ts`)],
+      };
+      const areas = policy(b).codeAreas;
+      // shortcut: exact paths and "dir/**" only, first area wins; the real core uses matchArea.
+      const areaOf = (file: string) =>
+        areas.find((area) => area.paths.some((x) => (x.endsWith("/**") ? file.startsWith(x.slice(0, -2)) : file === x || file.startsWith(`${x}/`))))?.id;
+      const dir = (file: string) => file.slice(0, Math.max(0, file.lastIndexOf("/")));
+      const files = tracked[b] ?? [];
+      const unmapped = files.filter((file) => !areaOf(file)).sort();
+      const suggest = (file: string) => {
+        const counts = new Map<string, number>();
+        for (const other of files) {
+          const id = dir(other) === dir(file) ? areaOf(other) : undefined;
+          if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
+        }
+        let best: string | undefined;
+        for (const area of areas) if ((counts.get(area.id) ?? 0) > (best ? counts.get(best)! : 0)) best = area.id;
+        return best;
+      };
+      const listed = unmapped.slice(0, 500).map((file) => {
+        const suggestedAreaId = suggest(file);
+        return suggestedAreaId ? { path: file, suggestedAreaId } : { path: file };
+      });
+      return [200, { files: listed, total: unmapped.length }];
+    }
+
     // The owner replaces a code area's paths.
     if (a === "projects" && b && c === "areas" && d && e === "paths" && parts.length === 5 && method === "POST") {
       project(b);
