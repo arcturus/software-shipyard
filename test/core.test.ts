@@ -4797,16 +4797,14 @@ describe("why a change whose files are all tier 1 waits", () => {
     expect(reasonsOf(item)).toEqual([{ code: "outside-commits", text: "its branch holds 2 commit(s) no shipyard agent wrote" }]);
   });
 
-  it("beyond-auto-spec: names the area the automatically accepted spec did not", async () => {
+  it("beyond-auto-spec: a tier 1 area the automatically accepted spec did not name gives no reason and does not hold", async () => {
     await core.updateProject("ship", { automation: { acceptTier1Specs: { enabled: true, budgetUsd: 0 } } }, owner);
     files = { ...files, "lib/extra.md": "extra\n" };
     const { change, item } = await built();
-    expect(item).toMatchObject({ status: "pending", tier: 2 });
-    expect(reasonsOf(item)).toEqual([
-      { code: "beyond-auto-spec", text: "its spec was accepted automatically and the change goes beyond it: it touches lib, which the spec did not name" },
-    ]);
-    // The hold is also added to the escalation text, as before.
-    expect(change.escalated).toContain("automation.acceptTier1Specs");
+    expect(item).toMatchObject({ status: "accepted", tier: 1 });
+    expect(reasonsOf(item)).toBeUndefined();
+    expect(change.escalated).toBeUndefined();
+    expect(change.outsideSpec).toEqual(["lib"]);
   });
 
   /** A tier 1 change that waits for a person only because its review is not of this commit. */

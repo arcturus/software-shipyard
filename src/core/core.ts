@@ -3553,10 +3553,9 @@ export class Core implements ShipyardCore {
       if (tier === 1 && (change.outsideCommits?.length ?? 0) > 0) tier = 2;
       if (byFiles && (change.outsideCommits?.length ?? 0) > 0) reasons.push(outsideCommitsReason(change.outsideCommits!.length));
       const outsideSpec = this.outsideSpec(project.id, work.id, now);
-      // A spec nobody read authorises tier 1 work in the areas it names, and nothing more.
+      // A spec nobody read authorises tier 1 work and nothing more; unnamed tier 1 areas are only listed in outsideSpec.
       if (this.specOf(project.id, work.id)?.acceptance.mode === "auto") {
         const beyond: string[] = [];
-        if (outsideSpec.length > 0) beyond.push(`it touches ${outsideSpec.join(", ")}, which the spec did not name`);
         const notTier1 = [...new Set(now.filter((file) => file.tier !== 1).map((file) => `${file.areaId ?? "(no area)"} at tier ${file.tier}`))];
         if (notTier1.length > 0) beyond.push(`it touches paths not at tier 1: ${notTier1.join(", ")}`);
         if (beyond.length > 0) {
