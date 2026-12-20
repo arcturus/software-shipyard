@@ -70,11 +70,13 @@ import {
   TIER_REVIEW_HELP,
   acceptEffect,
   formatDateTime,
+  firstTierReason,
   formatUsd,
   reviewFamilyOf,
   shortCommit,
   specAssumptionsOf,
   specQuestionsOf,
+  tierReasonsNote,
 } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
@@ -269,6 +271,8 @@ export function QueuePage() {
               // A pending change whose stored branch state stops Accept stands out before it is opened.
               const branchState = item.kind === "change" && item.status === "pending" ? branchStateOf(item.payload) : undefined;
               const branchMark = branchState && blocksAccept(branchState) ? BRANCH_STATE_LABEL[branchState.kind] : undefined;
+              // A tier 2 change whose files are all tier 1 says why it waits.
+              const reason = item.kind === "change" && item.tier === 2 ? firstTierReason(item.payload as Partial<ChangePayload>) : undefined;
               const family = reviewFamilyOf(item.kind);
               const linkClass = ["queue-link", family ? `family-${family}` : "", current ? "current" : ""]
                 .filter(Boolean)
@@ -289,6 +293,7 @@ export function QueuePage() {
                       {KIND_LABEL[item.kind]} · {projectName(item.projectId)}
                       {item.status !== "pending" ? ` · ${item.status}` : ""}
                       {autoAssumptions(item)}
+                      {reason ? ` · waits because ${reason}` : ""}
                     </span>
                   </Link>
                 </li>
@@ -378,6 +383,8 @@ function ItemReviewLoaded({
   const card = spec ? cardOf(spec) : change ? cardOf(change) : undefined;
   // The fields the shipyard stored over their length limit, each marked where it is shown.
   const overruns = spec || change ? overrunsOf(item.payload) : [];
+  // Why a change whose files are all tier 1 still waits, as the core recorded it.
+  const tierNote = change ? tierReasonsNote(change) : undefined;
 
   // A spec, a change and a tier change are read against the project's policy: area names, paths, tiers, caps.
   const needsPolicy = !!spec || isChange || !!tierChange;
@@ -553,6 +560,11 @@ function ItemReviewLoaded({
         <h2 className="item-title">{item.title}</h2>
       )}
 
+      {tierNote ? (
+        <Note tone="info">
+          <Markdown text={tierNote} />
+        </Note>
+      ) : null}
       {card ? <DecisionCardView card={card} overruns={overruns} /> : null}
       {card ? questionsAndAssumptions : null}
 

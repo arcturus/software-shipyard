@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Job } from "../../../src/core/types";
-import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, reviewFamilyOf, totalSpentUsd } from "./model";
+import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, reviewFamilyOf, tierReasonsNote, totalSpentUsd } from "./model";
 
 describe("reviewFamilyOf", () => {
   it("puts the six knowledge kinds in the memory family", () => {
@@ -53,5 +53,44 @@ describe("canRereadIssue", () => {
     expect(canRereadIssue({ source: { type: "manual" }, status: "new" })).toBe(false);
     expect(canRereadIssue({ source: issue, status: "done" })).toBe(false);
     expect(canRereadIssue({ source: issue, status: "dropped" })).toBe(false);
+  });
+});
+
+describe("tierReasonsNote and firstTierReason", () => {
+  const tier1 = [{ path: "docs/a.md", status: "added" as const, areaId: "docs", tier: 1 as const }];
+  const dependency = { code: "dependency" as const, text: "it adds a dependency: `basketeer`" };
+  const review = { code: "not-reviewed" as const, text: "no agent review has passed for this exact commit" };
+
+  it("gives no note when any file is above tier 1, or when no reason was recorded", () => {
+    for (const tier of [2, 3] as const) {
+      const files = [...tier1, { path: "src/b.ts", status: "modified" as const, areaId: "src", tier }];
+      expect(tierReasonsNote({ files, tierReasons: [dependency] })).toBeUndefined();
+      expect(firstTierReason({ files, tierReasons: [dependency] })).toBeUndefined();
+    }
+    expect(tierReasonsNote({ files: tier1, tierReasons: [] })).toBeUndefined();
+    // A change item from before tier reasons.
+    expect(tierReasonsNote({ files: tier1 })).toBeUndefined();
+    expect(firstTierReason({ files: tier1 })).toBeUndefined();
+    expect(tierReasonsNote(undefined)).toBeUndefined();
+  });
+
+  it("says one reason in one sentence", () => {
+    expect(tierReasonsNote({ files: tier1, tierReasons: [dependency] })).toBe(
+      "Every file is in a tier 1 area. This change waits for you because it adds a dependency: `basketeer`.",
+    );
+  });
+
+  it("lists several reasons", () => {
+    expect(tierReasonsNote({ files: tier1, tierReasons: [dependency, review] })).toBe(
+      "Every file is in a tier 1 area. This change waits for you because:\n\n- it adds a dependency: `basketeer`\n- no agent review has passed for this exact commit",
+    );
+  });
+
+  it("shortens the first reason for the queue list", () => {
+    expect(firstTierReason({ files: tier1, tierReasons: [dependency, review] })).toBe("it adds a dependency: basketeer");
+    const long = { code: "escalated" as const, text: `it was escalated to a person: ${"x".repeat(200)}` };
+    const short = firstTierReason({ files: tier1, tierReasons: [long] })!;
+    expect(short).toHaveLength(70);
+    expect(short.endsWith("…")).toBe(true);
   });
 });

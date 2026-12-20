@@ -678,6 +678,31 @@ export interface ChangePayload {
    * stored as the agent wrote it. Cleared by a later round within the limits.
    */
   lengthOverruns?: LengthOverrun[];
+  /**
+   * Why a change whose files are all tier 1 waits for a person, in the order the rules ran. Set only
+   * by the core, again each time it computes the tier. Absent when there is none, and on changes
+   * made before reasons were recorded.
+   */
+  tierReasons?: TierReason[];
+}
+
+/** A rule that kept a change whose files are all tier 1 from merging without a person. */
+export type TierReasonCode =
+  | "checks"
+  | "dependency"
+  | "not-reviewed"
+  | "escalated"
+  | "length-overrun"
+  | "outside-commits"
+  | "beyond-auto-spec"
+  | "conflict-by-hand"
+  | "hand-resolution-failed";
+
+/** One reason a change waits for a person: a stable code and a sentence that names the concrete thing. */
+export interface TierReason {
+  code: TierReasonCode;
+  /** Starts lower case, to follow "This change waits for you because ": "it adds a dependency: `x`". */
+  text: string;
 }
 
 /** The account of one build or revision, kept as written; a later round never rewrites it. */

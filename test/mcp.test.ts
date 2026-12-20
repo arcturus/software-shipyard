@@ -1,6 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { ChangePayload } from "../src/core/types.js";
 import { matchArea } from "../src/mcp/server.js";
 import { createApp } from "../src/server/app.js";
 import { MANAGER_TOKEN, OWNER_TOKEN, SCOPED_TOKEN, TOKENS, seedChange, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
@@ -800,6 +801,20 @@ describe("build under tiers", () => {
       { decision: "accept", note: "The owner said to merge it." },
       MANAGER,
     ]);
+  });
+
+  it("returns why a change whose files are all tier 1 waits, as stored on the item", async () => {
+    const item = seedChange(core, 2);
+    const reasons = [
+      { code: "dependency", text: "it adds a dependency: `basketeer` in `package.json`" },
+      { code: "not-reviewed", text: "no agent review has passed for this exact commit" },
+    ];
+    const payload = item.payload as ChangePayload;
+    item.payload = { ...payload, files: payload.files.map((file) => ({ ...file, tier: 1 as const })), tierReasons: reasons } as ChangePayload;
+    const client = await connect(MANAGER_TOKEN);
+    const got = await callTool(client, "get_queue_item", { projectId: "shipyard", itemId: "q-change" });
+    expect(got.isError).toBe(false);
+    expect(got.data.item.payload.tierReasons).toEqual(reasons);
   });
 
   it("cannot edit a change when deciding, and leaves a tier 3 change to the core's rule", async () => {

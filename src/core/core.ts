@@ -129,6 +129,7 @@ import {
   type SubmitOptions,
   type Tier,
   type TierPayload,
+  type TierReason,
   type TranscriptLine,
   type UpdateProjectInput,
   type WorkChange,
@@ -2913,6 +2914,7 @@ export class Core implements ShipyardCore {
       const computedTier = changeTier(files, checks);
       // A new or changed dependency brings code nobody in the shipyard read: it never merges without a person.
       const tier: Tier = computedTier === 1 && dependencies.added.length + dependencies.changed.length > 0 ? 2 : computedTier;
+      const tierReasons = submitReasons(files, checks, dependencies);
       const ref = { type: "work" as const, id: work.id };
       const round = first || !existing ? 0 : roundsUsed(existing);
       const spec = this.specOf(project.id, work.id);
@@ -2957,6 +2959,7 @@ export class Core implements ShipyardCore {
           reviews: [],
           card,
           ...(overruns.length > 0 ? { lengthOverruns: overruns } : {}),
+          ...(tierReasons.length > 0 ? { tierReasons } : {}),
           account: latest,
           accounts: [entry],
           next: this.hostRepo(project) ? "open-pr" : "review",
@@ -2990,6 +2993,8 @@ export class Core implements ShipyardCore {
         // The mark describes the latest round's text only.
         if (overruns.length > 0) change.lengthOverruns = overruns;
         else delete change.lengthOverruns;
+        if (tierReasons.length > 0) change.tierReasons = tierReasons;
+        else delete change.tierReasons;
         delete change.held;
         // The send-back is answered, and an earlier update no longer describes the head.
         delete change.sentBack;
@@ -3487,12 +3492,24 @@ export class Core implements ShipyardCore {
       // shipyard's own clean, checked update commit when that is all that came after it.
       const reviewed =
         last !== undefined && last.passed === true && (last.headCommit === change.headCommit || (await this.coveredByUpdate(project, change, last)));
+      // Why a change tier 1 by its files waits: every rule that holds is recorded, even after an earlier one raised the tier.
+      const byFiles = allTier1(now);
+      const reasons: TierReason[] = [];
+      if (byFiles && current !== 1) reasons.push(checksReason(change.checks));
+      if (byFiles) reasons.push(...(change.tierReasons ?? []).filter((reason) => reason.code === "dependency"));
       // Without a passed review of exactly this commit, or once escalated, a person decides.
       if (tier === 1 && (change.escalated !== undefined || !reviewed)) tier = 2;
+      if (byFiles && !reviewed) reasons.push({ code: "not-reviewed", text: "no agent review has passed for this exact commit" });
+      if (byFiles && change.escalated !== undefined) reasons.push({ code: "escalated", text: `it was escalated to a person: ${oneLine(change.escalated)}` });
       // An account or card stored over the length limit is kept from tier 1: a person reads it first.
       if (tier === 1 && (change.lengthOverruns?.length ?? 0) > 0) tier = 2;
+      if (byFiles && (change.lengthOverruns?.length ?? 0) > 0) {
+        const fields = change.lengthOverruns!.map((overrun) => `\`${overrun.field}\``).join(", ");
+        reasons.push({ code: "length-overrun", text: `part of its account was stored over the length limit: ${fields}` });
+      }
       // Commits no shipyard agent wrote never merge without a person.
       if (tier === 1 && (change.outsideCommits?.length ?? 0) > 0) tier = 2;
+      if (byFiles && (change.outsideCommits?.length ?? 0) > 0) reasons.push(outsideCommitsReason(change.outsideCommits!.length));
       const outsideSpec = this.outsideSpec(project.id, work.id, now);
       // A spec nobody read authorises tier 1 work in the areas it names, and nothing more.
       if (this.specOf(project.id, work.id)?.acceptance.mode === "auto") {
@@ -3504,11 +3521,14 @@ export class Core implements ShipyardCore {
           if (RESTRICTIVENESS[tier] < RESTRICTIVENESS[2]) tier = 2;
           const hold = `The spec was accepted automatically (automation.acceptTier1Specs), and this change goes beyond it: ${beyond.join("; ")}. It does not merge without a person.`;
           if (!change.escalated?.includes(hold)) change.escalated = change.escalated ? `${change.escalated} ${hold}` : hold;
+          if (byFiles) reasons.push({ code: "beyond-auto-spec", text: `its spec was accepted automatically and the change goes beyond it: ${beyond.join("; ")}` });
         }
       }
       if (blockedNow) tier = 3;
       change.files = now;
       change.tier = tier;
+      if (reasons.length > 0) change.tierReasons = reasons;
+      else delete change.tierReasons;
       change.outsideSpec = outsideSpec;
       const item = this.newChangeItem(work, change, tier, actor, job.id);
       const ref = { type: "item" as const, id: item.id };
@@ -3994,6 +4014,10 @@ export class Core implements ShipyardCore {
     // It comes to a person, whatever its tier.
     const tier: Tier = RESTRICTIVENESS[change.tier] < RESTRICTIVENESS[2] ? 2 : change.tier;
     change.tier = tier;
+    if (allTier1(change.files)) {
+      const reason = `the agent could not resolve its conflicts with "${target}": ${unresolved.join(", ")}`;
+      change.tierReasons = withReason(change.tierReasons, { code: "conflict-by-hand", text: reason });
+    }
     const item = this.newChangeItem(work, change, tier, actor, job.id);
     change.itemId = item.id;
     change.next = "decision";
@@ -4093,6 +4117,7 @@ export class Core implements ShipyardCore {
       change.checks = checked;
       change.tier = tier;
       change.outsideCommits = [...(change.outsideCommits ?? []), ...hand.commits];
+      if (allTier1(files)) change.tierReasons = withReason(change.tierReasons, outsideCommitsReason(change.outsideCommits.length));
       change.handResolution = { ...hand, state: "adopted", checks: checked, checkedAt: this.iso() };
       if (hand.pastRoundLimit) change.roundLimitWaived = true;
       if (change.card) {
@@ -4164,6 +4189,10 @@ export class Core implements ShipyardCore {
     // It comes to a person, whatever its tier.
     const tier: Tier = RESTRICTIVENESS[change.tier] < RESTRICTIVENESS[2] ? 2 : change.tier;
     change.tier = tier;
+    if (allTier1(change.files)) {
+      const reason = `the branch resolved by hand was not adopted: ${oneLine(failure)}`;
+      change.tierReasons = withReason(change.tierReasons, { code: "hand-resolution-failed", text: reason });
+    }
     const item = this.newChangeItem(work, change, tier, actor, job.id);
     change.itemId = item.id;
     change.next = "decision";
@@ -5850,7 +5879,40 @@ function changePayload(change: WorkChange): ChangePayload {
     handResolution: change.handResolution,
     card: change.card,
     lengthOverruns: change.lengthOverruns,
+    tierReasons: change.tierReasons,
   });
+}
+
+/** Whether every file of a change is in a tier 1 area: only then do tier reasons explain why it waits. */
+function allTier1(files: ChangedFile[]): boolean {
+  return files.length > 0 && files.every((file) => file.tier === 1);
+}
+
+/** The reasons a submitted change waits, from its files, checks and dependencies, in the order the rules run. */
+function submitReasons(files: ChangedFile[], checks: CheckResult[], dependencies: { added: string[]; changed: string[] }): TierReason[] {
+  if (!allTier1(files)) return [];
+  const reasons: TierReason[] = [];
+  if (changeTier(files, checks) !== 1) reasons.push(checksReason(checks));
+  const parts = [
+    ...(dependencies.added.length > 0 ? [`it adds a dependency: ${dependencies.added.join(", ")}`] : []),
+    ...(dependencies.changed.length > 0 ? [`it changes a dependency's version: ${dependencies.changed.join(", ")}`] : []),
+  ];
+  if (parts.length > 0) reasons.push({ code: "dependency", text: parts.join("; ") });
+  return reasons;
+}
+
+function checksReason(checks: CheckResult[]): TierReason {
+  const failed = checks.filter((check) => !check.ok).map((check) => `\`${check.command}\``);
+  return { code: "checks", text: `its checks failed or did not run: ${failed.length > 0 ? failed.join(", ") : "no check ran"}` };
+}
+
+function outsideCommitsReason(count: number): TierReason {
+  return { code: "outside-commits", text: `its branch holds ${count} commit(s) no shipyard agent wrote` };
+}
+
+/** `reasons` with `reason` last, replacing an earlier one with the same code. */
+function withReason(reasons: TierReason[] | undefined, reason: TierReason): TierReason[] {
+  return [...(reasons ?? []).filter((other) => other.code !== reason.code), reason];
 }
 
 /** Why accepting failed when a change's branch moved since its review, and what the owner can do. */
