@@ -39,6 +39,7 @@ import {
   type JobHandler,
   type Project,
   type PullRequestRef,
+  type QueueItem,
   type ReviewInput,
   type ShipyardCore,
   type SpecPayload,
@@ -4551,5 +4552,322 @@ describe("the shipyard's hosts", () => {
       expect(forShipyard.message).toBe(forProject.message);
     }
     expect(fs.existsSync(shipyardFile())).toBe(false);
+  });
+});
+
+describe("why a change whose files are all tier 1 waits", () => {
+  const passedChecks: CheckResult[] = [{ command: "npm test", ok: true, exitCode: 0, durationMs: 5, outputTail: "ok" }];
+  const failedChecks: CheckResult[] = [{ command: "npm test", ok: false, exitCode: 1, durationMs: 5, outputTail: "1 failed" }];
+  const pass: ReviewInput = { summary: "Fine.", findings: [], criteria: [{ criterion: "It greets", met: true, evidence: "docs" }] };
+  const fail: ReviewInput = {
+    summary: "Not yet.",
+    findings: [{ severity: "blocking", title: "Wrong", detail: "No." }],
+    criteria: [{ criterion: "It greets", met: false, evidence: "No." }],
+  };
+  const dependency = JSON.stringify({ name: "docs", dependencies: { basketeer: "^1.0.0" } });
+  /** What the build writes, by repo path, and what it submits. */
+  let files: Record<string, string>;
+  let checks: CheckResult[];
+  let account: string;
+  let reviewOf: (round: number) => ReviewInput;
+  /** What the revise job writes. */
+  let revised: Record<string, string>;
+  /** Edits the stored change just before the merge step reads it, to trigger one rule alone. */
+  let tamper: ((change: WorkChange) => void) | undefined;
+  /** Whether the checks the adopt task runs pass. */
+  let adoptOk: boolean;
+
+  const wid = (ctx: JobContext): string => String(ctx.job.params?.workItemId);
+  const changeFile = (workItemId: string) => path.join(yard(), "projects", "ship", "work", workItemId, "change.yaml");
+  const chain: JobHandler[] = [
+    {
+      type: "build",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        const workspace = await ctx.openWorkspace(id);
+        for (const [file, text] of Object.entries(files)) write(workspace.path, file, text);
+        await ctx.commitWorkspace(id, "Build");
+        await ctx.submitChange(id, { account, checks }, { acceptOverLimit: true });
+        return { summary: "built" };
+      },
+    },
+    {
+      type: "review",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        const change = await ctx.getChange(id);
+        await ctx.getWorkspace(id);
+        await ctx.recordReview(id, reviewOf(change.reviews.length + 1));
+        return { summary: "reviewed" };
+      },
+    },
+    {
+      type: "revise",
+      run: async (ctx) => {
+        const id = wid(ctx);
+        const workspace = await ctx.getWorkspace(id, { reset: true });
+        for (const [file, text] of Object.entries(revised)) {
+          if (text === "") fs.rmSync(path.join(workspace.path, file));
+          else write(workspace.path, file, text);
+        }
+        await ctx.commitWorkspace(id, "Revise");
+        await ctx.submitChange(id, { account: "Revised.", checks: passedChecks });
+        return { summary: "revised" };
+      },
+    },
+    {
+      type: "merge",
+      usesWorker: false,
+      run: async (ctx) => {
+        const id = wid(ctx);
+        if (tamper) {
+          const change = parseYaml(fs.readFileSync(changeFile(id), "utf8")) as WorkChange;
+          tamper(change);
+          fs.writeFileSync(changeFile(id), stringifyYaml(change));
+        }
+        const result = await ctx.finalizeChange(id, { check: async () => passedChecks });
+        return { summary: result.merged ? "merged" : "not merged" };
+      },
+    },
+    createAdoptHandler({
+      runner: {
+        run: async (command) => ({ command, ok: adoptOk, exitCode: adoptOk ? 0 : 1, durationMs: 1, outputTail: adoptOk ? "ok" : "1 test failed" }),
+      },
+    }),
+  ];
+
+  function git(args: string[], cwd = repoPath): string {
+    return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", ...args], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+      .toString()
+      .trim();
+  }
+
+  function write(root: string, file: string, text: string): void {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  }
+
+  const yard = () => path.join(path.dirname(yardPath), "reasons-yard");
+
+  /** Waits until the work item's chain has stopped: done or waiting for a person. */
+  async function stopped(workItemId: string): Promise<WorkChange> {
+    for (let i = 0; i < 1500; i++) {
+      const jobs = (await core.listJobs({ projectId: "ship" })).filter((job) => job.params?.workItemId === workItemId);
+      const change = (await core.getWorkItem("ship", workItemId)).change;
+      if (!jobs.some((job) => job.status === "queued" || job.status === "running") && change) {
+        if (change.next === null || change.next === "decision" || change.held !== undefined) return change;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`the chain of ${workItemId} did not stop`);
+  }
+
+  /** Builds a change for a spec naming `docs` until it stops, and gives its latest change item. */
+  async function built(): Promise<{ change: WorkChange; item: QueueItem }> {
+    const work = await core.createWorkItem("ship", { title: "Greet", intent: "x" }, owner);
+    const spec = await core.propose(
+      "ship",
+      {
+        kind: "spec",
+        title: "Spec: greet",
+        body: "b",
+        payload: { workItemId: work.id, acceptanceCriteria: ["It greets"], areaIds: ["docs"], tier: 1, openQuestions: [], outOfScope: [], memoryRefs: [] },
+      },
+      agent,
+    );
+    if ((await core.getQueueItem("ship", spec.id)).status === "pending") await core.decideQueueItem("ship", spec.id, { decision: "accept" }, owner);
+    await core.startJob({ projectId: "ship", type: "build", budgetUsd: 5, params: { workItemId: work.id } }, owner);
+    const change = await stopped(work.id);
+    const merged = async () =>
+      (await core.listQueue({ projectId: "ship", kind: "change", status: "accepted" })).find((item) => (item.payload as ChangePayload).workItemId === work.id)!;
+    const item = change.itemId ? await core.getQueueItem("ship", change.itemId) : await merged();
+    return { change, item };
+  }
+
+  const reasonsOf = (item: QueueItem) => (item.payload as ChangePayload).tierReasons;
+
+  beforeEach(async () => {
+    await shutdownCore(core);
+    git(["init", "-q", "-b", "main"]);
+    write(repoPath, "docs/readme.md", "# Readme\n");
+    git(["add", "-A"]);
+    git(["commit", "-q", "-m", "first"]);
+    files = { "docs/readme.md": "# Readme\nfrom the change\n" };
+    checks = passedChecks;
+    account = "Done.";
+    reviewOf = () => pass;
+    revised = { "docs/notes.md": "more\n" };
+    tamper = undefined;
+    adoptOk = true;
+    core = await createCore({ yardPath: yard(), worker: fakeWorker, handlers: chain });
+    await core.createProject({ id: "ship", name: "Ship", owner: { name: "F" }, entry: "relearn", repo: { path: repoPath }, mode: { access: "act" } }, owner);
+    await core.updateProject("ship", { build: { setup: [], checks: ["npm test"] } }, owner);
+    for (const id of ["docs", "lib"]) {
+      const area = await core.propose("ship", { kind: "area", title: id, body: "", payload: { id, name: id, paths: [id], description: id } }, agent);
+      await core.decideQueueItem("ship", area.id, { decision: "accept" }, owner);
+      const tier = await core.propose(
+        "ship",
+        { kind: "tier", title: `${id} tier`, body: "", payload: { target: { type: "code", areaId: id }, from: 0, to: 1 } },
+        agent,
+      );
+      await core.decideQueueItem("ship", tier.id, { decision: "accept" }, owner);
+    }
+  });
+
+  it("a change merged automatically at tier 1 has no reasons", async () => {
+    const { change, item } = await built();
+    expect(change.next).toBeNull();
+    expect(item).toMatchObject({ status: "accepted", tier: 1 });
+    expect(change.tierReasons).toBeUndefined();
+    expect(reasonsOf(item)).toBeUndefined();
+  });
+
+  it("dependency: names the package it adds", async () => {
+    files = { ...files, "docs/package.json": dependency };
+    const { item } = await built();
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)).toEqual([{ code: "dependency", text: "it adds a dependency: `basketeer` in `docs/package.json`" }]);
+  });
+
+  it("checks: names the check that failed", async () => {
+    checks = failedChecks;
+    const { item } = await built();
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)).toEqual([{ code: "checks", text: "its checks failed or did not run: `npm test`" }]);
+  });
+
+  it("not-reviewed: no passed review of this exact commit", async () => {
+    tamper = (change) => {
+      change.reviews[change.reviews.length - 1]!.headCommit = "0".repeat(40);
+    };
+    const { item } = await built();
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)).toEqual([{ code: "not-reviewed", text: "no agent review has passed for this exact commit" }]);
+  });
+
+  it("escalated: gives the escalation text", async () => {
+    tamper = (change) => {
+      change.escalated = "The agent review did not pass after 3 rounds; 1 blocking finding(s) remain. A person has to decide.";
+    };
+    const { item } = await built();
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)).toEqual([
+      { code: "escalated", text: "it was escalated to a person: The agent review did not pass after 3 rounds; 1 blocking finding(s) remain. A person has to decide." },
+    ]);
+  });
+
+  it("length-overrun: names the field stored over its limit", async () => {
+    account = Array.from({ length: lengthCeiling(TEXT_LIMITS.builderAccountWords) + 3 }, (_, i) => `w${i}`).join(" ");
+    const { item } = await built();
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)).toEqual([{ code: "length-overrun", text: "part of its account was stored over the length limit: `account`" }]);
+  });
+
+  it("outside-commits: counts the commits no shipyard agent wrote", async () => {
+    tamper = (change) => {
+      change.outsideCommits = [
+        { sha: "a".repeat(40), author: "Pat Person", subject: "One" },
+        { sha: "b".repeat(40), author: "Pat Person", subject: "Two" },
+      ];
+    };
+    const { item } = await built();
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)).toEqual([{ code: "outside-commits", text: "its branch holds 2 commit(s) no shipyard agent wrote" }]);
+  });
+
+  it("beyond-auto-spec: names the area the automatically accepted spec did not", async () => {
+    await core.updateProject("ship", { automation: { acceptTier1Specs: { enabled: true, budgetUsd: 0 } } }, owner);
+    files = { ...files, "lib/extra.md": "extra\n" };
+    const { change, item } = await built();
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)).toEqual([
+      { code: "beyond-auto-spec", text: "its spec was accepted automatically and the change goes beyond it: it touches lib, which the spec did not name" },
+    ]);
+    // The hold is also added to the escalation text, as before.
+    expect(change.escalated).toContain("automation.acceptTier1Specs");
+  });
+
+  /** A tier 1 change that waits for a person only because its review is not of this commit. */
+  async function waiting(): Promise<{ workItemId: string; itemId: string; worktree: string }> {
+    tamper = (change) => {
+      change.reviews[change.reviews.length - 1]!.headCommit = "0".repeat(40);
+    };
+    const { change, item } = await built();
+    expect(reasonsOf(item)!.map((reason) => reason.code)).toEqual(["not-reviewed"]);
+    // The ended merge job gives up the project's slot just after the change reaches a person.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return { workItemId: change.workItemId, itemId: item.id, worktree: path.join(yard(), ".state", "worktrees", "ship", change.workItemId) };
+  }
+
+  it("conflict-by-hand: names the target and the files still in conflict", async () => {
+    revised = {};
+    const { workItemId, itemId } = await waiting();
+    write(repoPath, "docs/readme.md", "# Readme\nfrom main\n");
+    git(["commit", "-q", "-am", "main moves"]);
+    await expectCode(core.decideQueueItem("ship", itemId, { decision: "accept" }, owner), "conflict");
+    await core.resolveChangeConflicts("ship", itemId, owner);
+
+    const after = await stopped(workItemId);
+    expect(after.conflict).toMatchObject({ byHand: true });
+    const item = await core.getQueueItem("ship", after.itemId!);
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)).toEqual([
+      { code: "conflict-by-hand", text: 'the agent could not resolve its conflicts with "main": docs/readme.md' },
+    ]);
+  }, 30_000);
+
+  it("hand-resolution-failed: gives the check that failed on the branch resolved by hand", async () => {
+    adoptOk = false;
+    const { workItemId, itemId, worktree } = await waiting();
+    write(worktree, "docs/readme.md", "# Readme\nbroken by hand\n");
+    const as = ["-c", "user.name=Pat Person", "-c", "user.email=pat@localhost", "-c", "commit.gpgsign=false"];
+    execFileSync("git", [...as, "commit", "-q", "-am", "Break it by hand"], { cwd: worktree, stdio: ["ignore", "pipe", "pipe"] });
+    const tip = git(["rev-parse", "HEAD"], worktree).slice(0, 12);
+    await core.resolvedByHand("ship", itemId, owner);
+
+    const after = await stopped(workItemId);
+    expect(after.handResolution).toMatchObject({ state: "failed" });
+    const item = await core.getQueueItem("ship", after.itemId!);
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)).toHaveLength(1);
+    expect(reasonsOf(item)![0]).toMatchObject({ code: "hand-resolution-failed" });
+    expect(reasonsOf(item)![0]!.text).toContain(`the branch resolved by hand was not adopted: 1 of 1 setup or check command(s) failed on ${tip}: \`npm test\``);
+  }, 30_000);
+
+  it("a dependency and an unpassed review: both reasons, the dependency first", async () => {
+    files = { ...files, "docs/package.json": dependency };
+    tamper = (change) => {
+      change.reviews[change.reviews.length - 1]!.headCommit = "0".repeat(40);
+    };
+    const { item } = await built();
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)!.map((reason) => reason.code)).toEqual(["dependency", "not-reviewed"]);
+  });
+
+  it("a revision that drops the dependency, and a review that then passes, leave no reason on the next item", async () => {
+    files = { ...files, "docs/package.json": dependency };
+    reviewOf = (round) => (round === 1 ? fail : pass);
+    revised = { "docs/package.json": "" };
+    const { change, item } = await built();
+    expect(change.reviews).toHaveLength(2);
+    expect(item).toMatchObject({ status: "accepted", tier: 1 });
+    expect(change.tierReasons).toBeUndefined();
+    expect(reasonsOf(item)).toBeUndefined();
+  });
+
+  it("a change with a file above tier 1 records no reason", async () => {
+    const policy = await core.propose(
+      "ship",
+      { kind: "tier", title: "lib tier", body: "", payload: { target: { type: "code", areaId: "lib" }, from: 1, to: 2 } },
+      agent,
+    );
+    if (policy.status === "pending") await core.decideQueueItem("ship", policy.id, { decision: "accept" }, owner);
+    files = { ...files, "lib/extra.md": "extra\n", "docs/package.json": dependency };
+    const { item } = await built();
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)).toBeUndefined();
   });
 });

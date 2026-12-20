@@ -1,5 +1,6 @@
 import type {
   Actor,
+  ChangePayload,
   ChangeTask,
   GuideRole,
   Job,
@@ -429,6 +430,33 @@ export function formatUsd(value: number): string {
  */
 export function totalSpentUsd(jobs: readonly Job[]): number {
   return Math.round(jobs.reduce((sum, job) => sum + job.spentUsd, 0) * 1e6) / 1e6;
+}
+
+/** The part of a change payload the tier note reads; an item from before tier reasons has none. */
+type TierReasonsOf = Partial<Pick<ChangePayload, "files" | "tierReasons">> | undefined;
+
+/** The reasons to show: only when every file is tier 1 (otherwise the file list explains the tier) and some were recorded. */
+function shownTierReasons(payload: TierReasonsOf): string[] {
+  const files = Array.isArray(payload?.files) ? payload.files : [];
+  const reasons = Array.isArray(payload?.tierReasons) ? payload.tierReasons : [];
+  if (files.length === 0 || files.some((file) => file.tier !== 1)) return [];
+  return reasons.map((reason) => reason.text);
+}
+
+/** The note above a change's card, in markdown, saying why a change whose files are all tier 1 waits; undefined when there is none. */
+export function tierReasonsNote(payload: TierReasonsOf): string | undefined {
+  const reasons = shownTierReasons(payload);
+  const lead = "Every file is in a tier 1 area. This change waits for you because";
+  if (reasons.length === 0) return undefined;
+  if (reasons.length === 1) return `${lead} ${reasons[0]}.`;
+  return [`${lead}:`, "", ...reasons.map((reason) => `- ${reason}`)].join("\n");
+}
+
+/** The first reason, shortened to `max` characters and without code marks, for the queue list. */
+export function firstTierReason(payload: TierReasonsOf, max = 70): string | undefined {
+  const first = shownTierReasons(payload)[0]?.replace(/`/g, "");
+  if (first === undefined) return undefined;
+  return first.length > max ? `${first.slice(0, max - 1).trimEnd()}…` : first;
 }
 
 export function shortCommit(commit: string | undefined): string {
