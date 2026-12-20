@@ -21,6 +21,7 @@ import {
   type StagedImage,
   type SubmitOptions,
   type WorkChange,
+  type WorkerFetch,
   type WorkerResult,
 } from "../core/types.js";
 
@@ -110,6 +111,10 @@ export async function runWorkerTask<T>(
     repairRound?: number;
     /** Files outside `cwd` the agent may Read: the work item's staged images. */
     readFiles?: string[];
+    /** read-only only: directories outside `cwd` the agent may read. Only the shape job passes one. */
+    readRoots?: string[];
+    /** read-only only: the `fetch_url` tool and its hosts. Only the shape job passes it. */
+    fetch?: WorkerFetch;
   },
 ): Promise<{ output: T; result: WorkerResult }> {
   if (ctx.remainingBudgetUsd() <= 0) throw new BudgetStop();
@@ -124,6 +129,8 @@ export async function runWorkerTask<T>(
       ...(options.writeGuard ? { writeGuard: options.writeGuard } : {}),
       ...(options.sandbox && options.access === "write" ? { sandbox: options.sandbox } : {}),
       ...(options.readFiles?.length ? { readFiles: options.readFiles } : {}),
+      ...(options.readRoots?.length && options.access !== "write" ? { readRoots: options.readRoots } : {}),
+      ...(options.fetch && options.access !== "write" ? { fetch: options.fetch } : {}),
       outputSchema: options.jsonSchema,
       budgetUsd: ctx.remainingBudgetUsd(),
       maxTurns: options.maxTurns,

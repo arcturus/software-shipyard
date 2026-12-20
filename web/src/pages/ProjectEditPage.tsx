@@ -911,12 +911,23 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
               hosts listed here.
             </p>
           </Note>
+          <Note tone="info">
+            <p>
+              <strong>The shaping agent reads public pages on these hosts.</strong> Whether or not the shell is on, when
+              this list is not empty the agent that drafts a spec can read public <code>https</code> pages on these
+              hosts, such as a library's README, to answer a question the request raises. The shipyard makes each
+              request itself: <code>GET</code> only, no token or cookie, redirects only to listed hosts, no private
+              addresses, at most 30 requests per job of 2 MB and 20 seconds each. Each request is in the job's log.
+            </p>
+          </Note>
           <Note tone="warn">
             <p>
               <strong>A listed host that accepts uploads can be used to send your source code out.</strong> The
               commands can read the whole worktree, so list only hosts you need, such as a package registry, and
               never a host where anyone can publish or paste. A change in which the agent adds a package or changes a
-              version in a <code>package.json</code> says so on its card and never merges without a person.
+              version in a <code>package.json</code> says so on its card and never merges without a person. The same
+              holds for reading: a page or an issue could trick the shaping agent into putting private text in an
+              address on a listed host, and a host that logs requests would receive it.
             </p>
           </Note>
         </Fieldset>

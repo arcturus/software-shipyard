@@ -112,6 +112,8 @@ export interface StubOptions {
   proposeCheck?: (input: ProposeInput, n: number) => void;
   /** Image links by work item id: stageImages writes one PNG per link into a temp folder, as the core does. */
   images?: Record<string, string[]>;
+  /** The project's directory in the yard, as the core sets it on every job. */
+  projectYardDir?: string;
 }
 
 export type SubmitInput = Parameters<JobContext["submitChange"]>[1];
@@ -270,6 +272,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
         return { path: file, link };
       });
     },
+    ...(options.projectYardDir ? { projectYardDir: options.projectYardDir } : {}),
     createWorkItem: async (input: CreateWorkItemInput) => {
       created.push(input);
       const source = input.source ?? { type: "manual" };

@@ -5160,6 +5160,7 @@ export class Core implements ShipyardCore {
             return { path: target, link: image.link };
           });
         },
+        projectYardDir: path.join(this.yard.root, "projects", project.id),
         createWorkItem: (input) => this.createWorkItem(project.id, input, actor),
         setWorkStatus: (workItemId, status) => this.setWorkStatus(project.id, workItemId, status, actor),
         setProposedTier: (areaId, tier, evidence) => this.setProposedTier(project.id, areaId, tier, evidence, actor),

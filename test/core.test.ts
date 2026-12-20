@@ -1954,7 +1954,9 @@ describe("reading a work item's issue again", () => {
     it("copies the images outside the yard for a job's agents, and removes the copy when the job ends", async () => {
       const work = await withImages([{ link: LINK, type: "image/png", data: PNG }]);
       let staged: { path: string; link: string }[] = [];
+      let yardDir: string | undefined;
       run = async (ctx) => {
+        yardDir = ctx.projectYardDir;
         staged = await ctx.stageImages!(work.id);
         expect(fs.readFileSync(staged[0]!.path)).toEqual(Buffer.from(PNG));
         return { summary: "read" };
@@ -1964,6 +1966,8 @@ describe("reading a work item's issue again", () => {
       expect(path.relative(yardPath, staged[0]!.path).startsWith("..")).toBe(true);
       expect(path.relative(repoPath, staged[0]!.path).startsWith("..")).toBe(true);
       expect(fs.existsSync(path.dirname(staged[0]!.path))).toBe(false);
+      // The project's own directory in the yard, which only the shape job passes on to its agent.
+      expect(yardDir).toBe(path.join(yardPath, "projects", "mike"));
     });
 
     it("the gh reader downloads the images of the issue it reads", async () => {
