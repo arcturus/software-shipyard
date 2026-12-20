@@ -151,11 +151,13 @@ export function buildInstructions(input: {
   rejected: RejectedChange[];
   /** The work item's images, copied for this job. */
   images?: readonly StagedImage[];
+  /** The project's effective hosts (`JobContext.allowedDomains`). */
+  allowedDomains: readonly string[];
   marker?: string;
 }): string {
   const { project, item, spec, areas, cited, decisions, rejected } = input;
   const checks = project.build?.checks ?? [];
-  const sandbox = sandboxOf(project);
+  const sandbox = sandboxOf(project, input.allowedDomains);
   const closed = areas.filter((area) => area.tierInEffect === 0);
   const citedIds = new Set(cited.map(({ entry }) => `${entry.kind}/${entry.id}`));
   const otherDecisions = decisions.filter((entry) => !citedIds.has(`decision/${entry.id}`));
@@ -335,9 +337,9 @@ export function buildInstructions(input: {
 
 // ----------------------------------------------------------------- helpers
 
-/** The project's sandbox setting when it is on; undefined when it is absent or off. */
-export function sandboxOf(project: Project): SandboxSettings | undefined {
-  return project.sandbox?.enabled === true ? project.sandbox : undefined;
+/** The sandbox with the effective hosts when the project's sandbox is on; undefined when it is absent or off. */
+export function sandboxOf(project: Project, allowedDomains: readonly string[]): SandboxSettings | undefined {
+  return project.sandbox?.enabled === true ? { enabled: true, allowedDomains: [...allowedDomains] } : undefined;
 }
 
 /** What a build or revise agent with the sandboxed shell is told under "Checks", in place of "you cannot run anything". */
@@ -471,13 +473,14 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
           decisions,
           rejected,
           images,
+          allowedDomains: ctx.allowedDomains,
         }),
         ctx.guides,
         "build",
       );
 
       const writeGuard = writeGuardFor(ctx, workspace, deps.isIgnored);
-      const sandbox = sandboxOf(ctx.project);
+      const sandbox = sandboxOf(ctx.project, ctx.allowedDomains);
 
       const runAgent = async (instructions: string, repairRound?: number): Promise<BuildOutput> => {
         const { output } = await runWorkerTask(ctx, {

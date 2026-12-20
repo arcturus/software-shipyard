@@ -972,6 +972,9 @@ function createApi(state: MockState) {
   /** Work items whose issue was already read again: their pretend edit is in. */
   const reread = new Set<string>();
 
+  /** The shipyard's hosts, as in `shipyard.yaml`. */
+  let shipyardHosts: string[] = [];
+
   /** Returns [status, body]. */
   return function route(method: string, url: URL, body: unknown): [number, unknown] {
     const parts = url.pathname.replace(/^\/api\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
@@ -979,6 +982,11 @@ function createApi(state: MockState) {
     const [a, b, c, d, e] = parts;
 
     if (method === "GET" && a === "me" && !b) return [200, { actor: OWNER }];
+
+    if (a === "shipyard" && b === "settings" && !c) {
+      if (method === "PUT") shipyardHosts = [...new Set((body as { allowedDomains: string[] }).allowedDomains.map((d) => d.trim().toLowerCase()).filter(Boolean))];
+      if (method === "GET" || method === "PUT") return [200, { settings: { allowedDomains: shipyardHosts } }];
+    }
 
     if (a === "projects" && !b) {
       if (method === "GET") {

@@ -165,6 +165,9 @@ export const projectGuidesSchema = z.strictObject({
   review: z.array(z.string().min(1)).optional(),
 });
 
+/** Form only: the core checks each host again, and decides who may change the shipyard's hosts. */
+export const shipyardSettingsSchema = z.strictObject({ allowedDomains: z.array(z.string()) });
+
 export const guideDecisionSchema = z.strictObject({
   decision: z.enum(["accept", "reject"]),
   note: z.string().optional(),

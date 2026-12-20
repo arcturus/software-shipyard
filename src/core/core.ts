@@ -116,6 +116,7 @@ import {
   type SentBack,
   type SettleAssumptionInput,
   type SettleQuestionInput,
+  type ShipyardSettings,
   type ShipyardCore,
   type SkippedImage,
   type StagedImage,
@@ -5071,6 +5072,38 @@ export class Core implements ShipyardCore {
     return { ...meta, projectId: "", evidence: meta.evidence ?? [], body };
   }
 
+  // ------------------------------------------------------------ shipyard settings
+
+  async getShipyardSettings(): Promise<ShipyardSettings> {
+    if (!this.yard.exists(SHIPYARD_FILE)) return { allowedDomains: [] };
+    const settings = this.yard.readYaml<{ allowedDomains?: unknown } | null>(SHIPYARD_FILE);
+    // A hand-edited file gets the same checks as the owner's input: a bad entry fails the job, never widens the sandbox.
+    return { allowedDomains: checkDomains(settings?.allowedDomains) };
+  }
+
+  async setShipyardHosts(domains: string[], actor: Actor): Promise<ShipyardSettings> {
+    ownerOnly(actor, "change the shipyard's allowed hosts");
+    const next = checkDomains(domains);
+    return this.yard.exclusive(async () => {
+      const before = (await this.getShipyardSettings()).allowedDomains;
+      const added = next.filter((domain) => !before.includes(domain));
+      const removed = before.filter((domain) => !next.includes(domain));
+      if (JSON.stringify(before) === JSON.stringify(next)) return { allowedDomains: before };
+      const settings: ShipyardSettings = { allowedDomains: next };
+      this.yard.writeYaml(settings, SHIPYARD_FILE);
+      this.record({
+        actor,
+        action: "shipyard.hosts-updated",
+        subject: "shipyard",
+        detail: [added.length ? `added ${added.join(", ")}` : "", removed.length ? `removed ${removed.join(", ")}` : ""]
+          .filter(Boolean)
+          .join("; ") || "reordered",
+      });
+      await this.yard.commit(`shipyard.hosts-updated by ${describe(actor)}`);
+      return settings;
+    });
+  }
+
   // ------------------------------------------------------------ job runner
 
   /**
@@ -5115,9 +5148,12 @@ export class Core implements ShipyardCore {
           }
         }
       };
+      // Read for each job, so a change to the shipyard's hosts reaches the next job without a restart.
+      const shipyardHosts = (await this.getShipyardSettings()).allowedDomains;
       const ctx: JobContext = {
         job,
         project,
+        allowedDomains: [...new Set([...shipyardHosts, ...(project.sandbox?.allowedDomains ?? [])])],
         policy: this.loadPolicy(project.id),
         worker: this.worker,
         actor,
@@ -6359,13 +6395,21 @@ function checkSchedule(schedule: unknown): ScheduleSettings {
 /** A host name of letters, digits and dashes, optionally after a leading `*.`; nothing else. */
 const SANDBOX_DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
+/** The shipyard-wide settings, at the root of the yard. */
+const SHIPYARD_FILE = "shipyard.yaml";
+
 /** The sandbox setting: enabled, and hosts that are exact names or a leading wildcard. No scheme, path, port or bare `*`. */
 function checkSandbox(sandbox: unknown): SandboxSettings {
   const entry = sandbox as { enabled?: unknown; allowedDomains?: unknown } | null;
   if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") {
     throw new ShipyardError("invalid", "The sandbox setting needs enabled (true or false) and allowedDomains.");
   }
-  const domains = entry.allowedDomains ?? [];
+  return { enabled: entry.enabled, allowedDomains: checkDomains(entry.allowedDomains) };
+}
+
+/** Allowed hosts, a project's or the shipyard's: trimmed, lower case, without duplicates. Missing means none. */
+function checkDomains(value: unknown): string[] {
+  const domains = value ?? [];
   if (!Array.isArray(domains) || !domains.every((domain) => typeof domain === "string")) {
     throw new ShipyardError("invalid", "The sandbox's allowed domains must be a list of host names.");
   }
@@ -6378,7 +6422,7 @@ function checkSandbox(sandbox: unknown): SandboxSettings {
       );
     }
   }
-  return { enabled: entry.enabled, allowedDomains: [...new Set(cleaned)] };
+  return [...new Set(cleaned)];
 }
 
 /** Whole minutes since 1970-01-01 UTC. */

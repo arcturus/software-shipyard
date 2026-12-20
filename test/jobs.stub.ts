@@ -114,6 +114,8 @@ export interface StubOptions {
   images?: Record<string, string[]>;
   /** The project's directory in the yard, as the core sets it on every job. */
   projectYardDir?: string;
+  /** The shipyard's hosts; the stub puts them before the project's own, as the core does. */
+  shipyardHosts?: string[];
 }
 
 export type SubmitInput = Parameters<JobContext["submitChange"]>[1];
@@ -231,6 +233,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
   const ctx: JobContext = {
     job,
     project,
+    allowedDomains: [...new Set([...(options.shipyardHosts ?? []), ...(project.sandbox?.allowedDomains ?? [])])],
     policy,
     worker,
     actor,

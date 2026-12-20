@@ -4444,3 +4444,112 @@ describe("mapping new files after a merge", () => {
     });
   });
 });
+
+describe("the shipyard's hosts", () => {
+  /** The effective hosts the next relearn-map job of "mike" receives. */
+  async function hostsOfNextJob(): Promise<string[]> {
+    let seen: string[] | undefined;
+    run = async (ctx) => {
+      seen = ctx.allowedDomains;
+      return { summary: "done" };
+    };
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    expect(job.status).toBe("succeeded");
+    return seen!;
+  }
+
+  async function errorOf(promise: Promise<unknown>): Promise<ShipyardError> {
+    const error = await promise.then(() => undefined, (caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ShipyardError);
+    return error as ShipyardError;
+  }
+
+  const shipyardFile = () => path.join(yardPath, "shipyard.yaml");
+
+  it("are none without shipyard.yaml, so a job gets exactly the project's own hosts", async () => {
+    await makeProject();
+    expect(await core.getShipyardSettings()).toEqual({ allowedDomains: [] });
+    expect(await hostsOfNextJob()).toEqual([]);
+    await core.updateProject("mike", { sandbox: { enabled: false, allowedDomains: ["registry.npmjs.org", "*.npmjs.org"] } }, owner);
+    expect(await hostsOfNextJob()).toEqual(["registry.npmjs.org", "*.npmjs.org"]);
+    expect(fs.existsSync(shipyardFile())).toBe(false);
+  });
+
+  it("come first in every job's hosts, without duplicates, and are never written into the project file", async () => {
+    await makeProject();
+    await core.setShipyardHosts(["github.com", "registry.npmjs.org"], owner);
+    expect(await hostsOfNextJob()).toEqual(["github.com", "registry.npmjs.org"]);
+    await core.updateProject("mike", { sandbox: { enabled: true, allowedDomains: ["registry.npmjs.org", "example.org"] } }, owner);
+    expect(await hostsOfNextJob()).toEqual(["github.com", "registry.npmjs.org", "example.org"]);
+    expect((await core.getProject("mike")).sandbox?.allowedDomains).toEqual(["registry.npmjs.org", "example.org"]);
+    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).not.toContain("github.com");
+  });
+
+  it("are read again for each job, so a change to shipyard.yaml reaches the next job", async () => {
+    await makeProject();
+    fs.writeFileSync(shipyardFile(), stringifyYaml({ allowedDomains: ["github.com"] }));
+    expect(await hostsOfNextJob()).toEqual(["github.com"]);
+    fs.writeFileSync(shipyardFile(), stringifyYaml({ allowedDomains: ["api.github.com", "raw.githubusercontent.com"] }));
+    expect(await hostsOfNextJob()).toEqual(["api.github.com", "raw.githubusercontent.com"]);
+  });
+
+  it("cannot be taken away by anything in the project file", async () => {
+    await makeProject();
+    await core.setShipyardHosts(["github.com"], owner);
+    const file = path.join(yardPath, "projects/mike/project.yaml");
+    const project = parseYaml(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    const contents: Record<string, unknown>[] = [
+      {},
+      { sandbox: { enabled: false, allowedDomains: [] } },
+      { sandbox: { enabled: true, allowedDomains: ["github.com"] } },
+      { sandbox: { enabled: true, allowedDomains: [], shipyardHosts: false, exclude: ["github.com"] }, allowedDomains: [], shipyard: null },
+    ];
+    for (const extra of contents) {
+      fs.writeFileSync(file, stringifyYaml({ ...project, ...extra }));
+      expect((await hostsOfNextJob())[0], JSON.stringify(extra)).toBe("github.com");
+    }
+  });
+
+  it("are set by the owner in the web app: shipyard.yaml is written, committed and logged with the hosts added and removed", async () => {
+    const commits = commitCount();
+    const saved = await core.setShipyardHosts([" GitHub.com ", "api.github.com", "github.com", ""], owner);
+    expect(saved).toEqual({ allowedDomains: ["github.com", "api.github.com"] });
+    expect(parseYaml(fs.readFileSync(shipyardFile(), "utf8"))).toEqual({ allowedDomains: ["github.com", "api.github.com"] });
+    expect(await core.getShipyardSettings()).toEqual(saved);
+    expect(commitCount()).toBe(commits + 1);
+    expect(lastCommit()).toBe("shipyard|shipyard.hosts-updated by human:owner via web");
+    let [latest] = await core.listActivity({ limit: 1 });
+    expect(latest).toMatchObject({ action: "shipyard.hosts-updated", actor: owner, detail: "added github.com, api.github.com" });
+    expect(latest!.projectId).toBeUndefined();
+
+    await core.setShipyardHosts(["github.com", "registry.npmjs.org"], owner);
+    [latest] = await core.listActivity({ limit: 1 });
+    expect(latest!.detail).toBe("added registry.npmjs.org; removed api.github.com");
+    expect(commitCount()).toBe(commits + 2);
+
+    // Nothing changed: nothing written, logged or committed.
+    const entries = activityCount();
+    await core.setShipyardHosts(["registry.npmjs.org".toUpperCase(), "github.com"].reverse(), owner);
+    expect(activityCount()).toBe(entries);
+    expect(commitCount()).toBe(commits + 2);
+  });
+
+  it("refuse agents and the system, and invalid entries with the messages project entries get, writing nothing", async () => {
+    await makeProject();
+    await expectCode(core.setShipyardHosts(["github.com"], agent), "forbidden");
+    await expectCode(core.setShipyardHosts(["github.com"], system), "forbidden");
+    for (const bad of ["https://registry.npmjs.org", "registry.npmjs.org/x", "registry.npmjs.org:443", "*", "*.", "a.*.org"]) {
+      const forShipyard = await errorOf(core.setShipyardHosts(["github.com", bad], owner));
+      const forProject = await errorOf(core.updateProject("mike", { sandbox: { enabled: true, allowedDomains: ["github.com", bad] } }, owner));
+      expect(forShipyard.code).toBe("invalid");
+      expect(forShipyard.message).toBe(forProject.message);
+    }
+    for (const bad of ["github.com", [1]]) {
+      const forShipyard = await errorOf(core.setShipyardHosts(bad as never, owner));
+      const forProject = await errorOf(core.updateProject("mike", { sandbox: { enabled: true, allowedDomains: bad as never } }, owner));
+      expect(forShipyard.code).toBe("invalid");
+      expect(forShipyard.message).toBe(forProject.message);
+    }
+    expect(fs.existsSync(shipyardFile())).toBe(false);
+  });
+});

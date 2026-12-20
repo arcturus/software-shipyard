@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import type { AutomationSettings, CodeArea, Policy, Project, Signal, Tier, UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
 import { ProjectGuidesSection } from "../components/guides";
+import { HostHelpers, SANDBOX_DOMAIN, parseDomains } from "../components/hosts";
 import { ErrorNote, Loading, Note, PageHeader, Tag } from "../components/ui";
 import {
   DEFAULT_EXCLUDE_LABELS,
@@ -66,17 +67,6 @@ function parseBudget(text: string): number | undefined {
 function parseMinutes(text: string): number | undefined {
   const value = Number(text.trim());
   return text.trim() !== "" && Number.isSafeInteger(value) && value >= MIN_SCHEDULE_MINUTES ? value : undefined;
-}
-
-/** A host the sandbox may reach: an exact name or a leading wildcard. Mirrors the core's check. */
-const SANDBOX_DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
-
-/** One host per line or separated by commas; empty entries are dropped. */
-function parseDomains(text: string): string[] {
-  return text
-    .split(/[\n,]/)
-    .map((d) => d.trim().toLowerCase())
-    .filter(Boolean);
 }
 
 function parseLabels(text: string): string[] {
@@ -161,6 +151,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const [concurrency, setConcurrency] = useState(project.concurrency ?? 1);
   const [sandboxOn, setSandboxOn] = useState(project.sandbox?.enabled ?? false);
   const [sandboxDomains, setSandboxDomains] = useState((project.sandbox?.allowedDomains ?? []).join("\n"));
+  const shipyard = useAsync(() => api.getShipyardSettings(), []);
   const [scheduleOn, setScheduleOn] = useState(project.schedule?.intake?.enabled ?? false);
   const [scheduleMinutes, setScheduleMinutes] = useState(
     project.schedule?.intake ? String(project.schedule.intake.everyMinutes) : "",
@@ -892,9 +883,30 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
                 outside it.</>}
  my="sm"
 />
+          <div>
+            <strong>Hosts from the shipyard</strong>
+            <p className="field-hint">
+              Every project gets these, before its own, and cannot remove them. Change them in the{" "}
+              <Link to="/settings">shipyard settings</Link>.
+            </p>
+            {shipyard.error ? <ErrorNote error={shipyard.error} onRetry={() => void shipyard.reload()} /> : null}
+            {shipyard.data ? (
+              shipyard.data.allowedDomains.length ? (
+                <ul className="list" aria-label="Hosts from the shipyard, read-only">
+                  {shipyard.data.allowedDomains.map((host) => (
+                    <li key={host}>
+                      <code>{host}</code> <Tag>from the shipyard</Tag>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="muted">None.</p>
+              )
+            ) : null}
+          </div>
           <Textarea
-            label="Hosts the commands may reach"
-            description="One per line: an exact name such as registry.npmjs.org, or a leading wildcard such as *.npmjs.org. Empty means no network at all."
+            label="This project's own hosts"
+            description="One per line: an exact name such as registry.npmjs.org, or a leading wildcard such as *.npmjs.org. They are added to the shipyard's. With neither, there is no network at all."
             error={show(sandboxError)}
               rows={Math.max(2, domainList.length + 1)}
               value={sandboxDomains}
@@ -902,19 +914,20 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
               placeholder="registry.npmjs.org"
               spellCheck={false}
 />
+          <HostHelpers text={sandboxDomains} onChange={setSandboxDomains} />
           <Note tone="info">
             <p>
               <strong>What the commands can reach.</strong> They can write only in the build's worktree and in{" "}
               <code>/tmp</code>. They can read the worktree, the Node installation and the system folders, but not the
               rest of your home folder: not <code>~/.ssh</code>, <code>~/.claude</code>, the yard or other projects'
               checkouts. Their environment has no GitHub token, Claude credential or owner token. They reach only the
-              hosts listed here.
+              shipyard's hosts and the hosts listed here.
             </p>
           </Note>
           <Note tone="info">
             <p>
               <strong>The shaping agent reads public pages on these hosts.</strong> Whether or not the shell is on, when
-              this list is not empty the agent that drafts a spec can read public <code>https</code> pages on these
+              the shipyard's hosts and this list are not both empty the agent that drafts a spec can read public <code>https</code> pages on these
               hosts, such as a library's README, to answer a question the request raises. The shipyard makes each
               request itself: <code>GET</code> only, no token or cookie, redirects only to listed hosts, no private
               addresses, at most 30 requests per job of 2 MB and 20 seconds each. Each request is in the job's log.

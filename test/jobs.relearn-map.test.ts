@@ -78,6 +78,7 @@ function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memo
   const ctx: JobContext = {
     job,
     project,
+    allowedDomains: [],
     policy,
     worker,
     actor,
