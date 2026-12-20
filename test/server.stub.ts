@@ -188,6 +188,7 @@ export function createStubCore(): StubCore {
     if (!item) throw new ShipyardError("not_found", `Work item "${workItemId}" not found.`);
     return item;
   };
+  const shipyardHosts: string[] = [];
   const ownerOnly = (actor: Actor): void => {
     if (!(actor.kind === "human" && actor.via === "web")) {
       throw new ShipyardError("forbidden", "Only the owner, in the web app.");
@@ -774,6 +775,16 @@ export function createStubCore(): StubCore {
       ownerOnly(actor);
       project.guides = input;
       return project;
+    },
+    async getShipyardSettings() {
+      record("getShipyardSettings");
+      return { allowedDomains: [...shipyardHosts] };
+    },
+    async setShipyardHosts(domains, actor) {
+      record("setShipyardHosts", domains, actor);
+      ownerOnly(actor);
+      shipyardHosts.splice(0, shipyardHosts.length, ...domains);
+      return { allowedDomains: [...shipyardHosts] };
     },
   };
 }

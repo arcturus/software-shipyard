@@ -26,6 +26,7 @@ import {
   redraftSpecSchema,
   settleAssumptionSchema,
   settleQuestionSchema,
+  shipyardSettingsSchema,
   startJobSchema,
   updateProjectSchema,
   workQuerySchema,
@@ -518,6 +519,16 @@ export function createApp(options: AppOptions): Hono {
   api.put("/projects/:id/guides", async (c) => {
     const input = parse(projectGuidesSchema, await jsonBody(c));
     return c.json({ project: await core.setProjectGuides(c.req.param("id"), compact(input), OWNER) });
+  });
+
+  // ---------------------------------------------------------------- shipyard settings
+  // Owner only, like the rest of /api. No MCP tool reads or changes them.
+
+  api.get("/shipyard/settings", async (c) => c.json({ settings: await core.getShipyardSettings() }));
+
+  api.put("/shipyard/settings", async (c) => {
+    const input = parse(shipyardSettingsSchema, await jsonBody(c));
+    return c.json({ settings: await core.setShipyardHosts(input.allowedDomains, OWNER) });
   });
 
   api.all("*", (c) => errorResponse(c, "not_found", `No such API route: ${c.req.method} ${c.req.path}`));

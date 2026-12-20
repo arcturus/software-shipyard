@@ -50,6 +50,7 @@ The yard is a git repository. The core creates it (and runs `git init`) if it do
     jobs/<jobId>.json            # Job
     jobs/<jobId>.transcript.jsonl # the job's agent transcript, one TranscriptLine per line (see "Job transcripts")
   activity.jsonl                 # one Activity per line, append-only
+  shipyard.yaml                  # ShipyardSettings, optional (see "The shipyard's hosts")
   projects/<projectId>/
     project.yaml                 # Project
     policy.yaml                  # Policy
@@ -863,9 +864,18 @@ These override anything above that disagrees, in particular "no shell, no git an
 
 ### Jobs
 
-- `build` and `revise` pass the setting as `WorkerTask.sandbox`, only on their `access: "write"` runs and only when it is on. Their shorten rounds, and every other job (review, shape, learn, relearn), get no shell.
+- `build` and `revise` pass `WorkerTask.sandbox = { enabled: true, allowedDomains: ctx.allowedDomains }` (the effective hosts, see below), only on their `access: "write"` runs and only when the project's `sandbox.enabled` is on. Their shorten rounds, and every other job (review, shape, learn, relearn), get no shell.
 - With the setting on, the instructions replace "you cannot run anything" with a description of the sandbox and an instruction to run the project's type check and tests before finishing and report what they printed. The shipyard still runs setup and checks afterwards, on the host, outside the sandbox, as before.
 - A build with the shell does not fail for files git ignores (an install's `node_modules`, test output): the agent's commands make them, as setup does. Writes with Write, Edit and the delete tool keep every rule, including the refusal of ignored paths.
+
+### The shipyard's hosts
+
+- `shipyard.yaml` at the root of the yard holds the shipyard-wide settings (`ShipyardSettings`). The only one is `allowedDomains: string[]`, with the same rules and the same `invalid` messages as a project's entries (`checkDomains`). A missing file means `{ allowedDomains: [] }`, so a yard without it behaves as if only project hosts existed.
+- A project's **effective hosts** are the shipyard's hosts, then the project's own `sandbox.allowedDomains`, without duplicates. `runJob` reads `shipyard.yaml` afresh when each job starts and sets `JobContext.allowedDomains`, so a change reaches the next job without a restart. Jobs read hosts only there, never from the project file. A bad entry in a hand-edited file fails the job; it never widens the list.
+- Nothing in the project file removes a shipyard host, and the shipyard's hosts are never written into `project.yaml`. A host on both lists stays on both and is used once. `sandbox.enabled` stays per project: with it off, build and revise get no shell whatever the shipyard lists.
+- `getShipyardSettings()` returns the file's settings. `setShipyardHosts(domains, actor)` is for a `human` via `web` only (`forbidden` for agents, the system and MCP). It checks every entry before writing; then, under the yard's lock, writes `shipyard.yaml`, logs `shipyard.hosts-updated` (no `projectId`; `detail` names the hosts added and removed) and commits. Nothing is written when the list is unchanged.
+- HTTP: `GET /api/shipyard/settings` returns `{ settings }`; `PUT /api/shipyard/settings` with `{ allowedDomains }` returns `{ settings }`. Owner token only. There is no MCP tool.
+- Web: **Shipyard settings** (`/settings`, linked from the projects page) edits the list, warns that every project's agents can reach it so it should hold only hosts where agents have no credentials and cannot upload, and offers two ready-made sets, "GitHub, public pages" (`github.com`, `api.github.com`, `raw.githubusercontent.com`) and "npm registry" (`registry.npmjs.org`). An entry `*.name` without `name` gets a note that the wildcard does not cover `name`, with a button to add it. **Edit project** shows the shipyard's hosts read-only, marked as coming from the shipyard with a link to the settings page, above the project's own field, which has the same sets and note.
 
 ### Worker
 
@@ -930,7 +940,7 @@ Only the `shape` job gets these two additions. Review, build, revise, learn and 
 
 ### `fetch_url`
 
-- `WorkerTask.fetch?: { allowedDomains, log, counter }` (`WorkerFetch`). The shape job sets it only when the project's `sandbox.allowedDomains` is not empty, whether `sandbox.enabled` is on or off. It passes the same object to each of its tasks (first draft and shorten rounds), so `counter` counts requests per job; `log` writes to the job log.
+- `WorkerTask.fetch?: { allowedDomains, log, counter }` (`WorkerFetch`). The shape job sets it to the effective hosts (`ctx.allowedDomains`: the shipyard's, then the project's) only when they are not empty, whether `sandbox.enabled` is on or off. It passes the same object to each of its tasks (first draft and shorten rounds), so `counter` counts requests per job; `log` writes to the job log.
 - With `fetch` on a read-only task, `claudeOptions` adds the in-process `shipyard` server with one tool, `fetch_url` (`mcp__shipyard__fetch_url`, one argument `url`), and the system prompt's "cannot use the network" line says the tool is the only network access. `readOnlyGate` allows that tool and no other non-read tool. `WebFetch` and `WebSearch` stay denied. A write task never gets it.
 - The request is made by the shipyard's process (`createUrlFetcher` in `src/worker/fetch.ts`) with `node:https`:
   - `https` only, the standard port, no user name or password in the address, at most 2,000 characters.

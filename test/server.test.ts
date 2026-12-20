@@ -1389,3 +1389,31 @@ describe("guides", () => {
     expect(core.guideItems[0]!.status).toBe("pending");
   });
 });
+
+describe("shipyard settings", () => {
+  it("reads and replaces the shipyard's hosts as the owner, and refuses a bad body before calling the core", async () => {
+    const empty = await call("GET", "/api/shipyard/settings");
+    expect(empty.status).toBe(200);
+    expect((await empty.json()).settings).toEqual({ allowedDomains: [] });
+
+    const set = await call("PUT", "/api/shipyard/settings", { allowedDomains: ["github.com"] });
+    expect(set.status).toBe(200);
+    expect((await set.json()).settings).toEqual({ allowedDomains: ["github.com"] });
+    expect(lastCall("setShipyardHosts")!.args).toEqual([["github.com"], OWNER]);
+
+    const before = core.calls.length;
+    for (const body of [{}, { allowedDomains: "github.com" }, { allowedDomains: [1] }, { allowedDomains: [], enabled: true }]) {
+      expect((await call("PUT", "/api/shipyard/settings", body)).status, JSON.stringify(body)).toBe(400);
+    }
+    expect(core.calls.length).toBe(before);
+  });
+
+  it("refuses an agent token, or none, without calling the core", async () => {
+    const before = core.calls.length;
+    for (const token of [MANAGER_TOKEN, null, "nonsense"]) {
+      expect((await call("GET", "/api/shipyard/settings", undefined, token)).status).toBe(401);
+      expect((await call("PUT", "/api/shipyard/settings", { allowedDomains: ["github.com"] }, token)).status).toBe(401);
+    }
+    expect(core.calls.length).toBe(before);
+  });
+});

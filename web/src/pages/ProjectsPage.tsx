@@ -23,9 +23,14 @@ export function ProjectsPage() {
         title="Projects"
         lead="Each project has one accountable owner, a collective memory and an autonomy policy."
         actions={
-          <Button component={Link} to="/projects/new">
-            Add a project
-          </Button>
+          <>
+            <Button component={Link} to="/settings" variant="default">
+              Shipyard settings
+            </Button>
+            <Button component={Link} to="/projects/new">
+              Add a project
+            </Button>
+          </>
         }
       />
       {projects.error ? <ErrorNote error={projects.error} onRetry={() => void projects.reload()} /> : null}

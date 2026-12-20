@@ -513,6 +513,7 @@ describe("build instructions", () => {
       cited: [{ entry: memoryEntry("decision", "caps", "Budgets are capped."), why: "It sets the budget rule." }],
       decisions: [memoryEntry("decision", "caps", "Budgets are capped."), memoryEntry("decision", "other", "SECRET-BODY-OF-OTHER")],
       rejected: [{ note: "Do not touch the web form.", at: "2026-12-06T10:00:00.000Z" }, {}],
+      allowedDomains: [],
       marker: "MARK",
     });
   };
@@ -552,6 +553,7 @@ describe("build instructions", () => {
       cited: [],
       decisions: [],
       rejected: [],
+      allowedDomains: [],
     });
     const answers = text.indexOf("### Answers the owner gave");
     const open = text.indexOf("### Open questions the spec left");
@@ -594,6 +596,7 @@ describe("build instructions", () => {
       cited: [],
       decisions: [],
       rejected: [],
+      allowedDomains: [],
     });
     const start = text.indexOf("### Assumptions of the shaping agent");
     expect(start).toBeGreaterThan(-1);
@@ -623,6 +626,7 @@ describe("build instructions", () => {
       cited: [],
       decisions: [],
       rejected: [],
+      allowedDomains: [],
       marker: "MARK",
     });
     expect(sneaky.match(/REQUEST MARK>>>/g)).toHaveLength(1);
@@ -666,9 +670,29 @@ describe("the sandboxed shell", () => {
     }
   });
 
+  it("gets the shipyard's hosts first, then the project's, without duplicates, and no shell while the sandbox is off", async () => {
+    const shipyardHosts = ["github.com", "registry.npmjs.org"];
+    const on: WorkerTask[] = [];
+    await handler(fakeRunner().runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], on), { project: { sandbox }, shipyardHosts }).ctx);
+    expect(on[0]!.sandbox).toEqual({ enabled: true, allowedDomains: ["github.com", "registry.npmjs.org"] });
+    expect(on[0]!.instructions).toContain("`github.com`, `registry.npmjs.org`");
+
+    const own = { enabled: true, allowedDomains: ["example.org", "github.com"] };
+    const both: WorkerTask[] = [];
+    await handler(fakeRunner().runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], both), { project: { sandbox: own }, shipyardHosts }).ctx);
+    expect(both[0]!.sandbox?.allowedDomains).toEqual(["github.com", "registry.npmjs.org", "example.org"]);
+
+    for (const project of [{}, { sandbox: { enabled: false, allowedDomains: [] } }]) {
+      const off: WorkerTask[] = [];
+      await handler(fakeRunner().runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], off), { project, shipyardHosts }).ctx);
+      expect(off[0]!.sandbox).toBeUndefined();
+      expect(off[0]!.instructions).not.toContain("Bash");
+    }
+  });
+
   it("says when no host can be reached", () => {
     const stub = setup(createFakeWorker(), { project: { sandbox: { enabled: true, allowedDomains: [] } } });
-    const text = buildInstructions({ project: stub.project, item: workItem("w-1"), spec: spec(), areas: [], cited: [], decisions: [], rejected: [] });
+    const text = buildInstructions({ project: stub.project, item: workItem("w-1"), spec: spec(), areas: [], cited: [], decisions: [], rejected: [], allowedDomains: stub.ctx.allowedDomains });
     expect(text).toContain("can reach no host at all");
   });
 });

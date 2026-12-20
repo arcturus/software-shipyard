@@ -25,6 +25,7 @@ import type {
   ReviewKind,
   SettleAssumptionInput,
   SettleQuestionInput,
+  ShipyardSettings,
   Tier,
   UpdateProjectInput,
   WorkChange,
@@ -368,6 +369,11 @@ export const api = {
     request<{ item?: QueueItem; message: string }>("POST", `/api/guides/${enc(guideId)}/check`),
   /** Removes the guide from the yard and from every project that used it. */
   removeGuide: (guideId: string) => request<void>("DELETE", `/api/guides/${enc(guideId)}`),
+  /** The shipyard's own settings: the hosts every project's agents get. */
+  getShipyardSettings: () => request<{ settings: ShipyardSettings }>("GET", "/api/shipyard/settings").then((r) => r.settings),
+  /** Replaces the shipyard's hosts. Owner only; the core checks each host. */
+  setShipyardHosts: (allowedDomains: string[]) =>
+    request<{ settings: ShipyardSettings }>("PUT", "/api/shipyard/settings", { allowedDomains }).then((r) => r.settings),
   /** Replaces the project's guides: per role, in order. A role left out means none. */
   setProjectGuides: (projectId: string, guides: ProjectGuides) =>
     request<{ project: Project }>("PUT", `/api/projects/${enc(projectId)}/guides`, guides).then((r) => r.project),

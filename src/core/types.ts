@@ -200,6 +200,14 @@ export interface CheckoutUpdate {
   reset: boolean;
 }
 
+/**
+ * `shipyard.yaml` at the root of the yard. `allowedDomains` follows the rules of
+ * `SandboxSettings.allowedDomains` and comes first in every project's effective hosts.
+ */
+export interface ShipyardSettings {
+  allowedDomains: string[];
+}
+
 export interface UpdateProjectInput {
   name?: string;
   description?: string;
@@ -1539,7 +1547,7 @@ export interface WorkerTask {
   readRoots?: string[];
   /**
    * read-only only: gives the agent the `fetch_url` tool, limited to these hosts. Only the shape job
-   * sets it, when the project's `sandbox.allowedDomains` is not empty.
+   * sets it, when the project's effective hosts (`JobContext.allowedDomains`) are not empty.
    */
   fetch?: WorkerFetch;
   /** JSON Schema the final output must match. */
@@ -1602,6 +1610,12 @@ export interface SubmitOptions {
 export interface JobContext {
   job: Job;
   project: Project;
+  /**
+   * The project's effective hosts, read when the job starts: the shipyard's (`shipyard.yaml`), then
+   * the project's own `sandbox.allowedDomains`, without duplicates. Jobs read hosts here, never from
+   * the project file.
+   */
+  allowedDomains: string[];
   policy: Policy;
   worker: Worker;
   /** Actor to use for anything the job proposes. */
@@ -1970,4 +1984,13 @@ export interface ShipyardCore {
   removeGuide(guideId: string, actor: Actor): Promise<void>;
   /** Owner in the web app only. Sets which guides the project's agents use, per role, in order. */
   setProjectGuides(projectId: string, guides: ProjectGuides, actor: Actor): Promise<Project>;
+
+  /** The shipyard-wide settings in `shipyard.yaml`. A missing file means no hosts. Not exposed through MCP. */
+  getShipyardSettings(): Promise<ShipyardSettings>;
+  /**
+   * Owner in the web app only. Replaces the shipyard's hosts, which every project's agents get
+   * before the project's own. Writes `shipyard.yaml`, logs `shipyard.hosts-updated` with the hosts
+   * added and removed, and commits; nothing when nothing changed. Not exposed through MCP.
+   */
+  setShipyardHosts(domains: string[], actor: Actor): Promise<ShipyardSettings>;
 }

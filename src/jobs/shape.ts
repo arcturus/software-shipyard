@@ -97,7 +97,7 @@ function yardSection(dir: string): string[] {
   ];
 }
 
-/** The rules for `fetch_url`, given only when the project lists hosts. */
+/** The rules for `fetch_url`, given only when the project's effective hosts are not empty. */
 function webSection(hosts: readonly string[]): string[] {
   return [
     "## Reading the web",
@@ -267,11 +267,12 @@ export function buildInstructions(input: {
   images?: readonly StagedImage[];
   /** The project's directory in the yard, which the agent may read. */
   yardDir?: string;
+  /** The project's effective hosts (`JobContext.allowedDomains`): what `fetch_url` may read. */
+  hosts: readonly string[];
   marker?: string;
 }): string {
-  const { project, item, areas, memory, rejected, redraft } = input;
-  // The hosts `fetch_url` may read; none means no tool and no web section.
-  const hosts = project.sandbox?.allowedDomains ?? [];
+  // No hosts means no tool and no web section.
+  const { project, item, areas, memory, rejected, redraft, hosts } = input;
   // With the owner's switch off, the prompt says nothing about assumptions.
   const assume = project.automation?.assumeInTier1?.enabled === true;
   // Setup commands are left out on purpose: their results never reach the reviewer.
@@ -471,9 +472,10 @@ export const shapeHandler: JobHandler = {
         ...(redraft ? { redraft } : {}),
         images,
         ...(ctx.projectYardDir ? { yardDir: ctx.projectYardDir } : {}),
+        hosts: ctx.allowedDomains,
       });
       // One object for every task of the job, so its request count is shared.
-      const hosts = ctx.project.sandbox?.allowedDomains ?? [];
+      const hosts = ctx.allowedDomains;
       const fetch = hosts.length
         ? { allowedDomains: [...hosts], log: (message: string) => ctx.log(message), counter: { requests: 0 } }
         : undefined;

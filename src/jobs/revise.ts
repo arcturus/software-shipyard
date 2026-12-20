@@ -12,6 +12,7 @@ import {
   type MemoryEntry,
   type Project,
   type ReviewRound,
+  type SandboxSettings,
   type SentBack,
   type WorkItem,
   type WorkSpec,
@@ -91,6 +92,8 @@ export function reviseInstructions(input: {
   decisions: MemoryEntry[];
   /** The work item's images, copied for this job. */
   images?: readonly StagedImage[];
+  /** The project's effective hosts (`JobContext.allowedDomains`). */
+  allowedDomains: readonly string[];
   marker?: string;
 }): string {
   const { project, item, spec, areas, review } = input;
@@ -171,7 +174,7 @@ export function reviseInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...checksSection(project, checks),
+    ...checksSection(sandboxOf(project, input.allowedDomains), checks),
     "",
     "## What to return",
     "",
@@ -183,15 +186,14 @@ export function reviseInstructions(input: {
     "- `answers`: one entry for each blocking finding, with its title copied from the review, `fixed` or `declined`, and what you changed and where, or the evidence that the finding is wrong. Add an entry for any suggestion you acted on.",
     "- `notes`: anything the next reviewer should know. Empty if none.",
     "",
-    claimLine(project),
+    claimLine(sandboxOf(project, input.allowedDomains)),
   ]
     .filter((line, index, lines) => !(line === "" && lines[index - 1] === ""))
     .join("\n");
 }
 
 /** The "Checks" section of a revision: the shell when the sandbox is on, then the commands the shipyard runs. */
-function checksSection(project: Project, checks: string[]): string[] {
-  const sandbox = sandboxOf(project);
+function checksSection(sandbox: SandboxSettings | undefined, checks: string[]): string[] {
   return [
     ...(sandbox ? sandboxLines(sandbox) : []),
     ...(checks.length
@@ -207,9 +209,9 @@ function checksSection(project: Project, checks: string[]): string[] {
 }
 
 /** The last line of a revision's instructions. */
-function claimLine(project: Project): string {
+function claimLine(sandbox: SandboxSettings | undefined): string {
   return `The change will be reviewed again, against the code. ${
-    sandboxOf(project) ? SANDBOX_CLAIMS : "Do not claim that tests pass or that anything was run: you cannot run them."
+    sandbox ? SANDBOX_CLAIMS : "Do not claim that tests pass or that anything was run: you cannot run them."
   }`;
 }
 
@@ -228,6 +230,8 @@ export function updateReviseInstructions(input: {
   decisions: MemoryEntry[];
   /** The work item's images, copied for this job. */
   images?: readonly StagedImage[];
+  /** The project's effective hosts (`JobContext.allowedDomains`). */
+  allowedDomains: readonly string[];
   marker?: string;
 }): string {
   const { project, item, spec, areas, sentBack } = input;
@@ -308,7 +312,7 @@ export function updateReviseInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...checksSection(project, checks),
+    ...checksSection(sandboxOf(project, input.allowedDomains), checks),
     "",
     "## What to return",
     "",
@@ -320,7 +324,7 @@ export function updateReviseInstructions(input: {
     `- \`answers\`: one entry for each ${sentBack.reason === "conflict" ? "conflicting file, with its path" : "failing command, with the command"} as \`finding\`, \`fixed\`, and what you did.`,
     "- `notes`: anything the next reviewer should know. Empty if none.",
     "",
-    claimLine(project),
+    claimLine(sandboxOf(project, input.allowedDomains)),
   ]
     .filter((line, index, lines) => !(line === "" && lines[index - 1] === ""))
     .join("\n");
@@ -415,16 +419,16 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
             ? `Revising "${item.title}": merging ${sentBack.target} into it conflicts in ${plural(sentBack.files.length, "file")}`
             : `Revising "${item.title}": ${plural(sentBack.checks.length, "command")} failed after merging ${sentBack.target} into it`,
         );
-        instructions = updateReviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, sentBack, cited, decisions, images });
+        instructions = updateReviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, sentBack, cited, decisions, images, allowedDomains: ctx.allowedDomains });
       } else {
         const blocking = review!.findings.filter((finding) => finding.severity === "blocking").length;
         ctx.log(`Revising "${item.title}" after review round ${review!.round}: ${plural(blocking, "blocking finding")}`);
-        instructions = reviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, review: review!, cited, decisions, images });
+        instructions = reviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, review: review!, cited, decisions, images, allowedDomains: ctx.allowedDomains });
       }
       // The revising agent is a build agent: it gets the build guides, after the shipyard's own instructions.
       instructions = withGuides(instructions, ctx.guides, "build");
       const writeGuard = writeGuardFor(ctx, workspace, deps.isIgnored);
-      const sandbox = sandboxOf(ctx.project);
+      const sandbox = sandboxOf(ctx.project, ctx.allowedDomains);
 
       const runAgent = async (text: string, repairRound?: number): Promise<ReviseOutput> => {
         const { output } = await runWorkerTask(ctx, {

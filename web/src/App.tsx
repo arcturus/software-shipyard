@@ -43,6 +43,7 @@ import { ProjectPage } from "./pages/ProjectPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { ProjectEditPage } from "./pages/ProjectEditPage";
 import { QueuePage } from "./pages/QueuePage";
+import { ShipyardSettingsPage } from "./pages/ShipyardSettingsPage";
 import { WorkItemPage } from "./pages/WorkItemPage";
 import { WorkNewPage } from "./pages/WorkNewPage";
 import { WorkPage } from "./pages/WorkPage";
@@ -84,6 +85,7 @@ export function App() {
         <Route path="/activity" element={<OldPathRedirect page="activity" />} />
         <Route path="/guides" element={<GuidesPage />} />
         <Route path="/guides/items/:itemId" element={<GuideItemPage />} />
+        <Route path="/settings" element={<ShipyardSettingsPage />} />
         {/* Paths from before the app was split by project. */}
         <Route path="/queue" element={<OldPathRedirect page="queue" />} />
         <Route path="/queue/:projectId/:itemId" element={<OldPathRedirect page="queue" />} />
