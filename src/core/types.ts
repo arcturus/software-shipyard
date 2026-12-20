@@ -1531,6 +1531,17 @@ export interface WorkerTask {
    * item's images copied for the job. Nothing else outside `cwd` is opened up.
    */
   readFiles?: string[];
+  /**
+   * read-only only: absolute paths of directories outside `cwd` whose files the agent may also read
+   * and search (Read, and Grep or Glob with a `path` there), symlinks followed. Only the shape job
+   * sets it, to the project's own directory in the yard.
+   */
+  readRoots?: string[];
+  /**
+   * read-only only: gives the agent the `fetch_url` tool, limited to these hosts. Only the shape job
+   * sets it, when the project's `sandbox.allowedDomains` is not empty.
+   */
+  fetch?: WorkerFetch;
   /** JSON Schema the final output must match. */
   outputSchema: Record<string, unknown>;
   budgetUsd: number;
@@ -1542,6 +1553,16 @@ export interface WorkerTask {
    */
   onMessage?: (message: unknown) => void;
   signal?: AbortSignal;
+}
+
+/** The web reads a read-only task may make with `fetch_url` (see `src/worker/fetch.ts`). */
+export interface WorkerFetch {
+  /** Exact host names, or a leading `*.` for any subdomain, as in `SandboxSettings`. */
+  allowedDomains: string[];
+  /** Called with one line per request: address, status and size, or why it was refused. */
+  log(message: string): void;
+  /** Requests made so far. The job passes the same object to each of its tasks, so the limit is per job. */
+  counter: { requests: number };
 }
 
 export interface WorkerResult {
@@ -1615,6 +1636,11 @@ export interface JobContext {
    * when the job ends. Empty when it has none.
    */
   stageImages?(workItemId: string): Promise<StagedImage[]>;
+  /**
+   * The project's own directory in the yard, `<yard>/projects/<id>`. Only the shape job gives it to
+   * its agent, as a read-only root. Nothing else in the yard is opened up.
+   */
+  projectYardDir?: string;
   /** Creates a work item as this job's actor. */
   createWorkItem(input: CreateWorkItemInput): Promise<WorkItem>;
   /** For the shape job: new -> shaping, and shaping -> new on failure. Other moves belong to the core. */

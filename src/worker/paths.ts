@@ -23,7 +23,23 @@ export function realish(resolved: string): string {
   }
 }
 
-export type PathCheck = { ok: true; resolved: string; relative: string } | { ok: false; message: string };
+function isUnder(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * True when `target`, resolved against `root` with symlinks followed (`realish`), sits inside `root`
+ * or inside one of `extraRoots` (each resolved the same way). `root` must already be a real path.
+ * A `..` or a link that leads out of every root is refused.
+ */
+export function checkReadPath(root: string, extraRoots: readonly string[], target: string): boolean {
+  if (target.includes("\0")) return false;
+  const resolved = realish(path.resolve(root, target));
+  return [root, ...extraRoots.map((extra) => realish(path.resolve(extra)))].some((dir) => isUnder(dir, resolved));
+}
+
+export type PathCheck ={ ok: true; resolved: string; relative: string } | { ok: false; message: string };
 
 /**
  * The rules for an already resolved path: inside `root` (and not `root` itself), not `.git`

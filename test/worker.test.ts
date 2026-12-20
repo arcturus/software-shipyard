@@ -3,9 +3,19 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { DELETE_TOOL, claudeOptions, createClaudeWorker, describeToolUse, readOnlyGate, writeGate } from "../src/worker/claude.js";
+import { DELETE_TOOL, FETCH_TOOL, claudeOptions, createClaudeWorker, describeToolUse, readOnlyGate, writeGate } from "../src/worker/claude.js";
 import { createFakeWorker, FAKE_RELEARN_MAP_OUTPUT, fakeBuildText, fakeShapeOutput } from "../src/worker/fake.js";
-import { deleteFile } from "../src/worker/paths.js";
+import { checkReadPath, deleteFile } from "../src/worker/paths.js";
+import {
+  FETCH_HEADERS,
+  createUrlFetcher,
+  hostAllowed,
+  htmlToText,
+  isPrivateAddress,
+  type FetchLimits,
+  type FetchRequest,
+  type FetchResolve,
+} from "../src/worker/fetch.js";
 import { reviewInstructions, reviewJsonSchema, reviewOutputSchema } from "../src/jobs/review.js";
 import { reviseJsonSchema, reviseOutputSchema } from "../src/jobs/revise.js";
 import { TEXT_LIMITS, countWords, reviewPassed, type ReviewRound } from "../src/core/types.js";
@@ -1003,4 +1013,298 @@ describe.skipIf(!process.env["SHIPYARD_SANDBOX_SMOKE"])("sandboxed shell: real c
     },
     900_000,
   );
+});
+
+describe("the project's directory in the yard as a read root", () => {
+  const yard = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-yard-root-")));
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-gate-yard-")));
+  const own = path.join(yard, "projects", "demo");
+  const other = path.join(yard, "projects", "other");
+  mkdirSync(path.join(own, "work", "w-1"), { recursive: true });
+  mkdirSync(path.join(other, "work", "w-9"), { recursive: true });
+  mkdirSync(path.join(yard, ".state"), { recursive: true });
+  writeFileSync(path.join(own, "work", "w-1", "spec.md"), "# Spec\n");
+  writeFileSync(path.join(other, "work", "w-9", "spec.md"), "# Other\n");
+  writeFileSync(path.join(yard, ".state", "owner-token"), "secret\n");
+  symlinkSync(other, path.join(own, "link-to-other"));
+  symlinkSync(path.join(yard, ".state"), path.join(own, "work", "state-link"));
+  const ask = async (gate: ReturnType<typeof readOnlyGate>, tool: string, input: Record<string, unknown>) =>
+    (await gate(tool, input, { signal: new AbortController().signal } as never))?.behavior;
+  const gate = readOnlyGate(root, [], [own]);
+
+  it("allows the job's own project spec.md, and searches there with a relative pattern", async () => {
+    expect(await ask(gate, "Read", { file_path: path.join(own, "work", "w-1", "spec.md") })).toBe("allow");
+    expect(await ask(gate, "Grep", { pattern: "Spec", path: own })).toBe("allow");
+    expect(await ask(gate, "Glob", { pattern: "work/**/*.md", path: own })).toBe("allow");
+    expect(await ask(gate, "Read", { file_path: "README.md" })).toBe("allow");
+    expect(checkReadPath(root, [own], path.join(own, "work", "w-1", "spec.md"))).toBe(true);
+  });
+
+  it("refuses another project's directory, .state, a .. escape and a symlink escape", async () => {
+    const refused = [
+      path.join(other, "work", "w-9", "spec.md"),
+      path.join(yard, ".state", "owner-token"),
+      path.join(own, "..", "other", "work", "w-9", "spec.md"),
+      path.join(own, "link-to-other", "work", "w-9", "spec.md"),
+      path.join(own, "work", "state-link", "owner-token"),
+      path.join(yard, "projects"),
+      yard,
+    ];
+    for (const file of refused) {
+      expect(await ask(gate, "Read", { file_path: file })).toBe("deny");
+      expect(await ask(gate, "Grep", { pattern: "x", path: file })).toBe("deny");
+      expect(checkReadPath(root, [own], file)).toBe(false);
+    }
+    expect(await ask(gate, "Glob", { pattern: "*", path: other })).toBe("deny");
+    // Patterns stay relative, even with a path in the read root.
+    expect(await ask(gate, "Glob", { pattern: `${other}/**`, path: own })).toBe("deny");
+    expect(await ask(gate, "Glob", { pattern: "../other/**", path: own })).toBe("deny");
+  });
+
+  it("is opened only to a read-only task that names it", async () => {
+    const spec = path.join(own, "work", "w-1", "spec.md");
+    expect(await ask(readOnlyGate(root), "Read", { file_path: spec })).toBe("deny");
+    const withRoot = claudeOptions(task({ cwd: root, readRoots: [own] }), root, new AbortController());
+    expect(await ask(withRoot.canUseTool!, "Read", { file_path: spec })).toBe("allow");
+    expect(String(withRoot.systemPrompt)).toContain("and the other directories your instructions name");
+    const writing = claudeOptions(task({ cwd: root, access: "write", readRoots: [own] }), root, new AbortController());
+    expect(await ask(writing.canUseTool!, "Read", { file_path: spec })).toBe("deny");
+  });
+});
+
+/** A fake network: answers by address, and calls `lookup` first as a real connection does. */
+function fakeHttp(
+  pages: Record<string, { status?: number; headers?: Record<string, string>; body?: string | Uint8Array; hang?: boolean }>,
+) {
+  const requests: { url: string; method: string; headers: Record<string, string> }[] = [];
+  const request: FetchRequest = (url, options) =>
+    new Promise((resolve, reject) => {
+      requests.push({ url: url.href, method: options.method, headers: options.headers });
+      options.lookup(url.hostname, {}, (error) => {
+        if (error) return reject(error);
+        const page = pages[url.href];
+        if (!page) return reject(new Error(`no fake page for ${url.href}`));
+        if (page.hang) {
+          options.signal.addEventListener("abort", () => reject(new Error("aborted")));
+          return;
+        }
+        const body = typeof page.body === "string" ? Buffer.from(page.body) : (page.body ?? Buffer.alloc(0));
+        resolve({
+          status: page.status ?? 200,
+          headers: { "content-type": "text/plain", ...page.headers },
+          body: (async function* () {
+            yield body;
+          })(),
+          close: () => {},
+        });
+      });
+    });
+  return { request, requests };
+}
+
+const publicDns: FetchResolve = async () => [{ address: "140.82.121.4", family: 4 }];
+
+function fetcherFor(
+  allowedDomains: string[],
+  pages: Parameters<typeof fakeHttp>[0],
+  options: { resolve?: FetchResolve; counter?: { requests: number }; limits?: Partial<FetchLimits> } = {},
+) {
+  const http = fakeHttp(pages);
+  const logs: string[] = [];
+  const fetchUrl = createUrlFetcher(
+    { allowedDomains, log: (message) => logs.push(message), counter: options.counter ?? { requests: 0 } },
+    { request: http.request, resolve: options.resolve ?? publicDns, ...(options.limits ? { limits: options.limits } : {}) },
+  );
+  return { fetchUrl, logs, requests: http.requests };
+}
+
+describe("fetch_url: hosts and addresses", () => {
+  it("matches hosts as the sandbox does: exact names, and wildcards for subdomains only", () => {
+    expect(hostAllowed("github.com", ["github.com"])).toBe(true);
+    expect(hostAllowed("GitHub.com.", ["github.com"])).toBe(true);
+    expect(hostAllowed("api.github.com", ["github.com"])).toBe(false);
+    expect(hostAllowed("registry.npmjs.org", ["*.npmjs.org"])).toBe(true);
+    expect(hostAllowed("a.b.npmjs.org", ["*.npmjs.org"])).toBe(true);
+    expect(hostAllowed("npmjs.org", ["*.npmjs.org"])).toBe(false);
+    expect(hostAllowed("evilnpmjs.org", ["*.npmjs.org"])).toBe(false);
+    expect(hostAllowed("example.com", [])).toBe(false);
+  });
+
+  it("reads a listed host, and refuses an unlisted host and http: without a request", async () => {
+    const { fetchUrl, requests, logs } = fetcherFor(["github.com", "*.npmjs.org"], {
+      "https://github.com/acme/lib": { body: "MIT licence" },
+      "https://registry.npmjs.org/lib": { body: "{}", headers: { "content-type": "application/json" } },
+    });
+    const read = await fetchUrl("https://github.com/acme/lib");
+    expect(read.ok).toBe(true);
+    expect(read.text).toContain("MIT licence");
+    expect(read.text).toContain("Status: 200");
+    expect((await fetchUrl("https://registry.npmjs.org/lib")).ok).toBe(true);
+    expect(requests).toHaveLength(2);
+
+    const unlisted = await fetchUrl("https://example.com/");
+    expect(unlisted).toEqual({ ok: false, text: "The host example.com is not on the project's list of allowed hosts." });
+    const bare = await fetchUrl("https://npmjs.org/lib");
+    expect(bare.ok).toBe(false);
+    expect(bare.text).toContain("npmjs.org is not on");
+    const http = await fetchUrl("http://github.com/acme/lib");
+    expect(http.ok).toBe(false);
+    expect(http.text).toContain("Only https");
+    for (const refused of ["https://user:pw@github.com/", "https://github.com:8443/", "not an address", ""]) {
+      expect((await fetchUrl(refused)).ok).toBe(false);
+    }
+    expect(requests).toHaveLength(2);
+    expect(logs.filter((line) => line.startsWith("Did not fetch"))).toHaveLength(7);
+  });
+
+  it("sends GET with exactly the fixed headers: no Authorization and no Cookie", async () => {
+    const { fetchUrl, requests } = fetcherFor(["github.com"], { "https://github.com/": { body: "hi" } });
+    await fetchUrl("https://github.com/");
+    expect(requests[0]!.method).toBe("GET");
+    expect(requests[0]!.headers).toEqual({
+      "User-Agent": "shipyard-fetch/1.0",
+      Accept: "text/html, text/markdown, text/plain, application/json;q=0.9, */*;q=0.1",
+      "Accept-Encoding": "identity",
+    });
+    expect(requests[0]!.headers).toEqual(FETCH_HEADERS);
+    const names = Object.keys(requests[0]!.headers).map((name) => name.toLowerCase());
+    expect(names).not.toContain("authorization");
+    expect(names).not.toContain("cookie");
+  });
+
+  it("follows a redirect to a listed host, and refuses one to an unlisted host by name", async () => {
+    const { fetchUrl, requests } = fetcherFor(["github.com", "raw.githubusercontent.com"], {
+      "https://github.com/a": { status: 302, headers: { location: "https://raw.githubusercontent.com/a/README.md" } },
+      "https://raw.githubusercontent.com/a/README.md": { body: "# Readme", headers: { "content-type": "text/markdown" } },
+      "https://github.com/b": { status: 301, headers: { location: "https://evil.example/steal" } },
+    });
+    const followed = await fetchUrl("https://github.com/a");
+    expect(followed.ok).toBe(true);
+    expect(followed.text).toContain("Address: https://raw.githubusercontent.com/a/README.md");
+    expect(followed.text).toContain("# Readme");
+    const refused = await fetchUrl("https://github.com/b");
+    expect(refused.ok).toBe(false);
+    expect(refused.text).toContain("evil.example");
+    expect(requests.map((entry) => entry.url)).toEqual([
+      "https://github.com/a",
+      "https://raw.githubusercontent.com/a/README.md",
+      "https://github.com/b",
+    ]);
+  });
+
+  it("refuses a name that resolves to a loopback, private or link-local address", async () => {
+    for (const address of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "::1"]) {
+      expect(isPrivateAddress(address)).toBe(true);
+      const { fetchUrl, logs } = fetcherFor(["github.com"], { "https://github.com/": { body: "hi" } }, {
+        resolve: async () => [{ address, family: address.includes(":") ? 6 : 4 }],
+      });
+      const result = await fetchUrl("https://github.com/");
+      expect(result.ok).toBe(false);
+      expect(result.text).toContain(`resolves to ${address}`);
+      expect(logs.at(-1)).toContain("Did not fetch https://github.com/");
+    }
+    for (const address of ["140.82.121.4", "172.32.0.1", "2606:4700::1111", "::ffff:140.82.121.4"]) expect(isPrivateAddress(address)).toBe(false);
+    for (const address of ["::ffff:127.0.0.1", "fe80::1", "fd00::1", "0.0.0.0", "not-an-address"]) expect(isPrivateAddress(address)).toBe(true);
+    // An address written as the host is checked without a lookup.
+    const literal = fetcherFor(["127.0.0.1"], {});
+    expect((await literal.fetchUrl("https://127.0.0.1/")).text).toContain("private");
+    expect(literal.requests).toHaveLength(0);
+  });
+});
+
+describe("fetch_url: limits, log and text", () => {
+  it("refuses a response over 2 MB, by its declared or its real size", async () => {
+    const big = new Uint8Array(2 * 1024 * 1024 + 1);
+    const { fetchUrl } = fetcherFor(["github.com"], {
+      "https://github.com/declared": { headers: { "content-length": String(3 * 1024 * 1024) } },
+      "https://github.com/real": { body: big },
+    });
+    for (const address of ["https://github.com/declared", "https://github.com/real"]) {
+      const result = await fetchUrl(address);
+      expect(result.ok).toBe(false);
+      expect(result.text).toContain("size limit of 2 MB");
+    }
+  });
+
+  it("refuses a request over the time limit", async () => {
+    const { fetchUrl } = fetcherFor(["github.com"], { "https://github.com/slow": { hang: true } }, { limits: { timeoutMs: 20 } });
+    const result = await fetchUrl("https://github.com/slow");
+    expect(result.ok).toBe(false);
+    expect(result.text).toContain("time limit of 0.02 seconds");
+  });
+
+  it("refuses the 31st request of a job, across tasks sharing the counter", async () => {
+    const counter = { requests: 0 };
+    const pages = { "https://github.com/": { body: "hi" } };
+    const first = fetcherFor(["github.com"], pages, { counter });
+    for (let i = 0; i < 20; i++) expect((await first.fetchUrl("https://github.com/")).ok).toBe(true);
+    const second = fetcherFor(["github.com"], pages, { counter });
+    for (let i = 0; i < 10; i++) expect((await second.fetchUrl("https://github.com/")).ok).toBe(true);
+    const over = await second.fetchUrl("https://github.com/");
+    expect(over).toEqual({ ok: false, text: "The limit of 30 requests per job has been reached." });
+    expect(second.requests).toHaveLength(10);
+  });
+
+  it("refuses an address over 2,000 characters", async () => {
+    const { fetchUrl, requests } = fetcherFor(["github.com"], {});
+    const result = await fetchUrl(`https://github.com/${"a".repeat(2000)}`);
+    expect(result.ok).toBe(false);
+    expect(result.text).toContain("address length limit of 2000 characters");
+    expect(requests).toHaveLength(0);
+  });
+
+  it("writes one log line per request with the address, status and size", async () => {
+    const { fetchUrl, logs } = fetcherFor(["github.com"], { "https://github.com/x": { status: 404, body: "Not found" } });
+    await fetchUrl("https://github.com/x");
+    expect(logs).toEqual(["Fetched https://github.com/x: status 404, 9 bytes"]);
+  });
+
+  it("reduces HTML to text with its links kept, and gives only the type and size of anything else", async () => {
+    const html =
+      '<html><head><title>T</title><script>alert("x")</script></head><body><h1>Lib</h1><p>Licence: <a href="/acme/lib/blob/main/LICENSE">MIT</a> &amp; more</p><style>p{}</style></body></html>';
+    expect(htmlToText(html, "https://github.com/acme/lib")).toBe("Lib\n\nLicence: MIT (https://github.com/acme/lib/blob/main/LICENSE) & more");
+    const { fetchUrl } = fetcherFor(["github.com"], {
+      "https://github.com/page": { body: html, headers: { "content-type": "text/html; charset=utf-8" } },
+      "https://github.com/a.zip": { body: "PK", headers: { "content-type": "application/zip" } },
+    });
+    const page = await fetchUrl("https://github.com/page");
+    expect(page.text).toContain("MIT (https://github.com/acme/lib/blob/main/LICENSE)");
+    expect(page.text).not.toContain("alert");
+    const zip = await fetchUrl("https://github.com/a.zip");
+    expect(zip.ok).toBe(true);
+    expect(zip.text).toContain("Type: application/zip");
+    expect(zip.text).toContain("Size: 2 bytes");
+    expect(zip.text).not.toContain("PK");
+  });
+});
+
+describe("fetch_url: offered to a read-only task with hosts only", () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fetch-opts-")));
+  const ask = async (options: ReturnType<typeof claudeOptions>, tool: string, input: Record<string, unknown>) =>
+    (await options.canUseTool!(tool, input, { signal: new AbortController().signal } as never))?.behavior;
+  const fetch = { allowedDomains: ["github.com"], log: () => {}, counter: { requests: 0 } };
+
+  it("adds the shipyard server and allows only fetch_url, with the network line changed", async () => {
+    const plain = claudeOptions(task({ cwd: root }), root, new AbortController());
+    const options = claudeOptions(task({ cwd: root, fetch }), root, new AbortController());
+    expect(Object.keys(options.mcpServers ?? {})).toEqual(["shipyard"]);
+    expect(options.tools).toEqual(["Read", "Grep", "Glob"]);
+    expect(options.disallowedTools).toEqual(plain.disallowedTools);
+    expect(options.disallowedTools).toContain("WebFetch");
+    expect(await ask(options, FETCH_TOOL, { url: "https://github.com/" })).toBe("allow");
+    expect(await ask(options, FETCH_TOOL, { url: "https://github.com/", headers: "x" })).toBe("deny");
+    for (const tool of ["WebFetch", "WebSearch", DELETE_TOOL, "Bash"]) expect(await ask(options, tool, { url: "https://github.com/" })).toBe("deny");
+    expect(String(options.systemPrompt)).toContain(`Your only network access is the ${FETCH_TOOL} tool`);
+    expect(String(options.systemPrompt)).not.toContain("use the network");
+    expect(describeToolUse(root, FETCH_TOOL, { url: "https://github.com/" })).toBe("Fetching https://github.com/");
+
+    expect(plain.mcpServers).toEqual({});
+    expect(await ask(plain, FETCH_TOOL, { url: "https://github.com/" })).toBe("deny");
+    expect(String(plain.systemPrompt)).toContain("You cannot run commands, write files or use the network.");
+
+    // A write task never gets it.
+    const writing = claudeOptions(task({ cwd: root, access: "write", fetch }), root, new AbortController());
+    expect(Object.keys(writing.mcpServers ?? {})).toEqual(["shipyard"]);
+    expect(await ask(writing, FETCH_TOOL, { url: "https://github.com/" })).toBe("deny");
+  });
 });
