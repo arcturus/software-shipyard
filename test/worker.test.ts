@@ -21,7 +21,7 @@ import { reviseJsonSchema, reviseOutputSchema } from "../src/jobs/revise.js";
 import { TEXT_LIMITS, countWords, reviewPassed, type ReviewRound } from "../src/core/types.js";
 import { createShellRunner } from "../src/jobs/runner.js";
 import { WorkerError, type WorkerTask } from "../src/core/types.js";
-import { SANDBOX_NPM_CACHE, nodeReadPaths, sandboxEnv, sandboxSettings, sandboxUnavailable } from "../src/worker/sandbox.js";
+import { SANDBOX_NPM_CACHE, SOCKET_DENY_READ, nodeReadPaths, sandboxEnv, sandboxSettings, sandboxUnavailable } from "../src/worker/sandbox.js";
 
 const task = (overrides: Partial<WorkerTask> = {}): WorkerTask => ({
   instructions: "Describe the repository.",
@@ -798,6 +798,73 @@ describe("sandboxed shell: options and gate", () => {
       DB_PASSWORD: "i",
     });
     expect(env).toEqual({ PATH: "/usr/bin", HOME: "/home/u", LANG: "C.UTF-8", npm_config_cache: SANDBOX_NPM_CACHE });
+  });
+
+  it("with local sockets absent or off, returns the same settings as before", () => {
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-home-")));
+    const tmp = mkdtempSync(path.join(tmpdir(), "shipyard-fake-tmp-"));
+    mkdirSync(path.join(tmp, "ssh-abc"));
+    const before = {
+      enabled: true,
+      failIfUnavailable: true,
+      allowUnsandboxedCommands: false,
+      autoAllowBashIfSandboxed: false,
+      network: { allowedDomains: ["registry.npmjs.org"], strictAllowlist: true },
+      filesystem: { allowWrite: [root, "/tmp"], denyWrite: [path.join(root, ".git")], denyRead: [home], allowRead: [] },
+    };
+    expect(sandboxSettings(root, on, home, tmp)).toStrictEqual(before);
+    expect(sandboxSettings(root, { ...on, localSockets: false }, home, tmp)).toStrictEqual(before);
+    rmSync(home, { recursive: true, force: true });
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("with local sockets on, allows Unix sockets and nested namespaces and hides the host's sockets", () => {
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-home-")));
+    const tmp = mkdtempSync(path.join(tmpdir(), "shipyard-fake-tmp-"));
+    mkdirSync(path.join(tmp, "ssh-abc"));
+    writeFileSync(path.join(tmp, "other.pipe"), "");
+    const settings = sandboxSettings(root, { ...on, localSockets: true }, home, tmp);
+    expect(settings.network.allowAllUnixSockets).toBe(true);
+    expect(settings.allowNestedUserNamespaces).toBe(true);
+    for (const hidden of ["/run/user", "/run/dbus", "/var/run/dbus", "/run/docker.sock", "/var/run/docker.sock", "/run/podman", "/run/containerd", path.join(tmp, "ssh-abc")]) {
+      expect(settings.filesystem.denyRead).toContain(hidden);
+    }
+    expect(settings.filesystem.denyRead).toEqual([home, ...SOCKET_DENY_READ, path.join(tmp, "ssh-abc")]);
+    const off = sandboxSettings(root, on, home, tmp);
+    expect(settings.filesystem.allowRead).toEqual(off.filesystem.allowRead);
+    expect(settings.filesystem.allowWrite).toEqual(off.filesystem.allowWrite);
+
+    // The SDK honours the namespace flag only from the --settings layer, so it is passed there too.
+    const options = claudeOptions(task({ cwd: root, access: "write", sandbox: { ...on, localSockets: true } }), root, new AbortController());
+    expect(options.settings).toEqual({ sandbox: { allowNestedUserNamespaces: true } });
+    expect(claudeOptions(task({ cwd: root, access: "write", sandbox: on }), root, new AbortController()).settings).toBeUndefined();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("drops the variables that point at host sockets, with local sockets on and off", () => {
+    const sockets = {
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+      XDG_RUNTIME_DIR: "/run/user/1000",
+      SSH_AUTH_SOCK: "/tmp/ssh-x/agent.1",
+      GPG_AGENT_INFO: "/run/user/1000/gnupg/S.gpg-agent",
+      DOCKER_HOST: "unix:///var/run/docker.sock",
+    };
+    expect(sandboxEnv({ PATH: "/usr/bin", ...sockets })).toEqual({ PATH: "/usr/bin", npm_config_cache: SANDBOX_NPM_CACHE });
+    const saved = Object.fromEntries(Object.keys(sockets).map((name) => [name, process.env[name]]));
+    Object.assign(process.env, sockets);
+    try {
+      for (const localSockets of [true, false]) {
+        const options = claudeOptions(task({ cwd: root, access: "write", sandbox: { ...on, localSockets } }), root, new AbortController());
+        const env = (options as { env?: Record<string, string> }).env!;
+        for (const name of Object.keys(sockets)) expect(env[name]).toBeUndefined();
+      }
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
   });
 
   it("adds back as readable only the Node installation and npm prefix that sit under the home folder", () => {

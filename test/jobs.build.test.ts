@@ -24,7 +24,9 @@ import {
   createBuildHandler,
   fixInstructions,
   gitIgnores,
+  LOCAL_SOCKETS_OFF,
 } from "../src/jobs/build.js";
+import { reviseInstructions } from "../src/jobs/revise.js";
 import { handlers } from "../src/jobs/index.js";
 import type { CommandRunner } from "../src/jobs/runner.js";
 import { createFakeWorker } from "../src/worker/fake.js";
@@ -688,6 +690,30 @@ describe("the sandboxed shell", () => {
       expect(off[0]!.sandbox).toBeUndefined();
       expect(off[0]!.instructions).not.toContain("Bash");
     }
+  });
+
+  it("tells the agent about local sockets only while the setting is off, in build and revise instructions", async () => {
+    for (const localSockets of [undefined, false, true]) {
+      const project = { sandbox: { ...sandbox, ...(localSockets === undefined ? {} : { localSockets }) } };
+      const seen: WorkerTask[] = [];
+      await handler(fakeRunner().runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], seen), { project }).ctx);
+      expect(seen[0]!.sandbox?.localSockets).toBe(localSockets === true ? true : undefined);
+      expect(seen[0]!.instructions.includes(LOCAL_SOCKETS_OFF)).toBe(localSockets !== true);
+      const stub = setup(createFakeWorker(), { project });
+      const revise = reviseInstructions({
+        project: stub.project,
+        item: workItem("w-1"),
+        spec: spec(),
+        areas: [],
+        review: { round: 1, jobId: "j-1", at: "2026-12-20T00:00:00Z", headCommit: "abc", passed: false, summary: "Fix it.", findings: [], criteria: [] },
+        cited: [],
+        decisions: [],
+        allowedDomains: stub.ctx.allowedDomains,
+      });
+      expect(revise).toContain("You have a shell, the Bash tool.");
+      expect(revise.includes(LOCAL_SOCKETS_OFF)).toBe(localSockets !== true);
+    }
+    expect(LOCAL_SOCKETS_OFF).toContain("cannot create local sockets");
   });
 
   it("says when no host can be reached", () => {

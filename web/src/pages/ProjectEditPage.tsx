@@ -151,6 +151,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const [concurrency, setConcurrency] = useState(project.concurrency ?? 1);
   const [sandboxOn, setSandboxOn] = useState(project.sandbox?.enabled ?? false);
   const [sandboxDomains, setSandboxDomains] = useState((project.sandbox?.allowedDomains ?? []).join("\n"));
+  const [localSockets, setLocalSockets] = useState(project.sandbox?.localSockets ?? false);
   const shipyard = useAsync(() => api.getShipyardSettings(), []);
   const [scheduleOn, setScheduleOn] = useState(project.schedule?.intake?.enabled ?? false);
   const [scheduleMinutes, setScheduleMinutes] = useState(
@@ -212,6 +213,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     : undefined;
   const sandboxChanged =
     sandboxOn !== (project.sandbox?.enabled ?? false) ||
+    localSockets !== (project.sandbox?.localSockets ?? false) ||
     domainList.join("\n") !== (project.sandbox?.allowedDomains ?? []).join("\n");
 
   const scheduleEvery = parseMinutes(scheduleMinutes);
@@ -282,7 +284,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     if (automationChanged) input.automation = nextAutomation;
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
     if (scheduleChanged) input.schedule = { intake: nextIntakeSchedule };
-    if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList };
+    if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets };
     setBusy(true);
     setError(undefined);
     try {
@@ -915,6 +917,16 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
               spellCheck={false}
 />
           <HostHelpers text={sandboxDomains} onChange={setSandboxDomains} />
+          <Checkbox
+            checked={localSockets}
+            onChange={(e) => setLocalSockets(e.currentTarget.checked)}
+            label="Let commands create local sockets (needed by tsx, some test runners and browsers)"
+            description={<>Off by default. Turn it on when the tests fail with <code>EPERM</code> on a <code>.pipe</code> or{" "}
+              <code>.sock</code> path. This weakens the sandbox: commands may then use Unix sockets and create user namespaces,
+              which can get round the hidden folders. The session bus, systemd, Docker, Podman, containerd and SSH agent
+              sockets are hidden from them.</>}
+            my="sm"
+          />
           <Note tone="info">
             <p>
               <strong>What the commands can reach.</strong> They can write only in the build's worktree and in{" "}

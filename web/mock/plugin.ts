@@ -1072,7 +1072,13 @@ function createApi(state: MockState) {
           changed.push("automation");
         }
       }
-      for (const key of ["name", "description", "owner", "people", "repo", "signals", "build"] as const) {
+      if (input.sandbox !== undefined) {
+        const ls = (input.sandbox as { localSockets?: unknown }).localSockets;
+        if (typeof input.sandbox.enabled !== "boolean" || (ls !== undefined && typeof ls !== "boolean")) {
+          throw new HttpError(400, "invalid", "The sandbox setting needs enabled, allowedDomains and, if given, localSockets as true or false.");
+        }
+      }
+      for (const key of ["name", "description", "owner", "people", "repo", "signals", "build", "sandbox"] as const) {
         if (input[key] !== undefined && JSON.stringify(input[key]) !== JSON.stringify(p[key] ?? "")) {
           (p as unknown as Record<string, unknown>)[key] = input[key];
           changed.push(key);

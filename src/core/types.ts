@@ -118,6 +118,12 @@ export interface BuildConfig {
 export interface SandboxSettings {
   enabled: boolean;
   allowedDomains: string[];
+  /**
+   * Lets commands create and connect to Unix sockets (tsx, some test runners, browsers). Weakens the
+   * sandbox: the worker then hides the host's session bus, systemd, container and agent sockets.
+   * Absent means off.
+   */
+  localSockets?: boolean;
 }
 
 /** One automation switch. `budgetUsd` is the budget of each job it starts; it must be > 0 when on. */
