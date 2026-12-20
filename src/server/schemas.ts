@@ -100,7 +100,7 @@ export const updateProjectSchema = z
     /** When the shipyard checks the project's signals by itself. */
     schedule: scheduleSchema.optional(),
     /** The sandboxed shell of build and revise agents. Form only; the core checks the hosts and decides who may set it. */
-    sandbox: z.strictObject({ enabled: z.boolean(), allowedDomains: z.array(z.string()) }).optional(),
+    sandbox: z.strictObject({ enabled: z.boolean(), allowedDomains: z.array(z.string()), localSockets: z.boolean().optional() }).optional(),
   })
   .refine((value) => Object.values(value).some((v) => v !== undefined), "give at least one field to change");
 

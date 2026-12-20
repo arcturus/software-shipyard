@@ -1203,6 +1203,24 @@ describe("updating a project", () => {
     });
   });
 
+  it("only the owner sets sandbox.localSockets, as a boolean; missing means off", async () => {
+    const on = { enabled: true, allowedDomains: [], localSockets: true };
+    await expectCode(core.updateProject("mike", { sandbox: on }, agent), "forbidden");
+    await expectCode(core.updateProject("mike", { sandbox: on }, system), "forbidden");
+    for (const bad of ["yes", 1, null, {}]) {
+      await expectCode(core.updateProject("mike", { sandbox: { enabled: true, allowedDomains: [], localSockets: bad as never } }, owner), "invalid");
+    }
+    expect((await core.getProject("mike")).sandbox?.localSockets).toBeUndefined();
+    expect((await core.updateProject("mike", { sandbox: on }, owner)).sandbox).toEqual(on);
+    expect((await core.getProject("mike")).sandbox?.localSockets).toBe(true);
+    expect((await core.updateProject("mike", { sandbox: { ...on, localSockets: false } }, owner)).sandbox?.localSockets).toBe(false);
+    // A project file without the field loads, and the setting is off.
+    const missing = await core.updateProject("mike", { sandbox: { enabled: true, allowedDomains: [] } }, owner);
+    expect(missing.sandbox).toEqual({ enabled: true, allowedDomains: [] });
+    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).not.toContain("localSockets");
+    expect((await core.getProject("mike")).sandbox?.localSockets).toBeUndefined();
+  });
+
   it("tier changes are not blocked in observe mode", async () => {
     const area = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
     await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner);

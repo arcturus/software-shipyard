@@ -310,6 +310,8 @@ export function claudeOptions(task: WorkerTask, root: string, abortController: A
     ...(sandbox
       ? { sandbox: sandboxSettings(root, sandbox) as NonNullable<Options["sandbox"]>, env: sandboxEnv() }
       : {}),
+    // The SDK honours allowNestedUserNamespaces only from user, managed or --settings sources; `settings` is the --settings layer.
+    ...(sandbox?.localSockets === true ? { settings: { sandbox: { allowNestedUserNamespaces: true } } } : {}),
     outputFormat: { type: "json_schema", schema: task.outputSchema },
     maxBudgetUsd: task.budgetUsd,
     persistSession: false,

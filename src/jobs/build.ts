@@ -339,7 +339,8 @@ export function buildInstructions(input: {
 
 /** The sandbox with the effective hosts when the project's sandbox is on; undefined when it is absent or off. */
 export function sandboxOf(project: Project, allowedDomains: readonly string[]): SandboxSettings | undefined {
-  return project.sandbox?.enabled === true ? { enabled: true, allowedDomains: [...allowedDomains] } : undefined;
+  if (project.sandbox?.enabled !== true) return undefined;
+  return { enabled: true, allowedDomains: [...allowedDomains], ...(project.sandbox.localSockets === true ? { localSockets: true } : {}) };
 }
 
 /** What a build or revise agent with the sandboxed shell is told under "Checks", in place of "you cannot run anything". */
@@ -350,10 +351,15 @@ export function sandboxLines(sandbox: SandboxSettings): string[] {
   return [
     `You have a shell, the Bash tool. Its commands run in a sandbox: they can write only in this working copy and \`/tmp\`, cannot read the rest of the home folder, have no secrets in their environment, and can reach ${hosts}. Do not try to get around it; when a command is refused, work without it and say so in \`notes\`.`,
     "",
+    ...(sandbox.localSockets === true ? [] : [LOCAL_SOCKETS_OFF, ""]),
     "Before you finish, run the project's type check and tests with it, and fix what fails. Report what they actually printed in `notes`.",
     "",
   ];
 }
+
+/** Told to an agent whose sandbox does not allow local sockets. */
+export const LOCAL_SOCKETS_OFF =
+  "Commands cannot create local sockets. A tool that fails with `EPERM` on a `.pipe` or `.sock` path needs the project's \"local sockets\" setting, which only the owner can turn on: say so in `notes` instead of treating the tests as failing.";
 
 /** The last line of the instructions for an agent with the sandboxed shell. */
 export const SANDBOX_CLAIMS = "Report only results of commands you actually ran, as they printed them. Do not claim that anything passes that you did not run.";

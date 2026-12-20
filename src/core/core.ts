@@ -6465,13 +6465,23 @@ const SANDBOX_DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9](
 /** The shipyard-wide settings, at the root of the yard. */
 const SHIPYARD_FILE = "shipyard.yaml";
 
-/** The sandbox setting: enabled, and hosts that are exact names or a leading wildcard. No scheme, path, port or bare `*`. */
+/**
+ * The sandbox setting: enabled, hosts that are exact names or a leading wildcard (no scheme, path,
+ * port or bare `*`), and localSockets as a boolean when given. Missing means off.
+ */
 function checkSandbox(sandbox: unknown): SandboxSettings {
-  const entry = sandbox as { enabled?: unknown; allowedDomains?: unknown } | null;
+  const entry = sandbox as { enabled?: unknown; allowedDomains?: unknown; localSockets?: unknown } | null;
   if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") {
     throw new ShipyardError("invalid", "The sandbox setting needs enabled (true or false) and allowedDomains.");
   }
-  return { enabled: entry.enabled, allowedDomains: checkDomains(entry.allowedDomains) };
+  if (entry.localSockets !== undefined && typeof entry.localSockets !== "boolean") {
+    throw new ShipyardError("invalid", "The sandbox's localSockets must be true or false.");
+  }
+  return {
+    enabled: entry.enabled,
+    allowedDomains: checkDomains(entry.allowedDomains),
+    ...(entry.localSockets !== undefined ? { localSockets: entry.localSockets } : {}),
+  };
 }
 
 /** Allowed hosts, a project's or the shipyard's: trimmed, lower case, without duplicates. Missing means none. */
