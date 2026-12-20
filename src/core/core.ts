@@ -3496,7 +3496,7 @@ export class Core implements ShipyardCore {
       const byFiles = allTier1(now);
       const reasons: TierReason[] = [];
       if (byFiles && current !== 1) reasons.push(checksReason(change.checks));
-      if (byFiles) reasons.push(...(change.tierReasons ?? []).filter((reason) => reason.code === "dependency"));
+      if (byFiles) reasons.push(...sinceSubmit(change.tierReasons));
       // Without a passed review of exactly this commit, or once escalated, a person decides.
       if (tier === 1 && (change.escalated !== undefined || !reviewed)) tier = 2;
       if (byFiles && !reviewed) reasons.push({ code: "not-reviewed", text: "no agent review has passed for this exact commit" });
@@ -4016,7 +4016,7 @@ export class Core implements ShipyardCore {
     change.tier = tier;
     if (allTier1(change.files)) {
       const reason = `the agent could not resolve its conflicts with "${target}": ${unresolved.join(", ")}`;
-      change.tierReasons = withReason(change.tierReasons, { code: "conflict-by-hand", text: reason });
+      change.tierReasons = withReason(sinceSubmit(change.tierReasons), { code: "conflict-by-hand", text: reason });
     }
     const item = this.newChangeItem(work, change, tier, actor, job.id);
     change.itemId = item.id;
@@ -4191,7 +4191,7 @@ export class Core implements ShipyardCore {
     change.tier = tier;
     if (allTier1(change.files)) {
       const reason = `the branch resolved by hand was not adopted: ${oneLine(failure)}`;
-      change.tierReasons = withReason(change.tierReasons, { code: "hand-resolution-failed", text: reason });
+      change.tierReasons = withReason(sinceSubmit(change.tierReasons), { code: "hand-resolution-failed", text: reason });
     }
     const item = this.newChangeItem(work, change, tier, actor, job.id);
     change.itemId = item.id;
@@ -5911,6 +5911,11 @@ function outsideCommitsReason(count: number): TierReason {
 }
 
 /** `reasons` with `reason` last, replacing an earlier one with the same code. */
+/** The reasons a later step keeps: only `dependency`, which submit set; the rest describe an earlier step. */
+function sinceSubmit(reasons: TierReason[] | undefined): TierReason[] {
+  return (reasons ?? []).filter((reason) => reason.code === "dependency");
+}
+
 function withReason(reasons: TierReason[] | undefined, reason: TierReason): TierReason[] {
   return [...(reasons ?? []).filter((other) => other.code !== reason.code), reason];
 }

@@ -4574,6 +4574,8 @@ describe("why a change whose files are all tier 1 waits", () => {
   let revised: Record<string, string>;
   /** Edits the stored change just before the merge step reads it, to trigger one rule alone. */
   let tamper: ((change: WorkChange) => void) | undefined;
+  /** Whether the checks the adopt task runs pass. */
+  let adoptOk: boolean;
 
   const wid = (ctx: JobContext): string => String(ctx.job.params?.workItemId);
   const changeFile = (workItemId: string) => path.join(yard(), "projects", "ship", "work", workItemId, "change.yaml");
@@ -4627,6 +4629,11 @@ describe("why a change whose files are all tier 1 waits", () => {
         return { summary: result.merged ? "merged" : "not merged" };
       },
     },
+    createAdoptHandler({
+      runner: {
+        run: async (command) => ({ command, ok: adoptOk, exitCode: adoptOk ? 0 : 1, durationMs: 1, outputTail: adoptOk ? "ok" : "1 test failed" }),
+      },
+    }),
   ];
 
   function git(args: string[], cwd = repoPath): string {
@@ -4694,6 +4701,7 @@ describe("why a change whose files are all tier 1 waits", () => {
     reviewOf = () => pass;
     revised = { "docs/notes.md": "more\n" };
     tamper = undefined;
+    adoptOk = true;
     core = await createCore({ yardPath: yard(), worker: fakeWorker, handlers: chain });
     await core.createProject({ id: "ship", name: "Ship", owner: { name: "F" }, entry: "relearn", repo: { path: repoPath }, mode: { access: "act" } }, owner);
     await core.updateProject("ship", { build: { setup: [], checks: ["npm test"] } }, owner);
@@ -4781,6 +4789,53 @@ describe("why a change whose files are all tier 1 waits", () => {
     // The hold is also added to the escalation text, as before.
     expect(change.escalated).toContain("automation.acceptTier1Specs");
   });
+
+  /** A tier 1 change that waits for a person only because its review is not of this commit. */
+  async function waiting(): Promise<{ workItemId: string; itemId: string; worktree: string }> {
+    tamper = (change) => {
+      change.reviews[change.reviews.length - 1]!.headCommit = "0".repeat(40);
+    };
+    const { change, item } = await built();
+    expect(reasonsOf(item)!.map((reason) => reason.code)).toEqual(["not-reviewed"]);
+    // The ended merge job gives up the project's slot just after the change reaches a person.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return { workItemId: change.workItemId, itemId: item.id, worktree: path.join(yard(), ".state", "worktrees", "ship", change.workItemId) };
+  }
+
+  it("conflict-by-hand: names the target and the files still in conflict", async () => {
+    revised = {};
+    const { workItemId, itemId } = await waiting();
+    write(repoPath, "docs/readme.md", "# Readme\nfrom main\n");
+    git(["commit", "-q", "-am", "main moves"]);
+    await expectCode(core.decideQueueItem("ship", itemId, { decision: "accept" }, owner), "conflict");
+    await core.resolveChangeConflicts("ship", itemId, owner);
+
+    const after = await stopped(workItemId);
+    expect(after.conflict).toMatchObject({ byHand: true });
+    const item = await core.getQueueItem("ship", after.itemId!);
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)).toEqual([
+      { code: "conflict-by-hand", text: 'the agent could not resolve its conflicts with "main": docs/readme.md' },
+    ]);
+  }, 30_000);
+
+  it("hand-resolution-failed: gives the check that failed on the branch resolved by hand", async () => {
+    adoptOk = false;
+    const { workItemId, itemId, worktree } = await waiting();
+    write(worktree, "docs/readme.md", "# Readme\nbroken by hand\n");
+    const as = ["-c", "user.name=Pat Person", "-c", "user.email=pat@localhost", "-c", "commit.gpgsign=false"];
+    execFileSync("git", [...as, "commit", "-q", "-am", "Break it by hand"], { cwd: worktree, stdio: ["ignore", "pipe", "pipe"] });
+    const tip = git(["rev-parse", "HEAD"], worktree).slice(0, 12);
+    await core.resolvedByHand("ship", itemId, owner);
+
+    const after = await stopped(workItemId);
+    expect(after.handResolution).toMatchObject({ state: "failed" });
+    const item = await core.getQueueItem("ship", after.itemId!);
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(reasonsOf(item)).toHaveLength(1);
+    expect(reasonsOf(item)![0]).toMatchObject({ code: "hand-resolution-failed" });
+    expect(reasonsOf(item)![0]!.text).toContain(`the branch resolved by hand was not adopted: 1 of 1 setup or check command(s) failed on ${tip}: \`npm test\``);
+  }, 30_000);
 
   it("a dependency and an unpassed review: both reasons, the dependency first", async () => {
     files = { ...files, "docs/package.json": dependency };
