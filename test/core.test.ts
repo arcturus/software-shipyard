@@ -2656,7 +2656,7 @@ describe("automation", () => {
       expect(payloadOf(off.item).openQuestions).toEqual([asQuestion(colour), asQuestion(width)]);
     });
 
-    it("with the switch on, a spec whose areas are all at tier 1 keeps its assumptions; any other spec gets them as open questions", async () => {
+    it("assumptions are kept for tier 2 and unknown areas", async () => {
       await core.updateProject("mike", { automation: assumeOn }, owner);
       const kept = await draft({});
       const stored = payloadOf(await core.getQueueItem("mike", kept.item.id));
@@ -2671,8 +2671,8 @@ describe("automation", () => {
       for (const [title, extra] of cases) {
         const { item } = await draft(extra, title);
         const payload = payloadOf(await core.getQueueItem("mike", item.id));
-        expect(payload.assumptions, title).toBeUndefined();
-        expect(payload.openQuestions, title).toEqual([asQuestion(colour), asQuestion(width)]);
+        expect(payload.assumptions, title).toEqual([colour, width]);
+        expect(payload.openQuestions, title).toEqual([]);
       }
       // The check is the core's: an agent proposing through MCP gets the same treatment.
       const work = await core.createWorkItem("mike", { title: "By an agent", intent: "x" }, owner);
@@ -2681,7 +2681,8 @@ describe("automation", () => {
         { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id, { areaIds: ["app"], tier: 1, openQuestions: [], assumptions: [colour] }) },
         agent,
       );
-      expect(payloadOf(byAgent).openQuestions).toEqual([asQuestion(colour)]);
+      expect(payloadOf(byAgent).assumptions).toEqual([colour]);
+      expect(payloadOf(byAgent).openQuestions).toEqual([]);
       // An assumption without a reason is refused.
       const bad = await core.createWorkItem("mike", { title: "Bad", intent: "x" }, owner);
       await expectCode(
@@ -2704,6 +2705,12 @@ describe("automation", () => {
       expect(waiting.item.autoAcceptSkipped).toMatch(/1 open question/);
       expect(payloadOf(waiting.item).assumptions).toEqual([colour, width]);
       expect((await core.getWorkItem("mike", waiting.workId)).item.status).toBe("spec-review");
+
+      const above = await draft({ areaIds: ["docs", "app"], tier: 2 }, "Above tier 1");
+      expect(above.item.status).toBe("pending");
+      expect(above.item.autoAcceptSkipped).toMatch(/not every area it names is at tier 1/);
+      expect(payloadOf(above.item).assumptions).toEqual([colour, width]);
+      expect(payloadOf(above.item).openQuestions).toEqual([]);
     });
 
     it("the owner replaces an assumption and can put it back; an agent or the system cannot; the accepted spec carries the answer", async () => {

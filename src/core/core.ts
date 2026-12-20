@@ -253,7 +253,7 @@ const AUTOMATION_LABELS: Record<AutomationSetting, string> = {
   buildOnSpecAccepted: "Build when a spec is accepted",
   shapeOnArrival: "Shape new work items as they arrive",
   acceptTier1Specs: "Accept specs that stay in tier 1 areas",
-  assumeInTier1: "Let the agent decide open points itself in tier 1 work",
+  assumeInTier1: "Let the shaping agent record assumptions",
   learnAfterMerge: "Learn from answers after a merge",
 };
 /**
@@ -976,9 +976,9 @@ export class Core implements ShipyardCore {
           if (options.acceptOverLimit !== true) throw new TooLongError(overruns);
           spec = { ...spec, lengthOverruns: overruns };
         }
-        // Assumptions stay only in specs that stay in tier 1 areas, with the owner's switch on.
-        // Whoever proposes the spec, every other assumption goes to the owner as an open question.
-        if (spec.assumptions && assumptionsProblem(this.loadProject(projectId), policy, spec) !== undefined) {
+        // Assumptions stay in every spec while the owner's switch is on. With it off, whoever
+        // proposes the spec, each assumption goes to the owner as an open question.
+        if (spec.assumptions && assumptionsProblem(this.loadProject(projectId)) !== undefined) {
           spec = assumptionsAsQuestions(spec);
         }
         payload = spec;
@@ -6443,16 +6443,11 @@ function autoAcceptProblem(project: Project, policy: Policy, work: WorkItem, spe
 }
 
 /**
- * Why a spec may not keep its assumptions, or undefined when it may: `automation.assumeInTier1` must
- * be on, and the spec must name at least one area, every one existing with tier 1 in effect.
- * Computed from the project and the policy in effect; the spec's own `tier` field is not trusted.
+ * Why a spec may not keep its assumptions, or undefined when it may: only `automation.assumeInTier1`
+ * decides. The tiers of the spec's areas do not matter: a spec above tier 1 is read by the owner anyway.
  */
-function assumptionsProblem(project: Project, policy: Policy, spec: SpecPayload): string | undefined {
+function assumptionsProblem(project: Project): string | undefined {
   if (project.automation?.assumeInTier1?.enabled !== true) return "the setting automation.assumeInTier1 is off";
-  if (spec.areaIds.length === 0) return "the spec names no code area";
-  const areas = spec.areaIds.map((id) => policy.codeAreas.find((area) => area.id === id));
-  if (areas.some((area) => area === undefined)) return "the spec names an area that does not exist";
-  if (areas.some((area) => area!.tierInEffect !== 1)) return "not every area the spec names is at tier 1";
   return undefined;
 }
 

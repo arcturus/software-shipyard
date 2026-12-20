@@ -142,9 +142,9 @@ export interface AutomationSwitch {
  *   open questions. It starts no job, so its `budgetUsd` is ignored and may be 0. A spec whose only
  *   open points are assumptions (see `SpecAssumption`) has no open questions.
  * - assumeInTier1: the shaping agent may settle small open points itself, as `assumptions` of the
- *   spec. The core keeps them only in specs whose named areas all exist with tier 1 in effect; in
- *   any other spec, or with the switch off, each one is turned into an open question before the
- *   spec is stored. It starts no job, so its `budgetUsd` is ignored and may be 0.
+ *   spec. The core keeps them in every spec, whatever the tiers of its areas; with the switch off,
+ *   each one is turned into an open question before the spec is stored. It starts no job, so its
+ *   `budgetUsd` is ignored and may be 0. The key keeps its old name.
  * - learnAfterMerge: when a work item's change is merged (through the shipyard, or on GitHub and
  *   noticed by intake), start the `learn` job for it, if the owner said something to learn from
  *   (see the `learn` job type). Proposals still go through the review queue.
@@ -404,8 +404,8 @@ export interface SpecPayload {
   memoryRefs: { kind: MemoryKind; id: string; why: string }[];
   /**
    * Points the shaping agent was unsure about and decided itself. Absent or empty in most specs:
-   * the core keeps them only when `automation.assumeInTier1` is on and every area the spec names
-   * exists with tier 1 in effect. Otherwise each becomes an open question (see `assumptionQuestion`).
+   * the core keeps them whenever `automation.assumeInTier1` is on, whatever the tiers of the areas
+   * the spec names. With it off, each becomes an open question (see `assumptionQuestion`).
    */
   assumptions?: SpecAssumption[];
   /** The decision card the owner reads first. Absent on specs drafted before cards existed. */

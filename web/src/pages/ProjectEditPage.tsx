@@ -755,11 +755,10 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           <Checkbox
  checked={autoAssume}
  onChange={(e) => setAutoAssume(e.currentTarget.checked)}
- label={<strong>Let the agent decide open points itself in tier 1 work</strong>}
+ label={<strong>Let the shaping agent record assumptions</strong>}
  description={<>The shaping agent may settle small open points itself, as assumptions it records in the spec with its
-                reasons, instead of asking you. The shipyard keeps them only in specs whose areas are all at tier 1;
-                in any other spec they come back to you as open questions. Conflicts with a decision, vague requests,
-                anything hard to undo and anything that widens the work always stay questions for you.</>}
+                reasons, instead of asking you. Conflicts with a decision, vague requests and anything hard to undo
+                always stay questions for you.</>}
  my="sm"
 />
           {autoAssume ? (
