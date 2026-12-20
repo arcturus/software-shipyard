@@ -200,6 +200,22 @@ export interface CheckoutUpdate {
   reset: boolean;
 }
 
+/** The most files `unmappedFiles` returns; `total` still counts them all. */
+export const UNMAPPED_FILES_LIMIT = 500;
+
+/** A tracked file in no code area, with the area holding the most files in its folder, if any. */
+export interface UnmappedFile {
+  path: string;
+  suggestedAreaId?: string;
+}
+
+/** What `unmappedFiles` returns. `reason` says why the list is empty when there is no checkout to read. */
+export interface UnmappedFiles {
+  files: UnmappedFile[];
+  total: number;
+  reason?: string;
+}
+
 /**
  * `shipyard.yaml` at the root of the yard. `allowedDomains` follows the rules of
  * `SandboxSettings.allowedDomains` and comes first in every project's effective hosts.
@@ -1844,6 +1860,12 @@ export interface ShipyardCore {
    * No MCP tool calls it.
    */
   setAreaPaths(projectId: string, areaId: string, paths: string[], actor: Actor): Promise<Policy>;
+  /**
+   * Read-only: the tracked files of the checkout (`git ls-files`) in no code area, sorted by path,
+   * each with a suggested area. At most `UNMAPPED_FILES_LIMIT` files; `total` counts them all.
+   * Without a checkout: an empty list with a reason.
+   */
+  unmappedFiles(projectId: string): Promise<UnmappedFiles>;
 
   propose(projectId: string, input: ProposeInput, actor: Actor): Promise<QueueItem>;
   /** Without projectId: across all projects. Newest first. */

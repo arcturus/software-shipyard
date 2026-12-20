@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { classifyPaths } from "./paths.js";
+import { classifyPaths, matchArea } from "./paths.js";
 import { Yard, trimEnd } from "./store.js";
 import {
   AUTOMATION_SETTINGS,
@@ -36,6 +36,7 @@ import {
   ShipyardError,
   TEXT_LIMITS,
   TooLongError,
+  UNMAPPED_FILES_LIMIT,
   assumptionQuestion,
   changeTier,
   countWords,
@@ -102,6 +103,7 @@ import {
   type PendingAutoStart,
   type Permission,
   type Policy,
+  type UnmappedFiles,
   type Project,
   type ProjectGuides,
   type ProposeInput,
@@ -853,6 +855,46 @@ export class Core implements ShipyardCore {
       await this.yard.commit(`policy.area-updated ${projectId}/${areaId} by ${describe(actor)}`);
       return policy;
     });
+  }
+
+  /**
+   * The tracked files of the checkout in no code area, sorted by path. Each gets the area holding the
+   * most tracked files directly in its folder (the first listed in the policy on a tie). Reads only: no lock, no writes.
+   */
+  async unmappedFiles(projectId: string): Promise<UnmappedFiles> {
+    const project = this.loadProject(projectId);
+    const repoPath = project.repo.path;
+    if (!repoPath || !path.isAbsolute(repoPath) || !isGitCheckout(repoPath)) {
+      return { files: [], total: 0, reason: `Project ${projectId} has no local git checkout (repo.path) to read.` };
+    }
+    const policy = this.loadPolicy(projectId);
+    const out = await this.git([...UNATTENDED_GIT, "ls-files", "-z"], { cwd: repoPath, timeoutMs: CHECKOUT_GIT_TIMEOUT_MS });
+    // An unmerged path is listed once per stage.
+    const tracked = [...new Set(out.split("\0").filter((entry) => entry !== ""))];
+    const counts = new Map<string, Map<string, number>>();
+    const unmapped: string[] = [];
+    for (const file of tracked) {
+      const areaId = matchArea(policy.codeAreas, file)?.area.id;
+      if (areaId === undefined) {
+        unmapped.push(file);
+        continue;
+      }
+      const folder = path.posix.dirname(file);
+      const inFolder = counts.get(folder) ?? new Map<string, number>();
+      inFolder.set(areaId, (inFolder.get(areaId) ?? 0) + 1);
+      counts.set(folder, inFolder);
+    }
+    unmapped.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const files = unmapped.slice(0, UNMAPPED_FILES_LIMIT).map((file) => {
+      const inFolder = counts.get(path.posix.dirname(file));
+      let best: { id: string; count: number } | undefined;
+      for (const area of policy.codeAreas) {
+        const count = inFolder?.get(area.id) ?? 0;
+        if (count > 0 && (!best || count > best.count)) best = { id: area.id, count };
+      }
+      return best ? { path: file, suggestedAreaId: best.id } : { path: file };
+    });
+    return { files, total: unmapped.length };
   }
 
   /** The body of `tighten`. Call only while holding the yard's lock. */

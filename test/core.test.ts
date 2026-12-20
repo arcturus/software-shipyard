@@ -50,6 +50,7 @@ import {
   type Worker,
 } from "../src/core/index.js";
 import { pullRequestBody } from "../src/core/core.js";
+import { classifyPaths } from "../src/core/paths.js";
 
 const owner: Actor = { kind: "human", id: "owner", via: "web" };
 const agent: Actor = { kind: "agent", id: "local-agent", via: "mcp" };
@@ -4869,5 +4870,102 @@ describe("why a change whose files are all tier 1 waits", () => {
     const { item } = await built();
     expect(item).toMatchObject({ status: "pending", tier: 2 });
     expect(reasonsOf(item)).toBeUndefined();
+  });
+});
+
+describe("files in no area", () => {
+  function git(...args: string[]): string {
+    return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", ...args], {
+      cwd: repoPath,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).toString();
+  }
+
+  function write(file: string, text = "x\n"): void {
+    fs.mkdirSync(path.dirname(path.join(repoPath, file)), { recursive: true });
+    fs.writeFileSync(path.join(repoPath, file), text);
+  }
+
+  async function addArea(id: string, paths: string[]): Promise<void> {
+    const item = await core.propose("mike", { kind: "area", title: id, body: "b", payload: { id, name: id, paths, description: id } }, system);
+    await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
+  }
+
+  const policyFile = () => fs.readFileSync(path.join(yardPath, "projects/mike/policy.yaml"));
+
+  beforeEach(async () => {
+    git("init", "-q", "-b", "main");
+    for (const file of ["package.json", "README.md", ".gitignore", "src/server/app.ts", "src/server/main.ts", "src/server/schemas.ts"]) write(file);
+    for (const file of ["docs/a.md", "docs/sub/b.md", "lib/one.md", "lib/two.md", "lib/x.ts", "lib/new.ts", "mix/a.ts", "mix/b.ts", "mix/z.ts", "other/orphan.ts"]) write(file);
+    write(".gitignore", "*.log\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "seed");
+    write("untracked.ts");
+    write("build.log");
+    write("other/ignored.log");
+    await makeProject();
+    // "server" is listed before "docs", and sorts after it, so a tie shows the policy's order.
+    await addArea("server", ["package.json", "src/server/app.ts", "src/server/main.ts", "lib/x.ts", "mix/a.ts"]);
+    await addArea("docs", ["docs/**", "lib/*.md", "mix/b.ts"]);
+  });
+
+  it("returns exactly the tracked files in no area, sorted, with the area most common in each folder", async () => {
+    const before = { policy: policyFile(), status: git("status", "--porcelain", "--ignored"), activity: activityCount(), commits: commitCount() };
+    expect(await core.unmappedFiles("mike")).toEqual({
+      files: [
+        { path: ".gitignore", suggestedAreaId: "server" },
+        { path: "README.md", suggestedAreaId: "server" },
+        // Two docs files against one server file.
+        { path: "lib/new.ts", suggestedAreaId: "docs" },
+        // One each: the area listed first wins.
+        { path: "mix/z.ts", suggestedAreaId: "server" },
+        // No mapped file in the folder.
+        { path: "other/orphan.ts" },
+        { path: "src/server/schemas.ts", suggestedAreaId: "server" },
+      ],
+      total: 6,
+    });
+    expect(policyFile().equals(before.policy)).toBe(true);
+    expect(git("status", "--porcelain", "--ignored")).toBe(before.status);
+    expect(activityCount()).toBe(before.activity);
+    expect(commitCount()).toBe(before.commits);
+  });
+
+  it("returns at most 500 files and the full total", async () => {
+    for (let i = 0; i < 501; i++) write(`bulk/f${String(i).padStart(3, "0")}.txt`);
+    git("add", "bulk");
+    git("commit", "-q", "-m", "bulk");
+    const before = { policy: policyFile(), status: git("status", "--porcelain", "--ignored") };
+    const result = await core.unmappedFiles("mike");
+    expect(result.files).toHaveLength(500);
+    expect(result.total).toBe(507);
+    expect(result.files[0]!.path).toBe(".gitignore");
+    expect(result.files.at(-1)!.path).toBe("bulk/f497.txt");
+    expect(policyFile().equals(before.policy)).toBe(true);
+    expect(git("status", "--porcelain", "--ignored")).toBe(before.status);
+  });
+
+  it("is not_found for an unknown project and empty with a reason without a checkout", async () => {
+    await expectCode(core.unmappedFiles("ghost"), "not_found");
+    await core.createProject({ id: "bare", name: "Bare", owner: { name: "Francisco" }, entry: "shape" }, owner);
+    const result = await core.unmappedFiles("bare");
+    expect(result).toMatchObject({ files: [], total: 0 });
+    expect(result.reason).toContain("checkout");
+  });
+
+  it("gives a change to an added file and its area's other files the area's tier", async () => {
+    await core.setAreaTier("mike", "server", 2, undefined, owner);
+    const change = [
+      { path: "src/server/schemas.ts", status: "modified" as const },
+      { path: "src/server/app.ts", status: "modified" as const },
+    ];
+    expect(classifyPaths(await core.getPolicy("mike"), change).map((file) => file.tier)).toEqual([3, 2]);
+    const server = (await core.getPolicy("mike")).codeAreas.find((area) => area.id === "server")!;
+    await core.setAreaPaths("mike", "server", [...server.paths, "src/server/schemas.ts"], owner);
+    expect(classifyPaths(await core.getPolicy("mike"), change)).toEqual([
+      { path: "src/server/schemas.ts", status: "modified", areaId: "server", tier: 2 },
+      { path: "src/server/app.ts", status: "modified", areaId: "server", tier: 2 },
+    ]);
+    expect((await core.unmappedFiles("mike")).files.map((file) => file.path)).not.toContain("src/server/schemas.ts");
   });
 });

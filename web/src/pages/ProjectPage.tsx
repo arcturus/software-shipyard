@@ -1,4 +1,4 @@
-import { Button, Table, Tabs, Textarea } from "@mantine/core";
+import { Button, Group, Select, Table, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { CodeArea, Job, JobType, MemoryKind, PendingAutoStart, Policy, Project } from "../../../src/core/types";
@@ -29,6 +29,7 @@ import {
   formatDateTime,
   formatUsd,
   isJobActive, githubRepoOf, nextScheduledTurn, totalSpentUsd } from "../lib/model";
+import { canAddExactly, groupByFolder, pathsToSend, unmappedState } from "../lib/unmapped";
 import { useAsync } from "../lib/useAsync";
 import { ACCESS_LABEL, ENTRY_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
@@ -861,6 +862,8 @@ function PolicyView({ policy, project, onChanged }: { policy: Policy; project: P
       )}
       <TierLegend context="code" />
 
+      <UnmappedFilesSection policy={policy} project={project} onChanged={onChanged} />
+
       <h3>Knowledge areas</h3>
       <p className="section-lead">Who may decide each kind of review item. The cap is the loosest tier a kind can ever reach.</p>
       <div className="table-wrap">
@@ -926,6 +929,118 @@ function PolicyView({ policy, project, onChanged }: { policy: Policy; project: P
         </Table>
       </div>
       <TierLegend context="review" />
+    </>
+  );
+}
+
+/**
+ * Tracked files in no code area. The owner adds a file's exact path, or a folder's, to an area
+ * through `setAreaPaths`; the list is read again afterwards. Nothing is added automatically.
+ */
+function UnmappedFilesSection({ policy, project, onChanged }: { policy: Policy; project: Project; onChanged: () => void }) {
+  const list = useAsync(() => api.unmappedFiles(project.id), [project.id]);
+  const [choice, setChoice] = useState<Record<string, string | null>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  const areas = policy.codeAreas.map((area) => ({ value: area.id, label: area.name }));
+
+  async function add(areaId: string, paths: string[]) {
+    setBusy(true);
+    setError(undefined);
+    try {
+      // The area's paths as stored now, not as last shown, so an earlier add is never dropped.
+      const area = (await api.getProject(project.id)).policy.codeAreas.find((entry) => entry.id === areaId);
+      if (!area) throw new Error(`No code area "${areaId}" in the policy.`);
+      await api.setAreaPaths(project.id, area.id, pathsToSend(area.paths, paths));
+      onChanged();
+      await list.reload();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const picker = (key: string, fallback: string | undefined, label: string) => (
+    <Select
+      size="xs"
+      aria-label={label}
+      placeholder="Pick an area"
+      data={areas}
+      value={choice[key] ?? fallback ?? null}
+      onChange={(value) => setChoice((prev) => ({ ...prev, [key]: value }))}
+    />
+  );
+
+  const data = list.data;
+  const state = data && unmappedState(data);
+  return (
+    <>
+      <h3>Files in no area</h3>
+      {list.error ? <ErrorNote error={list.error} onRetry={() => void list.reload()} /> : null}
+      {!data ? (
+        list.error ? null : <Loading what="Reading the checkout" />
+      ) : data.reason ? (
+        <p className="muted">{data.reason}</p>
+      ) : state === "none" ? (
+        <p className="muted">Every tracked file belongs to an area.</p>
+      ) : (
+        <>
+          <p className="section-lead">
+            {data.total === 1 ? "1 tracked file is" : `${data.total} tracked files are`} in no area. A change that touches one of
+            them stops for the owner, because a file in no area counts as tier 3.
+          </p>
+          {state === "over-limit" ? (
+            <Note tone="info">
+              Showing the first {data.files.length} of {data.total}. Add these, and the rest are listed next.
+            </Note>
+          ) : null}
+          {areas.length === 0 ? <p className="muted">There is no code area to add them to yet.</p> : null}
+          {error ? <ErrorNote error={error} /> : null}
+          {groupByFolder(data.files).map(({ folder, files }) => {
+            const addable = files.filter((file) => canAddExactly(file.path)).map((file) => file.path);
+            const folderKey = `folder:${folder}`;
+            const folderArea = choice[folderKey] ?? files.find((file) => file.suggestedAreaId)?.suggestedAreaId ?? null;
+            return (
+              <div key={folder} className="table-wrap">
+                <h4 className="mono">{folder === "" ? "Repository root" : `${folder}/`}</h4>
+                {areas.length > 0 && addable.length > 0 ? (
+                  <Group gap="xs" mb="xs">
+                    {picker(folderKey, folderArea ?? undefined, `Area for every file in ${folder || "the repository root"}`)}
+                    <Button size="xs" disabled={busy || !folderArea} onClick={() => folderArea && void add(folderArea, addable)}>
+                      Add all to {areas.find((area) => area.value === folderArea)?.label ?? "…"}
+                    </Button>
+                  </Group>
+                ) : null}
+                <Table>
+                  <Table.Tbody>
+                    {files.map((file) => {
+                      const areaId = choice[file.path] ?? file.suggestedAreaId ?? null;
+                      return (
+                        <Table.Tr key={file.path}>
+                          <Table.Td className="mono">{file.path}</Table.Td>
+                          <Table.Td>
+                            {!canAddExactly(file.path) ? (
+                              <span className="muted">Its name has * or ?, so it would be read as a glob. Edit the area's paths instead.</span>
+                            ) : areas.length > 0 ? (
+                              <Group gap="xs">
+                                {picker(file.path, file.suggestedAreaId, `Area for ${file.path}`)}
+                                <Button size="xs" disabled={busy || !areaId} onClick={() => areaId && void add(areaId, [file.path])}>
+                                  Add
+                                </Button>
+                              </Group>
+                            ) : null}
+                          </Table.Td>
+                        </Table.Tr>
+                      );
+                    })}
+                  </Table.Tbody>
+                </Table>
+              </div>
+            );
+          })}
+        </>
+      )}
     </>
   );
 }

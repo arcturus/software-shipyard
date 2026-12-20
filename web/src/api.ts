@@ -27,6 +27,7 @@ import type {
   SettleQuestionInput,
   ShipyardSettings,
   Tier,
+  UnmappedFiles,
   UpdateProjectInput,
   WorkChange,
   WorkItem,
@@ -221,6 +222,8 @@ export const api = {
       `/api/projects/${enc(projectId)}/areas/${enc(areaId)}/paths`,
       { paths },
     ).then((r) => r.policy),
+  /** Tracked files of the checkout in no code area, each with a suggested area. At most 500; `total` counts all. */
+  unmappedFiles: (projectId: string) => request<UnmappedFiles>("GET", `/api/projects/${enc(projectId)}/unmapped-files`),
 
   listWork: (projectId: string, filter: { status?: WorkStatus } = {}) =>
     request<{ items: WorkItem[] }>("GET", `/api/projects/${enc(projectId)}/work${query(filter)}`).then(
