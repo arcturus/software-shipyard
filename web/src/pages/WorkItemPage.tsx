@@ -653,7 +653,7 @@ const AUTOMATION_SETTING_LABEL: Record<PendingAutoStart["setting"], string> = {
   buildOnSpecAccepted: "Build when a spec is accepted",
   shapeOnArrival: "Shape new work items as they arrive",
   acceptTier1Specs: "Accept specs that stay in tier 1 areas",
-  assumeInTier1: "Let the agent decide open points itself in tier 1 work",
+  assumeInTier1: "Let the shaping agent record assumptions",
   learnAfterMerge: "Learn from answers after a merge",
 };
 const STEP_LABEL: Record<string, string> = { shape: "Shaping", build: "Building", learn: "Learning" };
