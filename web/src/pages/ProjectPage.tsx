@@ -16,6 +16,7 @@ import {
   TierBadge,
   TierLegend,
 } from "../components/ui";
+import { ActivityTable } from "../components/activity";
 import { WorkTable } from "../components/work";
 import {
   DEFAULT_EXCLUDE_LABELS,
@@ -46,6 +47,7 @@ export function ProjectPage() {
   });
   const memory = useAsync(() => api.listMemory(projectId), [projectId]);
   const work = useAsync(() => api.listWork(projectId), [projectId]);
+  const activity = useAsync(() => api.listActivity({ projectId, limit: 10, hideQuiet: true }), [projectId]);
 
   // While a job runs it adds review items, and it may change the policy and memory.
   // Reload them as its proposals arrive and once more when it finishes.
@@ -54,6 +56,7 @@ export function ProjectPage() {
   const reloadDetail = detail.reload;
   const reloadMemory = memory.reload;
   const reloadWork = work.reload;
+  const reloadActivity = activity.reload;
   useEffect(() => {
     if (jobs.data === undefined) return;
     const seen = seenSignature.current;
@@ -63,9 +66,10 @@ export function ProjectPage() {
     void reloadDetail();
     void reloadMemory();
     void reloadWork();
+    void reloadActivity();
     // The sidebar's pending and open-work counts may have changed too.
     window.dispatchEvent(new Event(PENDING_CHANGED_EVENT));
-  }, [projectId, jobSignature, jobs.data, reloadDetail, reloadMemory, reloadWork]);
+  }, [projectId, jobSignature, jobs.data, reloadDetail, reloadMemory, reloadWork, reloadActivity]);
 
   if (detail.error) {
     return (
@@ -192,6 +196,21 @@ export function ProjectPage() {
             </Link>
           </p>
         ) : null}
+      </section>
+
+      <section>
+        <div className="section-head">
+          <h2>Recent activity</h2>
+          <Link to={`/projects/${project.id}/activity`}>See all activity</Link>
+        </div>
+        {activity.error ? <ErrorNote error={activity.error} onRetry={() => void activity.reload()} /> : null}
+        {activity.loading && !activity.data ? <Loading what="Loading activity" /> : null}
+        {activity.data && activity.data.length === 0 ? (
+          <Empty title="Nothing has happened yet">
+            <p>Actions on this project appear here. Scheduled checks that found nothing are hidden.</p>
+          </Empty>
+        ) : null}
+        {activity.data && activity.data.length > 0 ? <ActivityTable rows={activity.data} /> : null}
       </section>
 
       </Tabs.Panel>
