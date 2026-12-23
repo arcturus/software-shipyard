@@ -261,6 +261,8 @@ export interface StagedSkillRecord {
   name: string;
   source: string;
   hash: string;
+  /** Whether any of the job's runs loaded the skill. Absent on jobs recorded before this was kept: not recorded. */
+  loaded?: boolean;
 }
 
 /** The name in the manifest of the plugin skills are staged as. The agent sees each skill as `<plugin>:<name>`. */
@@ -1674,6 +1676,11 @@ export interface WorkerResult {
   output?: unknown;
   costUsd: number;
   stoppedForBudget: boolean;
+  /**
+   * The skills the run loaded: each `Skill` call the gate allowed and whose result was not an error,
+   * by plain name, once each, in order of first load. Absent when the task had no skills.
+   */
+  skillsLoaded?: string[];
 }
 
 /** Thrown by a worker when a run fails after spending money, so the cost is not lost. */
@@ -1681,6 +1688,8 @@ export class WorkerError extends Error {
   constructor(
     message: string,
     public readonly costUsd: number,
+    /** As `WorkerResult.skillsLoaded`: the skills loaded before the run failed or was cancelled. */
+    public readonly skillsLoaded?: string[],
   ) {
     super(message);
     this.name = "WorkerError";
@@ -1753,6 +1762,8 @@ export interface JobContext {
    * folder is removed when the job ends. Undefined when no skill is staged.
    */
   stageSkills?(role: SkillRole): Promise<StagedSkills | undefined>;
+  /** Marks the job's staged skills of these names as loaded (`StagedSkillRecord.loaded`). Never unmarks one. */
+  markSkillsLoaded?(names: readonly string[]): void;
   /**
    * The project's own directory in the yard, `<yard>/projects/<id>`. Only the shape job gives it to
    * its agent, as a read-only root. Nothing else in the yard is opened up.

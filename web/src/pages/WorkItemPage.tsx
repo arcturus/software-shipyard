@@ -51,6 +51,7 @@ import {
   formatUsd,
   isJobActive,
   shortCommit,
+  skillsUsedLine,
   specAssumptionsOf,
   specQuestionsOf,
 } from "../lib/model";
@@ -255,6 +256,7 @@ export function WorkItemPage() {
               </Button>
             </p>
           ) : null}
+          <ShapeSkills job={shapeJob} />
         </section>
       ) : null}
 
@@ -274,6 +276,7 @@ export function WorkItemPage() {
           ) : (
             <Note tone="warn">The review item for this spec could not be found.</Note>
           )}
+          <ShapeSkills job={shapeJob} />
         </section>
       ) : null}
 
@@ -546,6 +549,7 @@ export function WorkItemPage() {
         <Tabs.Panel value="spec">
         <section>
           <h2>Accepted spec</h2>
+          <ShapeSkills job={shapeJob} />
           {spec.acceptance.mode === "auto" ? (
             <Note tone="warn">
               <Tag tone="warn">Not reviewed by a person</Tag> Spec accepted automatically on{" "}
@@ -656,6 +660,17 @@ const AUTOMATION_SETTING_LABEL: Record<PendingAutoStart["setting"], string> = {
   assumeInTier1: "Let the shaping agent record assumptions",
   learnAfterMerge: "Learn from answers after a merge",
 };
+/** The skills the latest shape job used, linked to it. Nothing when it was offered none. */
+function ShapeSkills({ job }: { job: Job | undefined }) {
+  const line = job ? skillsUsedLine([job]) : undefined;
+  if (!job || !line) return null;
+  return (
+    <p className="muted">
+      Shaping: {line}. <Link to={`/projects/${job.projectId}/jobs/${job.id}`}>Shape job</Link>
+    </p>
+  );
+}
+
 const STEP_LABEL: Record<string, string> = { shape: "Shaping", build: "Building", learn: "Learning" };
 
 /**

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Job } from "../../../src/core/types";
-import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, reviewFamilyOf, tierReasonsNote, totalSpentUsd } from "./model";
+import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, reviewFamilyOf, skillsUsedLine, tierReasonsNote, totalSpentUsd } from "./model";
 
 describe("reviewFamilyOf", () => {
   it("puts the six knowledge kinds in the memory family", () => {
@@ -92,5 +92,26 @@ describe("tierReasonsNote and firstTierReason", () => {
     const short = firstTierReason({ files: tier1, tierReasons: [long] })!;
     expect(short).toHaveLength(70);
     expect(short.endsWith("…")).toBe(true);
+  });
+});
+
+describe("skillsUsedLine", () => {
+  const job = (skills?: { name: string; loaded?: boolean }[]) =>
+    ({ skills: skills?.map((skill) => ({ source: "user", hash: "h", ...skill })) }) as unknown as Job;
+
+  it("says nothing when no skill was offered", () => {
+    expect(skillsUsedLine([])).toBeUndefined();
+    expect(skillsUsedLine([job(), job([])])).toBeUndefined();
+  });
+
+  it("names each skill loaded in any of the jobs once", () => {
+    const build = job([{ name: "pdf", loaded: true }, { name: "docx", loaded: false }]);
+    const revise = job([{ name: "pdf", loaded: true }, { name: "docx", loaded: true }]);
+    expect(skillsUsedLine([build, revise])).toBe("Used skills: pdf, docx");
+  });
+
+  it("says no skill was used only when every job recorded it, and not recorded for older jobs", () => {
+    expect(skillsUsedLine([job([{ name: "pdf", loaded: false }])])).toBe("No skill used");
+    expect(skillsUsedLine([job([{ name: "pdf" }])])).toBe("Skill use not recorded");
   });
 });

@@ -15,6 +15,7 @@ import {
   githubRepoOf,
   isChangeTask,
   isJobActive,
+  skillsUsedLine,
 } from "../lib/model";
 import { PullRequestLink, reviewsOf } from "./change";
 import { BudgetInput, ErrorNote, isBudget, Note, Tag } from "./ui";
@@ -278,6 +279,7 @@ export function ChangePipeline({
                   </Table.Td>
                   <Table.Td>
                     {row.detail ? <div className="pipeline-detail">{row.detail}</div> : null}
+                    {row.job && skillsUsedLine([row.job]) ? <div className="muted">{skillsUsedLine([row.job])}</div> : null}
                     {row.job ? (
                       <div>
                         <Link to={`/projects/${row.job.projectId}/jobs/${row.job.id}`}>{isJobActive(row.job.status) ? "Follow the job" : "Job log"}</Link>

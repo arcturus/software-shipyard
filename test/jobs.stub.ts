@@ -283,7 +283,13 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
     stageSkills: async (role) => {
       skillRoles.push(role);
       const names = options.skills?.[role] ?? [];
-      return names.length ? { path: `/tmp/shipyard-skills-${role}`, names } : undefined;
+      if (!names.length) return undefined;
+      // As the core: recorded on the job, not loaded yet.
+      job.skills = names.map((name) => ({ name, source: "user", hash: "stub", loaded: false }));
+      return { path: `/tmp/shipyard-skills-${role}`, names };
+    },
+    markSkillsLoaded: (names) => {
+      for (const record of job.skills ?? []) if (names.includes(record.name)) record.loaded = true;
     },
     ...(options.projectYardDir ? { projectYardDir: options.projectYardDir } : {}),
     createWorkItem: async (input: CreateWorkItemInput) => {

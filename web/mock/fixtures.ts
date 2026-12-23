@@ -10,6 +10,7 @@ import type {
   ReviewFinding,
   ReviewRound,
   SpecPayload,
+  StagedSkillRecord,
   WorkChange,
   WorkItem,
   WorkSpec,
@@ -1133,7 +1134,15 @@ export function seed(empty: boolean): MockState {
     // q-20261204-chg004 was rejected: its branch is gone, so it has no diff.
   };
 
-  const buildJob = (id: string, workItemId: string, itemId: string, at: string, log: string[]): Job => ({
+  /** A staged skill as a job records it; `loaded` left out stands for a job recorded before loading was kept. */
+  const skill = (name: string, loaded?: boolean): StagedSkillRecord => ({
+    name,
+    source: "user",
+    hash: "3f9a1c2e4b5d6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8",
+    ...(loaded === undefined ? {} : { loaded }),
+  });
+
+  const buildJob = (id: string, workItemId: string, itemId: string, at: string, log: string[], skills?: StagedSkillRecord[]): Job => ({
     id,
     projectId: "lantern",
     type: "build",
@@ -1149,6 +1158,7 @@ export function seed(empty: boolean): MockState {
     summary: "Built the change and proposed it for review.",
     itemIds: [itemId],
     log: log.map((message) => ({ at, message })),
+    ...(skills ? { skills } : {}),
   });
 
   const jobs: Job[] = [
@@ -1187,12 +1197,12 @@ export function seed(empty: boolean): MockState {
       "Worker finished. Committed 1 more file.",
       "Checks: npm run typecheck passed, npm test passed.",
       "Proposed the change. Governing tier 2.",
-    ]),
+    ], [skill("frontend-ui", true), skill("test-driven", false)]),
     buildJob("job-20261204-bld004", "w-20261204-dark01", "q-20261204-chg004", "2026-12-04T16:30:00.000Z", ["Proposed the change. Governing tier 2."]),
     buildJob("job-20261204-bld003", "w-20261204-typo01", "q-20261204-chg003", "2026-12-04T15:20:00.000Z", [
       "Checks: npm run typecheck passed, npm test passed.",
       "Proposed the change. Governing tier 1: merged without waiting.",
-    ]),
+    ], [skill("frontend-ui")]),
     {
       id: SHAPE_JOB_ID,
       projectId: "paperboat",
@@ -1208,6 +1218,7 @@ export function seed(empty: boolean): MockState {
       finishedAt: "2026-12-04T10:20:00.000Z",
       summary: "Drafted a spec with 3 acceptance criteria touching 1 area.",
       itemIds: ["q-20261204-spec01"],
+      skills: [skill("spec-writing", false)],
       log: [
         { at: "2026-12-04T10:05:01.000Z", message: "Worker started." },
         { at: "2026-12-04T10:20:00.000Z", message: "Proposed the spec. Done." },
@@ -1301,7 +1312,7 @@ export function seed(empty: boolean): MockState {
     type: Job["type"],
     workItemId: string,
     at: string,
-    opts: { spent?: number; budget?: number; summary?: string; status?: Job["status"]; error?: string; by?: Actor; log?: string[]; finishedAt?: string } = {},
+    opts: { spent?: number; budget?: number; summary?: string; status?: Job["status"]; error?: string; by?: Actor; log?: string[]; finishedAt?: string; skills?: StagedSkillRecord[] } = {},
   ): Job => {
     const status = opts.status ?? "succeeded";
     const free = type === "open-pr" || type === "merge";
@@ -1323,6 +1334,7 @@ export function seed(empty: boolean): MockState {
       ...(opts.error ? { error: opts.error } : {}),
       itemIds: [],
       log: (opts.log ?? [opts.summary ?? opts.error ?? "Started."]).map((message) => ({ at, message })),
+      ...(opts.skills ? { skills: opts.skills } : {}),
     };
   };
   const miniDiff = (path: string, before: string, after: string) =>
@@ -1334,9 +1346,9 @@ export function seed(empty: boolean): MockState {
   changes["w-20261205-font01"] = { ...fontChange, account: itemBody("q-20261205-chg001"), next: "decision", itemId: "q-20261205-chg001", budgetUsd: 5, spentUsd: 3.31, updatedAt: "2026-12-05T11:07:00.000Z" };
   jobs.push(
     chainJob("job-20261205-opr011", "lantern", "open-pr", "w-20261205-font01", "2026-12-05T10:41:00.000Z", { summary: "Pushed shipyard/w-20261205-font01 and opened pull request #12: https://github.com/sample/lantern/pull/12" }),
-    chainJob("job-20261205-rev011", "lantern", "review", "w-20261205-font01", "2026-12-05T10:42:00.000Z", { spent: 0.52, summary: "Round 1: changes requested. 1 blocking finding, 1 suggestion, 1 of 3 criteria not met." }),
-    chainJob("job-20261205-rvs011", "lantern", "revise", "w-20261205-font01", "2026-12-05T10:53:00.000Z", { spent: 0.48, summary: "Applied 1 blocking finding and 1 suggestion. Checks passed. Pushed to pull request #12." }),
-    chainJob("job-20261205-rev012", "lantern", "review", "w-20261205-font01", "2026-12-05T11:01:00.000Z", { spent: 0.39, summary: "Round 2: passed. No findings, 3 of 3 criteria met." }),
+    chainJob("job-20261205-rev011", "lantern", "review", "w-20261205-font01", "2026-12-05T10:42:00.000Z", { spent: 0.52, summary: "Round 1: changes requested. 1 blocking finding, 1 suggestion, 1 of 3 criteria not met.", skills: [skill("code-review", true)] }),
+    chainJob("job-20261205-rvs011", "lantern", "revise", "w-20261205-font01", "2026-12-05T10:53:00.000Z", { spent: 0.48, summary: "Applied 1 blocking finding and 1 suggestion. Checks passed. Pushed to pull request #12.", skills: [skill("frontend-ui", false), skill("test-driven", true)] }),
+    chainJob("job-20261205-rev012", "lantern", "review", "w-20261205-font01", "2026-12-05T11:01:00.000Z", { spent: 0.39, summary: "Round 2: passed. No findings, 3 of 3 criteria met.", skills: [skill("code-review", false)] }),
     chainJob("job-20261205-mrg011", "lantern", "merge", "w-20261205-font01", "2026-12-05T11:07:00.000Z", { summary: "Governing tier 2: a person decides. The change is in the review queue, and the pull request says so." }),
   );
 
