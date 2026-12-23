@@ -42,6 +42,7 @@ import {
   type QueueItem,
   type ReviewInput,
   type ShipyardCore,
+  type SkillRole,
   type SpecPayload,
   type StagedSkills,
   type WorkChange,
@@ -4665,10 +4666,10 @@ describe("the shipyard's skills", () => {
   it("lists the installed skills of ~/.claude/skills and of installed plugins, with name, description and source", async () => {
     const skills = await core.listInstalledSkills(owner);
     expect(skills).toEqual([
-      { name: "shaper", description: "Shapes ideas.", source: "user" },
-      { name: "pdf", description: "Reads PDF files.", source: "user" },
-      { name: "review-kit", description: "Reviews changes.", source: "user" },
-      { name: "pdf", description: "The kit's PDF skill.", source: "kit@market" },
+      { name: "shaper", description: "Shapes ideas.", source: "user", size: 6 },
+      { name: "pdf", description: "Reads PDF files.", source: "user", size: 19 },
+      { name: "review-kit", description: "Reviews changes.", source: "user", size: 7 },
+      { name: "pdf", description: "The kit's PDF skill.", source: "kit@market", size: 4 },
     ]);
     await expectCode(core.listInstalledSkills(agent), "forbidden");
     await expectCode(core.listInstalledSkills(system), "forbidden");
@@ -4890,6 +4891,98 @@ describe("the shipyard's skills", () => {
     const alone = await stageFor("build");
     expect(alone.staged).toBeUndefined();
     expect(alone.job.skills).toBeUndefined();
+  });
+
+  describe("always loaded", () => {
+    it("are stored only when true, so a file without them writes back unchanged, and refuse a value that is not true or false", async () => {
+      const before = { allowedDomains: ["github.com"], skills: [{ name: "pdf", source: "user", roles: ["build", "review"] }] };
+      fs.writeFileSync(path.join(yardPath, "shipyard.yaml"), stringifyYaml(before));
+      expect((await core.getShipyardSettings()).skills).toEqual(before.skills);
+      // Saving the same skills, or `always: false`, leaves the file as it was.
+      await core.setShipyardSkills([{ name: "pdf", source: "user", roles: ["build", "review"], always: false }], owner);
+      expect(parseYaml(fs.readFileSync(path.join(yardPath, "shipyard.yaml"), "utf8"))).toEqual(before);
+
+      const saved = await core.setShipyardSkills([{ name: "pdf", source: "user", roles: ["review"], always: true }], owner);
+      expect(saved.skills).toEqual([{ name: "pdf", source: "user", roles: ["review"], always: true }]);
+      expect(parseYaml(fs.readFileSync(path.join(yardPath, "shipyard.yaml"), "utf8")).skills).toEqual(saved.skills);
+      expect((await core.listActivity({ limit: 1 }))[0]!.detail).toBe("pdf (user): review (always loaded)");
+
+      for (const always of ["yes", ["review"], 1, null]) {
+        await expectCode(core.setShipyardSkills([{ name: "pdf", source: "user", roles: ["review"], always } as never], owner), "invalid");
+      }
+    });
+
+    it("refuse a role whose always-loaded text is over the limit, naming the role, the total and the limit", async () => {
+      write(path.join(claudeDir, "skills", "big", "SKILL.md"), `---
+name: big
+---
+${"x".repeat(59_990)}
+`);
+      // 59,990 + 19 is over; a missing skill counts nothing.
+      const skills = [
+        { name: "big", source: "user", roles: ["build", "review"] as SkillRole[], always: true },
+        { name: "pdf", source: "user", roles: ["review"] as SkillRole[], always: true },
+        { name: "gone", source: "user", roles: ["build"] as SkillRole[], always: true },
+      ];
+      const error = await core.setShipyardSkills(skills, owner).catch((e: unknown) => e);
+      expect(error).toMatchObject({ code: "invalid" });
+      expect((error as Error).message).toContain("review total 60009 characters, over the limit of 60000");
+      expect(fs.existsSync(path.join(yardPath, "shipyard.yaml"))).toBe(false);
+      // Offered only, or within the limit, it is saved.
+      await core.setShipyardSkills([skills[0]!, { ...skills[1]!, always: false }, skills[2]!], owner);
+    });
+
+    it("put each one's text without front matter in the staged skills of its roles only, and record it loaded by the shipyard", async () => {
+      await makeProject();
+      await core.setShipyardSkills(
+        [
+          { name: "pdf", source: "user", roles: ["review"], always: true },
+          { name: "review-kit", source: "user", roles: ["build", "review"] },
+        ],
+        owner,
+      );
+      const { job, staged } = await stageFor("review");
+      expect(staged!.names).toEqual(["pdf", "review-kit"]);
+      expect(staged!.always).toEqual([{ name: "pdf", dir: path.join(staged!.path, "skills", "pdf"), text: "Use scripts/run.sh." }]);
+      expect(job.skills).toEqual([
+        { name: "pdf", source: "user", hash: expect.stringMatching(/^[0-9a-f]{64}$/), loaded: true, loadedBy: "shipyard" },
+        { name: "review-kit", source: "user", hash: expect.stringMatching(/^[0-9a-f]{64}$/), loaded: false },
+      ]);
+      expect(job.log.map((line) => line.message)).toContain("Always loaded for review: pdf");
+      const build = await stageFor("build");
+      expect(build.staged!.always).toBeUndefined();
+      expect((await stageFor("shape")).staged).toBeUndefined();
+    });
+
+    it("skip one no longer installed, naming it in the log, and leave one past the limit offered only", async () => {
+      await makeProject();
+      write(path.join(claudeDir, "skills", "big", "SKILL.md"), `---
+name: big
+---
+${"x".repeat(59_990)}
+`);
+      await core.setShipyardSkills(
+        [
+          { name: "gone", source: "user", roles: ["review"], always: true },
+          { name: "big", source: "user", roles: ["review"], always: true },
+          { name: "review-kit", source: "user", roles: ["review"], always: true },
+        ],
+        owner,
+      );
+      // Grown since it was saved: review-kit no longer fits.
+      fs.appendFileSync(path.join(claudeDir, "skills", "big", "SKILL.md"), "y".repeat(5));
+      const { job, staged } = await stageFor("review");
+      expect(job.status).toBe("succeeded");
+      expect(staged!.names).toEqual(["big", "review-kit"]);
+      expect(staged!.always!.map((one) => one.name)).toEqual(["big"]);
+      expect(job.skills!.map(({ name, loaded }) => ({ name, loaded }))).toEqual([
+        { name: "big", loaded: true },
+        { name: "review-kit", loaded: false },
+      ]);
+      const log = job.log.map((line) => line.message);
+      expect(log).toContain('Skipped the skill "gone" from user: it is enabled for review but no longer installed.');
+      expect(log.some((line) => line.startsWith('Did not always load the skill "review-kit"') && line.includes("60000"))).toBe(true);
+    });
   });
 
   it("create no folder when no skill is enabled for the role", async () => {

@@ -1490,6 +1490,50 @@ describe("skills staged for a task", () => {
     expect(sandboxed).toContain("A skill's scripts run only through your sandboxed shell.");
     expect(sandboxed).not.toContain("you cannot run a skill's scripts");
   });
+
+  const checkLines = [
+    "Before starting the work, read the list of available skills and load, with the Skill tool, each one whose description fits this work. Load a skill before doing the part of the work it covers, not after.",
+    "Do not load a skill that does not fit. Loading none is acceptable when none fits.",
+    "In your final answer, name the skills you loaded and, in one sentence each, what you took from them.",
+  ];
+
+  it("tells an agent with skills to check the list, load those that fit first, and name them in its answer; one without gets the prompt as before", () => {
+    for (const variant of variants) {
+      const plain = claudeOptions(task({ cwd: root, ...variant }), root, new AbortController());
+      const options = claudeOptions(task({ cwd: root, ...variant, skills }), root, new AbortController());
+      const prompt = String(options.systemPrompt);
+      for (const line of checkLines) expect(prompt).toContain(`\n${line}\n`);
+      // Without the skill lines, it is the prompt of a task without skills.
+      const skillLines = prompt.split("\n").filter((line) => !String(plain.systemPrompt).split("\n").includes(line));
+      expect(skillLines.slice(1, 4)).toEqual(checkLines);
+      for (const line of checkLines) expect(String(plain.systemPrompt)).not.toContain(line);
+    }
+  });
+
+  it("puts each always-loaded skill's text under a heading with its name and folder, and otherwise passes the same options", () => {
+    const dir = path.join(staged, "skills", "pdf");
+    for (const variant of variants) {
+      const offered = claudeOptions(task({ cwd: root, ...variant, skills }), root, new AbortController());
+      const empty = claudeOptions(task({ cwd: root, ...variant, skills: { ...skills, always: [] } }), root, new AbortController());
+      const always = claudeOptions(task({ cwd: root, ...variant, skills: { ...skills, always: [{ name: "pdf", dir, text: "Read PDFs." }] } }), root, new AbortController());
+      expect(empty.systemPrompt).toEqual(offered.systemPrompt);
+      const prompt = String(always.systemPrompt);
+      expect(prompt).toContain(`## Skill pdf (always loaded; files in ${dir})`);
+      expect(prompt).toContain("Shell commands written into its text were not run.");
+      expect(prompt).toContain("\nRead PDFs.\n");
+      expect(prompt.indexOf("## Skill pdf")).toBeGreaterThan(prompt.indexOf(checkLines[2]!));
+      expect(prompt.trim().endsWith("return the final answer in the required structured format.")).toBe(true);
+      expect(String(offered.systemPrompt)).not.toContain("## Skill");
+      // Only the prompt differs: the tools, plugin, skills, hooks, gate and sandbox are the same.
+      const rest = (options: typeof offered) => {
+        // The gate and a write task's tool server are made anew for each call; their names are compared.
+        const { systemPrompt: _prompt, abortController: _abort, canUseTool: _gate, mcpServers, ...others } = options;
+        return { ...others, servers: Object.keys(mcpServers ?? {}) };
+      };
+      expect(rest(always)).toStrictEqual(rest(offered));
+      expect(rest(empty)).toStrictEqual(rest(offered));
+    }
+  });
 });
 
 describe("skills loaded in a run", () => {

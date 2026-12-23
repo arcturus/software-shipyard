@@ -975,11 +975,14 @@ function createApi(state: MockState) {
   /** The shipyard's hosts, as in `shipyard.yaml`. */
   let shipyardHosts: string[] = [];
   /** The shipyard's enabled skills, as in `shipyard.yaml`; one is no longer installed. */
-  let shipyardSkills: { name: string; source: string; roles: string[] }[] = [{ name: "old-checklist", source: "user", roles: ["review"] }];
+  let shipyardSkills: { name: string; source: string; roles: string[]; always?: boolean }[] = [
+    { name: "old-checklist", source: "user", roles: ["review"] },
+    { name: "code-review", source: "review-kit@acme", roles: ["review"], always: true },
+  ];
   const installedSkills = [
-    { name: "pdf", description: "Reads and fills PDF forms.", source: "user" },
-    { name: "shaping", description: "Turns a rough idea into a small, testable spec.", source: "user" },
-    { name: "code-review", description: "Reviews a change against its spec.", source: "review-kit@acme" },
+    { name: "pdf", description: "Reads and fills PDF forms.", source: "user", size: 4210 },
+    { name: "shaping", description: "Turns a rough idea into a small, testable spec.", source: "user", size: 9875 },
+    { name: "code-review", description: "Reviews a change against its spec.", source: "review-kit@acme", size: 31500 },
   ];
 
   /** Returns [status, body]. */
@@ -994,7 +997,7 @@ function createApi(state: MockState) {
       if (method === "PUT") {
         const input = body as { allowedDomains: string[]; skills?: typeof shipyardSkills };
         shipyardHosts = [...new Set(input.allowedDomains.map((d) => d.trim().toLowerCase()).filter(Boolean))];
-        if (input.skills) shipyardSkills = input.skills;
+        if (input.skills) shipyardSkills = input.skills.map(({ always, ...skill }) => ({ ...skill, ...(always ? { always: true } : {}) }));
       }
       if (method === "GET" || method === "PUT") return [200, { settings: { allowedDomains: shipyardHosts, skills: shipyardSkills } }];
     }

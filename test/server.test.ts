@@ -1451,7 +1451,7 @@ describe("shipyard settings", () => {
   });
 
   it("reads and replaces the skills, refusing a bad entry before calling the core", async () => {
-    const skills = [{ name: "pdf", source: "user", roles: ["build", "review"] }];
+    const skills = [{ name: "pdf", source: "user", roles: ["build", "review"], always: true }];
     const set = await call("PUT", "/api/shipyard/settings", { allowedDomains: [], skills });
     expect(set.status).toBe(200);
     expect((await set.json()).settings).toEqual({ allowedDomains: [], skills });
@@ -1471,6 +1471,8 @@ describe("shipyard settings", () => {
       { name: "pdf", source: "user" },
       { name: "pdf", roles: ["build"] },
       { name: "pdf", source: "user", roles: ["build"], path: "/etc" },
+      { name: "pdf", source: "user", roles: ["build"], always: "yes" },
+      { name: "pdf", source: "user", roles: ["build"], always: ["review"] },
     ];
     for (const entry of bad) {
       expect((await call("PUT", "/api/shipyard/settings", { allowedDomains: [], skills: [entry] })).status, JSON.stringify(entry)).toBe(400);
@@ -1481,7 +1483,7 @@ describe("shipyard settings", () => {
   it("lists the installed skills for the owner", async () => {
     const response = await call("GET", "/api/shipyard/skills");
     expect(response.status).toBe(200);
-    expect((await response.json()).skills).toEqual([{ name: "pdf", description: "Reads PDF files.", source: "user" }]);
+    expect((await response.json()).skills).toEqual([{ name: "pdf", description: "Reads PDF files.", source: "user", size: 120 }]);
     expect(lastCall("listInstalledSkills")!.args).toEqual([OWNER]);
   });
 
