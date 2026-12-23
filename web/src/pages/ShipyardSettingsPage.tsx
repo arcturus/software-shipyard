@@ -5,7 +5,7 @@ import type { EnabledSkill, InstalledSkill, ShipyardSettings, SkillRole } from "
 import { api } from "../api";
 import { HostHelpers, SANDBOX_DOMAIN, parseDomains } from "../components/hosts";
 import { ErrorNote, Loading, Note, PageHeader, Tag } from "../components/ui";
-import { MAX_ALWAYS_SKILL_CHARS } from "../lib/model";
+import { MAX_ALWAYS_SKILL_CHARS, skillRefNotes } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
 export function ShipyardSettingsPage() {
@@ -120,7 +120,7 @@ function skillRows(installed: InstalledSkill[], enabled: EnabledSkill[]): SkillR
   const found = new Set(installed.map(rowKey));
   for (const skill of enabled) {
     if (!found.has(rowKey(skill))) {
-      rows.push({ name: skill.name, source: skill.source, description: "", size: 0, roles: skill.roles, always: skill.always === true, missing: true });
+      rows.push({ name: skill.name, source: skill.source, description: "", size: 0, refs: [], roles: skill.roles, always: skill.always === true, missing: true });
     }
   }
   return rows;
@@ -222,6 +222,12 @@ function SkillsForm({ saved, onSaved }: { saved: ShipyardSettings; onSaved: () =
                   ) : null}
                 </div>
                 {row.description ? <div className="muted">{row.description}</div> : null}
+                {skillRefNotes(row, rows).map(({ ref, roles }) => (
+                  <div key={ref} className="field-hint">
+                    <code>{row.name}</code> points to <code>{ref}</code>, which is not enabled for{" "}
+                    {roles.map((role) => SKILL_ROLE_LABELS.find(([r]) => r === role)![1].toLowerCase()).join(" or ")}.
+                  </div>
+                ))}
                 <Group mt="xs" gap="lg">
                   {SKILL_ROLE_LABELS.map(([role, label]) => (
                     <Switch

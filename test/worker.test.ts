@@ -1403,7 +1403,7 @@ describe("skills staged for a task", () => {
   writeFileSync(path.join(staged, "skills", "pdf", "SKILL.md"), "---\nname: pdf\n---\nRead PDFs.\n");
   writeFileSync(path.join(staged, "skills", "pdf", "scripts", "run.sh"), "echo hi\n");
   writeFileSync(path.join(outside, "secret.txt"), "secret\n");
-  const skills = { path: staged, names: ["pdf"] };
+  const skills = { path: staged, names: ["pdf"], role: "build" as const };
   const on = { enabled: true, allowedDomains: ["registry.npmjs.org"] };
   const ask = async (options: ReturnType<typeof claudeOptions>, tool: string, input: Record<string, unknown>) =>
     (await options.canUseTool!(tool, input, { signal: new AbortController().signal } as never))?.behavior;
@@ -1411,7 +1411,7 @@ describe("skills staged for a task", () => {
 
   it("with no skills, keeps the options as before: no plugin, Skill denied, no setting sources", () => {
     for (const variant of variants) {
-      for (const none of [undefined, { path: staged, names: [] }]) {
+      for (const none of [undefined, { path: staged, names: [], role: "build" as const }]) {
         const options = claudeOptions(task({ cwd: root, ...variant, ...(none ? { skills: none } : {}) }), root, new AbortController());
         expect(options.plugins).toEqual([]);
         expect(options.disallowedTools).toContain("Skill");
@@ -1510,6 +1510,51 @@ describe("skills staged for a task", () => {
     }
   });
 
+  const shapeLine =
+    "Nobody is there to answer you. When a skill tells you to stop, ask or wait for a person, do not stop: write the point as an open question, under the test your shaping instructions give for open questions.";
+  const narrowLine =
+    "Nobody is there to answer you. When a skill tells you to stop, ask or wait for a person, do not stop: take the narrowest reading, carry on, and say so in your answer.";
+
+  it("lists the skills the agent can load by the name the Skill tool takes, and says no other skill is available", () => {
+    for (const variant of variants) {
+      const several = { ...skills, names: ["pdf", "docx"] };
+      const prompt = String(claudeOptions(task({ cwd: root, ...variant, skills: several }), root, new AbortController()).systemPrompt);
+      expect(prompt).toContain(
+        "\nSkills you can load for this work: `shipyard-skills:pdf`, `shipyard-skills:docx`. No other skill is available here, whatever a skill's text names; do not ask for one.\n",
+      );
+    }
+  });
+
+  it("tells the agent to load a skill another skill points to when it is listed, and to carry on without it otherwise", () => {
+    const dir = path.join(staged, "skills", "pdf");
+    const line =
+      "When a skill's text, whether always loaded or loaded by you, points to another skill for the work at hand, load that skill with the Skill tool first if it is listed, using the form `shipyard-skills:<name>`. Otherwise carry on without it.";
+    for (const variant of variants) {
+      const prompt = String(
+        claudeOptions(task({ cwd: root, ...variant, skills: { ...skills, always: [{ name: "pdf", dir, text: "Read PDFs." }] } }), root, new AbortController()).systemPrompt,
+      );
+      expect(prompt).toContain(`\n${line}\n`);
+      // After the check lines, before the always-loaded text.
+      expect(prompt.indexOf(line)).toBeGreaterThan(prompt.indexOf(checkLines[2]!));
+      expect(prompt.indexOf(line)).toBeLessThan(prompt.indexOf("## Skill pdf"));
+    }
+  });
+
+  it("tells a shaping agent to turn a skill's stop or ask into an open question, and a build or review agent to take the narrowest reading", () => {
+    for (const variant of variants) {
+      const promptFor = (role: "shape" | "build" | "review") =>
+        String(claudeOptions(task({ cwd: root, ...variant, skills: { ...skills, role } }), root, new AbortController()).systemPrompt);
+      const shape = promptFor("shape");
+      expect(shape).toContain(`\n${shapeLine}\n`);
+      expect(shape).not.toContain(narrowLine);
+      for (const role of ["build", "review"] as const) {
+        const prompt = promptFor(role);
+        expect(prompt).toContain(`\n${narrowLine}\n`);
+        expect(prompt).not.toContain(shapeLine);
+      }
+    }
+  });
+
   it("puts each always-loaded skill's text under a heading with its name and folder, and otherwise passes the same options", () => {
     const dir = path.join(staged, "skills", "pdf");
     for (const variant of variants) {
@@ -1538,7 +1583,7 @@ describe("skills staged for a task", () => {
 
 describe("skills loaded in a run", () => {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-skills-loaded-")));
-  const skills = { path: root, names: ["pdf", "docx", "xlsx"] };
+  const skills = { path: root, names: ["pdf", "docx", "xlsx"], role: "build" as const };
   let next = 0;
   /** An assistant Skill call and its tool result, as the SDK sends them. */
   const call = (skill: string, result: { is_error?: boolean } = {}) => {
@@ -1572,7 +1617,7 @@ describe("skills loaded in a run", () => {
   });
 
   it("returns no list for a task without skills, even when a Skill call succeeds", async () => {
-    for (const none of [{}, { skills: { path: root, names: [] } }]) {
+    for (const none of [{}, { skills: { path: root, names: [], role: "build" as const } }]) {
       sdk.messages = [...call("pdf"), success];
       try {
         const result = await createClaudeWorker().run(task({ cwd: root, ...none }));

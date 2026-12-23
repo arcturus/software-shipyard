@@ -93,8 +93,9 @@ const WRITE_SYSTEM_PROMPT = [
 
 /**
  * The lines a task with skills gets, before the closing line about the answer: what the Skill tool
- * offers, that the agent should check the list and load the skills that fit, and the text of each
- * always-loaded skill. An agent without a shell is told it cannot run a skill's scripts.
+ * offers, that the agent should check the list and load the skills that fit, the names it may load,
+ * how to follow a skill's reference to another, what to do when a skill says to stop or ask (by role),
+ * and the text of each always-loaded skill. An agent without a shell is told it cannot run a skill's scripts.
  */
 function skillsPrompt(prompt: string, skills: WorkerTask["skills"], shell: boolean): string {
   if (!skills) return prompt;
@@ -107,6 +108,11 @@ function skillsPrompt(prompt: string, skills: WorkerTask["skills"], shell: boole
     shell
       ? "A skill's scripts run only through your sandboxed shell. Shell commands written into a skill's text are refused."
       : "You have no shell, so you cannot run a skill's scripts: carry on without them, and say in your answer what you could not run.",
+    `Skills you can load for this work: ${skills.names.map((name) => `\`${SKILLS_PLUGIN}:${name}\``).join(", ")}. No other skill is available here, whatever a skill's text names; do not ask for one.`,
+    `When a skill's text, whether always loaded or loaded by you, points to another skill for the work at hand, load that skill with the Skill tool first if it is listed, using the form \`${SKILLS_PLUGIN}:<name>\`. Otherwise carry on without it.`,
+    skills.role === "shape"
+      ? "Nobody is there to answer you. When a skill tells you to stop, ask or wait for a person, do not stop: write the point as an open question, under the test your shaping instructions give for open questions."
+      : "Nobody is there to answer you. When a skill tells you to stop, ask or wait for a person, do not stop: take the narrowest reading, carry on, and say so in your answer.",
     ...(skills.always ?? []).map((skill) =>
       [
         "",

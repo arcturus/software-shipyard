@@ -286,7 +286,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
       if (!names.length) return undefined;
       // As the core: recorded on the job, not loaded yet.
       job.skills = names.map((name) => ({ name, source: "user", hash: "stub", loaded: false }));
-      return { path: `/tmp/shipyard-skills-${role}`, names };
+      return { path: `/tmp/shipyard-skills-${role}`, names, role };
     },
     markSkillsLoaded: (names) => {
       for (const record of job.skills ?? []) if (names.includes(record.name)) record.loaded = true;

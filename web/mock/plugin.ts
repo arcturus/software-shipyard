@@ -979,10 +979,11 @@ function createApi(state: MockState) {
     { name: "old-checklist", source: "user", roles: ["review"] },
     { name: "code-review", source: "review-kit@acme", roles: ["review"], always: true },
   ];
+  // code-review, always loaded for review, points to pdf, which is not enabled for review: the page shows a note.
   const installedSkills = [
-    { name: "pdf", description: "Reads and fills PDF forms.", source: "user", size: 4210 },
-    { name: "shaping", description: "Turns a rough idea into a small, testable spec.", source: "user", size: 9875 },
-    { name: "code-review", description: "Reviews a change against its spec.", source: "review-kit@acme", size: 31500 },
+    { name: "pdf", description: "Reads and fills PDF forms.", source: "user", size: 4210, refs: [] },
+    { name: "shaping", description: "Turns a rough idea into a small, testable spec.", source: "user", size: 9875, refs: ["code-review"] },
+    { name: "code-review", description: "Reviews a change against its spec.", source: "review-kit@acme", size: 31500, refs: ["pdf", "code-review", "npm"] },
   ];
 
   /** Returns [status, body]. */

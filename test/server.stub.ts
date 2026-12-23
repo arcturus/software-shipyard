@@ -803,7 +803,7 @@ export function createStubCore(): StubCore {
     async listInstalledSkills(actor) {
       record("listInstalledSkills", actor);
       ownerOnly(actor);
-      return [{ name: "pdf", description: "Reads PDF files.", source: "user", size: 120 }];
+      return [{ name: "pdf", description: "Reads PDF files.", source: "user", size: 120, refs: [] }];
     },
   };
 }

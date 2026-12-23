@@ -64,7 +64,8 @@ function skillsIn(dir: string, source: string): SkillFolder[] {
     const name = typeof meta["name"] === "string" && meta["name"].trim() ? meta["name"].trim() : entry;
     if (!SKILL_NAME.test(name)) continue;
     const description = typeof meta["description"] === "string" ? meta["description"].trim() : "";
-    found.push({ name, description, source, dir: skillDir, size: skillBody(text).length });
+    const body = skillBody(text);
+    found.push({ name, description, source, dir: skillDir, size: body.length, refs: skillRefs(body) });
   }
   return found;
 }
@@ -72,6 +73,19 @@ function skillsIn(dir: string, source: string): SkillFolder[] {
 /** A `SKILL.md` text without its front matter, trimmed: what an always-loaded skill puts into a prompt. */
 export function skillBody(text: string): string {
   return text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?(?:\n|$)/, "").trim();
+}
+
+/**
+ * The skill names a skill's text points to, in order of first appearance: each name in backticks, and
+ * the first name-shaped word after `→` or `->` inside a fenced code block. Names only in prose are not counted.
+ */
+export function skillRefs(body: string): string[] {
+  const refs = new Set<string>();
+  for (const [, name] of body.matchAll(/`([^`\n]+)`/g)) if (SKILL_NAME.test(name!)) refs.add(name!);
+  for (const [, block] of body.matchAll(/^[ \t]*```[^\n]*\n([\s\S]*?)^[ \t]*```/gm)) {
+    for (const [, name] of block!.matchAll(/(?:→|->)\s*([A-Za-z0-9][A-Za-z0-9._-]*)/g)) refs.add(name!);
+  }
+  return [...refs];
 }
 
 function frontMatter(text: string): Record<string, unknown> {

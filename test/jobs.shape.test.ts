@@ -610,7 +610,7 @@ describe("shape with skills enabled for shaping", () => {
     const stub = stubContext(worker, { type: "shape", repoPath: repo, params: { workItemId: "w-1" }, workItems: [workItem("w-1")], skills: { shape: ["shaper"], build: ["pdf"] } });
     await shapeHandler.run(stub.ctx);
     expect(stub.skillRoles).toEqual(["shape"]);
-    expect(tasks[0]!.skills).toEqual({ path: "/tmp/shipyard-skills-shape", names: ["shaper"] });
+    expect(tasks[0]!.skills).toEqual({ path: "/tmp/shipyard-skills-shape", names: ["shaper"], role: "shape" });
 
     const without = stubContext(worker, { type: "shape", repoPath: repo, params: { workItemId: "w-1" }, workItems: [workItem("w-1")] });
     await shapeHandler.run(without.ctx);

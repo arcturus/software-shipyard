@@ -761,14 +761,14 @@ describe("skills enabled for the job's role", () => {
     });
     await createBuildHandler({ runner: fakeRunner().runner, isIgnored: () => false }).run(build.ctx);
     expect(build.skillRoles).toEqual(["build"]);
-    expect(seen[0]!.skills).toEqual({ path: "/tmp/shipyard-skills-build", names: ["pdf"] });
+    expect(seen[0]!.skills).toEqual({ path: "/tmp/shipyard-skills-build", names: ["pdf"], role: "build" });
     build.cleanup();
 
     const reviewSeen: WorkerTask[] = [];
     const review = setup(createFakeWorker((task) => (reviewSeen.push(task), { output: passing() })), { skills });
     await reviewHandler.run(review.ctx);
     expect(review.skillRoles).toEqual(["review"]);
-    expect(reviewSeen[0]!.skills).toEqual({ path: "/tmp/shipyard-skills-review", names: ["checklist"] });
+    expect(reviewSeen[0]!.skills).toEqual({ path: "/tmp/shipyard-skills-review", names: ["checklist"], role: "review" });
     review.cleanup();
 
     const reviseSeen: WorkerTask[] = [];
@@ -779,7 +779,7 @@ describe("skills enabled for the job's role", () => {
     });
     await createReviseHandler({ runner: fakeRunner().runner, isIgnored: () => false }).run(revise.ctx);
     expect(revise.skillRoles).toEqual(["build"]);
-    expect(reviseSeen[0]!.skills).toEqual({ path: "/tmp/shipyard-skills-build", names: ["pdf"] });
+    expect(reviseSeen[0]!.skills).toEqual({ path: "/tmp/shipyard-skills-build", names: ["pdf"], role: "build" });
     revise.cleanup();
 
     const plainSeen: WorkerTask[] = [];

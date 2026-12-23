@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Job } from "../../../src/core/types";
-import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, reviewFamilyOf, skillsUsedLine, tierReasonsNote, totalSpentUsd } from "./model";
+import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, reviewFamilyOf, skillRefNotes, skillsUsedLine, tierReasonsNote, totalSpentUsd } from "./model";
 
 describe("reviewFamilyOf", () => {
   it("puts the six knowledge kinds in the memory family", () => {
@@ -118,5 +118,32 @@ describe("skillsUsedLine", () => {
   it("says no skill was used only when every job recorded it, and not recorded for older jobs", () => {
     expect(skillsUsedLine([job([{ name: "pdf", loaded: false }])])).toBe("No skill used");
     expect(skillsUsedLine([job([{ name: "pdf" }])])).toBe("Skill use not recorded");
+  });
+});
+
+describe("skillRefNotes", () => {
+  const row = (name: string, roles: ("shape" | "build" | "review")[], extra: { always?: boolean; missing?: boolean; refs?: string[] } = {}) => ({
+    name,
+    roles,
+    always: extra.always ?? false,
+    missing: extra.missing ?? false,
+    refs: extra.refs ?? [],
+  });
+
+  it("names each installed skill an always-loaded skill points to that is not enabled for one of its roles", () => {
+    const router = row("using-agent-skills", ["build", "review"], { always: true, refs: ["incremental-implementation", "code-review", "npm", "using-agent-skills"] });
+    const rows = [router, row("incremental-implementation", ["review"]), row("code-review", ["review"])];
+    expect(skillRefNotes(router, rows)).toEqual([
+      { ref: "incremental-implementation", roles: ["build"] },
+      { ref: "code-review", roles: ["build"] },
+    ]);
+  });
+
+  it("is empty when every referenced skill is enabled for its roles, or the skill is not always loaded", () => {
+    const rows = [row("incremental-implementation", ["build"]), row("pdf", [])];
+    expect(skillRefNotes(row("router", ["build"], { always: true, refs: ["incremental-implementation"] }), rows)).toEqual([]);
+    expect(skillRefNotes(row("router", ["build"], { refs: ["pdf"] }), rows)).toEqual([]);
+    // A skill enabled but no longer installed does not count as installed.
+    expect(skillRefNotes(row("router", ["build"], { always: true, refs: ["gone"] }), [row("gone", [], { missing: true })])).toEqual([]);
   });
 });

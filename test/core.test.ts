@@ -57,6 +57,7 @@ import { createApp } from "../src/server/app.js";
 import { OWNER_TOKEN, TOKENS } from "./server.stub.js";
 import { pullRequestBody } from "../src/core/core.js";
 import { classifyPaths } from "../src/core/paths.js";
+import { skillRefs } from "../src/core/skills.js";
 
 const owner: Actor = { kind: "human", id: "owner", via: "web" };
 const agent: Actor = { kind: "agent", id: "local-agent", via: "mcp" };
@@ -4666,13 +4667,29 @@ describe("the shipyard's skills", () => {
   it("lists the installed skills of ~/.claude/skills and of installed plugins, with name, description and source", async () => {
     const skills = await core.listInstalledSkills(owner);
     expect(skills).toEqual([
-      { name: "shaper", description: "Shapes ideas.", source: "user", size: 6 },
-      { name: "pdf", description: "Reads PDF files.", source: "user", size: 19 },
-      { name: "review-kit", description: "Reviews changes.", source: "user", size: 7 },
-      { name: "pdf", description: "The kit's PDF skill.", source: "kit@market", size: 4 },
+      { name: "shaper", description: "Shapes ideas.", source: "user", size: 6, refs: [] },
+      { name: "pdf", description: "Reads PDF files.", source: "user", size: 19, refs: [] },
+      { name: "review-kit", description: "Reviews changes.", source: "user", size: 7, refs: [] },
+      { name: "pdf", description: "The kit's PDF skill.", source: "kit@market", size: 4, refs: [] },
     ]);
     await expectCode(core.listInstalledSkills(agent), "forbidden");
     await expectCode(core.listInstalledSkills(system), "forbidden");
+  });
+
+  it("lists as refs the names a skill's text has in backticks and the arrow targets in its code blocks, not names only in prose", async () => {
+    const text = [
+      "Use `incremental-implementation` when coding, and `npm test` or `a/b` are not names.",
+      "Prose that says code-simplification or -> prose-arrow is not a reference.",
+      "```",
+      "Implementing code? ──→ test-driven-development",
+      "Reviewing? -> code-review-and-quality, then more",
+      "Again → incremental-implementation",
+      "```",
+    ].join("\n");
+    expect(skillRefs(text)).toEqual(["incremental-implementation", "test-driven-development", "code-review-and-quality"]);
+    write(path.join(claudeDir, "skills", "router", "SKILL.md"), `---\nname: router\ndescription: Routes.\n---\n${text}\n`);
+    const router = (await core.listInstalledSkills(owner)).find((skill) => skill.name === "router");
+    expect(router?.refs).toEqual(["incremental-implementation", "test-driven-development", "code-review-and-quality"]);
   });
 
   it("are none without shipyard.yaml or without skills in it, and are set by the owner, logged and committed", async () => {
@@ -4748,6 +4765,7 @@ describe("the shipyard's skills", () => {
       expect(path.dirname(staged!.path)).toBe(os.tmpdir());
       expect(path.basename(staged!.path)).toMatch(/^shipyard-skills-/);
       expect(staged!.names).toEqual(["pdf"]);
+      expect(staged!.role).toBe("build");
       files = tree(staged!.path);
       const copy = path.join(staged!.path, "skills", "pdf");
       for (const file of ["SKILL.md", "scripts/run.sh", "ref/notes.md"]) {
@@ -4775,12 +4793,18 @@ describe("the shipyard's skills", () => {
     expect(fs.existsSync(staged!.path)).toBe(false);
 
     let review: string[] = [];
-    await stageFor("review", (staged) => (review = tree(staged!.path)));
+    await stageFor("review", (staged) => {
+      review = tree(staged!.path);
+      expect(staged!.role).toBe("review");
+    });
     expect(review.filter((file) => file.startsWith("skills/") && file.split("/").length === 2)).toEqual(["skills/review-kit"]);
 
     // From a plugin, only the skill's folder: none of its hooks, commands or MCP servers.
     let shape: string[] = [];
-    const shaped = await stageFor("shape", (staged) => (shape = tree(staged!.path)));
+    const shaped = await stageFor("shape", (staged) => {
+      shape = tree(staged!.path);
+      expect(staged!.role).toBe("shape");
+    });
     expect(shape).toEqual([".claude-plugin", ".claude-plugin/plugin.json", "skills", "skills/pdf", "skills/pdf/SKILL.md"]);
     expect(shaped.job.skills).toEqual([{ name: "pdf", source: "kit@market", hash: expect.stringMatching(/^[0-9a-f]{64}$/), loaded: false }]);
   });
