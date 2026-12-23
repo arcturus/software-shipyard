@@ -530,8 +530,13 @@ export function createApp(options: AppOptions): Hono {
 
   api.put("/shipyard/settings", async (c) => {
     const input = parse(shipyardSettingsSchema, await jsonBody(c));
+    // Skills first: a list the core refuses leaves the whole file as it was.
+    if (input.skills) await core.setShipyardSkills(input.skills, OWNER);
     return c.json({ settings: await core.setShipyardHosts(input.allowedDomains, OWNER) });
   });
+
+  /** The Claude skills installed on the shipyard's machine, which the owner can enable. */
+  api.get("/shipyard/skills", async (c) => c.json({ skills: await core.listInstalledSkills(OWNER) }));
 
   api.all("*", (c) => errorResponse(c, "not_found", `No such API route: ${c.req.method} ${c.req.path}`));
 

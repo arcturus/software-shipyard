@@ -738,6 +738,58 @@ describe("a rebuild after a rejected change", () => {
   });
 });
 
+describe("skills enabled for the job's role", () => {
+  const skills = { shape: ["shaper"], build: ["pdf"], review: ["checklist"] };
+
+  it("are staged for build, revise and review by their role and passed to the agent; none means no skills", async () => {
+    const seen: WorkerTask[] = [];
+    const buildWorker = createFakeWorker((task) => {
+      seen.push(task);
+      mkdirSync(path.join(task.cwd, "src/api"), { recursive: true });
+      writeFileSync(path.join(task.cwd, "src/api/a.ts"), "x");
+      return { output: { summary: "s", criteria: [], notes: [] } };
+    });
+    const build = stubContext(buildWorker, {
+      type: "build",
+      repoPath: repo,
+      params: { workItemId: "w-1" },
+      workItems: [workItem("w-1", { status: "ready" })],
+      specs: { "w-1": spec() },
+      codeAreas: [area("api", 2)],
+      project: { mode: { storage: "overlay", access: "act" } },
+      skills,
+    });
+    await createBuildHandler({ runner: fakeRunner().runner, isIgnored: () => false }).run(build.ctx);
+    expect(build.skillRoles).toEqual(["build"]);
+    expect(seen[0]!.skills).toEqual({ path: "/tmp/shipyard-skills-build", names: ["pdf"] });
+    build.cleanup();
+
+    const reviewSeen: WorkerTask[] = [];
+    const review = setup(createFakeWorker((task) => (reviewSeen.push(task), { output: passing() })), { skills });
+    await reviewHandler.run(review.ctx);
+    expect(review.skillRoles).toEqual(["review"]);
+    expect(reviewSeen[0]!.skills).toEqual({ path: "/tmp/shipyard-skills-review", names: ["checklist"] });
+    review.cleanup();
+
+    const reviseSeen: WorkerTask[] = [];
+    const revise = setup(writingWorker([{ files: { "src/api/jobs.ts": "fixed" } }], reviseSeen), {
+      type: "revise",
+      change: workChange("w-1", { reviews: [round(1)], next: "revise" }),
+      skills,
+    });
+    await createReviseHandler({ runner: fakeRunner().runner, isIgnored: () => false }).run(revise.ctx);
+    expect(revise.skillRoles).toEqual(["build"]);
+    expect(reviseSeen[0]!.skills).toEqual({ path: "/tmp/shipyard-skills-build", names: ["pdf"] });
+    revise.cleanup();
+
+    const plainSeen: WorkerTask[] = [];
+    const plain = setup(createFakeWorker((task) => (plainSeen.push(task), { output: passing() })));
+    await reviewHandler.run(plain.ctx);
+    expect(plainSeen[0]!.skills).toBeUndefined();
+    plain.cleanup();
+  });
+});
+
 describe("images attached to the issue", () => {
   const LINK = "https://github.com/user-attachments/assets/0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b";
 

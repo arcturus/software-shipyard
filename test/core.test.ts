@@ -43,6 +43,7 @@ import {
   type ReviewInput,
   type ShipyardCore,
   type SpecPayload,
+  type StagedSkills,
   type WorkChange,
   type WorkItem,
   type WorkSource,
@@ -4495,7 +4496,7 @@ describe("the shipyard's hosts", () => {
 
   it("are none without shipyard.yaml, so a job gets exactly the project's own hosts", async () => {
     await makeProject();
-    expect(await core.getShipyardSettings()).toEqual({ allowedDomains: [] });
+    expect(await core.getShipyardSettings()).toEqual({ allowedDomains: [], skills: [] });
     expect(await hostsOfNextJob()).toEqual([]);
     await core.updateProject("mike", { sandbox: { enabled: false, allowedDomains: ["registry.npmjs.org", "*.npmjs.org"] } }, owner);
     expect(await hostsOfNextJob()).toEqual(["registry.npmjs.org", "*.npmjs.org"]);
@@ -4540,7 +4541,7 @@ describe("the shipyard's hosts", () => {
   it("are set by the owner in the web app: shipyard.yaml is written, committed and logged with the hosts added and removed", async () => {
     const commits = commitCount();
     const saved = await core.setShipyardHosts([" GitHub.com ", "api.github.com", "github.com", ""], owner);
-    expect(saved).toEqual({ allowedDomains: ["github.com", "api.github.com"] });
+    expect(saved).toEqual({ allowedDomains: ["github.com", "api.github.com"], skills: [] });
     expect(parseYaml(fs.readFileSync(shipyardFile(), "utf8"))).toEqual({ allowedDomains: ["github.com", "api.github.com"] });
     expect(await core.getShipyardSettings()).toEqual(saved);
     expect(commitCount()).toBe(commits + 1);
@@ -4578,6 +4579,263 @@ describe("the shipyard's hosts", () => {
       expect(forShipyard.message).toBe(forProject.message);
     }
     expect(fs.existsSync(shipyardFile())).toBe(false);
+  });
+});
+
+describe("the shipyard's skills", () => {
+  let claudeDir: string;
+  let outside: string;
+  let pluginDir: string;
+
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  };
+
+  beforeEach(async () => {
+    claudeDir = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-claude-"));
+    outside = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-outside-"));
+    write(path.join(outside, "secret.txt"), "secret\n");
+    const pdf = path.join(claudeDir, "skills", "pdf");
+    write(path.join(pdf, "SKILL.md"), "---\nname: pdf\ndescription: Reads PDF files.\n---\nUse scripts/run.sh.\n");
+    write(path.join(pdf, "scripts", "run.sh"), "#!/bin/sh\necho hi\n");
+    fs.chmodSync(path.join(pdf, "scripts", "run.sh"), 0o755);
+    write(path.join(pdf, "ref", "notes.md"), "Notes.\n");
+    fs.symlinkSync(path.join(outside, "secret.txt"), path.join(pdf, "link-out"));
+    fs.symlinkSync(outside, path.join(pdf, "dir-out"));
+    fs.symlinkSync("../ref/notes.md", path.join(pdf, "scripts", "link-in"));
+    write(path.join(claudeDir, "skills", "review-kit", "SKILL.md"), "---\ndescription: Reviews changes.\n---\nReview.\n");
+    write(path.join(claudeDir, "skills", "folder", "SKILL.md"), "---\nname: shaper\ndescription: Shapes ideas.\n---\nShape.\n");
+    fs.mkdirSync(path.join(claudeDir, "skills", "broken"), { recursive: true });
+    write(path.join(claudeDir, "skills", "broken", "README.md"), "No SKILL.md here.\n");
+    // An installed plugin with a skill of the same name, and things that must never be staged.
+    pluginDir = path.join(claudeDir, "plugins", "cache", "market", "kit", "1.0.0");
+    write(path.join(pluginDir, "skills", "pdf", "SKILL.md"), "---\nname: pdf\ndescription: The kit's PDF skill.\n---\nKit.\n");
+    write(path.join(pluginDir, "hooks", "hooks.json"), "{}\n");
+    write(path.join(pluginDir, "commands", "x.md"), "x\n");
+    write(path.join(pluginDir, ".mcp.json"), "{}\n");
+    write(
+      path.join(claudeDir, "plugins", "installed_plugins.json"),
+      JSON.stringify({ version: 2, plugins: { "kit@market": [{ scope: "user", installPath: pluginDir, version: "1.0.0" }] } }),
+    );
+    // A marketplace clone that is not installed.
+    write(path.join(claudeDir, "plugins", "marketplaces", "market", "plugins", "other", "skills", "zzz", "SKILL.md"), "---\nname: zzz\n---\n");
+
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: [handler, shapeHandler, policyHandler, intakeHandler], claudeDir });
+  });
+
+  afterEach(() => {
+    fs.rmSync(claudeDir, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  });
+
+  /** Runs a job whose handler stages the skills for `role`; `inspect` sees the staged folder while the job runs. */
+  async function stageFor(role: "shape" | "build" | "review", inspect: (staged: StagedSkills | undefined) => void = () => {}, fail = false) {
+    let seen: StagedSkills | undefined;
+    run = async (ctx) => {
+      seen = await ctx.stageSkills!(role);
+      inspect(seen);
+      if (fail) throw new Error("the agent failed");
+      return { summary: "done" };
+    };
+    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    expect(job.status).toBe(fail ? "failed" : "succeeded");
+    return { job, staged: seen };
+  }
+
+  /** Every entry under `dir`, relative, sorted. */
+  function tree(dir: string): string[] {
+    const out: string[] = [];
+    const walk = (rel: string) => {
+      for (const entry of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+        const child = rel ? `${rel}/${entry.name}` : entry.name;
+        out.push(child);
+        if (entry.isDirectory()) walk(child);
+      }
+    };
+    walk("");
+    return out.sort();
+  }
+
+  it("lists the installed skills of ~/.claude/skills and of installed plugins, with name, description and source", async () => {
+    const skills = await core.listInstalledSkills(owner);
+    expect(skills).toEqual([
+      { name: "shaper", description: "Shapes ideas.", source: "user" },
+      { name: "pdf", description: "Reads PDF files.", source: "user" },
+      { name: "review-kit", description: "Reviews changes.", source: "user" },
+      { name: "pdf", description: "The kit's PDF skill.", source: "kit@market" },
+    ]);
+    await expectCode(core.listInstalledSkills(agent), "forbidden");
+    await expectCode(core.listInstalledSkills(system), "forbidden");
+  });
+
+  it("are none without shipyard.yaml or without skills in it, and are set by the owner, logged and committed", async () => {
+    expect((await core.getShipyardSettings()).skills).toEqual([]);
+    fs.writeFileSync(path.join(yardPath, "shipyard.yaml"), stringifyYaml({ allowedDomains: ["github.com"] }));
+    expect(await core.getShipyardSettings()).toEqual({ allowedDomains: ["github.com"], skills: [] });
+
+    const commits = commitCount();
+    const saved = await core.setShipyardSkills(
+      [
+        { name: "pdf", source: "user", roles: ["review", "build", "build"] },
+        { name: "pdf", source: "kit@market", roles: ["shape"] },
+      ],
+      owner,
+    );
+    expect(saved.skills).toEqual([
+      { name: "pdf", source: "user", roles: ["build", "review"] },
+      { name: "pdf", source: "kit@market", roles: ["shape"] },
+    ]);
+    expect(saved.allowedDomains).toEqual(["github.com"]);
+    expect(await core.getShipyardSettings()).toEqual(saved);
+    expect(commitCount()).toBe(commits + 1);
+    expect(lastCommit()).toBe("shipyard|shipyard.skills-updated by human:owner via web");
+    expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({ action: "shipyard.skills-updated", detail: "pdf (user): build, review; pdf (kit@market): shape" });
+
+    // Saving the hosts keeps the skills, and the other way round.
+    await core.setShipyardHosts(["registry.npmjs.org"], owner);
+    expect(await core.getShipyardSettings()).toEqual({ ...saved, allowedDomains: ["registry.npmjs.org"] });
+    await core.setShipyardSkills([], owner);
+    expect(parseYaml(fs.readFileSync(path.join(yardPath, "shipyard.yaml"), "utf8"))).toEqual({ allowedDomains: ["registry.npmjs.org"] });
+  });
+
+  it("refuse a bad name, an unknown role, no role, a duplicate, agents and the system, writing nothing", async () => {
+    const bad: unknown[][] = [
+      [{ name: 3, source: "user", roles: ["build"] }],
+      [{ name: "../x", source: "user", roles: ["build"] }],
+      [{ name: "pdf", source: "user", roles: ["deploy"] }],
+      [{ name: "pdf", source: "user", roles: [] }],
+      [{ name: "pdf", source: "user" }],
+      [{ name: "pdf", roles: ["build"] }],
+      [
+        { name: "pdf", source: "user", roles: ["build"] },
+        { name: "pdf", source: "kit@market", roles: ["review", "build"] },
+      ],
+      [
+        { name: "pdf", source: "user", roles: ["build"] },
+        { name: "pdf", source: "user", roles: ["review"] },
+      ],
+      "pdf" as never,
+    ];
+    for (const skills of bad) await expectCode(core.setShipyardSkills(skills as never, owner), "invalid");
+    await expectCode(core.setShipyardSkills([{ name: "pdf", source: "user", roles: ["build"] }], agent), "forbidden");
+    await expectCode(core.setShipyardSkills([{ name: "pdf", source: "user", roles: ["build"] }], system), "forbidden");
+    expect(fs.existsSync(path.join(yardPath, "shipyard.yaml"))).toBe(false);
+    // A hand-edited file gets the same checks.
+    fs.writeFileSync(path.join(yardPath, "shipyard.yaml"), stringifyYaml({ skills: [{ name: "pdf", source: "user", roles: ["root"] }] }));
+    await expectCode(core.getShipyardSettings(), "invalid");
+  });
+
+  it("stage only the manifest and the skills enabled for the job's role, with the same files, and no link out of the skill", async () => {
+    await makeProject();
+    await core.setShipyardSkills(
+      [
+        { name: "pdf", source: "user", roles: ["build"] },
+        { name: "review-kit", source: "user", roles: ["review"] },
+        { name: "pdf", source: "kit@market", roles: ["shape"] },
+      ],
+      owner,
+    );
+    const source = path.join(claudeDir, "skills", "pdf");
+    let files: string[] = [];
+    const { job, staged } = await stageFor("build", (staged) => {
+      expect(path.dirname(staged!.path)).toBe(os.tmpdir());
+      expect(path.basename(staged!.path)).toMatch(/^shipyard-skills-/);
+      expect(staged!.names).toEqual(["pdf"]);
+      files = tree(staged!.path);
+      const copy = path.join(staged!.path, "skills", "pdf");
+      for (const file of ["SKILL.md", "scripts/run.sh", "ref/notes.md"]) {
+        expect(fs.readFileSync(path.join(copy, file)).equals(fs.readFileSync(path.join(source, file)))).toBe(true);
+      }
+      expect(fs.statSync(path.join(copy, "scripts", "run.sh")).mode & 0o111).not.toBe(0);
+      // A link inside the skill stays a link inside the copy.
+      expect(fs.realpathSync(path.join(copy, "scripts", "link-in"))).toBe(fs.realpathSync(path.join(copy, "ref", "notes.md")));
+      expect(JSON.parse(fs.readFileSync(path.join(staged!.path, ".claude-plugin", "plugin.json"), "utf8")).name).toBe("shipyard-skills");
+    });
+    expect(files).toEqual([
+      ".claude-plugin",
+      ".claude-plugin/plugin.json",
+      "skills",
+      "skills/pdf",
+      "skills/pdf/SKILL.md",
+      "skills/pdf/ref",
+      "skills/pdf/ref/notes.md",
+      "skills/pdf/scripts",
+      "skills/pdf/scripts/link-in",
+      "skills/pdf/scripts/run.sh",
+    ]);
+    expect(job.skills).toEqual([{ name: "pdf", source: "user", hash: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+    // Removed when the job ended.
+    expect(fs.existsSync(staged!.path)).toBe(false);
+
+    let review: string[] = [];
+    await stageFor("review", (staged) => (review = tree(staged!.path)));
+    expect(review.filter((file) => file.startsWith("skills/") && file.split("/").length === 2)).toEqual(["skills/review-kit"]);
+
+    // From a plugin, only the skill's folder: none of its hooks, commands or MCP servers.
+    let shape: string[] = [];
+    const shaped = await stageFor("shape", (staged) => (shape = tree(staged!.path)));
+    expect(shape).toEqual([".claude-plugin", ".claude-plugin/plugin.json", "skills", "skills/pdf", "skills/pdf/SKILL.md"]);
+    expect(shaped.job.skills).toEqual([{ name: "pdf", source: "kit@market", hash: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+  });
+
+  it("record the same hash for the same content, and another when it changes", async () => {
+    await makeProject();
+    await core.setShipyardSkills([{ name: "pdf", source: "user", roles: ["build"] }], owner);
+    const first = (await stageFor("build")).job.skills![0]!.hash;
+    expect((await stageFor("build")).job.skills![0]!.hash).toBe(first);
+    fs.appendFileSync(path.join(claudeDir, "skills", "pdf", "ref", "notes.md"), "More.\n");
+    expect((await stageFor("build")).job.skills![0]!.hash).not.toBe(first);
+  });
+
+  it("remove the staged folder after a job that fails as well", async () => {
+    await makeProject();
+    await core.setShipyardSkills([{ name: "pdf", source: "user", roles: ["review"] }], owner);
+    let during = false;
+    const { staged } = await stageFor("review", (staged) => (during = fs.existsSync(path.join(staged!.path, "skills", "pdf", "SKILL.md"))), true);
+    expect(during).toBe(true);
+    expect(fs.existsSync(staged!.path)).toBe(false);
+  });
+
+  it("skip an enabled skill that is no longer installed, naming it in the job's log, and the job still runs", async () => {
+    await makeProject();
+    await core.setShipyardSkills(
+      [
+        { name: "gone", source: "user", roles: ["build"] },
+        { name: "pdf", source: "user", roles: ["build"] },
+      ],
+      owner,
+    );
+    const { job, staged } = await stageFor("build");
+    expect(staged!.names).toEqual(["pdf"]);
+    expect(job.skills!.map((skill) => skill.name)).toEqual(["pdf"]);
+    expect(job.log.map((line) => line.message)).toContain('Skipped the skill "gone" from user: it is enabled for build but no longer installed.');
+
+    await core.setShipyardSkills([{ name: "gone", source: "user", roles: ["build"] }], owner);
+    const alone = await stageFor("build");
+    expect(alone.staged).toBeUndefined();
+    expect(alone.job.skills).toBeUndefined();
+  });
+
+  it("create no folder when no skill is enabled for the role", async () => {
+    await makeProject();
+    const mkdtemp = vi.spyOn(fs, "mkdtempSync");
+    try {
+      const none = await stageFor("build");
+      expect(none.staged).toBeUndefined();
+      await core.setShipyardSkills([{ name: "pdf", source: "user", roles: ["review"] }], owner);
+      const other = await stageFor("build");
+      expect(other.staged).toBeUndefined();
+      expect(other.job.skills).toBeUndefined();
+      const skillFolders = () => mkdtemp.mock.calls.filter(([prefix]) => String(prefix).includes("shipyard-skills-"));
+      expect(skillFolders()).toEqual([]);
+      // The spy does see a staged folder.
+      await stageFor("review");
+      expect(skillFolders()).toHaveLength(1);
+    } finally {
+      mkdtemp.mockRestore();
+    }
   });
 });
 

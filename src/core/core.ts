@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { classifyPaths, matchArea } from "./paths.js";
+import { SKILL_NAME, copySkill, findSkills, hashSkill } from "./skills.js";
 import { Yard, trimEnd } from "./store.js";
 import {
   AUTOMATION_SETTINGS,
@@ -33,6 +34,8 @@ import {
   POLICY_KINDS,
   RESTRICTIVENESS,
   REVIEW_KINDS,
+  SKILLS_PLUGIN,
+  SKILL_ROLES,
   ShipyardError,
   TEXT_LIMITS,
   TooLongError,
@@ -74,6 +77,7 @@ import {
   type DecideInput,
   type DecisionCard,
   type DecisionCardInput,
+  type EnabledSkill,
   type Guide,
   type GuidePayload,
   type GuideRole,
@@ -81,6 +85,7 @@ import {
   type GuideVersion,
   type HandResolution,
   type ImageType,
+  type InstalledSkill,
   type IssueFields,
   type IssueImages,
   type IssueReader,
@@ -121,7 +126,10 @@ import {
   type ShipyardSettings,
   type ShipyardCore,
   type SkippedImage,
+  type SkillRole,
   type StagedImage,
+  type StagedSkillRecord,
+  type StagedSkills,
   type Signal,
   type SpecAssumption,
   type SpecAssumptionRecord,
@@ -169,6 +177,8 @@ export interface CoreOptions {
   git?: GitExecutor;
   /** For tests. */
   now?: () => Date;
+  /** Where installed Claude skills are found. For tests; the default is `~/.claude`. */
+  claudeDir?: string;
 }
 
 /** Runs git with `args`, in `cwd` when given. Resolves with stdout; rejects with git's message. */
@@ -298,6 +308,8 @@ export class Core implements ShipyardCore {
   private readonly git: GitExecutor;
   /** Project ids whose clone is under way in this process, so two creations cannot race for one folder. */
   private readonly cloning = new Set<string>();
+  /** Where installed Claude skills are found (`CoreOptions.claudeDir`). */
+  private readonly claudeDir: string;
 
   constructor(options: CoreOptions) {
     this.yard = new Yard(options.yardPath);
@@ -309,6 +321,7 @@ export class Core implements ShipyardCore {
     this.guideSource = options.guideSource;
     this.issueSource = options.issueSource;
     this.git = options.git ?? defaultGit;
+    this.claudeDir = options.claudeDir ?? path.join(os.homedir(), ".claude");
     if (options.checkoutsRoot !== undefined) {
       const root = path.resolve(options.checkoutsRoot);
       const yard = path.resolve(options.yardPath);
@@ -5145,22 +5158,28 @@ export class Core implements ShipyardCore {
   // ------------------------------------------------------------ shipyard settings
 
   async getShipyardSettings(): Promise<ShipyardSettings> {
-    if (!this.yard.exists(SHIPYARD_FILE)) return { allowedDomains: [] };
-    const settings = this.yard.readYaml<{ allowedDomains?: unknown } | null>(SHIPYARD_FILE);
+    if (!this.yard.exists(SHIPYARD_FILE)) return { allowedDomains: [], skills: [] };
+    const settings = this.yard.readYaml<{ allowedDomains?: unknown; skills?: unknown } | null>(SHIPYARD_FILE);
     // A hand-edited file gets the same checks as the owner's input: a bad entry fails the job, never widens the sandbox.
-    return { allowedDomains: checkDomains(settings?.allowedDomains) };
+    return { allowedDomains: checkDomains(settings?.allowedDomains), skills: checkSkills(settings?.skills) };
+  }
+
+  /** Writes `shipyard.yaml`, leaving `skills` out while there are none, as files written before it had them. */
+  private writeShipyardSettings(settings: ShipyardSettings): void {
+    this.yard.writeYaml({ allowedDomains: settings.allowedDomains, ...(settings.skills.length ? { skills: settings.skills } : {}) }, SHIPYARD_FILE);
   }
 
   async setShipyardHosts(domains: string[], actor: Actor): Promise<ShipyardSettings> {
     ownerOnly(actor, "change the shipyard's allowed hosts");
     const next = checkDomains(domains);
     return this.yard.exclusive(async () => {
-      const before = (await this.getShipyardSettings()).allowedDomains;
+      const current = await this.getShipyardSettings();
+      const before = current.allowedDomains;
       const added = next.filter((domain) => !before.includes(domain));
       const removed = before.filter((domain) => !next.includes(domain));
-      if (JSON.stringify(before) === JSON.stringify(next)) return { allowedDomains: before };
-      const settings: ShipyardSettings = { allowedDomains: next };
-      this.yard.writeYaml(settings, SHIPYARD_FILE);
+      if (JSON.stringify(before) === JSON.stringify(next)) return current;
+      const settings: ShipyardSettings = { ...current, allowedDomains: next };
+      this.writeShipyardSettings(settings);
       this.record({
         actor,
         action: "shipyard.hosts-updated",
@@ -5174,6 +5193,30 @@ export class Core implements ShipyardCore {
     });
   }
 
+  async setShipyardSkills(skills: EnabledSkill[], actor: Actor): Promise<ShipyardSettings> {
+    ownerOnly(actor, "change the shipyard's skills");
+    const next = checkSkills(skills);
+    return this.yard.exclusive(async () => {
+      const current = await this.getShipyardSettings();
+      if (JSON.stringify(current.skills) === JSON.stringify(next)) return current;
+      const settings: ShipyardSettings = { ...current, skills: next };
+      this.writeShipyardSettings(settings);
+      this.record({
+        actor,
+        action: "shipyard.skills-updated",
+        subject: "shipyard",
+        detail: next.length ? next.map((skill) => `${skill.name} (${skill.source}): ${skill.roles.join(", ")}`).join("; ") : "none",
+      });
+      await this.yard.commit(`shipyard.skills-updated by ${describe(actor)}`);
+      return settings;
+    });
+  }
+
+  async listInstalledSkills(actor: Actor): Promise<InstalledSkill[]> {
+    ownerOnly(actor, "list the installed skills");
+    return findSkills(this.claudeDir).map(({ name, description, source }) => ({ name, description, source }));
+  }
+
   // ------------------------------------------------------------ job runner
 
   /**
@@ -5184,7 +5227,7 @@ export class Core implements ShipyardCore {
   private async runJob(job: Job, project: Project, handler: JobHandler): Promise<void> {
     const running = this.active.get(job.id);
     if (!running) return;
-    // Folders of images copied for this job's agents, removed when it ends.
+    // Folders of images and skills copied for this job's agents, removed when it ends.
     const staged: string[] = [];
     try {
       if (job.status !== "queued") return; // cancelled before it started
@@ -5219,11 +5262,15 @@ export class Core implements ShipyardCore {
         }
       };
       // Read for each job, so a change to the shipyard's hosts reaches the next job without a restart.
-      const shipyardHosts = (await this.getShipyardSettings()).allowedDomains;
+      const shipyard = await this.getShipyardSettings();
+      const log = (text: string) => {
+        job.log.push({ at: this.iso(), message: text });
+        this.saveJob(job);
+      };
       const ctx: JobContext = {
         job,
         project,
-        allowedDomains: [...new Set([...shipyardHosts, ...(project.sandbox?.allowedDomains ?? [])])],
+        allowedDomains: [...new Set([...shipyard.allowedDomains, ...(project.sandbox?.allowedDomains ?? [])])],
         policy: this.loadPolicy(project.id),
         worker: this.worker,
         actor,
@@ -5235,10 +5282,7 @@ export class Core implements ShipyardCore {
             this.saveJob(job);
           }
         },
-        log: (text: string) => {
-          job.log.push({ at: this.iso(), message: text });
-          this.saveJob(job);
-        },
+        log,
         transcript: {
           startTask: (name: string) => writeTranscript({ at: this.iso(), kind: "task", task: String(name) }),
           append: (message: unknown) => writeTranscript({ at: this.iso(), kind: "message", message }),
@@ -5265,6 +5309,42 @@ export class Core implements ShipyardCore {
             fs.writeFileSync(target, this.yard.readBytes("projects", project.id, "work", workItemId, "images", image.file));
             return { path: target, link: image.link };
           });
+        },
+        stageSkills: async (role: SkillRole): Promise<StagedSkills | undefined> => {
+          const enabled = shipyard.skills.filter((skill) => skill.roles.includes(role));
+          if (enabled.length === 0) return undefined;
+          const installed = findSkills(this.claudeDir);
+          const found: { skill: EnabledSkill; dir: string }[] = [];
+          for (const skill of enabled) {
+            const match = installed.find((one) => one.name === skill.name && one.source === skill.source);
+            if (match) found.push({ skill, dir: match.dir });
+            else log(`Skipped the skill "${skill.name}" from ${skill.source}: it is enabled for ${role} but no longer installed.`);
+          }
+          if (found.length === 0) return undefined;
+          // Like the images: a copy outside the yard and every checkout, laid out as a local plugin with skills only.
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-skills-"));
+          staged.push(dir);
+          fs.mkdirSync(path.join(dir, ".claude-plugin"));
+          fs.writeFileSync(
+            path.join(dir, ".claude-plugin", "plugin.json"),
+            `${JSON.stringify({ name: SKILLS_PLUGIN, version: "1.0.0", description: "The skills the shipyard's owner enabled for this job." }, null, 2)}\n`,
+          );
+          const records: StagedSkillRecord[] = [];
+          for (const { skill, dir: from } of found) {
+            const target = path.join(dir, "skills", skill.name);
+            try {
+              copySkill(from, target);
+            } catch (error) {
+              fs.rmSync(target, { recursive: true, force: true });
+              log(`Skipped the skill "${skill.name}" from ${skill.source}: it could not be copied (${errorText(error)}).`);
+              continue;
+            }
+            records.push({ name: skill.name, source: skill.source, hash: hashSkill(target) });
+          }
+          if (records.length === 0) return undefined;
+          job.skills = records;
+          log(`Gave the agent ${records.length === 1 ? "1 skill" : `${records.length} skills`} for ${role}: ${records.map((r) => r.name).join(", ")}`);
+          return { path: dir, names: records.map((record) => record.name) };
         },
         projectYardDir: path.join(this.yard.root, "projects", project.id),
         createWorkItem: (input) => this.createWorkItem(project.id, input, actor),
@@ -6536,6 +6616,49 @@ function checkDomains(value: unknown): string[] {
     }
   }
   return [...new Set(cleaned)];
+}
+
+/**
+ * The shipyard's enabled skills: each a plain name, a source, and one or more known roles (kept in
+ * the order of `SKILL_ROLES`, without duplicates). Two entries may not share a name and a source,
+ * nor a name and a role: both would be staged at `skills/<name>`. Missing means none.
+ */
+function checkSkills(value: unknown): EnabledSkill[] {
+  const list = value ?? [];
+  if (!Array.isArray(list)) throw new ShipyardError("invalid", "The skills must be a list of entries with a name, a source and roles.");
+  const result: EnabledSkill[] = [];
+  for (const raw of list as unknown[]) {
+    const entry = raw as { name?: unknown; source?: unknown; roles?: unknown } | null;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new ShipyardError("invalid", "Each skill needs a name, a source and roles.");
+    }
+    const { name, source, roles } = entry;
+    if (typeof name !== "string" || !SKILL_NAME.test(name)) {
+      throw new ShipyardError("invalid", `${JSON.stringify(name ?? null)} is not a skill name: give letters, digits, dots, dashes or underscores.`);
+    }
+    if (typeof source !== "string" || source.trim() === "" || source.length > 300 || /[\u0000-\u001f]/.test(source)) {
+      throw new ShipyardError("invalid", `The skill "${name}" needs its source: user, or the plugin it comes from.`);
+    }
+    if (!Array.isArray(roles) || roles.length === 0) {
+      throw new ShipyardError("invalid", `The skill "${name}" needs at least one role: ${SKILL_ROLES.join(", ")}.`);
+    }
+    for (const role of roles as unknown[]) {
+      if (!(SKILL_ROLES as readonly unknown[]).includes(role)) {
+        throw new ShipyardError("invalid", `${JSON.stringify(role)} is not a role for the skill "${name}": give ${SKILL_ROLES.join(", ")}.`);
+      }
+    }
+    const given = SKILL_ROLES.filter((role) => (roles as unknown[]).includes(role));
+    if (result.some((other) => other.name === name && other.source === source)) {
+      throw new ShipyardError("invalid", `The skill "${name}" from ${source} is listed twice.`);
+    }
+    const clash = result.find((other) => other.name === name && other.roles.some((role) => given.includes(role)));
+    if (clash) {
+      const role = clash.roles.find((r) => given.includes(r))!;
+      throw new ShipyardError("invalid", `Two skills named "${name}" are given to ${role} (from ${clash.source} and ${source}). A role can have only one skill of a name.`);
+    }
+    result.push({ name, source, roles: given });
+  }
+  return result;
 }
 
 /** Whole minutes since 1970-01-01 UTC. */

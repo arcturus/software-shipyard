@@ -22,6 +22,7 @@ import {
   type ProposeInput,
   type QueueItem,
   type ReviewInput,
+  type SkillRole,
   type Tier,
   type WorkChange,
   type Worker,
@@ -116,6 +117,8 @@ export interface StubOptions {
   projectYardDir?: string;
   /** The shipyard's hosts; the stub puts them before the project's own, as the core does. */
   shipyardHosts?: string[];
+  /** Skill names per role: stageSkills answers with them, at a made-up folder, and records each role asked for. */
+  skills?: Partial<Record<SkillRole, string[]>>;
 }
 
 export type SubmitInput = Parameters<JobContext["submitChange"]>[1];
@@ -216,6 +219,8 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
   const calls: string[] = [];
   let lastCommit: WorkspaceChange | undefined;
   const stagedDirs: string[] = [];
+  /** Every role stageSkills was called with, in order. */
+  const skillRoles: SkillRole[] = [];
   /** Every createWorkItem input, in order. */
   const created: CreateWorkItemInput[] = [];
 
@@ -274,6 +279,11 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
         writeFileSync(file, PNG);
         return { path: file, link };
       });
+    },
+    stageSkills: async (role) => {
+      skillRoles.push(role);
+      const names = options.skills?.[role] ?? [];
+      return names.length ? { path: `/tmp/shipyard-skills-${role}`, names } : undefined;
     },
     ...(options.projectYardDir ? { projectYardDir: options.projectYardDir } : {}),
     createWorkItem: async (input: CreateWorkItemInput) => {
@@ -444,6 +454,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
     reviews,
     workspaceRequests,
     calls,
+    skillRoles,
     change: () => change,
     workspace: () => workspacePath,
     /** Uses this folder as the worktree of an already built change. */

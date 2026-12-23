@@ -467,6 +467,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
       // Read again: opening the workspace forgets a kept branch that is no longer there.
       const opened = (await ctx.getWorkItem(workItemId)).item;
       const images = await stageImages(ctx, workItemId);
+      const skills = await ctx.stageSkills?.("build");
 
       // The guides the owner turned on for build agents come last, after the shipyard's own instructions.
       const base = withGuides(
@@ -501,6 +502,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
           ...(sandbox ? { sandbox } : {}),
           ...(repairRound ? { repairRound } : {}),
           readFiles: images.map((image) => image.path),
+          ...(skills ? { skills } : {}),
         });
         return output;
       };

@@ -9,6 +9,7 @@ import {
   type CreateProjectInput,
   type CreateWorkItemInput,
   type DecideInput,
+  type EnabledSkill,
   type Guide,
   type GuidePayload,
   type Job,
@@ -189,6 +190,7 @@ export function createStubCore(): StubCore {
     return item;
   };
   const shipyardHosts: string[] = [];
+  const shipyardSkills: EnabledSkill[] = [];
   const ownerOnly = (actor: Actor): void => {
     if (!(actor.kind === "human" && actor.via === "web")) {
       throw new ShipyardError("forbidden", "Only the owner, in the web app.");
@@ -784,13 +786,24 @@ export function createStubCore(): StubCore {
     },
     async getShipyardSettings() {
       record("getShipyardSettings");
-      return { allowedDomains: [...shipyardHosts] };
+      return { allowedDomains: [...shipyardHosts], skills: [...shipyardSkills] };
     },
     async setShipyardHosts(domains, actor) {
       record("setShipyardHosts", domains, actor);
       ownerOnly(actor);
       shipyardHosts.splice(0, shipyardHosts.length, ...domains);
-      return { allowedDomains: [...shipyardHosts] };
+      return { allowedDomains: [...shipyardHosts], skills: [...shipyardSkills] };
+    },
+    async setShipyardSkills(skills, actor) {
+      record("setShipyardSkills", skills, actor);
+      ownerOnly(actor);
+      shipyardSkills.splice(0, shipyardSkills.length, ...skills);
+      return { allowedDomains: [...shipyardHosts], skills: [...shipyardSkills] };
+    },
+    async listInstalledSkills(actor) {
+      record("listInstalledSkills", actor);
+      ownerOnly(actor);
+      return [{ name: "pdf", description: "Reads PDF files.", source: "user" }];
     },
   };
 }
