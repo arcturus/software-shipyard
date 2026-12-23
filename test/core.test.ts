@@ -49,7 +49,11 @@ import {
   type WorkSource,
   type WorkSpec,
   type Worker,
+  type WorkerResult,
+  type WorkerTask,
 } from "../src/core/index.js";
+import { createApp } from "../src/server/app.js";
+import { OWNER_TOKEN, TOKENS } from "./server.stub.js";
 import { pullRequestBody } from "../src/core/core.js";
 import { classifyPaths } from "../src/core/paths.js";
 
@@ -4765,7 +4769,7 @@ describe("the shipyard's skills", () => {
       "skills/pdf/scripts/link-in",
       "skills/pdf/scripts/run.sh",
     ]);
-    expect(job.skills).toEqual([{ name: "pdf", source: "user", hash: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+    expect(job.skills).toEqual([{ name: "pdf", source: "user", hash: expect.stringMatching(/^[0-9a-f]{64}$/), loaded: false }]);
     // Removed when the job ended.
     expect(fs.existsSync(staged!.path)).toBe(false);
 
@@ -4777,7 +4781,77 @@ describe("the shipyard's skills", () => {
     let shape: string[] = [];
     const shaped = await stageFor("shape", (staged) => (shape = tree(staged!.path)));
     expect(shape).toEqual([".claude-plugin", ".claude-plugin/plugin.json", "skills", "skills/pdf", "skills/pdf/SKILL.md"]);
-    expect(shaped.job.skills).toEqual([{ name: "pdf", source: "kit@market", hash: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+    expect(shaped.job.skills).toEqual([{ name: "pdf", source: "kit@market", hash: expect.stringMatching(/^[0-9a-f]{64}$/), loaded: false }]);
+  });
+
+  describe("which were loaded", () => {
+    /** A core whose worker answers each run with `answer`; the handler stages build skills and runs `runs` tasks. */
+    async function loadingJob(answer: (index: number, task: WorkerTask) => Promise<WorkerResult>, runs = 1) {
+      let index = 0;
+      const worker: Worker = { name: "loading", run: (task) => answer(index++, task) };
+      await shutdownCore(core);
+      core = await createCore({ yardPath, worker, handlers: [handler], claudeDir });
+      await core.setShipyardSkills(
+        [
+          { name: "pdf", source: "user", roles: ["build"] },
+          { name: "review-kit", source: "user", roles: ["build"] },
+        ],
+        owner,
+      );
+      run = async (ctx) => {
+        const skills = await ctx.stageSkills!("build");
+        for (let i = 0; i < runs; i++) {
+          await runWorkerTask(ctx, { instructions: "x", cwd: repoPath, schema: z.object({}), jsonSchema: {}, maxTurns: 1, what: "a map", ...(skills ? { skills } : {}) });
+        }
+        return { summary: "done" };
+      };
+      return core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+    }
+
+    it("mark a skill loaded when any run of the job loaded it, and the job's API response carries it", async () => {
+      await makeProject();
+      const started = await loadingJob(async (index) => ({ output: {}, costUsd: 0, stoppedForBudget: false, skillsLoaded: index === 0 ? ["pdf"] : [] }), 2);
+      const job = await waitForJob(started.id);
+      expect(job.status).toBe("succeeded");
+      expect(job.skills!.map(({ name, loaded }) => ({ name, loaded }))).toEqual([
+        { name: "pdf", loaded: true },
+        { name: "review-kit", loaded: false },
+      ]);
+      const res = await createApp({ core, tokens: TOKENS }).request(`/api/jobs/${job.id}`, { headers: { authorization: `Bearer ${OWNER_TOKEN}` } });
+      expect((await res.json()).job.skills.map((skill: { loaded?: boolean }) => skill.loaded)).toEqual([true, false]);
+    });
+
+    it("keep the skills a failed run loaded", async () => {
+      await makeProject();
+      const started = await loadingJob(async () => {
+        throw new WorkerError("The worker stopped (error_max_turns)", 0.2, ["review-kit"]);
+      });
+      const job = await waitForJob(started.id);
+      expect(job).toMatchObject({ status: "failed", spentUsd: 0.2 });
+      expect(job.skills!.find((skill) => skill.name === "review-kit")!.loaded).toBe(true);
+      expect(job.skills!.find((skill) => skill.name === "pdf")!.loaded).toBe(false);
+    });
+
+    it("keep the skills a cancelled run loaded", async () => {
+      await makeProject();
+      let running = false;
+      const started = await loadingJob(
+        (_index, task) =>
+          new Promise((_resolve, reject) => {
+            running = true;
+            task.signal?.addEventListener("abort", () => reject(new WorkerError("The worker was cancelled.", 0.1, ["pdf"])));
+          }),
+      );
+      for (let i = 0; i < 200 && !running; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+      await core.cancelJob(started.id, owner);
+      let job = await core.getJob(started.id);
+      for (let i = 0; i < 200 && !job.skills?.[0]?.loaded; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        job = await core.getJob(started.id);
+      }
+      expect(job.status).toBe("cancelled");
+      expect(job.skills!.find((skill) => skill.name === "pdf")!.loaded).toBe(true);
+    });
   });
 
   it("record the same hash for the same content, and another when it changes", async () => {

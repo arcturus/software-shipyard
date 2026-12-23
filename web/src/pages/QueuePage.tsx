@@ -74,10 +74,12 @@ import {
   formatUsd,
   reviewFamilyOf,
   shortCommit,
+  skillsUsedLine,
   specAssumptionsOf,
   specQuestionsOf,
   tierReasonsNote,
 } from "../lib/model";
+import { splitAttempts } from "../components/pipeline";
 import { useAsync } from "../lib/useAsync";
 
 type StatusFilter = QueueStatus | "all";
@@ -414,9 +416,16 @@ function ItemReviewLoaded({
   const specWorkId = spec?.workItemId ?? change?.workItemId;
   const checkout = projectDetail.data?.project.repo;
   const workItem = useAsync(
-    async () => (specWorkId ? (await api.getWorkItem(item.projectId, specWorkId)).item : undefined),
+    async () => (specWorkId ? await api.getWorkItem(item.projectId, specWorkId) : undefined),
     [item.projectId, specWorkId],
   );
+  const workData = workItem.data?.item;
+  // The skills the change's current build (with its revisions) and its review rounds used.
+  const attempt = change ? splitAttempts(workItem.data?.jobs ?? []).current : [];
+  const skillLines = [
+    ["Build", skillsUsedLine(attempt.filter((j) => j.type === "build" || j.type === "revise"))],
+    ["Review", skillsUsedLine(attempt.filter((j) => j.type === "review"))],
+  ].filter((line): line is [string, string] => line[1] !== undefined);
 
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(item.title);
@@ -566,6 +575,11 @@ function ItemReviewLoaded({
         </Note>
       ) : null}
       {card ? <DecisionCardView card={card} overruns={overruns} /> : null}
+      {skillLines.map(([phase, line]) => (
+        <p key={phase} className="muted">
+          {phase}: {line}
+        </p>
+      ))}
       {card ? questionsAndAssumptions : null}
 
       <FoldedDetails folded={!!card} open={editing}>
@@ -620,19 +634,19 @@ function ItemReviewLoaded({
             <>
               <p>
                 <Link to={`/projects/${item.projectId}/work/${specWorkId}`}>
-                  <strong>{workItem.data?.title ?? specWorkId}</strong>
+                  <strong>{workData?.title ?? specWorkId}</strong>
                 </Link>{" "}
-                {workItem.data ? <WorkStatusBadge status={workItem.data.status} /> : null}
+                {workData ? <WorkStatusBadge status={workData.status} /> : null}
               </p>
-              {workItem.data ? (
+              {workData ? (
                 <>
                   <p className="muted">
-                    Source: <WorkSourceText source={workItem.data.source} />
+                    Source: <WorkSourceText source={workData.source} />
                   </p>
                   <details className="intent-details">
                     <summary>What was asked for</summary>
                     <div className="body-box">
-                      <Markdown text={workItem.data.intent} />
+                      <Markdown text={workData.intent} />
                     </div>
                   </details>
                 </>

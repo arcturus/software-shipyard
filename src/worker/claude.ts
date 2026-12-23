@@ -182,12 +182,18 @@ export function readOnlyGate(
 
 /** Allows the Skill tool for one of `skills`, named bare or as `<plugin>:<name>`, and nothing else. */
 function skillDecision(skills: readonly string[], input: Record<string, unknown>) {
-  const asked = typeof input["skill"] === "string" ? input["skill"].replace(/^\//, "") : "";
-  const name = asked.startsWith(`${SKILLS_PLUGIN}:`) ? asked.slice(SKILLS_PLUGIN.length + 1) : asked;
+  const name = skillName(input);
   if (!skills.includes(name)) {
     return { behavior: "deny" as const, message: `Only these skills are available: ${skills.join(", ")}.` };
   }
   return { behavior: "allow" as const, updatedInput: input };
+}
+
+/** The plain name a `Skill` call asks for: without a leading `/` or the `<plugin>:` prefix. */
+function skillName(input: unknown): string {
+  const raw = (input as Record<string, unknown> | null)?.["skill"];
+  const asked = typeof raw === "string" ? raw.replace(/^\//, "") : "";
+  return asked.startsWith(`${SKILLS_PLUGIN}:`) ? asked.slice(SKILLS_PLUGIN.length + 1) : asked;
 }
 
 /** The `PreSkillShellCommand` hook: a shell command written into a skill's text never runs. */
@@ -426,6 +432,10 @@ export function createClaudeWorker(options: { model?: string } = {}): Worker {
       const sdkOptions = claudeOptions(task, root, abortController, model);
 
       let costUsd = 0;
+      // The Skill calls of the run by tool-use id, and the skills whose call succeeded, in order of first load.
+      const skillCalls = new Map<string, string>();
+      const loaded: string[] | undefined = task.skills?.names.length ? [] : undefined;
+      const withSkills = () => (loaded ? { skillsLoaded: [...loaded] } : {});
       try {
         for await (const message of query({ prompt: task.instructions, options: sdkOptions })) {
           if (task.onMessage) {
@@ -435,9 +445,19 @@ export function createClaudeWorker(options: { model?: string } = {}): Worker {
               // The transcript is a record of the run; failing to keep it never stops the run.
             }
           }
-          if (message.type === "assistant" && task.onProgress) {
+          if (message.type === "assistant") {
             for (const block of message.message.content) {
-              if (block.type === "tool_use") task.onProgress(describeToolUse(root, block.name, block.input));
+              if (block.type !== "tool_use") continue;
+              if (loaded && block.name === SKILL_TOOL) skillCalls.set(block.id, skillName(block.input));
+              task.onProgress?.(describeToolUse(root, block.name, block.input));
+            }
+          }
+          // A refused or failed call comes back as an error result and is not counted.
+          if (loaded && message.type === "user" && Array.isArray(message.message.content)) {
+            for (const block of message.message.content) {
+              if (block.type !== "tool_result" || block.is_error) continue;
+              const name = skillCalls.get(block.tool_use_id);
+              if (name && !loaded.includes(name)) loaded.push(name);
             }
           }
           if (message.type !== "result") continue;
@@ -449,27 +469,27 @@ export function createClaudeWorker(options: { model?: string } = {}): Worker {
               try {
                 output = JSON.parse(message.result);
               } catch {
-                throw new WorkerError("The worker finished without output in the required format.", costUsd);
+                throw new WorkerError("The worker finished without output in the required format.", costUsd, loaded && [...loaded]);
               }
             }
-            return { output, costUsd, stoppedForBudget: false };
+            return { output, costUsd, stoppedForBudget: false, ...withSkills() };
           }
           if (message.subtype === "error_max_budget_usd") {
-            return { costUsd, stoppedForBudget: true };
+            return { costUsd, stoppedForBudget: true, ...withSkills() };
           }
           const detail = message.errors?.length ? `: ${message.errors.join("; ")}` : "";
-          throw new WorkerError(`The worker stopped (${message.subtype})${detail}`, costUsd);
+          throw new WorkerError(`The worker stopped (${message.subtype})${detail}`, costUsd, loaded && [...loaded]);
         }
         throw new Error("The worker ended without a result.");
       } catch (error) {
         // Whatever went wrong, a run that cost money reports the cost with its failure.
-        if (abortController.signal.aborted) throw new WorkerError("The worker was cancelled.", costUsd);
+        if (abortController.signal.aborted) throw new WorkerError("The worker was cancelled.", costUsd, loaded && [...loaded]);
         if (error instanceof WorkerError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         // A sandbox that fails to start (failIfUnavailable) ends here, before any command ran.
-        if (sandboxed && !(costUsd > 0)) throw new WorkerError(`The sandboxed worker could not start: ${message}`, 0);
+        if (sandboxed && !(costUsd > 0)) throw new WorkerError(`The sandboxed worker could not start: ${message}`, 0, loaded && [...loaded]);
         if (!(costUsd > 0)) throw error;
-        throw new WorkerError(message, costUsd);
+        throw new WorkerError(message, costUsd, loaded && [...loaded]);
       } finally {
         task.signal?.removeEventListener("abort", onAbort);
       }

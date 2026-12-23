@@ -9,22 +9,51 @@ import { FREE_JOB_TYPES, JOB_TYPE_LABEL, KIND_LABEL, formatDateTime, formatUsd, 
 import { useAsync } from "../lib/useAsync";
 import type { StagedSkillRecord } from "../../../src/core/types";
 
-/**
- * The skills the job's agents were given, as staged when it ran: the hash changes whenever the installed
- * skill's files do. A skill that was enabled but not installed is named in the log instead.
- */
-function SkillsUsed({ skills }: { skills: StagedSkillRecord[] }) {
+/** One staged skill: its name, where it came from, and a short form of its content hash. */
+function SkillLine({ skill }: { skill: StagedSkillRecord }) {
   return (
-    <section className="panel" aria-labelledby="job-skills">
-      <h3 id="job-skills">Skills used ({skills.length})</h3>
+    <li>
+      <code>{skill.name}</code> <span className="muted">from {skill.source === "user" ? "the owner's skills" : skill.source}</span>,
+      content <code title={skill.hash}>{skill.hash.slice(0, 12)}</code>
+    </li>
+  );
+}
+
+/** A group of the skills section, left out when it is empty. */
+function SkillGroup({ title, skills }: { title: string; skills: StagedSkillRecord[] }) {
+  if (skills.length === 0) return null;
+  return (
+    <>
+      <h4>
+        {title} ({skills.length})
+      </h4>
       <ul className="list">
         {skills.map((skill) => (
-          <li key={`${skill.source}/${skill.name}`}>
-            <code>{skill.name}</code> <span className="muted">from {skill.source === "user" ? "the owner's skills" : skill.source}</span>,
-            content <code title={skill.hash}>{skill.hash.slice(0, 12)}</code>
-          </li>
+          <SkillLine key={`${skill.source}/${skill.name}`} skill={skill} />
         ))}
       </ul>
+    </>
+  );
+}
+
+/**
+ * The skills the job's agents were given, as staged when it ran (the hash changes whenever the installed
+ * skill's files do), split by whether any run loaded them. A job recorded before loading was kept shows
+ * them as not recorded. A skill that was enabled but not installed is named in the log instead.
+ */
+function Skills({ skills }: { skills: StagedSkillRecord[] }) {
+  const recorded = skills.every((skill) => skill.loaded !== undefined);
+  return (
+    <section className="panel" aria-labelledby="job-skills">
+      <h3 id="job-skills">Skills</h3>
+      {recorded ? (
+        <>
+          <SkillGroup title="Used" skills={skills.filter((skill) => skill.loaded)} />
+          <SkillGroup title="Offered, not used" skills={skills.filter((skill) => !skill.loaded)} />
+        </>
+      ) : (
+        <SkillGroup title="Offered, use not recorded" skills={skills} />
+      )}
     </section>
   );
 }
@@ -198,7 +227,7 @@ export function JobPage() {
       </dl>
 
       {j.guides && j.guides.length > 0 ? <GuidesUsed guides={j.guides} /> : null}
-      {j.skills && j.skills.length > 0 ? <SkillsUsed skills={j.skills} /> : null}
+      {j.skills && j.skills.length > 0 ? <Skills skills={j.skills} /> : null}
 
       <section>
         <div className="section-head">

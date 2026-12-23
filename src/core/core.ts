@@ -5339,12 +5339,18 @@ export class Core implements ShipyardCore {
               log(`Skipped the skill "${skill.name}" from ${skill.source}: it could not be copied (${errorText(error)}).`);
               continue;
             }
-            records.push({ name: skill.name, source: skill.source, hash: hashSkill(target) });
+            records.push({ name: skill.name, source: skill.source, hash: hashSkill(target), loaded: false });
           }
           if (records.length === 0) return undefined;
           job.skills = records;
           log(`Gave the agent ${records.length === 1 ? "1 skill" : `${records.length} skills`} for ${role}: ${records.map((r) => r.name).join(", ")}`);
           return { path: dir, names: records.map((record) => record.name) };
+        },
+        markSkillsLoaded: (names: readonly string[]) => {
+          const marked = (job.skills ?? []).filter((record) => names.includes(record.name) && record.loaded !== true);
+          if (marked.length === 0) return;
+          for (const record of marked) record.loaded = true;
+          this.saveJob(job);
         },
         projectYardDir: path.join(this.yard.root, "projects", project.id),
         createWorkItem: (input) => this.createWorkItem(project.id, input, actor),

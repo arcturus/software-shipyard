@@ -303,7 +303,7 @@ export function createFakeWorker(
       if (partial.stoppedForBudget && !("output" in partial)) {
         const costUsd = partial.costUsd ?? 0.01;
         send(task, { type: "result", subtype: "error_max_budget_usd", is_error: true, total_cost_usd: costUsd });
-        return { costUsd, stoppedForBudget: true };
+        return { costUsd, stoppedForBudget: true, ...(partial.skillsLoaded ? { skillsLoaded: partial.skillsLoaded } : {}) };
       }
       // The canned output is made only when needed: for a build it writes a file.
       const output = "output" in partial ? partial.output : fakeOutputFor(task);

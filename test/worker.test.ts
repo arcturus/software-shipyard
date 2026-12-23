@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DELETE_TOOL, FETCH_TOOL, claudeOptions, createClaudeWorker, describeToolUse, readOnlyGate, writeGate } from "../src/worker/claude.js";
 import { createFakeWorker, FAKE_RELEARN_MAP_OUTPUT, fakeBuildText, fakeShapeOutput } from "../src/worker/fake.js";
 import { checkReadPath, deleteFile } from "../src/worker/paths.js";
@@ -22,6 +22,25 @@ import { TEXT_LIMITS, countWords, reviewPassed, type ReviewRound } from "../src/
 import { createShellRunner } from "../src/jobs/runner.js";
 import { WorkerError, type WorkerTask } from "../src/core/types.js";
 import { SANDBOX_NPM_CACHE, SOCKET_DENY_READ, nodeReadPaths, sandboxEnv, sandboxSettings, sandboxUnavailable } from "../src/worker/sandbox.js";
+
+/** When set, the SDK's `query` yields these messages instead of starting a model. */
+const sdk = vi.hoisted(() => ({ messages: undefined as unknown[] | undefined }));
+vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@anthropic-ai/claude-agent-sdk")>();
+  return {
+    ...actual,
+    query: (params: Parameters<typeof actual.query>[0]) => {
+      const messages = sdk.messages;
+      if (!messages) return actual.query(params);
+      return (async function* () {
+        for (const message of messages) {
+          if (params.options?.abortController?.signal.aborted) throw new Error("aborted");
+          yield message;
+        }
+      })();
+    },
+  };
+});
 
 const task = (overrides: Partial<WorkerTask> = {}): WorkerTask => ({
   instructions: "Describe the repository.",
@@ -1470,5 +1489,71 @@ describe("skills staged for a task", () => {
     const sandboxed = String(claudeOptions(task({ cwd: root, access: "write", sandbox: on, skills }), root, new AbortController()).systemPrompt);
     expect(sandboxed).toContain("A skill's scripts run only through your sandboxed shell.");
     expect(sandboxed).not.toContain("you cannot run a skill's scripts");
+  });
+});
+
+describe("skills loaded in a run", () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-skills-loaded-")));
+  const skills = { path: root, names: ["pdf", "docx", "xlsx"] };
+  let next = 0;
+  /** An assistant Skill call and its tool result, as the SDK sends them. */
+  const call = (skill: string, result: { is_error?: boolean } = {}) => {
+    const id = `toolu_${++next}`;
+    return [
+      { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name: "Skill", input: { skill } }] } },
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok", ...result }] } },
+    ];
+  };
+  const success = { type: "result", subtype: "success", total_cost_usd: 0.2, structured_output: { ok: true } };
+  const runWith = async (messages: unknown[], overrides: Partial<WorkerTask> = {}) => {
+    sdk.messages = messages;
+    try {
+      return await createClaudeWorker().run(task({ cwd: root, skills, ...overrides }));
+    } finally {
+      sdk.messages = undefined;
+    }
+  };
+
+  it("lists each skill once, in order of first load", async () => {
+    const result = await runWith([...call("docx"), ...call("pdf"), ...call("docx"), success]);
+    expect(result).toEqual({ output: { ok: true }, costUsd: 0.2, stoppedForBudget: false, skillsLoaded: ["docx", "pdf"] });
+  });
+
+  it("leaves out a refused or failed call, and records plugin and slash names under the plain name", async () => {
+    const refused = call("xlsx", { is_error: true });
+    const result = await runWith([...refused, ...call("shipyard-skills:pdf"), ...call("/docx"), ...call("docx", { is_error: true }), success]);
+    expect(result.skillsLoaded).toEqual(["pdf", "docx"]);
+    // A call not yet answered does not count either.
+    expect((await runWith([refused[0], success])).skillsLoaded).toEqual([]);
+  });
+
+  it("returns no list for a task without skills, even when a Skill call succeeds", async () => {
+    for (const none of [{}, { skills: { path: root, names: [] } }]) {
+      sdk.messages = [...call("pdf"), success];
+      try {
+        const result = await createClaudeWorker().run(task({ cwd: root, ...none }));
+        expect(result).toEqual({ output: { ok: true }, costUsd: 0.2, stoppedForBudget: false });
+      } finally {
+        sdk.messages = undefined;
+      }
+    }
+  });
+
+  it("carries the list on a budget stop, a failed run and a cancelled run", async () => {
+    const budget = await runWith([...call("pdf"), { type: "result", subtype: "error_max_budget_usd", total_cost_usd: 1 }]);
+    expect(budget).toEqual({ costUsd: 1, stoppedForBudget: true, skillsLoaded: ["pdf"] });
+
+    const failed = await runWith([...call("pdf"), { type: "result", subtype: "error_max_turns", total_cost_usd: 0.5 }]).catch((caught: unknown) => caught);
+    expect(failed).toBeInstanceOf(WorkerError);
+    expect((failed as WorkerError).skillsLoaded).toEqual(["pdf"]);
+
+    const controller = new AbortController();
+    const onMessage = (message: unknown) => {
+      if ((message as { type: string }).type === "user") controller.abort();
+    };
+    const cancelled = await runWith([...call("docx"), success], { signal: controller.signal, onMessage }).catch((caught: unknown) => caught);
+    expect(cancelled).toBeInstanceOf(WorkerError);
+    expect((cancelled as WorkerError).message).toBe("The worker was cancelled.");
+    expect((cancelled as WorkerError).skillsLoaded).toEqual(["docx"]);
   });
 });

@@ -143,11 +143,13 @@ export async function runWorkerTask<T>(
       signal: ctx.signal,
     });
   } catch (error) {
-    // A failed run still cost money; record it before the job fails.
+    // A failed run still cost money, and may have loaded skills; record both before the job fails.
     if (error instanceof WorkerError && error.costUsd > 0) ctx.addSpend(error.costUsd);
+    if (error instanceof WorkerError && error.skillsLoaded?.length) ctx.markSkillsLoaded?.(error.skillsLoaded);
     throw error;
   }
   ctx.addSpend(result.costUsd);
+  if (result.skillsLoaded?.length) ctx.markSkillsLoaded?.(result.skillsLoaded);
 
   if (result.output === undefined) {
     if (result.stoppedForBudget) {

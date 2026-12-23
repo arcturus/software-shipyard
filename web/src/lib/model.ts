@@ -432,6 +432,18 @@ export function totalSpentUsd(jobs: readonly Job[]): number {
   return Math.round(jobs.reduce((sum, job) => sum + job.spentUsd, 0) * 1e6) / 1e6;
 }
 
+/**
+ * One line on the skills some jobs' agents loaded, as a union of their names. Undefined when none
+ * was offered; "not recorded" when a job was recorded before loading was kept and none shows as loaded.
+ */
+export function skillsUsedLine(jobs: readonly Job[]): string | undefined {
+  const records = jobs.flatMap((job) => job.skills ?? []);
+  if (records.length === 0) return undefined;
+  const used = [...new Set(records.filter((record) => record.loaded === true).map((record) => record.name))];
+  if (used.length > 0) return `Used skills: ${used.join(", ")}`;
+  return records.every((record) => record.loaded === false) ? "No skill used" : "Skill use not recorded";
+}
+
 /** The part of a change payload the tier note reads; an item from before tier reasons has none. */
 type TierReasonsOf = Partial<Pick<ChangePayload, "files" | "tierReasons">> | undefined;
 

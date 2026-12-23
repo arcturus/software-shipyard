@@ -1033,7 +1033,8 @@ The owner chooses, once for the whole shipyard, which Claude skills installed on
 - `copySkill` follows the skill's own folder with symlinks resolved; a symlink inside it that resolves inside it is recreated as a relative link, one that resolves outside it or nowhere is left out, as is anything that is not a file, folder or link.
 - The folder is on the job's staged list, so `runJob` removes it when the job ends, whatever its outcome.
 - An enabled skill that is no longer installed, or cannot be copied, is skipped and the job log says `Skipped the skill "<name>" from <source>: …`; the job still runs. With no skill staged, no folder is made and `stageSkills` returns `undefined`.
-- `Job.skills: { name, source, hash }[]` records each skill given; `hash` is a sha256 over the staged skill folder's relative paths, sorted, with each file's bytes or each link's target (`hashSkill`). The same content gives the same hash. Updating an installed skill changes what agents do with no acceptance step; the hash only records that it happened.
+- `Job.skills: { name, source, hash, loaded? }[]` records each skill given; `hash` is a sha256 over the staged skill folder's relative paths, sorted, with each file's bytes or each link's target (`hashSkill`). The same content gives the same hash. Updating an installed skill changes what agents do with no acceptance step; the hash only records that it happened.
+- `loaded` is `false` when staged and becomes `true` once any agent run of the job loads the skill (see "Loaded skills"); it is never set back. A job recorded before this field existed has no `loaded`: that means "not recorded", not "not loaded". `GET /api/jobs/:id` and MCP `get_job` return it with the job.
 - Shape stages `shape`, build and revise stage `build`, review stages `review`, and each passes the result as `WorkerTask.skills: { path, names }` to its agent tasks (`runWorkerTask`). Intake, relearn and learn get none.
 
 ### Worker
@@ -1044,8 +1045,16 @@ The owner chooses, once for the whole shipyard, which Claude skills installed on
 - The system prompt says the skills are the owner's and may be followed but never against the shipyard's rules. An agent without a shell (shape, review, and build or revise with the sandbox off) is told it cannot run a skill's scripts, to carry on without them and to say what it could not run. A sandboxed build or revise agent may run them through its shell. `sandboxSettings` is unchanged: `/tmp` is already readable inside the sandbox.
 - Not verified by the automated checks: that the installed SDK loads a skill from a local plugin folder with `settingSources: []`. That needs a real agent run.
 
+### Loaded skills
+
+- A skill counts as loaded in a run when the agent called the `Skill` tool for it and the tool result for that call came back without `is_error`. A call the gate or the SDK refused, or one that failed, comes back as an error result and does not count; neither does a call with no result. Only the `Skill` call is recorded: not which files or scripts of the skill the agent then opened or ran.
+- The worker notes each `Skill` call by its tool-use id in the message loop, with the name normalised as `skillDecision` does (a leading `/` and the `shipyard-skills:` prefix removed). `claudeOptions` is unchanged.
+- `WorkerResult.skillsLoaded` and `WorkerError.skillsLoaded` list the loaded names, each once, in order of first load. They are set on success, on a budget stop and on every `WorkerError` after the run started, including cancellation, and are absent when the task had no skills.
+- `runWorkerTask` passes them to `JobContext.markSkillsLoaded(names)` on success and before rethrowing a `WorkerError`, so a failed or cancelled job keeps what it loaded. A job with several runs (fix rounds, several reviewers) marks a skill loaded when any run loaded it.
+
 ### HTTP API and web
 
 - `GET /api/shipyard/skills` returns `{ skills }`, the installed skills; `PUT /api/shipyard/settings` takes `skills` (see "The shipyard's hosts"). Owner token only. There is no MCP tool.
 - **Shipyard settings** has a "Skills" section: each installed skill with name, source and description and three switches (shaping, building, review); an enabled skill no longer installed is marked "Missing" and can be removed. Saving sends the list with the saved hosts. Two skills of one name on one role are refused before saving.
-- The job page lists "Skills used" with name, source and the start of the hash; a skipped skill is in the job's log.
+- The job page has a "Skills" section with two groups, "Used" and "Offered, not used", each skill with name, source and the start of the hash; a job recorded without `loaded` lists its skills as "Offered, use not recorded". A job offered no skills has no section, and a skipped skill is in the job's log.
+- `skillsUsedLine(jobs)` (`web/src/lib/model.ts`) gives one line per phase: the union of loaded names, "No skill used" when skills were offered and none loaded, "Skill use not recorded" for older jobs, and nothing when none was offered. The work item page shows it in the pipeline rows of build, revise and review, and for the latest shape job next to the shaping panel or the spec. A change's review card shows a "Build" line (the current attempt's build and revise jobs) and a "Review" line (its review rounds).
