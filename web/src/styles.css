@@ -1319,6 +1319,17 @@ details summary:hover {
   white-space: pre-wrap;
 }
 
+/* The dot already shows the step number, so the list draws none of its own. */
+.work-path {
+  list-style: none;
+  padding-left: 0;
+}
+.work-path li {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+}
+
 /* ------------------------------------------------------------ scrolling */
 
 .queue-list,
