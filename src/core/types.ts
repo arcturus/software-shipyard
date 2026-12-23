@@ -246,6 +246,8 @@ export interface InstalledSkill {
   source: string;
   /** Characters of its `SKILL.md` without the front matter: what it adds to a prompt when always loaded. */
   size: number;
+  /** Skill names its text points to: names in backticks, and arrow targets (`→`, `->`) in fenced code blocks. */
+  refs: string[];
 }
 
 /** The most characters of always-loaded skill text one role's agents get (`EnabledSkill.always`). */
@@ -284,6 +286,8 @@ export const SKILLS_PLUGIN = "shipyard-skills";
 export interface StagedSkills {
   path: string;
   names: string[];
+  /** The role they were staged for; revise is staged as `build`. */
+  role: SkillRole;
   /** The always-loaded skills among `names`: each one's staged folder and `SKILL.md` text without front matter. */
   always?: { name: string; dir: string; text: string }[];
 }

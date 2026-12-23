@@ -1483,7 +1483,7 @@ describe("shipyard settings", () => {
   it("lists the installed skills for the owner", async () => {
     const response = await call("GET", "/api/shipyard/skills");
     expect(response.status).toBe(200);
-    expect((await response.json()).skills).toEqual([{ name: "pdf", description: "Reads PDF files.", source: "user", size: 120 }]);
+    expect((await response.json()).skills).toEqual([{ name: "pdf", description: "Reads PDF files.", source: "user", size: 120, refs: [] }]);
     expect(lastCall("listInstalledSkills")!.args).toEqual([OWNER]);
   });
 

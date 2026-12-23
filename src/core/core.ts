@@ -5230,7 +5230,7 @@ export class Core implements ShipyardCore {
 
   async listInstalledSkills(actor: Actor): Promise<InstalledSkill[]> {
     ownerOnly(actor, "list the installed skills");
-    return findSkills(this.claudeDir).map(({ name, description, source, size }) => ({ name, description, source, size }));
+    return findSkills(this.claudeDir).map(({ name, description, source, size, refs }) => ({ name, description, source, size, refs }));
   }
 
   // ------------------------------------------------------------ job runner
@@ -5381,7 +5381,7 @@ export class Core implements ShipyardCore {
           job.skills = records;
           log(`Gave the agent ${records.length === 1 ? "1 skill" : `${records.length} skills`} for ${role}: ${records.map((r) => r.name).join(", ")}`);
           if (always.length) log(`Always loaded for ${role}: ${always.map((one) => one.name).join(", ")}`);
-          return { path: dir, names: records.map((record) => record.name), ...(always.length ? { always } : {}) };
+          return { path: dir, names: records.map((record) => record.name), role, ...(always.length ? { always } : {}) };
         },
         markSkillsLoaded: (names: readonly string[]) => {
           const marked = (job.skills ?? []).filter((record) => names.includes(record.name) && record.loaded !== true);

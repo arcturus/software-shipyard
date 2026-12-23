@@ -15,6 +15,7 @@ import type {
   SpecAssumptionRecord,
   SpecQuestion,
   SpecQuestionState,
+  SkillRole,
   Tier,
   WorkItem,
   WorkStatus,
@@ -446,6 +447,30 @@ export function skillsUsedLine(jobs: readonly Job[]): string | undefined {
   const always = new Set(records.filter((record) => record.loadedBy === "shipyard").map((record) => record.name));
   if (used.length > 0) return `Used skills: ${used.map((name) => (always.has(name) ? `${name} (always loaded)` : name)).join(", ")}`;
   return records.every((record) => record.loaded === false) ? "No skill used" : "Skill use not recorded";
+}
+
+/** A skill row of the settings page, as far as the reference note reads it. */
+interface SkillRefRow {
+  name: string;
+  roles: readonly SkillRole[];
+  always: boolean;
+  missing: boolean;
+  refs: readonly string[];
+}
+
+/**
+ * For an always-loaded skill, each skill its text points to that is installed (by exact name) but not
+ * enabled for one of its roles, with those roles. Empty for a skill that is not always loaded.
+ */
+export function skillRefNotes(skill: SkillRefRow, rows: readonly SkillRefRow[]): { ref: string; roles: SkillRole[] }[] {
+  if (!skill.always || skill.missing) return [];
+  const installed = rows.filter((row) => !row.missing);
+  return skill.refs.flatMap((ref) => {
+    const named = installed.filter((row) => row.name === ref);
+    if (ref === skill.name || named.length === 0) return [];
+    const roles = skill.roles.filter((role) => !named.some((row) => row.roles.includes(role)));
+    return roles.length ? [{ ref, roles }] : [];
+  });
 }
 
 /** The part of a change payload the tier note reads; an item from before tier reasons has none. */
