@@ -343,6 +343,7 @@ export const reviewHandler: JobHandler = {
     const diff = await ctx.getChangeDiff(workItemId);
     const { cited, decisions } = await memoryForSpec(ctx, spec);
     const images = await stageImages(ctx, workItemId);
+    const skills = await ctx.stageSkills?.("review");
 
     const round = change.reviews.length + 1;
     ctx.log(`Review round ${round} of "${item.title}" at ${change.headCommit.slice(0, 12)}, ${plural(change.files.length, "file")}`);
@@ -375,6 +376,7 @@ export const reviewHandler: JobHandler = {
       maxTurns: 120,
       what: "a review",
       readFiles: images.map((image) => image.path),
+      ...(skills ? { skills } : {}),
     });
 
     const review = completeReview(output, spec);

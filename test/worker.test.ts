@@ -1375,3 +1375,100 @@ describe("fetch_url: offered to a read-only task with hosts only", () => {
     expect(await ask(writing, FETCH_TOOL, { url: "https://github.com/" })).toBe("deny");
   });
 });
+
+describe("skills staged for a task", () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-skills-gate-")));
+  const staged = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-skills-")));
+  const outside = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-skills-outside-")));
+  mkdirSync(path.join(staged, "skills", "pdf", "scripts"), { recursive: true });
+  writeFileSync(path.join(staged, "skills", "pdf", "SKILL.md"), "---\nname: pdf\n---\nRead PDFs.\n");
+  writeFileSync(path.join(staged, "skills", "pdf", "scripts", "run.sh"), "echo hi\n");
+  writeFileSync(path.join(outside, "secret.txt"), "secret\n");
+  const skills = { path: staged, names: ["pdf"] };
+  const on = { enabled: true, allowedDomains: ["registry.npmjs.org"] };
+  const ask = async (options: ReturnType<typeof claudeOptions>, tool: string, input: Record<string, unknown>) =>
+    (await options.canUseTool!(tool, input, { signal: new AbortController().signal } as never))?.behavior;
+  const variants: Partial<WorkerTask>[] = [{}, { access: "write" }, { access: "write", sandbox: on }];
+
+  it("with no skills, keeps the options as before: no plugin, Skill denied, no setting sources", () => {
+    for (const variant of variants) {
+      for (const none of [undefined, { path: staged, names: [] }]) {
+        const options = claudeOptions(task({ cwd: root, ...variant, ...(none ? { skills: none } : {}) }), root, new AbortController());
+        expect(options.plugins).toEqual([]);
+        expect(options.disallowedTools).toContain("Skill");
+        expect(options.tools).not.toContain("Skill");
+        expect(options.settingSources).toEqual([]);
+        expect(options.skills).toBeUndefined();
+        expect(options.hooks).toBeUndefined();
+        expect(String(options.systemPrompt)).not.toContain("Skill tool");
+      }
+    }
+  });
+
+  it("passes the staged plugin without MCP discovery, the skill names, and a hook that denies every skill shell command", async () => {
+    for (const variant of variants) {
+      const plain = claudeOptions(task({ cwd: root, ...variant }), root, new AbortController());
+      const options = claudeOptions(task({ cwd: root, ...variant, skills }), root, new AbortController());
+      expect(options.plugins).toEqual([{ type: "local", path: staged, skipMcpDiscovery: true }]);
+      expect(options.skills).toEqual(["shipyard-skills:pdf"]);
+      expect(options.settingSources).toEqual([]);
+      expect(options.tools).toEqual([...(plain.tools as string[]), "Skill"]);
+      expect(options.disallowedTools).toEqual(plain.disallowedTools!.filter((name) => name !== "Skill"));
+      // The sandbox is the same with skills as without.
+      expect(options.sandbox).toStrictEqual(plain.sandbox);
+      const matchers = options.hooks?.PreSkillShellCommand;
+      expect(matchers).toHaveLength(1);
+      const hook = matchers![0]!.hooks[0]!;
+      const input = {
+        hook_event_name: "PreSkillShellCommand",
+        session_id: "s",
+        transcript_path: "/dev/null",
+        cwd: root,
+        tool_name: "Bash",
+        tool_input: { command: "echo hi" },
+        tool_use_id: "t",
+        command_name: "pdf",
+        invoked_by: "claude",
+      };
+      const output = await hook(input as never, undefined, { signal: new AbortController().signal });
+      expect(output).toMatchObject({ hookSpecificOutput: { hookEventName: "PreSkillShellCommand", permissionDecision: "deny" } });
+    }
+  });
+
+  it("lets both gates read and search the staged folder, never change it, and allows only the staged skills", async () => {
+    for (const variant of variants) {
+      const options = claudeOptions(task({ cwd: root, ...variant, skills }), root, new AbortController());
+      const file = path.join(staged, "skills", "pdf", "scripts", "run.sh");
+      expect(await ask(options, "Read", { file_path: file })).toBe("allow");
+      expect(await ask(options, "Grep", { pattern: "echo", path: staged })).toBe("allow");
+      expect(await ask(options, "Glob", { pattern: "**/*.md", path: staged })).toBe("allow");
+      expect(await ask(options, "Write", { file_path: file, content: "x" })).toBe("deny");
+      expect(await ask(options, "Edit", { file_path: file, old_string: "hi", new_string: "ho" })).toBe("deny");
+      expect(await ask(options, DELETE_TOOL, { file_path: file })).toBe("deny");
+      expect(await ask(options, "Write", { file_path: path.join(staged, "new.md"), content: "x" })).toBe("deny");
+      // Every other path outside the working directory is still refused.
+      expect(await ask(options, "Read", { file_path: path.join(outside, "secret.txt") })).toBe("deny");
+      expect(await ask(options, "Read", { file_path: path.join(staged, "..", path.basename(outside), "secret.txt") })).toBe("deny");
+      expect(await ask(options, "Skill", { skill: "pdf" })).toBe("allow");
+      expect(await ask(options, "Skill", { skill: "shipyard-skills:pdf" })).toBe("allow");
+      expect(await ask(options, "Skill", { skill: "docx" })).toBe("deny");
+      expect(await ask(options, "Skill", {})).toBe("deny");
+
+      const plain = claudeOptions(task({ cwd: root, ...variant }), root, new AbortController());
+      expect(await ask(plain, "Read", { file_path: file })).toBe("deny");
+      expect(await ask(plain, "Skill", { skill: "pdf" })).toBe("deny");
+    }
+  });
+
+  it("tells an agent without a shell that it cannot run a skill's scripts, and a sandboxed one where they run", () => {
+    for (const variant of [{}, { access: "write" as const }]) {
+      const prompt = String(claudeOptions(task({ cwd: root, ...variant, skills }), root, new AbortController()).systemPrompt);
+      expect(prompt).toContain(`Their files are under ${staged}`);
+      expect(prompt).toContain("you cannot run a skill's scripts");
+      expect(prompt.trim().endsWith("return the final answer in the required structured format.")).toBe(true);
+    }
+    const sandboxed = String(claudeOptions(task({ cwd: root, access: "write", sandbox: on, skills }), root, new AbortController()).systemPrompt);
+    expect(sandboxed).toContain("A skill's scripts run only through your sandboxed shell.");
+    expect(sandboxed).not.toContain("you cannot run a skill's scripts");
+  });
+});

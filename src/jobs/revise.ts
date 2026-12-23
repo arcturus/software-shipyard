@@ -412,6 +412,8 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
       const workspace = await ctx.getWorkspace(workItemId, { reset: true });
       const { cited, decisions } = await memoryForSpec(ctx, spec);
       const images = await stageImages(ctx, workItemId);
+      // The revising agent is a build agent: it gets the skills enabled for build.
+      const skills = await ctx.stageSkills?.("build");
       let instructions: string;
       if (sentBack) {
         ctx.log(
@@ -443,6 +445,7 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
           ...(sandbox ? { sandbox } : {}),
           ...(repairRound ? { repairRound } : {}),
           readFiles: images.map((image) => image.path),
+          ...(skills ? { skills } : {}),
         });
         return output;
       };

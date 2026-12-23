@@ -1436,11 +1436,11 @@ describe("shipyard settings", () => {
   it("reads and replaces the shipyard's hosts as the owner, and refuses a bad body before calling the core", async () => {
     const empty = await call("GET", "/api/shipyard/settings");
     expect(empty.status).toBe(200);
-    expect((await empty.json()).settings).toEqual({ allowedDomains: [] });
+    expect((await empty.json()).settings).toEqual({ allowedDomains: [], skills: [] });
 
     const set = await call("PUT", "/api/shipyard/settings", { allowedDomains: ["github.com"] });
     expect(set.status).toBe(200);
-    expect((await set.json()).settings).toEqual({ allowedDomains: ["github.com"] });
+    expect((await set.json()).settings).toEqual({ allowedDomains: ["github.com"], skills: [] });
     expect(lastCall("setShipyardHosts")!.args).toEqual([["github.com"], OWNER]);
 
     const before = core.calls.length;
@@ -1450,9 +1450,45 @@ describe("shipyard settings", () => {
     expect(core.calls.length).toBe(before);
   });
 
+  it("reads and replaces the skills, refusing a bad entry before calling the core", async () => {
+    const skills = [{ name: "pdf", source: "user", roles: ["build", "review"] }];
+    const set = await call("PUT", "/api/shipyard/settings", { allowedDomains: [], skills });
+    expect(set.status).toBe(200);
+    expect((await set.json()).settings).toEqual({ allowedDomains: [], skills });
+    expect(lastCall("setShipyardSkills")!.args).toEqual([skills, OWNER]);
+    expect((await (await call("GET", "/api/shipyard/settings")).json()).settings.skills).toEqual(skills);
+
+    // Without skills, the hosts are saved and the skills left alone.
+    const skillCalls = core.calls.filter((c) => c.method === "setShipyardSkills").length;
+    expect((await call("PUT", "/api/shipyard/settings", { allowedDomains: ["github.com"] })).status).toBe(200);
+    expect(core.calls.filter((c) => c.method === "setShipyardSkills").length).toBe(skillCalls);
+
+    const before = core.calls.length;
+    const bad = [
+      { name: 3, source: "user", roles: ["build"] },
+      { name: "pdf", source: "user", roles: ["deploy"] },
+      { name: "pdf", source: "user", roles: [] },
+      { name: "pdf", source: "user" },
+      { name: "pdf", roles: ["build"] },
+      { name: "pdf", source: "user", roles: ["build"], path: "/etc" },
+    ];
+    for (const entry of bad) {
+      expect((await call("PUT", "/api/shipyard/settings", { allowedDomains: [], skills: [entry] })).status, JSON.stringify(entry)).toBe(400);
+    }
+    expect(core.calls.length).toBe(before);
+  });
+
+  it("lists the installed skills for the owner", async () => {
+    const response = await call("GET", "/api/shipyard/skills");
+    expect(response.status).toBe(200);
+    expect((await response.json()).skills).toEqual([{ name: "pdf", description: "Reads PDF files.", source: "user" }]);
+    expect(lastCall("listInstalledSkills")!.args).toEqual([OWNER]);
+  });
+
   it("refuses an agent token, or none, without calling the core", async () => {
     const before = core.calls.length;
     for (const token of [MANAGER_TOKEN, null, "nonsense"]) {
+      expect((await call("GET", "/api/shipyard/skills", undefined, token)).status).toBe(401);
       expect((await call("GET", "/api/shipyard/settings", undefined, token)).status).toBe(401);
       expect((await call("PUT", "/api/shipyard/settings", { allowedDomains: ["github.com"] }, token)).status).toBe(401);
     }

@@ -7,6 +7,27 @@ import { TranscriptSection } from "../components/transcript";
 import { ActorText, ErrorNote, JobStatusBadge, Loading, Note, PageHeader, StatusBadge } from "../components/ui";
 import { FREE_JOB_TYPES, JOB_TYPE_LABEL, KIND_LABEL, formatDateTime, formatUsd, isJobActive, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
+import type { StagedSkillRecord } from "../../../src/core/types";
+
+/**
+ * The skills the job's agents were given, as staged when it ran: the hash changes whenever the installed
+ * skill's files do. A skill that was enabled but not installed is named in the log instead.
+ */
+function SkillsUsed({ skills }: { skills: StagedSkillRecord[] }) {
+  return (
+    <section className="panel" aria-labelledby="job-skills">
+      <h3 id="job-skills">Skills used ({skills.length})</h3>
+      <ul className="list">
+        {skills.map((skill) => (
+          <li key={`${skill.source}/${skill.name}`}>
+            <code>{skill.name}</code> <span className="muted">from {skill.source === "user" ? "the owner's skills" : skill.source}</span>,
+            content <code title={skill.hash}>{skill.hash.slice(0, 12)}</code>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 
 /** The guides the job's agent was given, each at the commit it used. The guide may have changed or gone since. */
 function GuidesUsed({ guides }: { guides: { id: string; commit: string }[] }) {
@@ -177,6 +198,7 @@ export function JobPage() {
       </dl>
 
       {j.guides && j.guides.length > 0 ? <GuidesUsed guides={j.guides} /> : null}
+      {j.skills && j.skills.length > 0 ? <SkillsUsed skills={j.skills} /> : null}
 
       <section>
         <div className="section-head">

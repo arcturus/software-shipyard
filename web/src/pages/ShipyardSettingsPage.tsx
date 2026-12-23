@@ -1,10 +1,10 @@
-import { Button, Group, Textarea } from "@mantine/core";
+import { Button, Group, Switch, Textarea } from "@mantine/core";
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import type { ShipyardSettings } from "../../../src/core/types";
+import type { EnabledSkill, InstalledSkill, ShipyardSettings, SkillRole } from "../../../src/core/types";
 import { api } from "../api";
 import { HostHelpers, SANDBOX_DOMAIN, parseDomains } from "../components/hosts";
-import { ErrorNote, Loading, Note, PageHeader } from "../components/ui";
+import { ErrorNote, Loading, Note, PageHeader, Tag } from "../components/ui";
 import { useAsync } from "../lib/useAsync";
 
 export function ShipyardSettingsPage() {
@@ -16,6 +16,7 @@ export function ShipyardSettingsPage() {
       {settings.error ? <ErrorNote error={settings.error} onRetry={() => void settings.reload()} /> : null}
       {!settings.data && !settings.error ? <Loading what="Loading the settings" /> : null}
       {settings.data ? <HostsForm saved={settings.data} onSaved={() => void settings.reload()} /> : null}
+      {settings.data ? <SkillsForm saved={settings.data} onSaved={() => void settings.reload()} /> : null}
     </div>
   );
 }
@@ -91,6 +92,155 @@ function HostsForm({ saved, onSaved }: { saved: ShipyardSettings; onSaved: () =>
       <Group mt="md">
         <Button type="submit" disabled={busy || !changed || bad.length > 0}>
           {busy ? "Saving…" : "Save hosts"}
+        </Button>
+      </Group>
+    </form>
+  );
+}
+
+/** The roles in the order of their switches, with their labels. */
+const SKILL_ROLE_LABELS: [SkillRole, string][] = [
+  ["shape", "Shaping"],
+  ["build", "Building"],
+  ["review", "Review"],
+];
+
+type SkillRow = InstalledSkill & { roles: SkillRole[]; missing: boolean };
+
+const rowKey = (skill: { name: string; source: string }) => `${skill.source}\u0000${skill.name}`;
+
+/** Installed skills first, in the order found, then enabled ones that are no longer installed. */
+function skillRows(installed: InstalledSkill[], enabled: EnabledSkill[]): SkillRow[] {
+  const byKey = new Map(enabled.map((skill) => [rowKey(skill), skill] as const));
+  const rows: SkillRow[] = installed.map((skill) => ({ ...skill, roles: byKey.get(rowKey(skill))?.roles ?? [], missing: false }));
+  const found = new Set(installed.map(rowKey));
+  for (const skill of enabled) {
+    if (!found.has(rowKey(skill))) rows.push({ name: skill.name, source: skill.source, description: "", roles: skill.roles, missing: true });
+  }
+  return rows;
+}
+
+/** The list as text that does not depend on its order. */
+const comparable = (skills: EnabledSkill[]) => JSON.stringify(skills.map((skill) => `${rowKey(skill)}\u0000${skill.roles.join(",")}`).sort());
+
+const enabledOf = (rows: SkillRow[]): EnabledSkill[] =>
+  rows.filter((row) => row.roles.length > 0).map((row) => ({ name: row.name, source: row.source, roles: row.roles }));
+
+function SkillsForm({ saved, onSaved }: { saved: ShipyardSettings; onSaved: () => void }) {
+  const installed = useAsync(() => api.listInstalledSkills(), []);
+  const [edited, setEdited] = useState<SkillRow[] | undefined>(undefined);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  const [done, setDone] = useState(false);
+
+  const rows = edited ?? (installed.data ? skillRows(installed.data, saved.skills) : undefined);
+  const next = rows ? enabledOf(rows) : saved.skills;
+  const changed = comparable(next) !== comparable(saved.skills);
+  // Two skills of one name cannot be given to the same role: both would be staged at skills/<name>.
+  const clashes = SKILL_ROLE_LABELS.flatMap(([role, label]) => {
+    const names = next.filter((skill) => skill.roles.includes(role)).map((skill) => skill.name);
+    return [...new Set(names.filter((name, i) => names.indexOf(name) !== i))].map((name) => `${name} (${label.toLowerCase()})`);
+  });
+
+  function update(key: string, change: (row: SkillRow) => SkillRow | undefined) {
+    if (!rows) return;
+    setEdited(rows.flatMap((row) => (rowKey(row) === key ? (change(row) ?? []) : [row])));
+    setDone(false);
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!changed || clashes.length) return;
+    setBusy(true);
+    setError(undefined);
+    setDone(false);
+    try {
+      const settings = await api.setShipyardSkills(saved.allowedDomains, next);
+      setEdited(installed.data ? skillRows(installed.data, settings.skills) : undefined);
+      setDone(true);
+      onSaved();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit}>
+      <h2>Skills</h2>
+      <p className="field-hint">
+        The Claude skills installed on this machine, in <code>~/.claude/skills</code> and in installed plugins. Turn a
+        skill on for shaping, building (build and revise agents) or review, and every job of that kind, in every
+        project, gets it. Only the skill's own folder is copied for each job; its plugin's hooks, commands and MCP
+        servers are not.
+      </p>
+      <Note tone="warn">
+        <p>
+          <strong>Agents follow an enabled skill's instructions, and the skill is read live from this machine.</strong>{" "}
+          Updating it changes what agents do with no review; each job records a hash of the skills it got. Shaping and
+          review agents have no shell, so they cannot run a skill's scripts, and shell commands written into a skill's
+          text are always refused.
+        </p>
+      </Note>
+      {installed.error ? <ErrorNote error={installed.error} onRetry={() => void installed.reload()} /> : null}
+      {!rows && !installed.error ? <Loading what="Looking for installed skills" /> : null}
+      {rows && rows.length === 0 ? <p className="muted">No skills are installed on this machine.</p> : null}
+      {rows && rows.length > 0 ? (
+        <ul className="list">
+          {rows.map((row) => {
+            const key = rowKey(row);
+            return (
+              <li key={key}>
+                <div>
+                  <strong>{row.name}</strong> <span className="muted">from {row.source === "user" ? "your skills" : row.source}</span>
+                  {row.missing ? (
+                    <>
+                      {" "}
+                      <Tag tone="danger" title="Enabled, but no longer installed: jobs skip it.">
+                        Missing
+                      </Tag>
+                    </>
+                  ) : null}
+                </div>
+                {row.description ? <div className="muted">{row.description}</div> : null}
+                <Group mt="xs" gap="lg">
+                  {SKILL_ROLE_LABELS.map(([role, label]) => (
+                    <Switch
+                      key={role}
+                      label={label}
+                      aria-label={`${label}: ${row.name} from ${row.source}`}
+                      checked={row.roles.includes(role)}
+                      onChange={(e) => {
+                        const on = e.currentTarget.checked;
+                        update(key, (current) => ({
+                          ...current,
+                          roles: SKILL_ROLE_LABELS.map(([r]) => r).filter((r) => (r === role ? on : current.roles.includes(r))),
+                        }));
+                      }}
+                    />
+                  ))}
+                  {row.missing ? (
+                    <Button variant="subtle" color="red" size="xs" onClick={() => update(key, () => undefined)}>
+                      Remove
+                    </Button>
+                  ) : null}
+                </Group>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+      {clashes.length ? (
+        <span className="field-error" role="alert">
+          Two skills of the same name cannot be given to one role: {clashes.join(", ")}. Turn one of them off.
+        </span>
+      ) : null}
+      {error ? <ErrorNote error={error} /> : null}
+      {done ? <Note tone="ok">Saved. The next job of each kind gets these skills.</Note> : null}
+      <Group mt="md">
+        <Button type="submit" disabled={busy || !changed || clashes.length > 0}>
+          {busy ? "Saving…" : "Save skills"}
         </Button>
       </Group>
     </form>

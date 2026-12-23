@@ -19,6 +19,7 @@ import {
   type LengthOverrun,
   type SandboxSettings,
   type StagedImage,
+  type StagedSkills,
   type SubmitOptions,
   type WorkChange,
   type WorkerFetch,
@@ -115,6 +116,8 @@ export async function runWorkerTask<T>(
     readRoots?: string[];
     /** read-only only: the `fetch_url` tool and its hosts. Only the shape job passes it. */
     fetch?: WorkerFetch;
+    /** The skills staged for the job's role (`JobContext.stageSkills`). Only shape, build, revise and review pass them. */
+    skills?: StagedSkills;
   },
 ): Promise<{ output: T; result: WorkerResult }> {
   if (ctx.remainingBudgetUsd() <= 0) throw new BudgetStop();
@@ -131,6 +134,7 @@ export async function runWorkerTask<T>(
       ...(options.readFiles?.length ? { readFiles: options.readFiles } : {}),
       ...(options.readRoots?.length && options.access !== "write" ? { readRoots: options.readRoots } : {}),
       ...(options.fetch && options.access !== "write" ? { fetch: options.fetch } : {}),
+      ...(options.skills ? { skills: options.skills } : {}),
       outputSchema: options.jsonSchema,
       budgetUsd: ctx.remainingBudgetUsd(),
       maxTurns: options.maxTurns,

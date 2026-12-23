@@ -1,6 +1,6 @@
 import path from "node:path";
 import { z } from "zod";
-import { GUIDE_ROLES, JOB_TYPES, MAX_CONCURRENCY, MIN_CONCURRENCY, MIN_SCHEDULE_MINUTES, WORK_STATUSES } from "../core/types.js";
+import { GUIDE_ROLES, JOB_TYPES, MAX_CONCURRENCY, MIN_CONCURRENCY, MIN_SCHEDULE_MINUTES, SKILL_ROLES, WORK_STATUSES } from "../core/types.js";
 
 /**
  * Input shapes shared by the web API and the MCP layer. They check form only
@@ -165,8 +165,17 @@ export const projectGuidesSchema = z.strictObject({
   review: z.array(z.string().min(1)).optional(),
 });
 
-/** Form only: the core checks each host again, and decides who may change the shipyard's hosts. */
-export const shipyardSettingsSchema = z.strictObject({ allowedDomains: z.array(z.string()) });
+/**
+ * Form only: the core checks each host and skill again (a skill's name, and no two entries sharing a
+ * name and a role or source), and decides who may change the shipyard's settings. Without `skills`
+ * the skills are left as they are.
+ */
+export const shipyardSettingsSchema = z.strictObject({
+  allowedDomains: z.array(z.string()),
+  skills: z
+    .array(z.strictObject({ name: z.string().min(1), source: z.string().min(1), roles: z.array(z.enum(SKILL_ROLES)).min(1) }))
+    .optional(),
+});
 
 export const guideDecisionSchema = z.strictObject({
   decision: z.enum(["accept", "reject"]),

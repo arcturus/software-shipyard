@@ -476,6 +476,7 @@ export const shapeHandler: JobHandler = {
       );
 
       const images = await stageImages(ctx, workItemId);
+      const skills = await ctx.stageSkills?.("shape");
       const instructions = buildInstructions({
         project: ctx.project,
         item,
@@ -504,6 +505,7 @@ export const shapeHandler: JobHandler = {
           readFiles: images.map((image) => image.path),
           ...(ctx.projectYardDir ? { readRoots: [ctx.projectYardDir] } : {}),
           ...(fetch ? { fetch } : {}),
+          ...(skills ? { skills } : {}),
         });
         cost += result.costUsd;
         return output;

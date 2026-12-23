@@ -50,7 +50,7 @@ The yard is a git repository. The core creates it (and runs `git init`) if it do
     jobs/<jobId>.json            # Job
     jobs/<jobId>.transcript.jsonl # the job's agent transcript, one TranscriptLine per line (see "Job transcripts")
   activity.jsonl                 # one Activity per line, append-only
-  shipyard.yaml                  # ShipyardSettings, optional (see "The shipyard's hosts")
+  shipyard.yaml                  # ShipyardSettings, optional (see "The shipyard's hosts" and "Skills")
   projects/<projectId>/
     project.yaml                 # Project
     policy.yaml                  # Policy
@@ -896,11 +896,11 @@ These override anything above that disagrees, in particular "no shell, no git an
 
 ### The shipyard's hosts
 
-- `shipyard.yaml` at the root of the yard holds the shipyard-wide settings (`ShipyardSettings`). The only one is `allowedDomains: string[]`, with the same rules and the same `invalid` messages as a project's entries (`checkDomains`). A missing file means `{ allowedDomains: [] }`, so a yard without it behaves as if only project hosts existed.
+- `shipyard.yaml` at the root of the yard holds the shipyard-wide settings (`ShipyardSettings`): `allowedDomains: string[]`, with the same rules and the same `invalid` messages as a project's entries (`checkDomains`), and `skills` (see "Skills"). A missing file means `{ allowedDomains: [], skills: [] }`, so a yard without it behaves as if only project hosts existed.
 - A project's **effective hosts** are the shipyard's hosts, then the project's own `sandbox.allowedDomains`, without duplicates. `runJob` reads `shipyard.yaml` afresh when each job starts and sets `JobContext.allowedDomains`, so a change reaches the next job without a restart. Jobs read hosts only there, never from the project file. A bad entry in a hand-edited file fails the job; it never widens the list.
 - Nothing in the project file removes a shipyard host, and the shipyard's hosts are never written into `project.yaml`. A host on both lists stays on both and is used once. `sandbox.enabled` stays per project: with it off, build and revise get no shell whatever the shipyard lists.
 - `getShipyardSettings()` returns the file's settings. `setShipyardHosts(domains, actor)` is for a `human` via `web` only (`forbidden` for agents, the system and MCP). It checks every entry before writing; then, under the yard's lock, writes `shipyard.yaml`, logs `shipyard.hosts-updated` (no `projectId`; `detail` names the hosts added and removed) and commits. Nothing is written when the list is unchanged.
-- HTTP: `GET /api/shipyard/settings` returns `{ settings }`; `PUT /api/shipyard/settings` with `{ allowedDomains }` returns `{ settings }`. Owner token only. There is no MCP tool.
+- HTTP: `GET /api/shipyard/settings` returns `{ settings }`; `PUT /api/shipyard/settings` with `{ allowedDomains, skills? }` returns `{ settings }`. Without `skills` the skills are left as they are. Owner token only. There is no MCP tool.
 - Web: **Shipyard settings** (`/settings`, linked from the projects page) edits the list, warns that every project's agents can reach it so it should hold only hosts where agents have no credentials and cannot upload, and offers two ready-made sets, "GitHub, public pages" (`github.com`, `api.github.com`, `raw.githubusercontent.com`) and "npm registry" (`registry.npmjs.org`). An entry `*.name` without `name` gets a note that the wildcard does not cover `name`, with a button to add it. **Edit project** shows the shipyard's hosts read-only, marked as coming from the shipyard with a link to the settings page, above the project's own field, which has the same sets and note.
 
 ### Worker
@@ -1010,3 +1010,42 @@ A change can have every file in a tier 1 area and still wait for a person. The c
 - `tierReasonsNote(payload)` in `web/src/lib/model.ts` gives nothing unless every `files[].tier` is 1 and `tierReasons` is not empty. With one reason: "Every file is in a tier 1 area. This change waits for you because `<text>`." With several: the same lead ending in a colon, then a list. The decision page shows it above the card.
 - The queue list shows `firstTierReason(payload)`, the first reason without code marks and cut to 70 characters, next to a tier 2 change.
 - The card's attention list is unchanged.
+
+## Skills: installed Claude skills for shaping, build and review agents
+
+The owner chooses, once for the whole shipyard, which Claude skills installed on the machine workers get, and for which kind of work. The worker never loads the owner's own settings: `settingSources` stays `[]`, so no user hooks, permission rules, MCP servers, instructions or enabled plugins come with a skill.
+
+### Discovery
+
+- `findSkills(claudeDir)` in `src/core/skills.ts` lists every folder with a readable `SKILL.md` in `~/.claude/skills/` (source `user`) and in the `skills/` folder of each plugin listed in `~/.claude/plugins/installed_plugins.json` (source: the plugin's identifier there, such as `name@marketplace`; the `user`-scope install when there are several). Marketplace clones that are not installed are not read. A folder without a readable `SKILL.md` is left out.
+- A skill's name is the `name` in its `SKILL.md` front matter, or its folder name; its description is the front matter's `description`, or empty. A name that is not letters, digits, `.`, `-` and `_` (at most 100, `SKILL_NAME`) is left out. Two skills with one name are both listed, told apart by source.
+- `listInstalledSkills(actor)` returns `{ name, description, source }` for each; owner in the web app only. `CoreOptions.claudeDir` (default `~/.claude`) is for tests.
+
+### Setting
+
+- `ShipyardSettings.skills: { name, source, roles }[]` in `shipyard.yaml`, `roles` any of `shape`, `build` (build and revise agents) and `review`. Missing means `[]`, and the file is written without `skills` while it is empty.
+- `checkSkills` refuses (`invalid`) a name that is not a string or not a skill name, a missing source, no role or an unknown one, two entries with the same name and source, and two entries with the same name that share a role (both would be staged at `skills/<name>`). Entries with one name and different roles are allowed. Roles are kept in the order `shape`, `build`, `review`. A hand-edited file gets the same checks: a bad entry fails the job.
+- `setShipyardSkills(skills, actor)`: owner in the web app only. Under the yard's lock it writes `shipyard.yaml` (keeping the hosts), logs `shipyard.skills-updated` (`detail` lists `name (source): roles`, or `none`) and commits; nothing when unchanged. `setShipyardHosts` keeps the skills.
+
+### Staging
+
+- `JobContext.stageSkills(role)` reads the skills enabled for `role` from the settings read when the job started, finds each installed skill by name and source, and copies its folder into a new `mkdtemp` folder under the system's temporary folder (`shipyard-skills-*`), laid out as a local plugin: `.claude-plugin/plugin.json` (name `shipyard-skills`) and `skills/<name>/…`. Nothing else of the source plugin (hooks, commands, agents, MCP servers) is copied.
+- `copySkill` follows the skill's own folder with symlinks resolved; a symlink inside it that resolves inside it is recreated as a relative link, one that resolves outside it or nowhere is left out, as is anything that is not a file, folder or link.
+- The folder is on the job's staged list, so `runJob` removes it when the job ends, whatever its outcome.
+- An enabled skill that is no longer installed, or cannot be copied, is skipped and the job log says `Skipped the skill "<name>" from <source>: …`; the job still runs. With no skill staged, no folder is made and `stageSkills` returns `undefined`.
+- `Job.skills: { name, source, hash }[]` records each skill given; `hash` is a sha256 over the staged skill folder's relative paths, sorted, with each file's bytes or each link's target (`hashSkill`). The same content gives the same hash. Updating an installed skill changes what agents do with no acceptance step; the hash only records that it happened.
+- Shape stages `shape`, build and revise stage `build`, review stages `review`, and each passes the result as `WorkerTask.skills: { path, names }` to its agent tasks (`runWorkerTask`). Intake, relearn and learn get none.
+
+### Worker
+
+- A task without skills (or with none staged) gets exactly the options as before: `plugins: []`, `Skill` in `disallowedTools`, `settingSources: []`, no `skills` and no hooks.
+- A task with skills gets `plugins: [{ type: "local", path, skipMcpDiscovery: true }]`, `skills` set to the names as the plugin qualifies them (`shipyard-skills:<name>`), `Skill` added to `tools` and taken off `disallowedTools`, and `hooks.PreSkillShellCommand` with one callback that returns `permissionDecision: "deny"` for every command, so shell commands written into a skill's text never run.
+- The SDK turns `skills` into allow rules `Skill(<name>)`, so loading one of those skills is pre-approved; any other skill is refused by the SDK and by the gates. `readOnlyGate` and `writeGate` allow the `Skill` tool for those skills only (bare or qualified name) and take the staged folder as a read root: Read, Grep and Glob may reach it; Write, Edit and the delete tool are refused there, as everywhere outside the working directory. Every other path outside it stays refused.
+- The system prompt says the skills are the owner's and may be followed but never against the shipyard's rules. An agent without a shell (shape, review, and build or revise with the sandbox off) is told it cannot run a skill's scripts, to carry on without them and to say what it could not run. A sandboxed build or revise agent may run them through its shell. `sandboxSettings` is unchanged: `/tmp` is already readable inside the sandbox.
+- Not verified by the automated checks: that the installed SDK loads a skill from a local plugin folder with `settingSources: []`. That needs a real agent run.
+
+### HTTP API and web
+
+- `GET /api/shipyard/skills` returns `{ skills }`, the installed skills; `PUT /api/shipyard/settings` takes `skills` (see "The shipyard's hosts"). Owner token only. There is no MCP tool.
+- **Shipyard settings** has a "Skills" section: each installed skill with name, source and description and three switches (shaping, building, review); an enabled skill no longer installed is marked "Missing" and can be removed. Saving sends the list with the saved hosts. Two skills of one name on one role are refused before saving.
+- The job page lists "Skills used" with name, source and the start of the hash; a skipped skill is in the job's log.

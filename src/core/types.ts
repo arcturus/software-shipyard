@@ -228,6 +228,48 @@ export interface UnmappedFiles {
  */
 export interface ShipyardSettings {
   allowedDomains: string[];
+  /** The installed Claude skills workers get, per role. Missing in the file means none. */
+  skills: EnabledSkill[];
+}
+
+/** The kinds of work a skill can be given to: shaping, build (and revise), and review. */
+export const SKILL_ROLES = ["shape", "build", "review"] as const;
+export type SkillRole = (typeof SKILL_ROLES)[number];
+
+/**
+ * A skill installed for Claude on the shipyard's machine. `source` is `user` for one under
+ * `~/.claude/skills`, or the identifier of the installed plugin it comes from.
+ */
+export interface InstalledSkill {
+  name: string;
+  description: string;
+  source: string;
+}
+
+/**
+ * One enabled skill in `shipyard.yaml`. Two entries may not share a name and a role, since both
+ * would be staged at `skills/<name>`, nor repeat the same name and source.
+ */
+export interface EnabledSkill {
+  name: string;
+  source: string;
+  roles: SkillRole[];
+}
+
+/** A skill a job's agents were given, as staged: `hash` is a sha256 of its files' relative paths and bytes. */
+export interface StagedSkillRecord {
+  name: string;
+  source: string;
+  hash: string;
+}
+
+/** The name in the manifest of the plugin skills are staged as. The agent sees each skill as `<plugin>:<name>`. */
+export const SKILLS_PLUGIN = "shipyard-skills";
+
+/** The skills staged for one job, laid out as a local plugin at `path`. `names` are the skills' names in it. */
+export interface StagedSkills {
+  path: string;
+  names: string[];
 }
 
 export interface UpdateProjectInput {
@@ -1346,6 +1388,8 @@ export interface Job {
    * the job started. Absent when it got none.
    */
   guides?: { id: string; commit: string }[];
+  /** The skills the job's agents were given, as staged when it ran. Absent when it got none. */
+  skills?: StagedSkillRecord[];
 }
 
 /** How many transcripts each project keeps: those of its newest jobs that have one. */
@@ -1597,6 +1641,11 @@ export interface WorkerTask {
    * sets it, when the project's effective hosts (`JobContext.allowedDomains`) are not empty.
    */
   fetch?: WorkerFetch;
+  /**
+   * The skills staged for the job's role (`JobContext.stageSkills`). The agent gets the `Skill` tool for
+   * exactly these, and may read and search the staged folder. Absent: no skills, as before.
+   */
+  skills?: StagedSkills;
   /** JSON Schema the final output must match. */
   outputSchema: Record<string, unknown>;
   budgetUsd: number;
@@ -1697,6 +1746,13 @@ export interface JobContext {
    * when the job ends. Empty when it has none.
    */
   stageImages?(workItemId: string): Promise<StagedImage[]>;
+  /**
+   * Copies the installed skills enabled in `shipyard.yaml` for `role` into a new folder under the
+   * system's temporary folder, laid out as a local plugin, and records each on the job with a hash of
+   * its content. An enabled skill that is not installed is named in the job's log and skipped. The
+   * folder is removed when the job ends. Undefined when no skill is staged.
+   */
+  stageSkills?(role: SkillRole): Promise<StagedSkills | undefined>;
   /**
    * The project's own directory in the yard, `<yard>/projects/<id>`. Only the shape job gives it to
    * its agent, as a read-only root. Nothing else in the yard is opened up.
@@ -2046,4 +2102,13 @@ export interface ShipyardCore {
    * added and removed, and commits; nothing when nothing changed. Not exposed through MCP.
    */
   setShipyardHosts(domains: string[], actor: Actor): Promise<ShipyardSettings>;
+  /**
+   * Owner in the web app only. Replaces the skills workers get, per role. Each entry needs a name,
+   * a source and at least one known role; two entries may not share a name and a role, nor a name
+   * and a source. Writes `shipyard.yaml`, logs `shipyard.skills-updated` and commits; nothing when
+   * nothing changed. Not exposed through MCP.
+   */
+  setShipyardSkills(skills: EnabledSkill[], actor: Actor): Promise<ShipyardSettings>;
+  /** Owner in the web app only. The Claude skills installed on the machine. Not exposed through MCP. */
+  listInstalledSkills(actor: Actor): Promise<InstalledSkill[]>;
 }

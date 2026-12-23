@@ -603,6 +603,21 @@ describe("shape with images attached to the issue", () => {
   });
 });
 
+describe("shape with skills enabled for shaping", () => {
+  it("stages the shape skills and gives them to every task of the job; without any the task has none", async () => {
+    const tasks: WorkerTask[] = [];
+    const worker = createFakeWorker((seen) => (tasks.push(seen), { output: output(), costUsd: 0.1 }));
+    const stub = stubContext(worker, { type: "shape", repoPath: repo, params: { workItemId: "w-1" }, workItems: [workItem("w-1")], skills: { shape: ["shaper"], build: ["pdf"] } });
+    await shapeHandler.run(stub.ctx);
+    expect(stub.skillRoles).toEqual(["shape"]);
+    expect(tasks[0]!.skills).toEqual({ path: "/tmp/shipyard-skills-shape", names: ["shaper"] });
+
+    const without = stubContext(worker, { type: "shape", repoPath: repo, params: { workItemId: "w-1" }, workItems: [workItem("w-1")] });
+    await shapeHandler.run(without.ctx);
+    expect(tasks[1]!.skills).toBeUndefined();
+  });
+});
+
 describe("shape with the project's yard directory and allowed hosts", () => {
   const yardDir = "/yard/projects/demo";
   const page = "https://github.com/acme/lib";

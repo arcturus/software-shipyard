@@ -6,9 +6,11 @@ import type {
   CheckoutUpdate,
   CreateProjectInput,
   DecideInput,
+  EnabledSkill,
   ErrorCode,
   Guide,
   GuideRole,
+  InstalledSkill,
   IssueReread,
   Job,
   JobTranscript,
@@ -377,6 +379,11 @@ export const api = {
   /** Replaces the shipyard's hosts. Owner only; the core checks each host. */
   setShipyardHosts: (allowedDomains: string[]) =>
     request<{ settings: ShipyardSettings }>("PUT", "/api/shipyard/settings", { allowedDomains }).then((r) => r.settings),
+  /** Replaces the skills workers get, per role; the hosts are sent as saved. Owner only; the core checks each entry. */
+  setShipyardSkills: (allowedDomains: string[], skills: EnabledSkill[]) =>
+    request<{ settings: ShipyardSettings }>("PUT", "/api/shipyard/settings", { allowedDomains, skills }).then((r) => r.settings),
+  /** The Claude skills installed on the shipyard's machine. */
+  listInstalledSkills: () => request<{ skills: InstalledSkill[] }>("GET", "/api/shipyard/skills").then((r) => r.skills),
   /** Replaces the project's guides: per role, in order. A role left out means none. */
   setProjectGuides: (projectId: string, guides: ProjectGuides) =>
     request<{ project: Project }>("PUT", `/api/projects/${enc(projectId)}/guides`, guides).then((r) => r.project),
