@@ -226,7 +226,19 @@ function Brand() {
 }
 
 /** A sidebar link, marked current while its page (or a page under it, unless `end`) is open. */
-function SideLink({ to, end, label, right }: { to: string; end?: boolean; label: ReactNode; right?: ReactNode }) {
+function SideLink({
+  to,
+  end,
+  label,
+  left,
+  right,
+}: {
+  to: string;
+  end?: boolean;
+  label: ReactNode;
+  left?: ReactNode;
+  right?: ReactNode;
+}) {
   const active = useMatch({ path: to, end: !!end }) !== null;
   return (
     <NavLink
@@ -235,9 +247,19 @@ function SideLink({ to, end, label, right }: { to: string; end?: boolean; label:
       label={label}
       active={active}
       aria-current={active ? "page" : undefined}
+      leftSection={left}
       rightSection={right}
       variant="light"
     />
+  );
+}
+
+function GearIcon() {
+  return (
+    <svg className="side-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M10.3 3.6a1.7 1.7 0 0 1 3.4 0 1.7 1.7 0 0 0 2.6 1.1 1.7 1.7 0 0 1 2.4 2.4 1.7 1.7 0 0 0 1.1 2.6 1.7 1.7 0 0 1 0 3.4 1.7 1.7 0 0 0-1.1 2.6 1.7 1.7 0 0 1-2.4 2.4 1.7 1.7 0 0 0-2.6 1.1 1.7 1.7 0 0 1-3.4 0 1.7 1.7 0 0 0-2.6-1.1 1.7 1.7 0 0 1-2.4-2.4 1.7 1.7 0 0 0-1.1-2.6 1.7 1.7 0 0 1 0-3.4 1.7 1.7 0 0 0 1.1-2.6 1.7 1.7 0 0 1 2.4-2.4 1.7 1.7 0 0 0 2.6-1.1z" />
+      <circle cx="12" cy="12" r="3" fill="none" />
+    </svg>
   );
 }
 
@@ -264,7 +286,8 @@ function SidebarFrame({ label, onSignOut, children }: { label: string; onSignOut
       </AppShell.Section>
       <AppShell.Section grow>{children}</AppShell.Section>
       <AppShell.Section className="sidebar-foot">
-        <Stack gap={6} align="flex-start">
+        <SideLink to="/settings" label="Settings" left={<GearIcon />} />
+        <Stack mt="xs" gap={6} align="flex-start">
           <ColorSchemeSwitch />
           {permission === "default" ? (
             <Button
