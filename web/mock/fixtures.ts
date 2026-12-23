@@ -1141,6 +1141,8 @@ export function seed(empty: boolean): MockState {
     hash: "3f9a1c2e4b5d6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8",
     ...(loaded === undefined ? {} : { loaded }),
   });
+  /** A skill the shipyard put into the prompt: always loaded. */
+  const alwaysSkill = (name: string): StagedSkillRecord => ({ ...skill(name, true), loadedBy: "shipyard" });
 
   const buildJob = (id: string, workItemId: string, itemId: string, at: string, log: string[], skills?: StagedSkillRecord[]): Job => ({
     id,
@@ -1348,7 +1350,7 @@ export function seed(empty: boolean): MockState {
     chainJob("job-20261205-opr011", "lantern", "open-pr", "w-20261205-font01", "2026-12-05T10:41:00.000Z", { summary: "Pushed shipyard/w-20261205-font01 and opened pull request #12: https://github.com/sample/lantern/pull/12" }),
     chainJob("job-20261205-rev011", "lantern", "review", "w-20261205-font01", "2026-12-05T10:42:00.000Z", { spent: 0.52, summary: "Round 1: changes requested. 1 blocking finding, 1 suggestion, 1 of 3 criteria not met.", skills: [skill("code-review", true)] }),
     chainJob("job-20261205-rvs011", "lantern", "revise", "w-20261205-font01", "2026-12-05T10:53:00.000Z", { spent: 0.48, summary: "Applied 1 blocking finding and 1 suggestion. Checks passed. Pushed to pull request #12.", skills: [skill("frontend-ui", false), skill("test-driven", true)] }),
-    chainJob("job-20261205-rev012", "lantern", "review", "w-20261205-font01", "2026-12-05T11:01:00.000Z", { spent: 0.39, summary: "Round 2: passed. No findings, 3 of 3 criteria met.", skills: [skill("code-review", false)] }),
+    chainJob("job-20261205-rev012", "lantern", "review", "w-20261205-font01", "2026-12-05T11:01:00.000Z", { spent: 0.39, summary: "Round 2: passed. No findings, 3 of 3 criteria met.", skills: [alwaysSkill("code-review"), skill("pdf", false)] }),
     chainJob("job-20261205-mrg011", "lantern", "merge", "w-20261205-font01", "2026-12-05T11:07:00.000Z", { summary: "Governing tier 2: a person decides. The change is in the review queue, and the pull request says so." }),
   );
 

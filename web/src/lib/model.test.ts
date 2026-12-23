@@ -96,7 +96,7 @@ describe("tierReasonsNote and firstTierReason", () => {
 });
 
 describe("skillsUsedLine", () => {
-  const job = (skills?: { name: string; loaded?: boolean }[]) =>
+  const job = (skills?: { name: string; loaded?: boolean; loadedBy?: "shipyard" }[]) =>
     ({ skills: skills?.map((skill) => ({ source: "user", hash: "h", ...skill })) }) as unknown as Job;
 
   it("says nothing when no skill was offered", () => {
@@ -108,6 +108,11 @@ describe("skillsUsedLine", () => {
     const build = job([{ name: "pdf", loaded: true }, { name: "docx", loaded: false }]);
     const revise = job([{ name: "pdf", loaded: true }, { name: "docx", loaded: true }]);
     expect(skillsUsedLine([build, revise])).toBe("Used skills: pdf, docx");
+  });
+
+  it("counts an always-loaded skill as used, and says so", () => {
+    const review = job([{ name: "standard", loaded: true, loadedBy: "shipyard" }, { name: "pdf", loaded: false }]);
+    expect(skillsUsedLine([review])).toBe("Used skills: standard (always loaded)");
   });
 
   it("says no skill was used only when every job recorded it, and not recorded for older jobs", () => {

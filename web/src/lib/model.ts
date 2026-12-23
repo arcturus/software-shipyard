@@ -107,6 +107,9 @@ void _allGuideRoles;
 /** The largest guide text, in characters. Mirrors the contract's MAX_GUIDE_CHARS. */
 export const MAX_GUIDE_CHARS = 20_000;
 
+/** The most always-loaded skill text one role's agents get, in characters. Mirrors the contract's MAX_ALWAYS_SKILL_CHARS. */
+export const MAX_ALWAYS_SKILL_CHARS = 60_000;
+
 /** The pinned commit of a guide on GitHub. */
 export function guideCommitUrl(repo: string, commit: string): string {
   return `https://github.com/${repo}/commit/${commit}`;
@@ -440,7 +443,8 @@ export function skillsUsedLine(jobs: readonly Job[]): string | undefined {
   const records = jobs.flatMap((job) => job.skills ?? []);
   if (records.length === 0) return undefined;
   const used = [...new Set(records.filter((record) => record.loaded === true).map((record) => record.name))];
-  if (used.length > 0) return `Used skills: ${used.join(", ")}`;
+  const always = new Set(records.filter((record) => record.loadedBy === "shipyard").map((record) => record.name));
+  if (used.length > 0) return `Used skills: ${used.map((name) => (always.has(name) ? `${name} (always loaded)` : name)).join(", ")}`;
   return records.every((record) => record.loaded === false) ? "No skill used" : "Skill use not recorded";
 }
 

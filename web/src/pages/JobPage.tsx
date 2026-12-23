@@ -38,7 +38,7 @@ function SkillGroup({ title, skills }: { title: string; skills: StagedSkillRecor
 
 /**
  * The skills the job's agents were given, as staged when it ran (the hash changes whenever the installed
- * skill's files do), split by whether any run loaded them. A job recorded before loading was kept shows
+ * skill's files do), split by whether the shipyard put them in the prompt, any run loaded them, or neither. A job recorded before loading was kept shows
  * them as not recorded. A skill that was enabled but not installed is named in the log instead.
  */
 function Skills({ skills }: { skills: StagedSkillRecord[] }) {
@@ -48,7 +48,8 @@ function Skills({ skills }: { skills: StagedSkillRecord[] }) {
       <h3 id="job-skills">Skills</h3>
       {recorded ? (
         <>
-          <SkillGroup title="Used" skills={skills.filter((skill) => skill.loaded)} />
+          <SkillGroup title="Used (always loaded)" skills={skills.filter((skill) => skill.loaded && skill.loadedBy === "shipyard")} />
+          <SkillGroup title="Used" skills={skills.filter((skill) => skill.loaded && skill.loadedBy !== "shipyard")} />
           <SkillGroup title="Offered, not used" skills={skills.filter((skill) => !skill.loaded)} />
         </>
       ) : (

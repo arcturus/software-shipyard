@@ -5,6 +5,7 @@ import type { EnabledSkill, InstalledSkill, ShipyardSettings, SkillRole } from "
 import { api } from "../api";
 import { HostHelpers, SANDBOX_DOMAIN, parseDomains } from "../components/hosts";
 import { ErrorNote, Loading, Note, PageHeader, Tag } from "../components/ui";
+import { MAX_ALWAYS_SKILL_CHARS } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
 export function ShipyardSettingsPage() {
@@ -105,26 +106,34 @@ const SKILL_ROLE_LABELS: [SkillRole, string][] = [
   ["review", "Review"],
 ];
 
-type SkillRow = InstalledSkill & { roles: SkillRole[]; missing: boolean };
+type SkillRow = InstalledSkill & { roles: SkillRole[]; always: boolean; missing: boolean };
 
 const rowKey = (skill: { name: string; source: string }) => `${skill.source}\u0000${skill.name}`;
 
 /** Installed skills first, in the order found, then enabled ones that are no longer installed. */
 function skillRows(installed: InstalledSkill[], enabled: EnabledSkill[]): SkillRow[] {
   const byKey = new Map(enabled.map((skill) => [rowKey(skill), skill] as const));
-  const rows: SkillRow[] = installed.map((skill) => ({ ...skill, roles: byKey.get(rowKey(skill))?.roles ?? [], missing: false }));
+  const rows: SkillRow[] = installed.map((skill) => {
+    const on = byKey.get(rowKey(skill));
+    return { ...skill, roles: on?.roles ?? [], always: on?.always === true, missing: false };
+  });
   const found = new Set(installed.map(rowKey));
   for (const skill of enabled) {
-    if (!found.has(rowKey(skill))) rows.push({ name: skill.name, source: skill.source, description: "", roles: skill.roles, missing: true });
+    if (!found.has(rowKey(skill))) {
+      rows.push({ name: skill.name, source: skill.source, description: "", size: 0, roles: skill.roles, always: skill.always === true, missing: true });
+    }
   }
   return rows;
 }
 
 /** The list as text that does not depend on its order. */
-const comparable = (skills: EnabledSkill[]) => JSON.stringify(skills.map((skill) => `${rowKey(skill)}\u0000${skill.roles.join(",")}`).sort());
+const comparable = (skills: EnabledSkill[]) =>
+  JSON.stringify(skills.map((skill) => `${rowKey(skill)}\u0000${skill.roles.join(",")}\u0000${skill.always === true}`).sort());
 
 const enabledOf = (rows: SkillRow[]): EnabledSkill[] =>
-  rows.filter((row) => row.roles.length > 0).map((row) => ({ name: row.name, source: row.source, roles: row.roles }));
+  rows
+    .filter((row) => row.roles.length > 0)
+    .map((row) => ({ name: row.name, source: row.source, roles: row.roles, ...(row.always ? { always: true } : {}) }));
 
 function SkillsForm({ saved, onSaved }: { saved: ShipyardSettings; onSaved: () => void }) {
   const installed = useAsync(() => api.listInstalledSkills(), []);
@@ -141,6 +150,13 @@ function SkillsForm({ saved, onSaved }: { saved: ShipyardSettings; onSaved: () =
     const names = next.filter((skill) => skill.roles.includes(role)).map((skill) => skill.name);
     return [...new Set(names.filter((name, i) => names.indexOf(name) !== i))].map((name) => `${name} (${label.toLowerCase()})`);
   });
+  // The always-loaded text each role's agents get, as installed now; a missing skill counts nothing (jobs skip it).
+  const totals = SKILL_ROLE_LABELS.map(([role, label]) => ({
+    role,
+    label,
+    total: (rows ?? []).filter((row) => row.always && row.roles.includes(role)).reduce((sum, row) => sum + row.size, 0),
+  }));
+  const over = totals.filter((one) => one.total > MAX_ALWAYS_SKILL_CHARS);
 
   function update(key: string, change: (row: SkillRow) => SkillRow | undefined) {
     if (!rows) return;
@@ -150,7 +166,7 @@ function SkillsForm({ saved, onSaved }: { saved: ShipyardSettings; onSaved: () =
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!changed || clashes.length) return;
+    if (!changed || clashes.length || over.length) return;
     setBusy(true);
     setError(undefined);
     setDone(false);
@@ -173,7 +189,9 @@ function SkillsForm({ saved, onSaved }: { saved: ShipyardSettings; onSaved: () =
         The Claude skills installed on this machine, in <code>~/.claude/skills</code> and in installed plugins. Turn a
         skill on for shaping, building (build and revise agents) or review, and every job of that kind, in every
         project, gets it. Only the skill's own folder is copied for each job; its plugin's hooks, commands and MCP
-        servers are not.
+        servers are not. An agent is offered its skills and loads the ones that fit; a skill set to{" "}
+        <em>always load</em> has its <code>SKILL.md</code> text put into the prompt of every job of its roles, up to{" "}
+        {MAX_ALWAYS_SKILL_CHARS.toLocaleString()} characters per role.
       </p>
       <Note tone="warn">
         <p>
@@ -220,6 +238,17 @@ function SkillsForm({ saved, onSaved }: { saved: ShipyardSettings; onSaved: () =
                       }}
                     />
                   ))}
+                  <Switch
+                    label="Always load"
+                    aria-label={`Always load: ${row.name} from ${row.source}`}
+                    description={row.missing ? undefined : `${row.size.toLocaleString()} characters`}
+                    disabled={row.roles.length === 0}
+                    checked={row.always && row.roles.length > 0}
+                    onChange={(e) => {
+                      const on = e.currentTarget.checked;
+                      update(key, (current) => ({ ...current, always: on }));
+                    }}
+                  />
                   {row.missing ? (
                     <Button variant="subtle" color="red" size="xs" onClick={() => update(key, () => undefined)}>
                       Remove
@@ -231,6 +260,21 @@ function SkillsForm({ saved, onSaved }: { saved: ShipyardSettings; onSaved: () =
           })}
         </ul>
       ) : null}
+      {rows && rows.length > 0 ? (
+        <p className="muted" aria-live="polite">
+          Always loaded:{" "}
+          {totals
+            .map(({ label, total }) => `${label.toLowerCase()} ${total.toLocaleString()} of ${MAX_ALWAYS_SKILL_CHARS.toLocaleString()} characters`)
+            .join("; ")}
+          .
+        </p>
+      ) : null}
+      {over.length ? (
+        <span className="field-error" role="alert">
+          The always-loaded text is over {MAX_ALWAYS_SKILL_CHARS.toLocaleString()} characters for{" "}
+          {over.map(({ label, total }) => `${label.toLowerCase()} (${total.toLocaleString()})`).join(", ")}. Turn some of it to offered only.
+        </span>
+      ) : null}
       {clashes.length ? (
         <span className="field-error" role="alert">
           Two skills of the same name cannot be given to one role: {clashes.join(", ")}. Turn one of them off.
@@ -239,7 +283,7 @@ function SkillsForm({ saved, onSaved }: { saved: ShipyardSettings; onSaved: () =
       {error ? <ErrorNote error={error} /> : null}
       {done ? <Note tone="ok">Saved. The next job of each kind gets these skills.</Note> : null}
       <Group mt="md">
-        <Button type="submit" disabled={busy || !changed || clashes.length > 0}>
+        <Button type="submit" disabled={busy || !changed || clashes.length > 0 || over.length > 0}>
           {busy ? "Saving…" : "Save skills"}
         </Button>
       </Group>

@@ -173,7 +173,7 @@ export const projectGuidesSchema = z.strictObject({
 export const shipyardSettingsSchema = z.strictObject({
   allowedDomains: z.array(z.string()),
   skills: z
-    .array(z.strictObject({ name: z.string().min(1), source: z.string().min(1), roles: z.array(z.enum(SKILL_ROLES)).min(1) }))
+    .array(z.strictObject({ name: z.string().min(1), source: z.string().min(1), roles: z.array(z.enum(SKILL_ROLES)).min(1), always: z.boolean().optional() }))
     .optional(),
 });
 

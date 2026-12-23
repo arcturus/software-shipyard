@@ -64,9 +64,14 @@ function skillsIn(dir: string, source: string): SkillFolder[] {
     const name = typeof meta["name"] === "string" && meta["name"].trim() ? meta["name"].trim() : entry;
     if (!SKILL_NAME.test(name)) continue;
     const description = typeof meta["description"] === "string" ? meta["description"].trim() : "";
-    found.push({ name, description, source, dir: skillDir });
+    found.push({ name, description, source, dir: skillDir, size: skillBody(text).length });
   }
   return found;
+}
+
+/** A `SKILL.md` text without its front matter, trimmed: what an always-loaded skill puts into a prompt. */
+export function skillBody(text: string): string {
+  return text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?(?:\n|$)/, "").trim();
 }
 
 function frontMatter(text: string): Record<string, unknown> {

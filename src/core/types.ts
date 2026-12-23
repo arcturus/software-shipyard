@@ -244,7 +244,12 @@ export interface InstalledSkill {
   name: string;
   description: string;
   source: string;
+  /** Characters of its `SKILL.md` without the front matter: what it adds to a prompt when always loaded. */
+  size: number;
 }
+
+/** The most characters of always-loaded skill text one role's agents get (`EnabledSkill.always`). */
+export const MAX_ALWAYS_SKILL_CHARS = 60000;
 
 /**
  * One enabled skill in `shipyard.yaml`. Two entries may not share a name and a role, since both
@@ -254,6 +259,11 @@ export interface EnabledSkill {
   name: string;
   source: string;
   roles: SkillRole[];
+  /**
+   * The skill's `SKILL.md` text is put into the prompt of every job of its `roles`, besides being offered
+   * through the Skill tool. Kept only when true; missing or false means offered only.
+   */
+  always?: boolean;
 }
 
 /** A skill a job's agents were given, as staged: `hash` is a sha256 of its files' relative paths and bytes. */
@@ -263,6 +273,8 @@ export interface StagedSkillRecord {
   hash: string;
   /** Whether any of the job's runs loaded the skill. Absent on jobs recorded before this was kept: not recorded. */
   loaded?: boolean;
+  /** `shipyard` when the skill was always loaded: its text was in the prompt, not loaded by the agent. */
+  loadedBy?: "shipyard";
 }
 
 /** The name in the manifest of the plugin skills are staged as. The agent sees each skill as `<plugin>:<name>`. */
@@ -272,6 +284,8 @@ export const SKILLS_PLUGIN = "shipyard-skills";
 export interface StagedSkills {
   path: string;
   names: string[];
+  /** The always-loaded skills among `names`: each one's staged folder and `SKILL.md` text without front matter. */
+  always?: { name: string; dir: string; text: string }[];
 }
 
 export interface UpdateProjectInput {

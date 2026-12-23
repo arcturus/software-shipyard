@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { classifyPaths, matchArea } from "./paths.js";
-import { SKILL_NAME, copySkill, findSkills, hashSkill } from "./skills.js";
+import { SKILL_NAME, copySkill, findSkills, hashSkill, skillBody } from "./skills.js";
 import { Yard, trimEnd } from "./store.js";
 import {
   AUTOMATION_SETTINGS,
@@ -20,6 +20,7 @@ import {
   GUIDE_ROLES,
   IMAGE_TYPES,
   JOB_TYPES,
+  MAX_ALWAYS_SKILL_CHARS,
   MAX_CONCURRENCY,
   MAX_GUIDE_CHARS,
   MAX_REVIEW_ROUNDS,
@@ -5196,6 +5197,19 @@ export class Core implements ShipyardCore {
   async setShipyardSkills(skills: EnabledSkill[], actor: Actor): Promise<ShipyardSettings> {
     ownerOnly(actor, "change the shipyard's skills");
     const next = checkSkills(skills);
+    // The always-loaded text per role, measured as installed now; a skill not installed counts 0 (it is skipped at job time).
+    const installed = findSkills(this.claudeDir);
+    for (const role of SKILL_ROLES) {
+      const total = next
+        .filter((skill) => skill.always && skill.roles.includes(role))
+        .reduce((sum, skill) => sum + (installed.find((one) => one.name === skill.name && one.source === skill.source)?.size ?? 0), 0);
+      if (total > MAX_ALWAYS_SKILL_CHARS) {
+        throw new ShipyardError(
+          "invalid",
+          `The skills always loaded for ${role} total ${total} characters, over the limit of ${MAX_ALWAYS_SKILL_CHARS}. Mark fewer of them always loaded.`,
+        );
+      }
+    }
     return this.yard.exclusive(async () => {
       const current = await this.getShipyardSettings();
       if (JSON.stringify(current.skills) === JSON.stringify(next)) return current;
@@ -5205,7 +5219,9 @@ export class Core implements ShipyardCore {
         actor,
         action: "shipyard.skills-updated",
         subject: "shipyard",
-        detail: next.length ? next.map((skill) => `${skill.name} (${skill.source}): ${skill.roles.join(", ")}`).join("; ") : "none",
+        detail: next.length
+          ? next.map((skill) => `${skill.name} (${skill.source}): ${skill.roles.join(", ")}${skill.always ? " (always loaded)" : ""}`).join("; ")
+          : "none",
       });
       await this.yard.commit(`shipyard.skills-updated by ${describe(actor)}`);
       return settings;
@@ -5214,7 +5230,7 @@ export class Core implements ShipyardCore {
 
   async listInstalledSkills(actor: Actor): Promise<InstalledSkill[]> {
     ownerOnly(actor, "list the installed skills");
-    return findSkills(this.claudeDir).map(({ name, description, source }) => ({ name, description, source }));
+    return findSkills(this.claudeDir).map(({ name, description, source, size }) => ({ name, description, source, size }));
   }
 
   // ------------------------------------------------------------ job runner
@@ -5330,6 +5346,8 @@ export class Core implements ShipyardCore {
             `${JSON.stringify({ name: SKILLS_PLUGIN, version: "1.0.0", description: "The skills the shipyard's owner enabled for this job." }, null, 2)}\n`,
           );
           const records: StagedSkillRecord[] = [];
+          const always: NonNullable<StagedSkills["always"]> = [];
+          let alwaysChars = 0;
           for (const { skill, dir: from } of found) {
             const target = path.join(dir, "skills", skill.name);
             try {
@@ -5339,12 +5357,31 @@ export class Core implements ShipyardCore {
               log(`Skipped the skill "${skill.name}" from ${skill.source}: it could not be copied (${errorText(error)}).`);
               continue;
             }
-            records.push({ name: skill.name, source: skill.source, hash: hashSkill(target), loaded: false });
+            const record: StagedSkillRecord = { name: skill.name, source: skill.source, hash: hashSkill(target), loaded: false };
+            records.push(record);
+            if (!skill.always) continue;
+            // In settings order up to the limit; a skill that no longer fits stays offered only.
+            let text: string;
+            try {
+              text = skillBody(fs.readFileSync(path.join(target, "SKILL.md"), "utf8"));
+            } catch (error) {
+              log(`Did not always load the skill "${skill.name}": its SKILL.md could not be read (${errorText(error)}). It is offered only.`);
+              continue;
+            }
+            if (alwaysChars + text.length > MAX_ALWAYS_SKILL_CHARS) {
+              log(`Did not always load the skill "${skill.name}": it would take the always-loaded text for ${role} over ${MAX_ALWAYS_SKILL_CHARS} characters. It is offered only.`);
+              continue;
+            }
+            alwaysChars += text.length;
+            always.push({ name: skill.name, dir: target, text });
+            record.loaded = true;
+            record.loadedBy = "shipyard";
           }
           if (records.length === 0) return undefined;
           job.skills = records;
           log(`Gave the agent ${records.length === 1 ? "1 skill" : `${records.length} skills`} for ${role}: ${records.map((r) => r.name).join(", ")}`);
-          return { path: dir, names: records.map((record) => record.name) };
+          if (always.length) log(`Always loaded for ${role}: ${always.map((one) => one.name).join(", ")}`);
+          return { path: dir, names: records.map((record) => record.name), ...(always.length ? { always } : {}) };
         },
         markSkillsLoaded: (names: readonly string[]) => {
           const marked = (job.skills ?? []).filter((record) => names.includes(record.name) && record.loaded !== true);
@@ -6634,11 +6671,11 @@ function checkSkills(value: unknown): EnabledSkill[] {
   if (!Array.isArray(list)) throw new ShipyardError("invalid", "The skills must be a list of entries with a name, a source and roles.");
   const result: EnabledSkill[] = [];
   for (const raw of list as unknown[]) {
-    const entry = raw as { name?: unknown; source?: unknown; roles?: unknown } | null;
+    const entry = raw as { name?: unknown; source?: unknown; roles?: unknown; always?: unknown } | null;
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
       throw new ShipyardError("invalid", "Each skill needs a name, a source and roles.");
     }
-    const { name, source, roles } = entry;
+    const { name, source, roles, always } = entry;
     if (typeof name !== "string" || !SKILL_NAME.test(name)) {
       throw new ShipyardError("invalid", `${JSON.stringify(name ?? null)} is not a skill name: give letters, digits, dots, dashes or underscores.`);
     }
@@ -6653,6 +6690,9 @@ function checkSkills(value: unknown): EnabledSkill[] {
         throw new ShipyardError("invalid", `${JSON.stringify(role)} is not a role for the skill "${name}": give ${SKILL_ROLES.join(", ")}.`);
       }
     }
+    if (always !== undefined && typeof always !== "boolean") {
+      throw new ShipyardError("invalid", `${JSON.stringify(always)} is not a setting for always loading the skill "${name}": give true or false.`);
+    }
     const given = SKILL_ROLES.filter((role) => (roles as unknown[]).includes(role));
     if (result.some((other) => other.name === name && other.source === source)) {
       throw new ShipyardError("invalid", `The skill "${name}" from ${source} is listed twice.`);
@@ -6662,7 +6702,7 @@ function checkSkills(value: unknown): EnabledSkill[] {
       const role = clash.roles.find((r) => given.includes(r))!;
       throw new ShipyardError("invalid", `Two skills named "${name}" are given to ${role} (from ${clash.source} and ${source}). A role can have only one skill of a name.`);
     }
-    result.push({ name, source, roles: given });
+    result.push({ name, source, roles: given, ...(always ? { always: true } : {}) });
   }
   return result;
 }
