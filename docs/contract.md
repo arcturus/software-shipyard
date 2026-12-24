@@ -892,6 +892,7 @@ These override anything above that disagrees, in particular "no shell, no git an
 - `build` and `revise` pass `WorkerTask.sandbox = { enabled: true, allowedDomains: ctx.allowedDomains }` (the effective hosts, see below), only on their `access: "write"` runs and only when the project's `sandbox.enabled` is on. Their shorten rounds, and every other job (review, shape, learn, relearn), get no shell.
 - `WorkerTask.sandbox.localSockets` is `true` only when the project has it on.
 - With the setting on, the instructions replace "you cannot run anything" with a description of the sandbox and an instruction to run the project's type check and tests before finishing and report what they printed. While `localSockets` is off they also say that commands cannot create local sockets, and that a tool failing with `EPERM` on a `.pipe` or `.sock` path needs the owner to turn the setting on, to be reported in `notes` rather than treated as failing tests. The shipyard still runs setup and checks afterwards, on the host, outside the sandbox, as before.
+- They also say (`HOST_BROWSER`) that a browser installed on the host (`chromium`, `chromium-browser` or `google-chrome`) may run headless, started and stopped within one foreground command together with any local server, with `HOME` under `/tmp` and `--no-sandbox` (Chromium cannot start with an unwritable home folder, and its own sandbox needs user namespaces); that screenshots go under `/tmp` and are not kept after the job; and that a missing browser is reported in `notes` and does not fail the work. While `localSockets` is off they add (`BROWSER_NEEDS_SOCKETS`) that the browser will abort, because Chromium's process singleton needs a Unix socket. `sandboxSettings` is unchanged for browsers: no package or browser download is added.
 - A build with the shell does not fail for files git ignores (an install's `node_modules`, test output): the agent's commands make them, as setup does. Writes with Write, Edit and the delete tool keep every rule, including the refusal of ignored paths.
 
 ### The shipyard's hosts
@@ -918,7 +919,7 @@ These override anything above that disagrees, in particular "no shell, no git an
 
 ### Tests
 
-- `SHIPYARD_SANDBOX_SMOKE=1 npx vitest run test/worker.test.ts` runs real commands through the real worker and sandbox (it costs money, like `SHIPYARD_SMOKE`): writes in and out of the worktree, reads of `~/.ssh` and a yard under the home folder, `node --version` and `npm --version`, the network with no host, with `registry.npmjs.org` and with `*.npmjs.org`, the environment, and this repository's `npx tsc --noEmit` and `npm test`.
+- `SHIPYARD_SANDBOX_SMOKE=1 npx vitest run test/worker.test.ts` runs real commands through the real worker and sandbox (it costs money, like `SHIPYARD_SMOKE`): writes in and out of the worktree, reads of `~/.ssh` and a yard under the home folder, `node --version` and `npm --version`, the network with no host, with `registry.npmjs.org` and with `*.npmjs.org`, the environment, this repository's `npx tsc --noEmit` and `npm test`, and, when a host browser is on the `PATH`, a headless screenshot of a locally served page to a PNG under `/tmp`, which must succeed with `localSockets` on and fail with it off.
 
 ### Web
 

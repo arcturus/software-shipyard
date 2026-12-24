@@ -352,6 +352,9 @@ export function sandboxLines(sandbox: SandboxSettings): string[] {
     `You have a shell, the Bash tool. Its commands run in a sandbox: they can write only in this working copy and \`/tmp\`, cannot read the rest of the home folder, have no secrets in their environment, and can reach ${hosts}. Do not try to get around it; when a command is refused, work without it and say so in \`notes\`.`,
     "",
     ...(sandbox.localSockets === true ? [] : [LOCAL_SOCKETS_OFF, ""]),
+    HOST_BROWSER,
+    "",
+    ...(sandbox.localSockets === true ? [] : [BROWSER_NEEDS_SOCKETS, ""]),
     "Before you finish, run the project's type check and tests with it, and fix what fails. Report what they actually printed in `notes`.",
     "",
   ];
@@ -360,6 +363,17 @@ export function sandboxLines(sandbox: SandboxSettings): string[] {
 /** Told to an agent whose sandbox does not allow local sockets. */
 export const LOCAL_SOCKETS_OFF =
   "Commands cannot create local sockets. A tool that fails with `EPERM` on a `.pipe` or `.sock` path needs the project's \"local sockets\" setting, which only the owner can turn on: say so in `notes` instead of treating the tests as failing.";
+
+/**
+ * Told to every agent with the sandboxed shell. HOME moves to /tmp because the browser cannot start
+ * with an unwritable home folder; `--no-sandbox` because Chromium's own sandbox needs user namespaces.
+ */
+export const HOST_BROWSER =
+  "A browser installed on the host (`chromium`, `chromium-browser` or `google-chrome`) may be used headless, for example for screenshots. Start and stop it within one foreground command, together with any local server it needs, for example `HOME=/tmp/browser-home chromium --headless --no-sandbox --screenshot=/tmp/shot.png http://127.0.0.1:4173/`. Write screenshots under `/tmp`; they are not kept after the job. If no browser is installed, say so in `notes` and carry on: that does not fail the work.";
+
+/** Told with `HOST_BROWSER` while local sockets are off: the browser aborts on its first socket. */
+export const BROWSER_NEEDS_SOCKETS =
+  "A browser also needs local sockets, so here it will abort with `socket() failed: Operation not permitted`: say so in `notes` instead of retrying.";
 
 /** The last line of the instructions for an agent with the sandboxed shell. */
 export const SANDBOX_CLAIMS = "Report only results of commands you actually ran, as they printed them. Do not claim that anything passes that you did not run.";

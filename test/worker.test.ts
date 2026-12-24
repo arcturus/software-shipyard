@@ -943,12 +943,12 @@ describe("sandboxed shell: options and gate", () => {
 // The variable is a SHIPYARD_ one, so it is filtered out of the sandbox and the suite run inside it skips these.
 describe.skipIf(!process.env["SHIPYARD_SANDBOX_SMOKE"])("sandboxed shell: real commands in the real sandbox", () => {
   /** Has the agent run one command with Bash, and nothing else. */
-  const runOne = async (cwd: string, allowedDomains: string[], command: string) => {
+  const runOne = async (cwd: string, allowedDomains: string[], command: string, localSockets?: boolean) => {
     const result = await createClaudeWorker().run(
       task({
         cwd,
         access: "write",
-        sandbox: { enabled: true, allowedDomains },
+        sandbox: { enabled: true, allowedDomains, ...(localSockets === undefined ? {} : { localSockets }) },
         budgetUsd: 1,
         maxTurns: 8,
         instructions: [
@@ -1069,6 +1069,43 @@ describe.skipIf(!process.env["SHIPYARD_SANDBOX_SMOKE"])("sandboxed shell: real c
       expect((await attempt(["*.npmjs.org"]))["npm-view"]).toBe("ok");
     },
     900_000,
+  );
+
+  // The command the build and revise instructions suggest (HOST_BROWSER), against a page served in the same command.
+  const browser = ["chromium", "chromium-browser", "google-chrome"].find((name) =>
+    (process.env["PATH"] ?? "").split(path.delimiter).some((dir) => dir && existsSync(path.join(dir, name))),
+  );
+  it.runIf(browser !== undefined)(
+    "starts a host browser headless and writes a PNG under /tmp only with local sockets on",
+    async () => {
+      const shoot = async (localSockets: boolean) => {
+        const dir = realpathSync(mkdtempSync(path.join("/tmp", "shipyard-sandbox-browser-")));
+        writeFileSync(path.join(dir, "index.html"), "<h1>shipyard</h1>\n");
+        const shot = path.join(dir, "shot.png");
+        writeFileSync(
+          path.join(dir, "shot.sh"),
+          [
+            `cd ${JSON.stringify(dir)}`,
+            "node -e \"require('http').createServer((q, r) => r.end(require('fs').readFileSync('index.html'))).listen(4173)\" & server=$!",
+            "sleep 1",
+            `HOME=${JSON.stringify(path.join(dir, "home"))} timeout 120 ${browser} --headless --no-sandbox --screenshot=${JSON.stringify(shot)} http://127.0.0.1:4173/ > browser.txt 2>&1`,
+            'kill "$server"',
+            "",
+          ].join("\n"),
+        );
+        try {
+          await runOne(dir, [], `sh ${path.join(dir, "shot.sh")}`, localSockets);
+          console.log(`browser in the sandbox, local sockets ${localSockets}:\n`, readFileSync(path.join(dir, "browser.txt"), "utf8").slice(-2000));
+          return existsSync(shot) ? readFileSync(shot).subarray(0, 8).toString("hex") : undefined;
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      };
+      expect(await shoot(true)).toBe("89504e470d0a1a0a");
+      // Chromium's process singleton needs a Unix socket, which the default sandbox refuses.
+      expect(await shoot(false)).toBeUndefined();
+    },
+    600_000,
   );
 
   it(
