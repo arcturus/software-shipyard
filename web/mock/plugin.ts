@@ -1417,6 +1417,7 @@ function createApi(state: MockState) {
       if (method === "POST") {
         const input = (body ?? {}) as { message?: unknown; budgetUsd?: number };
         if (typeof input.message !== "string" || !input.message.trim()) throw new HttpError(400, "invalid", "Write a message.");
+        if (typeof input.budgetUsd !== "number" || !(input.budgetUsd > 0)) throw new HttpError(400, "invalid", "Set a budget above $0.");
         return [202, { job: startJob(b, "chat", input.budgetUsd, { message: input.message.trim() }) }];
       }
       const turns = state.jobs

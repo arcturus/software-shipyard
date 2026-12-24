@@ -179,7 +179,6 @@ export interface ChangeDiff {
   available: boolean;
 }
 export type JobItemSummary = Pick<QueueItem, "id" | "title" | "kind" | "status">;
-/** A project that turned a guide on, and for which role. */
 /** One turn of a project's chat, from its chat job: the reply is there once the job succeeded. */
 export interface ChatTurn {
   jobId: string;
@@ -189,6 +188,7 @@ export interface ChatTurn {
   error?: string;
   createdAt: string;
 }
+/** A project that turned a guide on, and for which role. */
 export interface GuideUse {
   projectId: string;
   name: string;
