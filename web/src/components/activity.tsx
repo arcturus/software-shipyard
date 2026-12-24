@@ -10,6 +10,7 @@ export const ACTION_LABEL: Record<string, string> = {
   "work.created": "Added a work item",
   "work.status": "Work item moved",
   "work.dropped": "Dropped a work item",
+  "work.reshaped": "Sent a work item's accepted spec back to shaping",
   "work.issue-reread": "Read a work item's GitHub issue again",
   "change.merged": "Merged a change an agent built",
   "change.rejected": "Rejected a change an agent built",

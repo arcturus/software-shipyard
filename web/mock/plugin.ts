@@ -1280,6 +1280,23 @@ function createApi(state: MockState) {
           log({ actor: OWNER, projectId: b, action: "work.dropped", subject: w.id, detail: reason, ref: { type: "work", id: w.id } });
           return [200, { item: w }];
         }
+        if (e === "reshape" && method === "POST") {
+          const input = (body ?? {}) as { instructions?: string; budgetUsd?: number };
+          const instructions = input.instructions?.trim();
+          if (!instructions) throw new HttpError(400, "invalid", "Say what the new spec should do differently.");
+          if (w.status !== "ready") throw new HttpError(409, "conflict", `This work item is ${w.status}; only a ready work item can be reshaped.`);
+          setWorkStatus(w, "new", OWNER);
+          let job: Job;
+          try {
+            job = startJob(b, "shape", input.budgetUsd, { workItemId: w.id, reshape: instructions });
+          } catch (error) {
+            setWorkStatus(w, "ready", OWNER);
+            throw error;
+          }
+          w.specNeedsOwner = true;
+          log({ actor: OWNER, projectId: b, action: "work.reshaped", subject: w.id, detail: instructions, ref: { type: "work", id: w.id } });
+          return [202, { item: w, job }];
+        }
         if (e === "reread" && method === "POST") {
           if (w.source.type !== "github-issue") throw new HttpError(400, "invalid", "This work item did not come from a GitHub issue.");
           if (w.status === "done" || w.status === "dropped") throw new HttpError(409, "conflict", `This work item is ${w.status}; its issue is not read again.`);

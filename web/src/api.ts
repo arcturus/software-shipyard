@@ -241,6 +241,13 @@ export const api = {
       `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/drop`,
       input,
     ).then((r) => r.item),
+  /** Owner only: sends a ready work item back to new and starts a shape job with the instructions. */
+  reshapeWorkItem: (projectId: string, workItemId: string, input: { instructions: string; budgetUsd: number }) =>
+    request<{ item: WorkItem; job: Job }>(
+      "POST",
+      `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/reshape`,
+      input,
+    ),
   /** Owner only: reads a GitHub issue work item's issue again and updates its title, text and labels. */
   rereadIssue: (projectId: string, workItemId: string) =>
     request<IssueReread>("POST", `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/reread`),

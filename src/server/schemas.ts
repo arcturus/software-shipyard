@@ -120,6 +120,9 @@ export const createWorkItemSchema = z.strictObject({
 
 export const dropWorkItemSchema = z.object({ reason: z.string().trim().min(1) });
 
+/** The owner's instructions and the budget of the shape job a reshape starts. The core checks them again. */
+export const reshapeWorkItemSchema = z.strictObject({ instructions: z.string().trim().min(1), budgetUsd: z.number().positive() });
+
 /** Form only: the core decides who may settle a question, and when. An answer is needed to answer. */
 export const settleQuestionSchema = z
   .strictObject({

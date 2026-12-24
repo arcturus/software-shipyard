@@ -1446,6 +1446,7 @@ export class Core implements ShipyardCore {
         accepted.payload = budget;
         restart = this.checkJobInput(
           clean({ projectId, type: budget.type, budgetUsd: budget.budgetUsd, params: budget.params }),
+          { ownerReshape: actor.kind === "human" }, // the payload is editable, so an agent cannot restart a reshape
         );
         this.assertProjectFree(projectId, restart.input);
       }
@@ -2215,6 +2216,65 @@ export class Core implements ShipyardCore {
       await this.requestAutoStart(this.loadProject(projectId), "shape", item.id, "shapeOnArrival");
       return item;
     });
+  }
+
+  /**
+   * The owner sends a `ready` work item back to shaping with instructions on what to do differently.
+   * The item goes back to `new`, every later spec of it waits for the owner (`specNeedsOwner`), and
+   * a `shape` job starts with `params.reshape`. The accepted spec stays until a new one is accepted;
+   * a `new` item cannot be built, so it authorises nothing meanwhile.
+   */
+  async reshapeWorkItem(
+    projectId: string,
+    workItemId: string,
+    input: { instructions: string; budgetUsd: number },
+    actor: Actor,
+  ): Promise<{ item: WorkItem; job: Job }> {
+    ownerOnly(actor, "reshape a work item");
+    this.loadProject(projectId);
+    if (!input || typeof input !== "object" || !isText(input.instructions)) {
+      throw new ShipyardError("invalid", "Say what the new spec should do differently.");
+    }
+    const instructions = input.instructions.trim();
+
+    const started = await this.yard.exclusive(async () => {
+      const work = this.loadWork(projectId, workItemId);
+      if (work.status !== "ready") {
+        throw new ShipyardError("conflict", `Work item ${workItemId} is ${work.status}; only a ready work item can be reshaped.`);
+      }
+      // The shape job must be able to start before anything changes.
+      const checked = this.checkJobInput(
+        { projectId, type: "shape", budgetUsd: input.budgetUsd, params: { workItemId: work.id, reshape: instructions } },
+        { shapeFrom: "ready", ownerReshape: true },
+      );
+      this.assertProjectFree(projectId, checked.input);
+
+      // A build waiting to start automatically would build from the spec being replaced.
+      const waiting = this.loadPending(projectId);
+      const kept = waiting.filter((entry) => entry.workItemId !== work.id);
+      if (kept.length !== waiting.length) {
+        this.savePending(projectId, kept);
+        for (const entry of waiting.filter((candidate) => candidate.workItemId === work.id)) {
+          this.record({
+            actor,
+            projectId,
+            action: "automation.cancelled",
+            subject: work.id,
+            ref: { type: "work", id: work.id },
+            detail: `${entry.type} no longer waits to start (${AUTOMATION_LABELS[entry.setting]}): the work item is being reshaped`,
+          });
+        }
+      }
+      work.specNeedsOwner = true;
+      this.moveWork(work, "new", actor);
+      this.record({ actor, projectId, action: "work.reshaped", subject: work.id, ref: { type: "work", id: work.id }, detail: instructions });
+      await this.yard.commit(`work.reshaped ${projectId}/${work.id} by ${describe(actor)}`);
+      const job = await this.createJob(checked.project, checked.input, actor, { detail: "reshape" });
+      return { item: work, job, project: checked.project, handler: checked.handler };
+    });
+    const snapshot = structuredClone(started.job);
+    this.schedule(started.job, started.project, started.handler);
+    return { item: started.item, job: snapshot };
   }
 
   async dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem> {
@@ -4281,11 +4341,12 @@ export class Core implements ShipyardCore {
   /**
    * Validates a job request without starting anything, and settles its budget. `shapeFrom` is the
    * status a shape job's work item must be in: `new`, except for a redraft, which checks it while
-   * the item is still in `spec-review` and moves it to `new` itself.
+   * the item is still in `spec-review` and moves it to `new` itself. `ownerReshape` allows a shape
+   * job's `params.reshape`, which only the owner may write.
    */
   private checkJobInput(
     input: StartJobInput,
-    options: { shapeFrom?: WorkStatus } = {},
+    options: { shapeFrom?: WorkStatus; ownerReshape?: boolean } = {},
   ): { project: Project; handler: JobHandler; input: CheckedJobInput } {
     if (!input || typeof input !== "object") throw new ShipyardError("invalid", "A job definition is required.");
     const project = this.loadProject(input.projectId);
@@ -4311,6 +4372,10 @@ export class Core implements ShipyardCore {
       const workItemId = input.params?.workItemId;
       if (typeof workItemId !== "string" || !this.workExists(project.id, workItemId)) {
         throw new ShipyardError("invalid", "A shape job needs params.workItemId naming a work item of this project.");
+      }
+      // The worker follows params.reshape as the owner's words, so only the owner may set it.
+      if (input.params?.reshape !== undefined && !options.ownerReshape) {
+        throw new ShipyardError("forbidden", "Only the owner can reshape a work item, from the web app.");
       }
       const work = this.readWork(project.id, workItemId);
       if (work.status !== (options.shapeFrom ?? "new")) {
@@ -6550,7 +6615,7 @@ function autoAcceptProblem(project: Project, policy: Policy, work: WorkItem, spe
   const not = "Not accepted automatically:";
   if (project.mode.access !== "act") return `${not} the project is in observe mode.`;
   if (work.specNeedsOwner === true) {
-    return `${not} a change built from an automatically accepted spec of this work item was rejected, so its specs wait for the owner.`;
+    return `${not} the owner reshaped this work item, or rejected a change built from an automatically accepted spec of it, so its specs wait for the owner.`;
   }
   if (spec.openQuestions.length > 0) {
     return `${not} the spec has ${spec.openQuestions.length} open question${spec.openQuestions.length === 1 ? "" : "s"}.`;

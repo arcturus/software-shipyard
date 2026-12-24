@@ -598,6 +598,23 @@ export function createStubCore(): StubCore {
       item.dropReason = input.reason;
       return item;
     },
+    async reshapeWorkItem(projectId, workItemId, input, actor) {
+      record("reshapeWorkItem", projectId, workItemId, input, actor);
+      const item = needWork(projectId, workItemId);
+      ownerOnly(actor);
+      if (item.status !== "ready") throw new ShipyardError("conflict", `This work item is ${item.status}.`);
+      item.status = "new";
+      item.specNeedsOwner = true;
+      const job: Job = {
+        ...makeJob(projectId, `job-${jobs.length + 1}`),
+        type: "shape",
+        budgetUsd: input.budgetUsd,
+        params: { workItemId, reshape: input.instructions },
+        startedBy: actor,
+      };
+      jobs.push(job);
+      return { item, job };
+    },
     async getWorkImage(projectId, workItemId, file) {
       record("getWorkImage", projectId, workItemId, file);
       const image = needWork(projectId, workItemId).images?.find((entry) => entry.file === file);

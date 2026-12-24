@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { BudgetStop, SHORTEN_ROUNDS, TooLongError, WorkerError, type QueueItem, type SpecPayload, type WorkerTask } from "../src/core/types.js";
+import { BudgetStop, SHORTEN_ROUNDS, TooLongError, WorkerError, type QueueItem, type SpecPayload, type WorkSpec, type WorkerTask } from "../src/core/types.js";
 import { handlers } from "../src/jobs/index.js";
 import {
   ALWAYS_OPEN_QUESTIONS,
@@ -357,6 +357,31 @@ describe("shape handler", () => {
     expect(prompt).not.toContain("Earlier drafts the owner rejected");
     expect(statusMoves).toEqual(["new->shaping"]);
     expect(proposed).toHaveLength(1);
+  });
+
+  it("a reshape gets the accepted spec, wrapped as material, and the owner's instructions as direction", async () => {
+    let task: WorkerTask | undefined;
+    const worker = createFakeWorker((seen) => {
+      task = seen;
+      return { output: output(), costUsd: 0.1 };
+    });
+    const accepted = { workItemId: "w-1", body: "ACCEPTED-SPEC-BODY", acceptanceCriteria: ["ACCEPTED-CRITERION"] } as WorkSpec;
+    const { ctx, statusMoves } = stubContext(worker, {
+      type: "shape",
+      repoPath: repo,
+      params: { workItemId: "w-1", reshape: "OWNER-RESHAPE-INSTRUCTIONS" },
+      workItems: [workItem("w-1")],
+      specs: { "w-1": accepted },
+    });
+    await shapeHandler.run(ctx);
+
+    const prompt = task!.instructions;
+    expect(prompt).toContain("## The accepted spec the owner sent back");
+    expect(prompt).toMatch(/<<<ACCEPTED SPEC [0-9a-f]+\nACCEPTED-SPEC-BODY\nACCEPTED SPEC [0-9a-f]+>>>/);
+    expect(prompt).toContain("- ACCEPTED-CRITERION");
+    expect(prompt).toContain("### The owner's instructions\n\nOWNER-RESHAPE-INSTRUCTIONS");
+    expect(prompt).toContain("binding direction");
+    expect(statusMoves).toEqual(["new->shaping"]);
   });
 
   it("ignores a redraftOf that is not a replaced spec of this work item", async () => {
