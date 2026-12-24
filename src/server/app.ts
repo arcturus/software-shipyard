@@ -466,6 +466,7 @@ export function createApp(options: AppOptions): Hono {
       message: typeof job.params?.["message"] === "string" ? job.params["message"] : "",
       ...(job.chat ? { reply: job.chat.reply } : {}),
       status: job.status,
+      spentUsd: job.spentUsd,
       ...(job.error ? { error: job.error } : {}),
       createdAt: job.createdAt,
     }));
@@ -474,8 +475,9 @@ export function createApp(options: AppOptions): Hono {
 
   api.post("/projects/:id/chat", async (c) => {
     const projectId = c.req.param("id");
-    const { message, budgetUsd } = parse(chatMessageSchema, await jsonBody(c));
-    return c.json({ job: await core.startJob({ projectId, type: "chat", budgetUsd, params: { message } }, OWNER) }, 202);
+    const { message } = parse(chatMessageSchema, await jsonBody(c));
+    // A chat turn has no budget: the core runs it uncapped and records what it spends.
+    return c.json({ job: await core.startJob({ projectId, type: "chat", params: { message } }, OWNER) }, 202);
   });
 
   api.get("/jobs/:jobId", async (c) => {

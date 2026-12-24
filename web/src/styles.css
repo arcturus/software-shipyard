@@ -1417,6 +1417,11 @@ details summary:hover {
   display: flex;
   flex-direction: column;
 }
+.chat-cost,
+.chat-total {
+  margin: 0.25rem 0 0;
+  font-size: 0.8rem;
+}
 .chat-form {
   display: flex;
   flex-direction: column;

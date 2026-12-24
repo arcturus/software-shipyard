@@ -3,18 +3,18 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import type { Project } from "../../../src/core/types";
 import { api } from "../api";
-import { isJobActive } from "../lib/model";
+import { formatUsd, isJobActive } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
-import { BudgetInput, ErrorNote, isBudget, JobStatusBadge, Markdown } from "./ui";
+import { ErrorNote, JobStatusBadge, Markdown } from "./ui";
 
 /**
- * The project's chat: a button fixed at the bottom right opens a panel with the history, a budget
- * and a send box. Each message is one chat job, which resumes the project's Claude Code session.
+ * The project's chat: a button fixed at the bottom right opens a panel with the history, what the
+ * chat has cost and a send box. Each message is one chat job, which resumes the project's Claude
+ * Code session. A turn has no budget: its cost is shown as information only.
  */
 export function ProjectChat({ project, onStarted }: { project: Project; onStarted: () => void }) {
   const [open, setOpen] = useState(false);
   const [message, setMessage] = useState("");
-  const [budget, setBudget] = useState("0.5");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
   const turns = useAsync(() => api.listChat(project.id), [project.id], {
@@ -24,6 +24,7 @@ export function ProjectChat({ project, onStarted }: { project: Project; onStarte
   const history = useRef<HTMLOListElement>(null);
   const list = turns.data ?? [];
   const running = list.some((turn) => isJobActive(turn.status));
+  const totalUsd = list.reduce((sum, turn) => sum + turn.spentUsd, 0);
   const panelId = `chat-${project.id}`;
 
   // Keep the newest turn in view.
@@ -33,11 +34,11 @@ export function ProjectChat({ project, onStarted }: { project: Project; onStarte
 
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (!message.trim() || !isBudget(budget) || running) return;
+    if (!message.trim() || running) return;
     setBusy(true);
     setError(undefined);
     try {
-      await api.sendChat(project.id, { message: message.trim(), budgetUsd: Number(budget) });
+      await api.sendChat(project.id, { message: message.trim() });
       setMessage("");
       onStarted();
       await turns.reload();
@@ -73,9 +74,11 @@ export function ProjectChat({ project, onStarted }: { project: Project; onStarte
                     <Link to={`/projects/${project.id}/jobs/${turn.jobId}`}>Follow the job</Link>
                   </div>
                 )}
+                <div className="chat-cost muted">Cost {formatUsd(turn.spentUsd)}</div>
               </li>
             ))}
           </ol>
+          {list.length > 0 ? <p className="chat-total muted">This chat has used {formatUsd(totalUsd)}</p> : null}
           <form className="chat-form" onSubmit={send}>
             <Textarea
               label="Message"
@@ -87,8 +90,7 @@ export function ProjectChat({ project, onStarted }: { project: Project; onStarte
               data-autofocus
               autoFocus
             />
-            <BudgetInput value={budget} onChange={setBudget} label="Budget for this turn (US dollars)" />
-            <Button type="submit" disabled={busy || running || !message.trim() || !isBudget(budget)}>
+            <Button type="submit" disabled={busy || running || !message.trim()}>
               {running ? "Waiting for the reply…" : busy ? "Sending…" : "Send"}
             </Button>
             {error ? <ErrorNote error={error} /> : null}

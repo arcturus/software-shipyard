@@ -5532,14 +5532,38 @@ describe("the project's chat", () => {
     await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, agent), "forbidden");
     await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, system), "forbidden");
     await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: " " } }, owner), "invalid");
-    await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 0, params: { message: "Hi" } }, owner), "invalid");
     expect(await core.listJobs({ projectId: "mike" })).toEqual([]);
 
-    const first = await waitForJob((await core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, owner)).id);
+    const first = await waitForJob((await core.startJob({ projectId: "mike", type: "chat", params: { message: "Hi" } }, owner)).id);
     expect(first).toMatchObject({ status: "succeeded", chat: { reply: "Reply 1", sessionId: "session-1" } });
-    const second = await waitForJob((await core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "And?" } }, owner)).id);
+    const second = await waitForJob((await core.startJob({ projectId: "mike", type: "chat", params: { message: "And?" } }, owner)).id);
     expect(second).toMatchObject({ status: "succeeded", chat: { reply: "Reply 2", sessionId: "session-1" } });
     expect(tasks.map((task) => task.session)).toEqual([{}, { resume: "session-1" }]);
     expect(tasks.every((task) => task.access === "read-only" && fs.realpathSync(task.cwd) === fs.realpathSync(repoPath))).toBe(true);
+  });
+
+  it("has no spending cap: a costly turn succeeds, a given budget is ignored, and every cost is recorded", async () => {
+    const tasks: WorkerTask[] = [];
+    let fail = false;
+    const worker = createFakeWorker((task) => {
+      tasks.push(task);
+      if (fail) throw new WorkerError("The worker stopped (error_max_turns)", 3.5);
+      return { output: { reply: "A long answer" }, costUsd: 250 };
+    });
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker, handlers: [chatHandler] });
+    await makeProject();
+
+    const started = await core.startJob({ projectId: "mike", type: "chat", budgetUsd: 0.5, params: { message: "Hi" } }, owner);
+    expect(started.budgetUsd).toBe(0);
+    const costly = await waitForJob(started.id);
+    expect(costly).toMatchObject({ status: "succeeded", budgetUsd: 0, spentUsd: 250 });
+    expect(tasks[0]!.budgetUsd).toBe(Infinity);
+    expect((await core.listActivity({ projectId: "mike" })).find((e) => e.action === "job.started")?.detail).toBe("chat, no budget cap");
+
+    fail = true;
+    const failed = await waitForJob((await core.startJob({ projectId: "mike", type: "chat", params: { message: "Again" } }, owner)).id);
+    expect(failed).toMatchObject({ status: "failed", spentUsd: 3.5 });
+    expect(await core.listQueue({ projectId: "mike", kind: "budget" })).toEqual([]);
   });
 });

@@ -352,6 +352,12 @@ describe("delete tool", () => {
     expect(present("src/b.ts")).toBe(true);
   });
 
+  it("sets maxBudgetUsd from a finite budget, and none for an infinite one", () => {
+    expect(claudeOptions(task({ cwd: root, budgetUsd: 0.75 }), root, new AbortController()).maxBudgetUsd).toBe(0.75);
+    const uncapped = claudeOptions(task({ cwd: root, budgetUsd: Infinity, session: {} }), root, new AbortController());
+    expect(uncapped).not.toHaveProperty("maxBudgetUsd");
+  });
+
   it("is offered to a write task only, and the prompt and the log name it", () => {
     const readOnly = claudeOptions(task({ cwd: root }), root, new AbortController());
     expect(readOnly.mcpServers).toEqual({});
