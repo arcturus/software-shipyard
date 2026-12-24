@@ -920,6 +920,7 @@ These override anything above that disagrees, in particular "no shell, no git an
 ### Tests
 
 - `SHIPYARD_SANDBOX_SMOKE=1 npx vitest run test/worker.test.ts` runs real commands through the real worker and sandbox (it costs money, like `SHIPYARD_SMOKE`): writes in and out of the worktree, reads of `~/.ssh` and a yard under the home folder, `node --version` and `npm --version`, the network with no host, with `registry.npmjs.org` and with `*.npmjs.org`, the environment, this repository's `npx tsc --noEmit` and `npm test`, and, when a host browser is on the `PATH`, a headless screenshot of a locally served page to a PNG under `/tmp`, which must succeed with `localSockets` on and fail with it off.
+- Not yet run: the browser smoke test as of 2026-12-24 (work item "Can't use a browser during build"). The build agent's own sandbox blocks `api.anthropic.com`, which the test needs. The same commands run directly in that sandbox (bubblewrap, home folder unreadable, writes only to the worktree and `/tmp`), not through `sandboxSettings`, with Chromium 156.0.8078.149: `--headless --no-sandbox --screenshot` of a page on `127.0.0.1` exited 0 and wrote a 4872-byte PNG (`89 50 4e 47 0d 0a 1a 0a`). The owner should run the smoke test on the host before relying on it.
 
 ### Web
 
