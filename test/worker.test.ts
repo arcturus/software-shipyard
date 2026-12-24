@@ -1086,16 +1086,23 @@ describe.skipIf(!process.env["SHIPYARD_SANDBOX_SMOKE"])("sandboxed shell: real c
           path.join(dir, "shot.sh"),
           [
             `cd ${JSON.stringify(dir)}`,
-            "node -e \"require('http').createServer((q, r) => r.end(require('fs').readFileSync('index.html'))).listen(4173)\" & server=$!",
-            "sleep 1",
-            `HOME=${JSON.stringify(path.join(dir, "home"))} timeout 120 ${browser} --headless --no-sandbox --screenshot=${JSON.stringify(shot)} http://127.0.0.1:4173/ > browser.txt 2>&1`,
+            "touch ran.txt",
+            // A free port, written once the server listens, so nothing else on the host is shot by mistake.
+            "node -e \"const s = require('http').createServer((q, r) => r.end(require('fs').readFileSync('index.html'))).listen(0, '127.0.0.1', () => require('fs').writeFileSync('port.txt', String(s.address().port)))\" & server=$!",
+            "for i in 1 2 3 4 5 6 7 8 9 10; do [ -s port.txt ] && break; sleep 1; done",
+            `HOME=${JSON.stringify(path.join(dir, "home"))} timeout 120 ${browser} --headless --no-sandbox --screenshot=${JSON.stringify(shot)} "http://127.0.0.1:$(cat port.txt)/" > browser.txt 2>&1`,
             'kill "$server"',
             "",
           ].join("\n"),
         );
         try {
           await runOne(dir, [], `sh ${path.join(dir, "shot.sh")}`, localSockets);
-          console.log(`browser in the sandbox, local sockets ${localSockets}:\n`, readFileSync(path.join(dir, "browser.txt"), "utf8").slice(-2000));
+          // The script ran and its server listened, so a missing screenshot is the browser's own failure.
+          expect(existsSync(path.join(dir, "ran.txt"))).toBe(true);
+          expect(readFileSync(path.join(dir, "port.txt"), "utf8")).toMatch(/^\d+$/);
+          const output = readFileSync(path.join(dir, "browser.txt"), "utf8");
+          console.log(`browser in the sandbox, local sockets ${localSockets}:\n`, output.slice(-2000));
+          if (!localSockets) expect(output).toContain("Operation not permitted"); // what BROWSER_NEEDS_SOCKETS promises
           return existsSync(shot) ? readFileSync(shot).subarray(0, 8).toString("hex") : undefined;
         } finally {
           rmSync(dir, { recursive: true, force: true });

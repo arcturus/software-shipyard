@@ -724,6 +724,7 @@ describe("the sandboxed shell", () => {
     expect(HOST_BROWSER).toMatch(/headless/);
     expect(HOST_BROWSER).toMatch(/under `\/tmp`/);
     expect(HOST_BROWSER).toMatch(/one foreground command/);
+    expect(HOST_BROWSER).toMatch(/Playwright.*`executablePath`.*`PLAYWRIGHT_BROWSERS_PATH`/);
     expect(HOST_BROWSER).toMatch(/If no browser is installed, say so in `notes`/);
   });
 

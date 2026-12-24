@@ -369,7 +369,7 @@ export const LOCAL_SOCKETS_OFF =
  * with an unwritable home folder; `--no-sandbox` because Chromium's own sandbox needs user namespaces.
  */
 export const HOST_BROWSER =
-  "A browser installed on the host (`chromium`, `chromium-browser` or `google-chrome`) may be used headless, for example for screenshots. Start and stop it within one foreground command, together with any local server it needs, for example `HOME=/tmp/browser-home chromium --headless --no-sandbox --screenshot=/tmp/shot.png http://127.0.0.1:4173/`. Write screenshots under `/tmp`; they are not kept after the job. If no browser is installed, say so in `notes` and carry on: that does not fail the work.";
+  "A browser installed on the host (`chromium`, `chromium-browser` or `google-chrome`) may be used headless, for example for screenshots. Start and stop it within one foreground command, together with any local server it needs, for example `HOME=/tmp/browser-home chromium --headless --no-sandbox --screenshot=/tmp/shot.png http://127.0.0.1:4173/`. Write screenshots under `/tmp`; they are not kept after the job. A project's own Playwright cannot read its browsers in the home folder: launch it with `executablePath` set to the host browser, or install its browsers under `/tmp` with `PLAYWRIGHT_BROWSERS_PATH` when its download host is on the hosts you can reach. If no browser is installed, say so in `notes` and carry on: that does not fail the work.";
 
 /** Told with `HOST_BROWSER` while local sockets are off: the browser aborts on its first socket. */
 export const BROWSER_NEEDS_SOCKETS =
