@@ -25,6 +25,8 @@ import {
   fixInstructions,
   gitIgnores,
   LOCAL_SOCKETS_OFF,
+  HOST_BROWSER,
+  BROWSER_NEEDS_SOCKETS,
 } from "../src/jobs/build.js";
 import { reviseInstructions } from "../src/jobs/revise.js";
 import { handlers } from "../src/jobs/index.js";
@@ -689,16 +691,19 @@ describe("the sandboxed shell", () => {
       await handler(fakeRunner().runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], off), { project, shipyardHosts }).ctx);
       expect(off[0]!.sandbox).toBeUndefined();
       expect(off[0]!.instructions).not.toContain("Bash");
+      expect(off[0]!.instructions).not.toContain(HOST_BROWSER);
     }
   });
 
-  it("tells the agent about local sockets only while the setting is off, in build and revise instructions", async () => {
+  it("tells the agent about local sockets only while the setting is off, and about the host browser, in build and revise instructions", async () => {
     for (const localSockets of [undefined, false, true]) {
       const project = { sandbox: { ...sandbox, ...(localSockets === undefined ? {} : { localSockets }) } };
       const seen: WorkerTask[] = [];
       await handler(fakeRunner().runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], seen), { project }).ctx);
       expect(seen[0]!.sandbox?.localSockets).toBe(localSockets === true ? true : undefined);
       expect(seen[0]!.instructions.includes(LOCAL_SOCKETS_OFF)).toBe(localSockets !== true);
+      expect(seen[0]!.instructions).toContain(HOST_BROWSER);
+      expect(seen[0]!.instructions.includes(BROWSER_NEEDS_SOCKETS)).toBe(localSockets !== true);
       const stub = setup(createFakeWorker(), { project });
       const revise = reviseInstructions({
         project: stub.project,
@@ -712,8 +717,15 @@ describe("the sandboxed shell", () => {
       });
       expect(revise).toContain("You have a shell, the Bash tool.");
       expect(revise.includes(LOCAL_SOCKETS_OFF)).toBe(localSockets !== true);
+      expect(revise).toContain(HOST_BROWSER);
+      expect(revise.includes(BROWSER_NEEDS_SOCKETS)).toBe(localSockets !== true);
     }
     expect(LOCAL_SOCKETS_OFF).toContain("cannot create local sockets");
+    expect(HOST_BROWSER).toMatch(/headless/);
+    expect(HOST_BROWSER).toMatch(/under `\/tmp`/);
+    expect(HOST_BROWSER).toMatch(/one foreground command/);
+    expect(HOST_BROWSER).toMatch(/Playwright.*`executablePath`.*`PLAYWRIGHT_BROWSERS_PATH`/);
+    expect(HOST_BROWSER).toMatch(/If no browser is installed, say so in `notes`/);
   });
 
   it("says when no host can be reached", () => {
