@@ -5518,6 +5518,26 @@ describe("chat", () => {
     expect(chat[3]!.text).toContain("reached its budget");
   });
 
+  it("commits the line saying a turn was cancelled", async () => {
+    await shutdownCore(core);
+    const worker: Worker = {
+      name: "slow",
+      run: (task) =>
+        new Promise((_resolve, reject) => {
+          // Ends after the cancel's own commit, as a real worker does.
+          task.signal?.addEventListener("abort", () => setTimeout(() => reject(new WorkerError("The worker was cancelled.", 0)), 200));
+        }),
+    };
+    core = await createCore({ yardPath, worker, handlers: [chatHandler] });
+    const started = await core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, owner);
+    for (let i = 0; i < 200 && (await core.getChat("mike")).length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    await core.cancelJob(started.id, owner);
+    for (let i = 0; i < 200 && (await core.getChat("mike")).length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect((await core.getChat("mike")).map((line) => line.text)).toEqual(["Hi", "This turn was cancelled."]);
+    expect(execFileSync("git", ["status", "--porcelain"], { cwd: yardPath }).toString()).not.toContain("chat.jsonl");
+  });
+
   it("refuses a missing or too long message, and any actor but the owner in the web app", async () => {
     for (const params of [undefined, {}, { message: "  " }, { message: 3 }, { message: "x".repeat(CHAT_MESSAGE_MAX_CHARS + 1) }]) {
       await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, ...(params ? { params } : {}) }, owner), "invalid");

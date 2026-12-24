@@ -5501,6 +5501,8 @@ export class Core implements ShipyardCore {
             : `This turn failed: ${outcome.error ?? "no reason given"}`;
         try {
           this.appendChat(project.id, { role: "agent", text: why, jobId: job.id });
+          // finishJob skips a cancelled job, so nothing else would commit this line.
+          if (cancelled) await this.yard.exclusive(() => this.yard.commit(`chat ${project.id}/${job.id} cancelled`));
         } catch (chatError) {
           job.log.push({ at: this.iso(), message: `Could not add the line to the chat: ${errorText(chatError)}` });
         }
