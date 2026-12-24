@@ -17,6 +17,7 @@ import {
 import { handleMcpRequest } from "../mcp/server.js";
 import {
   addGuideSchema,
+  chatSchema,
   createProjectSchema,
   createWorkItemSchema,
   dropWorkItemSchema,
@@ -444,6 +445,15 @@ export function createApp(options: AppOptions): Hono {
     const projectId = c.req.param("id");
     const input = parse(startJobSchema, await jsonBody(c));
     return c.json({ job: await core.startJob({ projectId, ...compact(input) }, OWNER) }, 202);
+  });
+
+  // Owner only, like the rest of /api. No MCP tool reads or posts in the chat.
+  api.get("/projects/:id/chat", async (c) => c.json({ messages: await core.getChat(c.req.param("id")) }));
+
+  api.post("/projects/:id/chat", async (c) => {
+    const projectId = c.req.param("id");
+    const { message, budgetUsd } = parse(chatSchema, await jsonBody(c));
+    return c.json({ job: await core.startJob({ projectId, type: "chat", budgetUsd, params: { message } }, OWNER) }, 202);
   });
 
   api.get("/jobs/:jobId", async (c) => {

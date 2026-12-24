@@ -15,6 +15,7 @@ import {
   BUDGETLESS_AUTOMATION_SETTINGS,
   BudgetStop,
   CHANGE_TASKS,
+  CHAT_MESSAGE_MAX_CHARS,
   DEFAULT_KNOWLEDGE_AREAS,
   DEFAULT_TRANSCRIPT_PAGE,
   GUIDE_ROLES,
@@ -70,6 +71,7 @@ import {
   type ChangeHost,
   type ChangePayload,
   type ChangedFile,
+  type ChatMessage,
   type CheckResult,
   type CheckoutUpdate,
   type CodeArea,
@@ -1444,6 +1446,7 @@ export class Core implements ShipyardCore {
       if (accepted.kind === "budget") {
         const budget = checkBudgetPayload(accepted.payload);
         accepted.payload = budget;
+        if (budget.type === "chat") ownerOnly(actor, "continue a chat turn");
         restart = this.checkJobInput(
           clean({ projectId, type: budget.type, budgetUsd: budget.budgetUsd, params: budget.params }),
         );
@@ -4271,6 +4274,8 @@ export class Core implements ShipyardCore {
   async startJob(input: StartJobInput, actor: Actor): Promise<Job> {
     // Adopting commits no shipyard agent wrote is the owner's call: no agent starts it, through MCP or otherwise.
     if (input && typeof input === "object" && input.type === "adopt") ownerOnly(actor, "start the adopt task");
+    // The chat is the owner's: no agent reads or posts in it.
+    if (input && typeof input === "object" && input.type === "chat") ownerOnly(actor, "chat with the project's agent");
     const { project, handler, input: checked } = this.checkJobInput(input);
     const job = await this.yard.exclusive(() => this.createJob(project, checked, actor));
     const snapshot = structuredClone(job);
@@ -4331,6 +4336,15 @@ export class Core implements ShipyardCore {
       }
       const problem = this.learnProblem(project.id, this.readWork(project.id, workItemId));
       if (problem) throw new ShipyardError("conflict", problem);
+    }
+    if (input.type === "chat") {
+      const message = input.params?.message;
+      if (typeof message !== "string" || message.trim() === "") {
+        throw new ShipyardError("invalid", "A chat job needs params.message, the owner's message.");
+      }
+      if (message.length > CHAT_MESSAGE_MAX_CHARS) {
+        throw new ShipyardError("invalid", `A chat message is at most ${CHAT_MESSAGE_MAX_CHARS} characters.`);
+      }
     }
     if ((CHANGE_TASKS as readonly string[]).includes(input.type)) {
       const workItemId = input.params?.workItemId;
@@ -4724,6 +4738,28 @@ export class Core implements ShipyardCore {
       await this.yard.commit(`job.cancelled ${job.projectId}/${job.id} by ${describe(actor)}`);
       return structuredClone(job);
     });
+  }
+
+  // ------------------------------------------------------------------- chat
+
+  async getChat(projectId: string): Promise<ChatMessage[]> {
+    const project = this.loadProject(projectId);
+    const messages: ChatMessage[] = [];
+    for (const line of this.yard.readLines("projects", project.id, "chat.jsonl")) {
+      try {
+        messages.push(JSON.parse(line) as ChatMessage);
+      } catch {
+        // A damaged line (for example the last one, cut by a crash) must not hide the rest.
+      }
+    }
+    return messages;
+  }
+
+  /** Appends one line to the project's chat. It is committed with the job's next record. */
+  private appendChat(projectId: string, message: Omit<ChatMessage, "at">): ChatMessage {
+    const line: ChatMessage = { at: this.iso(), ...message };
+    this.yard.appendLine(JSON.stringify(line), "projects", projectId, "chat.jsonl");
+    return line;
   }
 
   // --------------------------------------------------------------- activity
@@ -5256,6 +5292,7 @@ export class Core implements ShipyardCore {
       this.saveJob(job);
 
       const actor: Actor = { kind: "system", id: job.type, via: "job", jobId: job.id };
+      if (job.type === "chat") this.appendChat(project.id, { role: "owner", text: String(job.params?.message ?? ""), jobId: job.id });
       // The transcript is kept under `.state/`, which the yard's .gitignore leaves out of every commit.
       let transcriptWarned = false;
       const writeTranscript = (line: TranscriptLine) => {
@@ -5391,6 +5428,11 @@ export class Core implements ShipyardCore {
         },
         projectYardDir: path.join(this.yard.root, "projects", project.id),
         createWorkItem: (input) => this.createWorkItem(project.id, input, actor),
+        getChat: () => this.getChat(project.id),
+        appendChat: async (reply) => {
+          if (job.status !== "running") throw new ShipyardError("conflict", `Job ${job.id} is no longer running.`);
+          return this.appendChat(project.id, clean({ role: "agent" as const, text: reply.text, jobId: job.id, workItemId: reply.workItemId }));
+        },
         setWorkStatus: (workItemId, status) => this.setWorkStatus(project.id, workItemId, status, actor),
         setProposedTier: (areaId, tier, evidence) => this.setProposedTier(project.id, areaId, tier, evidence, actor),
         openWorkspace: (workItemId) => this.openWorkspace(job, workItemId, actor),
@@ -5447,6 +5489,20 @@ export class Core implements ShipyardCore {
           job.itemIds.push(item.id);
         } catch (proposeError) {
           job.log.push({ at: this.iso(), message: `Could not add the budget item: ${errorText(proposeError)}` });
+        }
+      }
+      // A cancel sets the status while the handler runs, which the narrowing above cannot see.
+      const cancelled = (job.status as JobStatus) === "cancelled";
+      if (job.type === "chat" && (outcome.status !== "succeeded" || cancelled)) {
+        const why = cancelled
+          ? "This turn was cancelled."
+          : outcome.status === "stopped-budget"
+            ? `This turn reached its budget of $${job.budgetUsd} before a reply.`
+            : `This turn failed: ${outcome.error ?? "no reason given"}`;
+        try {
+          this.appendChat(project.id, { role: "agent", text: why, jobId: job.id });
+        } catch (chatError) {
+          job.log.push({ at: this.iso(), message: `Could not add the line to the chat: ${errorText(chatError)}` });
         }
       }
       if (job.type === "build") {

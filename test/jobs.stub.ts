@@ -10,6 +10,7 @@ import {
   changeTier,
   reviewPassed,
   type Actor,
+  type ChatMessage,
   type CodeArea,
   type CreateWorkItemInput,
   type Job,
@@ -117,6 +118,8 @@ export interface StubOptions {
   projectYardDir?: string;
   /** The shipyard's hosts; the stub puts them before the project's own, as the core does. */
   shipyardHosts?: string[];
+  /** The project's chat, as getChat returns it. appendChat adds to it. */
+  chat?: ChatMessage[];
   /** Skill names per role: stageSkills answers with them, at a made-up folder, and records each role asked for. */
   skills?: Partial<Record<SkillRole, string[]>>;
 }
@@ -223,6 +226,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
   const skillRoles: SkillRole[] = [];
   /** Every createWorkItem input, in order. */
   const created: CreateWorkItemInput[] = [];
+  const chat: ChatMessage[] = [...(options.chat ?? [])];
 
   const requireChange = (): WorkChange => {
     if (!change) throw new ShipyardError("not_found", "This work item has no built change.");
@@ -301,6 +305,12 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
       const item = workItem(`w-${workItems.length + 1}`, { title: input.title, intent: input.intent, source, createdBy: actor });
       workItems.push(item);
       return item;
+    },
+    getChat: async () => [...chat],
+    appendChat: async (reply) => {
+      const line: ChatMessage = { at: "2026-12-06T00:00:00.000Z", role: "agent", jobId: job.id, ...reply };
+      chat.push(line);
+      return line;
     },
     setWorkStatus: async (id, status) => {
       const item = find(id);
@@ -452,6 +462,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
     policy,
     workItems,
     created,
+    chat,
     statusMoves,
     proposedTiers,
     commits,

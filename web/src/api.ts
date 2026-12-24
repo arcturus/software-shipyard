@@ -3,6 +3,7 @@ import type {
   Actor,
   AddGuideInput,
   BranchState,
+  ChatMessage,
   CheckoutUpdate,
   CreateProjectInput,
   DecideInput,
@@ -340,6 +341,12 @@ export const api = {
     })),
   cancelJob: (jobId: string) =>
     request<{ job: Job }>("POST", `/api/jobs/${enc(jobId)}/cancel`).then((r) => r.job),
+  /** The project's chat, oldest first. */
+  getChat: (projectId: string) =>
+    request<{ messages: ChatMessage[] }>("GET", `/api/projects/${enc(projectId)}/chat`).then((r) => r.messages),
+  /** Sends a message: starts a `chat` job, which appends it and the reply. */
+  sendChat: (projectId: string, input: { message: string; budgetUsd: number }) =>
+    request<{ job: Job }>("POST", `/api/projects/${enc(projectId)}/chat`, input).then((r) => r.job),
   /** One page of the job's agent transcript, or why there is none. */
   getJobTranscript: (jobId: string, page: { offset?: number; limit?: number } = {}) =>
     request<{ transcript: JobTranscript }>("GET", `/api/jobs/${enc(jobId)}/transcript${query(page)}`).then(

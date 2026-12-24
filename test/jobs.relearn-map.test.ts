@@ -109,6 +109,10 @@ function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memo
     createWorkItem: async () => {
       throw new Error("not used by the map pass");
     },
+    getChat: async () => [],
+    appendChat: async () => {
+      throw new Error("not used by the map pass");
+    },
     setWorkStatus: async () => {
       throw new Error("not used by the map pass");
     },

@@ -2,6 +2,7 @@ import type {
   Activity,
   Actor,
   ChangePayload,
+  ChatMessage,
   Job,
   MemoryEntry,
   Policy,
@@ -43,6 +44,8 @@ export interface MockState {
   changes: Record<string, WorkChange>;
   /** Change items whose first accept is refused because the pretend checkout has uncommitted changes. */
   dirtyCheckoutFor: string[];
+  /** Each project's chat, oldest first. */
+  chats: Record<string, ChatMessage[]>;
 }
 
 const OWNER: Actor = { kind: "human", id: "owner", via: "web" };
@@ -233,7 +236,7 @@ const TYPO_ASSUMPTION = {
 
 export function seed(empty: boolean): MockState {
   if (empty) {
-    return { projects: [], policies: {}, queue: [], memory: {}, jobs: [], activity: [], work: [], specs: {}, issues: [], diffs: {}, changes: {}, dirtyCheckoutFor: [] };
+    return { projects: [], policies: {}, queue: [], memory: {}, jobs: [], activity: [], work: [], specs: {}, issues: [], diffs: {}, changes: {}, dirtyCheckoutFor: [], chats: {} };
   }
 
   const projects: Project[] = [
@@ -1642,5 +1645,16 @@ export function seed(empty: boolean): MockState {
   );
   activity.sort((x, y) => y.at.localeCompare(x.at));
 
-  return { projects, policies, queue, memory, jobs, activity, work, specs, issues, diffs, changes, dirtyCheckoutFor: ["q-20261205-chg002"] };
+  const chats: Record<string, ChatMessage[]> = {
+    paperboat: [
+      { at: "2026-12-05T09:00:00.000Z", role: "owner", text: "Could gift cards work with the current checkout?" },
+      {
+        at: "2026-12-05T09:01:00.000Z",
+        role: "agent",
+        text: "Yes. Checkout already takes a list of payment methods in `services/payments`, so a gift card could be one more method. The balance would need its own table.",
+      },
+    ],
+  };
+
+  return { projects, policies, queue, memory, jobs, activity, work, specs, issues, diffs, changes, dirtyCheckoutFor: ["q-20261205-chg002"], chats };
 }

@@ -1497,3 +1497,38 @@ describe("shipyard settings", () => {
     expect(core.calls.length).toBe(before);
   });
 });
+
+describe("chat", () => {
+  it("returns the project's chat", async () => {
+    const line = { at: NOW, role: "owner" as const, text: "Hi", jobId: "job-1" };
+    core.chats.set("mike", [line]);
+    const res = await call("GET", "/api/projects/mike/chat");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ messages: [line] });
+    expect(lastCall("getChat")!.args).toEqual(["mike"]);
+    expect((await call("GET", "/api/projects/nope/chat")).status).toBe(404);
+  });
+
+  it("starts a chat job as the owner", async () => {
+    const res = await call("POST", "/api/projects/mike/chat", { message: "Hello", budgetUsd: 0.5 });
+    expect(res.status).toBe(202);
+    expect((await res.json()).job).toMatchObject({ type: "chat", budgetUsd: 0.5, params: { message: "Hello" } });
+    expect(lastCall("startJob")!.args).toEqual([{ projectId: "mike", type: "chat", budgetUsd: 0.5, params: { message: "Hello" } }, OWNER]);
+  });
+
+  it("returns 400 for a missing message or a budget of 0 or less", async () => {
+    for (const body of [{ budgetUsd: 1 }, { message: " ", budgetUsd: 1 }, { message: "Hi" }, { message: "Hi", budgetUsd: 0 }, { message: "Hi", budgetUsd: -1 }]) {
+      expect((await call("POST", "/api/projects/mike/chat", body)).status, JSON.stringify(body)).toBe(400);
+    }
+    expect(lastCall("startJob")).toBeUndefined();
+  });
+
+  it("refuses an agent token, or none, without calling the core", async () => {
+    for (const token of [MANAGER_TOKEN, null]) {
+      expect((await call("GET", "/api/projects/mike/chat", undefined, token)).status).toBe(401);
+      expect((await call("POST", "/api/projects/mike/chat", { message: "Hi", budgetUsd: 1 }, token)).status).toBe(401);
+    }
+    expect(lastCall("getChat")).toBeUndefined();
+    expect(lastCall("startJob")).toBeUndefined();
+  });
+});

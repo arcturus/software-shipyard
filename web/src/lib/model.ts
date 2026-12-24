@@ -224,6 +224,7 @@ export const JOB_TYPE_LABEL: Record<JobType, string> = {
   merge: "Merge, or hand the change to a person",
   learn: "Learn: propose memory from your answers",
   adopt: "Check a branch you resolved by hand",
+  chat: "Chat: one reply from the project's agent",
 };
 
 /** Jobs that call no agent and so cost nothing. */

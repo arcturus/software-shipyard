@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ChangePayload } from "../src/core/types.js";
 import { matchArea } from "../src/mcp/server.js";
 import { createApp } from "../src/server/app.js";
-import { MANAGER_TOKEN, OWNER_TOKEN, SCOPED_TOKEN, TOKENS, seedChange, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
+import { MANAGER_TOKEN, OWNER_TOKEN, SCOPED_TOKEN, TOKENS, makeItem, makeJob, seedChange, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
 
 /**
  * The MCP layer, exercised through a real MCP client from the SDK that talks
@@ -220,6 +220,25 @@ describe("management tools", () => {
     expect(lastCall("startJob")!.args).toEqual([{ projectId: "mike", type: "relearn-map", budgetUsd: 2 }, MANAGER]);
     expect((await callTool(client, "get_job", { jobId: "job-mike" })).data.job.id).toBe("job-mike");
     expect((await callTool(client, "list_jobs", { projectId: "shipyard" })).data.jobs).toHaveLength(1);
+  });
+
+  it("never shows an agent a chat message, in a chat job or its budget item", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    core.jobs.push({ ...makeJob("mike", "job-chat"), type: "chat", status: "stopped-budget", params: { message: "SECRET-CHAT" } });
+    core.items.push({ ...makeItem("mike", "q-chat", "budget", 2), payload: { jobId: "job-chat", type: "chat", budgetUsd: 2, params: { message: "SECRET-CHAT" } } });
+    const seen = [
+      await callTool(client, "get_job", { jobId: "job-chat" }),
+      await callTool(client, "list_jobs", { projectId: "mike" }),
+      await callTool(client, "list_queue", { projectId: "mike" }),
+      await callTool(client, "get_queue_item", { projectId: "mike", itemId: "q-chat" }),
+    ];
+    for (const outcome of seen) {
+      expect(outcome.isError).toBe(false);
+      expect(outcome.text).toContain("job-chat");
+      expect(outcome.text).not.toContain("SECRET-CHAT");
+    }
+    const { tools } = await client.listTools();
+    expect(tools.map((tool) => tool.name).filter((name) => name.includes("chat"))).toEqual([]);
   });
 
   it("lists the queue with whether this agent may decide each item", async () => {

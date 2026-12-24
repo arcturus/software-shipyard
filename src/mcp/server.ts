@@ -10,6 +10,7 @@ import {
   WORK_STATUSES,
   type Actor,
   type CodeArea,
+  type Job,
   type QueueItem,
   type ShipyardCore,
 } from "../core/types.js";
@@ -48,6 +49,23 @@ async function run(body: () => Promise<unknown>): Promise<ToolResult> {
 
 export { matchArea };
 
+// -------------------------------------------------------------------- chat
+
+/** The chat is the owner's: an agent never sees the message of a chat job. */
+function hideChatJob(job: Job): Job {
+  if (job.type !== "chat") return job;
+  const { params: _hidden, ...rest } = job;
+  return rest;
+}
+
+/** Nor the message kept in the budget item of a chat job, to start it again. */
+function hideChatItem(item: QueueItem): QueueItem {
+  const payload = item.payload as { type?: unknown; params?: unknown } | undefined;
+  if (item.kind !== "budget" || payload?.type !== "chat") return item;
+  const { params: _hidden, ...rest } = payload;
+  return { ...item, payload: rest } as QueueItem;
+}
+
 // ------------------------------------------------------------------ server
 
 /** The core's own default for listActivity. */
@@ -82,7 +100,7 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
 
   const withPermission = async (item: QueueItem) => {
     const permission = await core.canDecide(item.projectId, item.id, actor);
-    return { ...item, canDecide: permission.allowed, canDecideReason: permission.reason };
+    return { ...hideChatItem(item), canDecide: permission.allowed, canDecideReason: permission.reason };
   };
 
   // ------------------------------------------------------------ management
@@ -342,7 +360,7 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
         run(async () => {
           const job = await core.getJob(jobId);
           if (!canSee(job.projectId)) throw new ShipyardError("not_found", `Job "${jobId}" not found.`);
-          return { job };
+          return { job: hideChatJob(job) };
         }),
     );
 
@@ -353,7 +371,7 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
         run(async () => {
           if (projectId !== undefined) assertVisible(projectId);
           const jobs = await core.listJobs(projectId !== undefined ? { projectId } : undefined);
-          return { jobs: jobs.filter((job) => canSee(job.projectId)) };
+          return { jobs: jobs.filter((job) => canSee(job.projectId)).map(hideChatJob) };
         }),
     );
 
@@ -397,7 +415,7 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
             core.getQueueItem(projectId, itemId),
             core.canDecide(projectId, itemId, actor),
           ]);
-          return { item, permission, ...(branchState ? { branchState } : {}) };
+          return { item: hideChatItem(item), permission, ...(branchState ? { branchState } : {}) };
         }),
     );
 
@@ -422,7 +440,7 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
             { decision, ...(note !== undefined ? { note } : {}) },
             actor,
           );
-          return { item };
+          return { item: hideChatItem(item) };
         }),
     );
 

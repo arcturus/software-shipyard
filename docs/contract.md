@@ -56,6 +56,7 @@ The yard is a git repository. The core creates it (and runs `git init`) if it do
     policy.yaml                  # Policy
     queue/<itemId>.md            # QueueItem: YAML front matter + markdown body
     memory/<kind>/<entryId>.md   # MemoryEntry: YAML front matter + markdown body
+    chat.jsonl                   # ChatMessage per line, append-only (see "Project chat")
 ```
 
 - Markdown files: everything except `body` goes in the front matter (between `---` lines, YAML); `body` is the markdown after it.
@@ -547,7 +548,7 @@ These override anything above that disagrees, in particular "one running job per
 ### Scheduling (core)
 
 - A new job is refused with `conflict` when the project already runs as many jobs as its setting allows. With a limit of 1 the message is the one it always was; otherwise it says how many jobs are running and the limit, e.g. `Project p already has 2 jobs running, as many as its jobs at a time allow (2): …`.
-- Whatever the setting, a job for a work item is refused while that work item has any active job, and a project-wide job (`relearn-map`, `relearn-policy`, `intake`) is refused while a job of the same type runs.
+- Whatever the setting, a job for a work item is refused while that work item has any active job, and a project-wide job (`relearn-map`, `relearn-policy`, `intake`, `chat`) is refused while a job of the same type runs.
 - A chained task takes over the slot of the task it follows, so it is never refused for capacity; the per-item and per-type rules still apply.
 - Automatic starts wait as before. When a slot frees, or the setting is raised, the waiting starts are taken oldest first until the project is full; a start whose work item is busy stays waiting and the next one is tried.
 - Builds work in separate worktrees, one per work item, as before.
@@ -1067,3 +1068,14 @@ The owner chooses, once for the whole shipyard, which Claude skills installed on
 - Under an always-loaded row, for each of its `refs` that exactly matches an installed skill's name and that no installed skill of that name has on one of the row's roles, the page says "`X` points to `Y`, which is not enabled for <roles>" (shaping, building or review, joined with "or"), as the switches stand. `skillRefNotes` (`web/src/lib/model.ts`) computes it. It is a note only: saving is not blocked by it.
 - The job page has a "Skills" section with three groups, "Used (always loaded)" (`loadedBy: "shipyard"`), "Used" and "Offered, not used", each skill with name, source and the start of the hash; a job recorded without `loaded` lists its skills as "Offered, use not recorded". A job offered no skills has no section, and a skipped skill is in the job's log.
 - `skillsUsedLine(jobs)` (`web/src/lib/model.ts`) gives one line per phase: the union of loaded names, an always-loaded one marked ` (always loaded)`, "No skill used" when skills were offered and none loaded, "Skill use not recorded" for older jobs, and nothing when none was offered. The work item page shows it in the pipeline rows of build, revise and review, and for the latest shape job next to the shaping panel or the spec. A change's review card shows a "Build" line (the current attempt's build and revise jobs) and a "Review" line (its review rounds).
+
+## Project chat
+
+Each project has one chat with an agent, for the owner only. A chat turn is a `chat` job, so it has a budget, a transcript, a cancel and an activity record like any job.
+
+- `projects/<id>/chat.jsonl` holds one `ChatMessage { at, role: "owner" | "agent", text, jobId?, workItemId? }` per line, append-only, committed with the job's records. `ShipyardCore.getChat(projectId)` returns it, oldest first.
+- `chat` is a project-wide job type (one at a time per project), params `{ message }`, at most `CHAT_MESSAGE_MAX_CHARS` (10 000) characters. Only the owner in the web app may start it, directly or by accepting the budget item of a stopped turn.
+- The core appends the owner's message when the job starts. The handler (`src/jobs/chat.ts`) gives the read-only agent the project description, the newest earlier messages up to `CHAT_HISTORY_CHAR_LIMIT` characters and the new message, each wrapped as untrusted material. Its output is `{ reply, workItem?: { title, intent } }`. A `workItem` is created as a `new` work item through `ctx.createWorkItem`, so it goes through shape, spec review and build like any other; the reply is appended through `ctx.appendChat` with its id. A failed, cancelled or budget-stopped turn gets an agent line saying so.
+- HTTP (owner token only): `GET /api/projects/:id/chat` returns `{ messages: ChatMessage[] }`; `POST /api/projects/:id/chat { message, budgetUsd }` starts the job and returns `{ job }` (202). A missing message or a budget of 0 or less is 400.
+- MCP has no chat tool. `get_job`, `list_jobs`, `list_queue`, `get_queue_item` and `decide_queue_item` leave out the message of a chat job and of its budget item.
+- Web: on the project page a "Chat" button fixed at the bottom right opens a panel with the history, a budget per message and a send box. It polls the running turn's job and links each proposed work item.

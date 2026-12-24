@@ -1360,6 +1360,10 @@ export interface IssueReread {
  *   `mergeCommit` and something the owner said: an answered or discarded open question or a
  *   replaced assumption of its accepted spec, or a note on a rejected spec or change of it.
  *   Every proposal goes through the review queue; the job never writes memory itself.
+ * chat: one turn of the project's chat; params: { message } (worker, needs a checkout). Only the
+ *   owner starts it, in the web app. The core appends the owner's message to the chat when the job
+ *   starts, and a line saying so when the turn fails, is cancelled or reaches its budget; the job
+ *   appends the reply. It may propose one work item, created as `new`.
  */
 export const JOB_TYPES = [
   "relearn-map",
@@ -1373,8 +1377,23 @@ export const JOB_TYPES = [
   "merge",
   "learn",
   "adopt",
+  "chat",
 ] as const;
 export type JobType = (typeof JOB_TYPES)[number];
+
+/** The longest message the owner may send in the chat, in characters. */
+export const CHAT_MESSAGE_MAX_CHARS = 10_000;
+
+/** One line of a project's chat, `projects/<id>/chat.jsonl` in the yard. Append-only. */
+export interface ChatMessage {
+  at: string;
+  role: "owner" | "agent";
+  text: string;
+  /** The chat job of the turn. */
+  jobId?: string;
+  /** On a reply: the work item it proposed. */
+  workItemId?: string;
+}
 
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "stopped-budget" | "cancelled";
 
@@ -1789,6 +1808,10 @@ export interface JobContext {
   projectYardDir?: string;
   /** Creates a work item as this job's actor. */
   createWorkItem(input: CreateWorkItemInput): Promise<WorkItem>;
+  /** The project's chat, oldest first. For the chat job. */
+  getChat(): Promise<ChatMessage[]>;
+  /** For the chat job: appends the agent's reply to the project's chat, with this job's id. */
+  appendChat(reply: { text: string; workItemId?: string }): Promise<ChatMessage>;
   /** For the shape job: new -> shaping, and shaping -> new on failure. Other moves belong to the core. */
   setWorkStatus(workItemId: string, status: "new" | "shaping"): Promise<WorkItem>;
   /**
@@ -2098,6 +2121,9 @@ export interface ShipyardCore {
   getJobTranscript(jobId: string, options?: { offset?: number; limit?: number }): Promise<JobTranscript>;
 
   listActivity(filter?: ActivityFilter): Promise<Activity[]>;
+
+  /** The project's chat, oldest first. Owner only: not exposed through MCP. A chat turn is a `chat` job. */
+  getChat(projectId: string): Promise<ChatMessage[]>;
 
   /** The yard's guides, by id. None of the guide methods is exposed through MCP. */
   listGuides(): Promise<Guide[]>;

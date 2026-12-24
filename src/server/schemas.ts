@@ -149,6 +149,9 @@ export const questionIndexSchema = z.coerce.number().int().min(0);
 /** The budget of the shape job a redraft starts. The core checks it again. */
 export const redraftSpecSchema = z.strictObject({ budgetUsd: z.number().positive() });
 
+/** One chat turn. The core checks the message's length. */
+export const chatSchema = z.strictObject({ message: z.string().trim().min(1), budgetUsd: z.number().positive() });
+
 export const workQuerySchema = z.object({ status: z.enum(WORK_STATUSES).optional() });
 
 /** Form only: the core checks the repository, the path and the commit again, and decides who may add a guide. */

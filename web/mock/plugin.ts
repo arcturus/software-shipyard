@@ -19,6 +19,7 @@ import type {
   BudgetPayload,
   ChangePayload,
   ChangedFile,
+  ChatMessage,
   CreateProjectInput,
   DecideInput,
   ErrorCode,
@@ -143,7 +144,7 @@ function createApi(state: MockState) {
       ? { allowed: false, reason: `this item is already ${i.status}.` }
       : { allowed: true, reason: i.tier === 3 ? "Tier 3: the owner decides in the web app." : "Tier 2: the owner may decide." };
 
-  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape", "build", "open-pr", "review", "revise", "merge", "learn"];
+  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape", "build", "open-pr", "review", "revise", "merge", "learn", "chat"];
   /** The tasks of a built change. Each runs only when it is the change's `next`. */
   const CHAIN: JobType[] = ["open-pr", "review", "revise", "merge"];
   const FREE: JobType[] = ["intake", "open-pr", "merge"];
@@ -173,6 +174,9 @@ function createApi(state: MockState) {
     if (!free && !p.repo.path) throw new HttpError(400, "invalid", "This project has no local checkout path.");
     if (state.jobs.some((j) => j.projectId === projectId && (j.status === "queued" || j.status === "running"))) {
       throw new HttpError(409, "conflict", "A job is already running for this project.");
+    }
+    if (type === "chat" && !(typeof params?.message === "string" && params.message.trim())) {
+      throw new HttpError(400, "invalid", "A chat job needs params.message.");
     }
     if (type === "shape") {
       const id = params?.workItemId;
@@ -231,6 +235,7 @@ function createApi(state: MockState) {
     else if (type === "revise") simulateRevise(created);
     else if (type === "merge") simulateMerge(created);
     else if (type === "relearn-policy") simulatePolicy(created);
+    else if (type === "chat") simulateChat(created);
     else simulateJob(created);
     return created;
   }
@@ -241,6 +246,39 @@ function createApi(state: MockState) {
     j.summary = summary;
     j.log.push({ at: now(), message: "Done." });
     log({ actor: { kind: "system", id: j.type, via: "job", jobId: j.id }, projectId: j.projectId, action: "job.succeeded", subject: j.id, ref: { type: "job", id: j.id } });
+  }
+
+  /** Appends the owner's message at once and a made-up reply later; a message with "add" also proposes a work item. */
+  function simulateChat(j: Job) {
+    const chat = (state.chats[j.projectId] ??= []);
+    const text = String(j.params?.message);
+    const say = (line: Omit<ChatMessage, "at" | "jobId">) => chat.push({ at: now(), jobId: j.id, ...line });
+    later(j, 300, () => {
+      j.status = "running";
+      j.startedAt = now();
+      say({ role: "owner", text });
+    });
+    later(j, 2000, () => {
+      j.spentUsd = 0.12;
+      if (/\badd\b/i.test(text)) {
+        const w: WorkItem = {
+          id: `w-mock-${rand()}`,
+          projectId: j.projectId,
+          title: text.slice(0, 60),
+          intent: `From the chat: ${text}`,
+          source: { type: "manual" },
+          status: "new",
+          createdAt: now(),
+          createdBy: { kind: "system", id: "chat", via: "job", jobId: j.id },
+          updatedAt: now(),
+        };
+        state.work.unshift(w);
+        say({ role: "agent", text: "I proposed it as a work item. It goes through the usual flow: a spec, its review, the build and a pull request.", workItemId: w.id });
+      } else {
+        say({ role: "agent", text: "Good question. The code in `services/` suggests it fits next to the ordering service (mock reply)." });
+      }
+      finish(j, "Replied in the chat (mock).");
+    });
   }
 
   function later(j: Job, delay: number, step: () => void) {
@@ -1382,6 +1420,17 @@ function createApi(state: MockState) {
     if (a === "jobs" && !b && method === "GET") {
       const projectId = q.get("projectId");
       return [200, { jobs: state.jobs.filter((j) => !projectId || j.projectId === projectId) }];
+    }
+
+    if (a === "projects" && b && c === "chat" && !d) {
+      project(b);
+      if (method === "GET") return [200, { messages: state.chats[b] ?? [] }];
+      if (method === "POST") {
+        const input = (body ?? {}) as { message?: unknown; budgetUsd?: unknown };
+        if (typeof input.message !== "string" || !input.message.trim()) throw new HttpError(400, "invalid", "message: required");
+        if (typeof input.budgetUsd !== "number" || input.budgetUsd <= 0) throw new HttpError(400, "invalid", "budgetUsd: must be above 0");
+        return [202, { job: startJob(b, "chat", input.budgetUsd, { message: input.message }) }];
+      }
     }
 
     if (a === "projects" && b && c === "jobs" && !d && method === "POST") {

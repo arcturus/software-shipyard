@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { z } from "zod";
+import { chatHandler } from "../src/jobs/chat.js";
 import { runWorkerTask } from "../src/jobs/common.js";
 import type { Issue, IssueSource } from "../src/jobs/github.js";
 import { createIntakeHandler } from "../src/jobs/intake.js";
@@ -15,6 +16,7 @@ import { reviewInstructions } from "../src/jobs/review.js";
 import { createFakeWorker } from "../src/worker/fake.js";
 import {
   BudgetStop,
+  CHAT_MESSAGE_MAX_CHARS,
   LENGTH_MARGIN,
   MAX_REVIEW_ROUNDS,
   SHORTEN_ROUNDS,
@@ -5439,5 +5441,96 @@ describe("files in no area", () => {
       { path: "src/server/app.ts", status: "modified", areaId: "server", tier: 2 },
     ]);
     expect((await core.unmappedFiles("mike")).files.map((file) => file.path)).not.toContain("src/server/schemas.ts");
+  });
+});
+
+describe("chat", () => {
+  let reply: (task: WorkerTask) => Partial<WorkerResult> = () => ({ output: { reply: "Hello." }, costUsd: 0.1 });
+
+  async function openChat(): Promise<void> {
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker: createFakeWorker((task) => reply(task)), handlers: [chatHandler] });
+  }
+
+  async function say(projectId: string, message: string): Promise<Job> {
+    return waitForJob((await core.startJob({ projectId, type: "chat", budgetUsd: 1, params: { message } }, owner)).id);
+  }
+
+  beforeEach(async () => {
+    reply = () => ({ output: { reply: "Hello." }, costUsd: 0.1 });
+    await openChat();
+    await makeProject();
+  });
+
+  it("keeps the owner's message and the reply in order, committed, across a restart", async () => {
+    const job = await say("mike", "Hi there");
+    expect(job.status).toBe("succeeded");
+    const expected = [
+      { role: "owner", text: "Hi there", jobId: job.id },
+      { role: "agent", text: "Hello.", jobId: job.id },
+    ];
+    expect(await core.getChat("mike")).toMatchObject(expected);
+    expect(execFileSync("git", ["ls-files"], { cwd: yardPath }).toString()).toContain("projects/mike/chat.jsonl");
+    expect(execFileSync("git", ["status", "--porcelain"], { cwd: yardPath }).toString()).not.toContain("chat.jsonl");
+
+    await openChat();
+    expect(await core.getChat("mike")).toMatchObject(expected);
+  });
+
+  it("gives the next turn the earlier messages", async () => {
+    await say("mike", "FIRST-MESSAGE");
+    let instructions = "";
+    reply = (task) => {
+      instructions = task.instructions;
+      return { output: { reply: "Again." }, costUsd: 0.1 };
+    };
+    await say("mike", "Second");
+    expect(instructions).toContain("FIRST-MESSAGE");
+    expect((await core.getChat("mike")).map((line) => line.text)).toEqual(["FIRST-MESSAGE", "Hello.", "Second", "Again."]);
+  });
+
+  it("keeps each project's chat to itself", async () => {
+    await core.createProject({ id: "other", name: "Other", owner: { name: "F" }, entry: "relearn", repo: { path: repoPath } }, owner);
+    await say("mike", "Only for mike");
+    expect(await core.getChat("other")).toEqual([]);
+    await say("other", "Only for other");
+    expect((await core.getChat("mike")).map((line) => line.text)).toEqual(["Only for mike", "Hello."]);
+    expect((await core.getChat("other")).map((line) => line.text)).toEqual(["Only for other", "Hello."]);
+    await expectCode(core.getChat("nope"), "not_found");
+  });
+
+  it("creates a new work item from a reply and stores its id on it", async () => {
+    reply = () => ({ output: { reply: "Proposed.", workItem: { title: "Dark mode", intent: "Add a dark theme." } }, costUsd: 0.1 });
+    await say("mike", "Please add dark mode");
+    const [item] = await core.listWorkItems("mike");
+    expect(item).toMatchObject({ title: "Dark mode", status: "new" });
+    expect((await core.getChat("mike")).at(-1)).toMatchObject({ role: "agent", text: "Proposed.", workItemId: item!.id });
+  });
+
+  it("adds a line saying so when a turn fails or reaches its budget", async () => {
+    reply = () => ({ output: { wrong: true }, costUsd: 0.1 });
+    expect((await say("mike", "One")).status).toBe("failed");
+    reply = () => ({ costUsd: 1, stoppedForBudget: true });
+    expect((await say("mike", "Two")).status).toBe("stopped-budget");
+    const chat = await core.getChat("mike");
+    expect(chat.map((line) => line.role)).toEqual(["owner", "agent", "owner", "agent"]);
+    expect(chat[1]!.text).toContain("This turn failed");
+    expect(chat[3]!.text).toContain("reached its budget");
+  });
+
+  it("refuses a missing or too long message, and any actor but the owner in the web app", async () => {
+    for (const params of [undefined, {}, { message: "  " }, { message: 3 }, { message: "x".repeat(CHAT_MESSAGE_MAX_CHARS + 1) }]) {
+      await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, ...(params ? { params } : {}) }, owner), "invalid");
+    }
+    await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 0, params: { message: "Hi" } }, owner), "invalid");
+    await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, agent), "forbidden");
+    expect(await core.getChat("mike")).toEqual([]);
+  });
+
+  it("lets no agent restart a chat turn from its budget item", async () => {
+    reply = () => ({ costUsd: 1, stoppedForBudget: true });
+    await say("mike", "Hi");
+    const [item] = await core.listQueue({ projectId: "mike", kind: "budget" });
+    await expectCode(core.decideQueueItem("mike", item!.id, { decision: "accept" }, agent), "forbidden");
   });
 });

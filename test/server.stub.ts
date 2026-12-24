@@ -6,6 +6,7 @@ import {
   specQuestions,
   type Activity,
   type Actor,
+  type ChatMessage,
   type CreateProjectInput,
   type CreateWorkItemInput,
   type DecideInput,
@@ -58,6 +59,8 @@ export interface StubCore extends ShipyardCore {
   workDiffs: Map<string, string>;
   /** Transcript lines by job id. A job with none and `hasTranscript` lost it to retention. */
   transcripts: Map<string, TranscriptLine[]>;
+  /** Chat lines by project id. */
+  chats: Map<string, ChatMessage[]>;
   /** The yard's guides, and its `guide` items. */
   guides: Guide[];
   guideItems: QueueItem[];
@@ -157,6 +160,7 @@ export function createStubCore(): StubCore {
   const changes = new Map<string, WorkChange>();
   const workDiffs = new Map<string, string>();
   const transcripts = new Map<string, TranscriptLine[]>();
+  const chats = new Map<string, ChatMessage[]>();
   const guides: Guide[] = [];
   const guideItems: QueueItem[] = [];
 
@@ -218,6 +222,7 @@ export function createStubCore(): StubCore {
     changes,
     workDiffs,
     transcripts,
+    chats,
     guides,
     guideItems,
 
@@ -706,6 +711,12 @@ export function createStubCore(): StubCore {
       const offset = options?.offset ?? 0;
       const limit = options?.limit ?? 200;
       return { available: true, total: lines.length, offset, messages: lines.slice(offset, offset + limit) };
+    },
+
+    async getChat(projectId) {
+      record("getChat", projectId);
+      needProject(projectId);
+      return chats.get(projectId) ?? [];
     },
 
     async listActivity(filter) {
