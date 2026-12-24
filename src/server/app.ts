@@ -17,6 +17,7 @@ import {
 import { handleMcpRequest } from "../mcp/server.js";
 import {
   addGuideSchema,
+  chatMessageSchema,
   createProjectSchema,
   createWorkItemSchema,
   dropWorkItemSchema,
@@ -451,6 +452,30 @@ export function createApp(options: AppOptions): Hono {
     const projectId = c.req.param("id");
     const input = parse(startJobSchema, await jsonBody(c));
     return c.json({ job: await core.startJob({ projectId, ...compact(input) }, OWNER) }, 202);
+  });
+
+  // The project's chat: each turn is a chat job, and the job records are its history, oldest first.
+  api.get("/projects/:id/chat", async (c) => {
+    const projectId = c.req.param("id");
+    await core.getProject(projectId);
+    const jobs = (await core.listJobs({ projectId }))
+      .filter((job) => job.type === "chat")
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    const turns = jobs.map((job) => ({
+      jobId: job.id,
+      message: typeof job.params?.["message"] === "string" ? job.params["message"] : "",
+      ...(job.chat ? { reply: job.chat.reply } : {}),
+      status: job.status,
+      ...(job.error ? { error: job.error } : {}),
+      createdAt: job.createdAt,
+    }));
+    return c.json({ turns });
+  });
+
+  api.post("/projects/:id/chat", async (c) => {
+    const projectId = c.req.param("id");
+    const { message, budgetUsd } = parse(chatMessageSchema, await jsonBody(c));
+    return c.json({ job: await core.startJob({ projectId, type: "chat", budgetUsd, params: { message } }, OWNER) }, 202);
   });
 
   api.get("/jobs/:jobId", async (c) => {

@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { z } from "zod";
+import { chatHandler } from "../src/jobs/chat.js";
 import { runWorkerTask } from "../src/jobs/common.js";
 import type { Issue, IssueSource } from "../src/jobs/github.js";
 import { createIntakeHandler } from "../src/jobs/intake.js";
@@ -5513,5 +5514,32 @@ describe("files in no area", () => {
       { path: "src/server/app.ts", status: "modified", areaId: "server", tier: 2 },
     ]);
     expect((await core.unmappedFiles("mike")).files.map((file) => file.path)).not.toContain("src/server/schemas.ts");
+  });
+});
+
+describe("the project's chat", () => {
+  it("lets only the owner start a turn, and resumes the session the last turn recorded", async () => {
+    const tasks: WorkerTask[] = [];
+    let n = 0;
+    const worker = createFakeWorker((task) => {
+      tasks.push(task);
+      return { output: { reply: `Reply ${++n}` }, sessionId: task.session?.resume ?? "session-1" };
+    });
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker, handlers: [chatHandler] });
+    await makeProject();
+
+    await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, agent), "forbidden");
+    await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, system), "forbidden");
+    await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: " " } }, owner), "invalid");
+    await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 0, params: { message: "Hi" } }, owner), "invalid");
+    expect(await core.listJobs({ projectId: "mike" })).toEqual([]);
+
+    const first = await waitForJob((await core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, owner)).id);
+    expect(first).toMatchObject({ status: "succeeded", chat: { reply: "Reply 1", sessionId: "session-1" } });
+    const second = await waitForJob((await core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "And?" } }, owner)).id);
+    expect(second).toMatchObject({ status: "succeeded", chat: { reply: "Reply 2", sessionId: "session-1" } });
+    expect(tasks.map((task) => task.session)).toEqual([{}, { resume: "session-1" }]);
+    expect(tasks.every((task) => task.access === "read-only" && fs.realpathSync(task.cwd) === fs.realpathSync(repoPath))).toBe(true);
   });
 });

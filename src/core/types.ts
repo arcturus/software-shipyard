@@ -1360,6 +1360,9 @@ export interface IssueReread {
  *   `mergeCommit` and something the owner said: an answered or discarded open question or a
  *   replaced assumption of its accepted spec, or a note on a rejected spec or change of it.
  *   Every proposal goes through the review queue; the job never writes memory itself.
+ * chat: one turn of the owner's chat with an agent in the project's checkout; params: { message }
+ *   (worker, read-only, needs a checkout). Each turn resumes the Claude Code session the project's
+ *   last chat turn recorded (`Job.chat.sessionId`). Only the owner can start it, in the web app.
  */
 export const JOB_TYPES = [
   "relearn-map",
@@ -1373,6 +1376,7 @@ export const JOB_TYPES = [
   "merge",
   "learn",
   "adopt",
+  "chat",
 ] as const;
 export type JobType = (typeof JOB_TYPES)[number];
 
@@ -1410,6 +1414,13 @@ export interface Job {
   guides?: { id: string; commit: string }[];
   /** The skills the job's agents were given, as staged when it ran. Absent when it got none. */
   skills?: StagedSkillRecord[];
+  /** A chat job that succeeded: the agent's reply, and the Claude Code session the next turn resumes. */
+  chat?: ChatResult;
+}
+
+export interface ChatResult {
+  reply: string;
+  sessionId?: string;
 }
 
 /** How many transcripts each project keeps: those of its newest jobs that have one. */
@@ -1666,6 +1677,11 @@ export interface WorkerTask {
    * exactly these, and may read and search the staged folder. Absent: no skills, as before.
    */
   skills?: StagedSkills;
+  /**
+   * chat only: the run is kept in Claude Code's session store, and with `resume` it continues that
+   * session, whose earlier turns the agent sees. Every other task keeps no session.
+   */
+  session?: { resume?: string };
   /** JSON Schema the final output must match. */
   outputSchema: Record<string, unknown>;
   budgetUsd: number;
@@ -1699,6 +1715,8 @@ export interface WorkerResult {
    * by plain name, once each, in order of first load. Absent when the task had no skills.
    */
   skillsLoaded?: string[];
+  /** For a task with `session`: the id of the session the run was kept in, to resume next time. */
+  sessionId?: string;
 }
 
 /** Thrown by a worker when a run fails after spending money, so the cost is not lost. */
@@ -1861,6 +1879,8 @@ export interface JobContext {
    * were when the job started; recorded on `job.guides`. Absent or empty: none.
    */
   guides?: Guide[];
+  /** chat only: the session the project's last chat turn recorded (`Job.chat.sessionId`). Absent for the first turn. */
+  chatSessionId?: string;
 }
 
 export interface Workspace {
@@ -1910,7 +1930,7 @@ export interface JobHandler {
    * Returns a one-paragraph summary. Set `quiet` when the run found nothing worth showing by
    * default; the job is still logged. Throw `BudgetStop` to end as stopped-budget.
    */
-  run(ctx: JobContext): Promise<{ summary: string; quiet?: boolean }>;
+  run(ctx: JobContext): Promise<{ summary: string; quiet?: boolean; chat?: ChatResult }>;
 }
 
 export class BudgetStop extends Error {

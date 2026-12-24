@@ -72,6 +72,7 @@ import {
   type ChangedFile,
   type CheckResult,
   type CheckoutUpdate,
+  type ChatResult,
   type CodeArea,
   type CreateProjectInput,
   type CreateWorkItemInput,
@@ -4331,6 +4332,8 @@ export class Core implements ShipyardCore {
   async startJob(input: StartJobInput, actor: Actor): Promise<Job> {
     // Adopting commits no shipyard agent wrote is the owner's call: no agent starts it, through MCP or otherwise.
     if (input && typeof input === "object" && input.type === "adopt") ownerOnly(actor, "start the adopt task");
+    // The chat is the owner's companion: no agent starts a turn of it, through MCP or otherwise.
+    if (input && typeof input === "object" && input.type === "chat") ownerOnly(actor, "chat with a project's agent");
     const { project, handler, input: checked } = this.checkJobInput(input);
     const job = await this.yard.exclusive(() => this.createJob(project, checked, actor));
     const snapshot = structuredClone(job);
@@ -4381,6 +4384,9 @@ export class Core implements ShipyardCore {
       if (work.status !== (options.shapeFrom ?? "new")) {
         throw new ShipyardError("conflict", `Work item ${workItemId} is ${work.status}; only a new work item can be shaped.`);
       }
+    }
+    if (input.type === "chat" && !isText(input.params?.message)) {
+      throw new ShipyardError("invalid", "A chat job needs params.message, the owner's message.");
     }
     if (input.type === "build") {
       const workItemId = input.params?.workItemId;
@@ -5480,11 +5486,16 @@ export class Core implements ShipyardCore {
         signal: controller.signal,
         ...(guides.length > 0 ? { guides } : {}),
       };
+      if (job.type === "chat") {
+        // The newest turn that recorded a session; a project's chat turns run one at a time.
+        const sessionId = (await this.listJobs({ projectId: project.id })).find((other) => other.type === "chat" && other.chat?.sessionId)?.chat?.sessionId;
+        if (sessionId) ctx.chatSessionId = sessionId;
+      }
 
-      let outcome: { status: JobStatus; summary?: string; error?: string; quiet?: boolean };
+      let outcome: { status: JobStatus; summary?: string; error?: string; quiet?: boolean; chat?: ChatResult };
       try {
-        const { summary, quiet } = await handler.run(ctx);
-        outcome = { status: "succeeded", summary, ...(quiet === true ? { quiet: true } : {}) };
+        const { summary, quiet, chat } = await handler.run(ctx);
+        outcome = { status: "succeeded", summary, ...(quiet === true ? { quiet: true } : {}), ...(chat ? { chat } : {}) };
       } catch (error) {
         outcome = { status: isBudgetStop(error) ? "stopped-budget" : "failed", error: errorText(error) };
       }
@@ -5587,7 +5598,7 @@ export class Core implements ShipyardCore {
     }
   }
 
-  private async finishJob(job: Job, status: JobStatus, result: { summary?: string; error?: string; quiet?: boolean }): Promise<void> {
+  private async finishJob(job: Job, status: JobStatus, result: { summary?: string; error?: string; quiet?: boolean; chat?: ChatResult }): Promise<void> {
     await this.yard.exclusive(async () => {
       if (TERMINAL.includes(job.status)) return; // cancelled while it ran
       // Log and commit first, so a caller that sees the final status also sees the record.
@@ -5606,6 +5617,7 @@ export class Core implements ShipyardCore {
       job.finishedAt = this.iso();
       if (result.summary !== undefined) job.summary = result.summary;
       if (result.error !== undefined) job.error = result.error;
+      if (result.chat !== undefined) job.chat = result.chat;
       this.saveJob(job);
     });
   }
