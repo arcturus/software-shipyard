@@ -1343,9 +1343,9 @@ export interface IssueReread {
  * relearn-map: propose code areas and a system map (worker, needs a checkout).
  * relearn-policy: propose a tier for each confirmed code area (worker, needs a checkout).
  * intake: turn open issues from the project's github signals into work items (no worker, no cost).
- * shape: draft a spec for one work item; params: { workItemId, redraftOf? } (worker, needs a checkout).
+ * shape: draft a spec for one work item; params: { workItemId, redraftOf?, reshape? } (worker, needs a checkout).
  *   `redraftOf` names a `replaced` spec item whose settled questions and replaced assumptions the
- *   new draft folds in.
+ *   new draft folds in. `reshape` holds the owner's instructions for replacing an accepted spec.
  * build: implement a ready work item on its own branch; params: { workItemId } (worker, needs a
  *   git checkout and `act` access).
  * open-pr: push the branch and open a pull request (no worker).
@@ -2067,6 +2067,18 @@ export interface ShipyardCore {
   createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem>;
   /** Owner in the web app only. Not allowed once the item is done. */
   dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem>;
+  /**
+   * Owner in the web app only. For a `ready` work item (otherwise `conflict`): removes any build
+   * waiting to start automatically, sets `specNeedsOwner`, moves it to `new`, logs `work.reshaped`
+   * with the instructions and starts a `shape` job with `params: { workItemId, reshape: instructions }`.
+   * The accepted spec stays in place until a new one is accepted.
+   */
+  reshapeWorkItem(
+    projectId: string,
+    workItemId: string,
+    input: { instructions: string; budgetUsd: number },
+    actor: Actor,
+  ): Promise<{ item: WorkItem; job: Job }>;
   /**
    * Owner in the web app only. Reads a `github-issue` work item's issue again and updates its
    * title, intent, labels and stored images. Never changes its status, spec, change or jobs. Refused for a

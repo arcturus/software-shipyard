@@ -306,6 +306,16 @@ export function WorkItemPage() {
         />
       ) : null}
 
+      {item.status === "ready" ? (
+        <ReshapeForm
+          item={item}
+          onStarted={() => {
+            void work.reload();
+            void jobs.reload();
+          }}
+        />
+      ) : null}
+
       {item.status === "building" ? (
         <section className="panel">
           <h3>Building</h3>
@@ -1310,6 +1320,55 @@ function RereadIssue({ item, onRead }: { item: WorkItem; onRead: () => void }) {
           alter. The new text applies only after shaping again.
         </Note>
       ) : null}
+    </section>
+  );
+}
+
+/** Owner only, for a ready item: send the accepted spec back to shaping with instructions. */
+function ReshapeForm({ item, onStarted }: { item: WorkItem; onStarted: () => void }) {
+  const [instructions, setInstructions] = useState("");
+  const [budget, setBudget] = useState("2");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!instructions.trim() || !isBudget(budget)) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api.reshapeWorkItem(item.projectId, item.id, { instructions: instructions.trim(), budgetUsd: Number(budget) });
+      setInstructions("");
+      onStarted();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="panel">
+      <h3>Reshape</h3>
+      <p>
+        If the accepted spec is not what you want built, say what to do differently. The item goes back to new and a
+        Shape run drafts a new spec from the accepted one and your instructions. The new draft always waits for you.
+        The accepted spec stays on record until you accept the new one; the item cannot be built meanwhile.
+        {item.source.type === "github-issue" ? " The GitHub issue is not changed." : ""}
+      </p>
+      <form onSubmit={submit}>
+        <Textarea
+          label="What should the new spec do differently?"
+          rows={3}
+          value={instructions}
+          onChange={(e) => setInstructions(e.target.value)}
+        />
+        <BudgetInput value={budget} onChange={setBudget} hint="The budget of the Shape run." />
+        {error ? <ErrorNote error={error} /> : null}
+        <Button type="submit" size="compact-sm" disabled={busy || !instructions.trim() || !isBudget(budget)}>
+          {busy ? "Starting…" : "Reshape"}
+        </Button>
+      </form>
     </section>
   );
 }

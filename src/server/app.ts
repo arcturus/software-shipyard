@@ -24,6 +24,7 @@ import {
   projectGuidesSchema,
   questionIndexSchema,
   redraftSpecSchema,
+  reshapeWorkItemSchema,
   settleAssumptionSchema,
   settleQuestionSchema,
   shipyardSettingsSchema,
@@ -320,6 +321,12 @@ export function createApp(options: AppOptions): Hono {
     const { id, workItemId } = c.req.param();
     const input = parse(dropWorkItemSchema, await jsonBody(c));
     return c.json({ item: await core.dropWorkItem(id, workItemId, input, OWNER) });
+  });
+
+  api.post("/projects/:id/work/:workItemId/reshape", async (c) => {
+    const { id, workItemId } = c.req.param();
+    const input = parse(reshapeWorkItemSchema, await jsonBody(c));
+    return c.json(await core.reshapeWorkItem(id, workItemId, input, OWNER), 202);
   });
 
   api.get("/projects/:id/work/:workItemId/images/:file", async (c) => {

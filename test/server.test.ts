@@ -817,6 +817,24 @@ describe("policy pass, work items and Shape", () => {
     expect((await call("POST", "/api/projects/mike/work/w-done/drop", { reason: "r" })).status).toBe(409);
   });
 
+  it("reshapes a ready work item with instructions and a budget, as the owner", async () => {
+    const url = "/api/projects/shipyard/work/w-ship/reshape";
+    expect((await call("POST", url)).status).toBe(400);
+    expect((await call("POST", url, { instructions: "  ", budgetUsd: 2 })).status).toBe(400);
+    expect((await call("POST", url, { instructions: "Use CSV.", budgetUsd: 0 })).status).toBe(400);
+    expect((await call("POST", url, { instructions: "Use CSV." })).status).toBe(400);
+    expect((await call("POST", url, { instructions: "Use CSV.", budgetUsd: 2 }, MANAGER_TOKEN)).status).toBe(401);
+    expect(lastCall("reshapeWorkItem")).toBeUndefined();
+
+    const res = await call("POST", url, { instructions: "Use CSV.", budgetUsd: 2 });
+    expect(res.status).toBe(202);
+    const body = await res.json();
+    expect(body.job).toMatchObject({ type: "shape", params: { workItemId: "w-ship", reshape: "Use CSV." } });
+    expect(body.item.status).toBe("new");
+    expect(lastCall("reshapeWorkItem")!.args).toEqual(["shipyard", "w-ship", { instructions: "Use CSV.", budgetUsd: 2 }, OWNER]);
+    expect((await call("POST", "/api/projects/mike/work/w-done/reshape", { instructions: "r", budgetUsd: 1 })).status).toBe(409);
+  });
+
   it("reads a work item's issue again, as the owner", async () => {
     const res = await call("POST", "/api/projects/mike/work/w-issue/reread");
     expect(res.status).toBe(200);

@@ -2581,6 +2581,74 @@ describe("automation", () => {
       await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 2 }, owner), "conflict");
     });
 
+    /** A ready work item whose spec the owner accepted. */
+    async function readyItem(title = "Add export") {
+      const { workId, item } = await draft({ openQuestions: [] }, title);
+      await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
+      expect((await core.getWorkItem("mike", workId)).item.status).toBe("ready");
+      return workId;
+    }
+
+    it("the owner reshapes a ready work item: it goes back to new and a shape job starts with the instructions", async () => {
+      const seen: unknown[] = [];
+      run = async (ctx) => {
+        seen.push(ctx.job.params);
+        return { summary: "shaped" };
+      };
+      await core.updateProject("mike", { mode: { access: "act" } }, owner);
+      const workId = await readyItem();
+      const { item, job } = await core.reshapeWorkItem("mike", workId, { instructions: " Only CSV, no JSON. ", budgetUsd: 2 }, owner);
+      expect(item).toMatchObject({ status: "new", specNeedsOwner: true });
+      expect(job).toMatchObject({ type: "shape", budgetUsd: 2, startedBy: owner, params: { workItemId: workId, reshape: "Only CSV, no JSON." } });
+      await waitForJob(job.id);
+      expect(seen).toEqual([{ workItemId: workId, reshape: "Only CSV, no JSON." }]);
+      const after = await core.getWorkItem("mike", workId);
+      expect(after.item).toMatchObject({ status: "new", specNeedsOwner: true });
+      // The accepted spec stays until a new one is accepted, but a new item cannot be built.
+      expect(after.spec?.body).toBe("The draft.");
+      await expectCode(core.startJob({ projectId: "mike", type: "build", budgetUsd: 1, params: { workItemId: workId } }, owner), "conflict");
+      const reshaped = (await core.listActivity({ projectId: "mike" })).find((entry) => entry.action === "work.reshaped");
+      expect(reshaped).toMatchObject({ subject: workId, detail: "Only CSV, no JSON.", ref: { type: "work", id: workId } });
+    });
+
+    it("reshaping is refused, changing nothing, for a work item that is not ready, for an agent, or with bad input", async () => {
+      const pending = await draft({}, "Pending");
+      await expectCode(core.reshapeWorkItem("mike", pending.workId, { instructions: "Redo", budgetUsd: 1 }, owner), "conflict");
+      expect((await core.getWorkItem("mike", pending.workId)).item.status).toBe("spec-review");
+      expect((await core.getQueueItem("mike", pending.item.id)).status).toBe("pending");
+
+      const workId = await readyItem("Ready");
+      const before = await core.getWorkItem("mike", workId);
+      const commits = commitCount();
+      await expectCode(core.reshapeWorkItem("mike", workId, { instructions: "Redo", budgetUsd: 1 }, agent), "forbidden");
+      await expectCode(core.reshapeWorkItem("mike", workId, { instructions: "Redo", budgetUsd: 1 }, system), "forbidden");
+      await expectCode(core.reshapeWorkItem("mike", workId, { instructions: "  ", budgetUsd: 1 }, owner), "invalid");
+      await expectCode(core.reshapeWorkItem("mike", workId, { instructions: "Redo", budgetUsd: 0 }, owner), "invalid");
+      await expectCode(core.reshapeWorkItem("mike", workId, { instructions: "Redo", budgetUsd: -1 }, owner), "invalid");
+      expect(commitCount()).toBe(commits);
+      expect(await core.getWorkItem("mike", workId)).toEqual(before);
+      expect((await core.listActivity({ projectId: "mike" })).some((entry) => entry.action === "work.reshaped")).toBe(false);
+    });
+
+    it("after a reshape the new draft waits for the owner even with acceptTier1Specs on", async () => {
+      const workId = await readyItem();
+      await core.updateProject("mike", { mode: { access: "act" }, automation: acceptOn }, owner);
+      shapeProposing({ areaIds: ["docs"], tier: 1, openQuestions: [] });
+      const { job } = await core.reshapeWorkItem("mike", workId, { instructions: "Only CSV.", budgetUsd: 1 }, owner);
+      await waitForJob(job.id);
+      const after = await core.getWorkItem("mike", workId);
+      expect(after.item.status).toBe("spec-review");
+      const newDraft = await core.getQueueItem("mike", after.item.specItemId!);
+      expect(newDraft.status).toBe("pending");
+      expect(newDraft.autoAcceptSkipped).toMatch(/reshaped/);
+      // The old spec is still the one on record until the new draft is accepted.
+      expect(after.spec?.body).toBe("The draft.");
+      await core.decideQueueItem("mike", newDraft.id, { decision: "accept" }, owner);
+      const accepted = await core.getWorkItem("mike", workId);
+      expect(accepted.item.status).toBe("ready");
+      expect(accepted.spec?.body).toBe("The redraft.");
+    });
+
     it("a first draft with open questions stays pending whatever is settled; its redraft is accepted automatically only with the setting on", async () => {
       await core.updateProject("mike", { mode: { access: "act" }, automation: acceptOn }, owner);
       const { workId, item } = await draft();

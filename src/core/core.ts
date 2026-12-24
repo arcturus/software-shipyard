@@ -2217,6 +2217,65 @@ export class Core implements ShipyardCore {
     });
   }
 
+  /**
+   * The owner sends a `ready` work item back to shaping with instructions on what to do differently.
+   * The item goes back to `new`, every later spec of it waits for the owner (`specNeedsOwner`), and
+   * a `shape` job starts with `params.reshape`. The accepted spec stays until a new one is accepted;
+   * a `new` item cannot be built, so it authorises nothing meanwhile.
+   */
+  async reshapeWorkItem(
+    projectId: string,
+    workItemId: string,
+    input: { instructions: string; budgetUsd: number },
+    actor: Actor,
+  ): Promise<{ item: WorkItem; job: Job }> {
+    ownerOnly(actor, "reshape a work item");
+    this.loadProject(projectId);
+    if (!input || typeof input !== "object" || !isText(input.instructions)) {
+      throw new ShipyardError("invalid", "Say what the new spec should do differently.");
+    }
+    const instructions = input.instructions.trim();
+
+    const started = await this.yard.exclusive(async () => {
+      const work = this.loadWork(projectId, workItemId);
+      if (work.status !== "ready") {
+        throw new ShipyardError("conflict", `Work item ${workItemId} is ${work.status}; only a ready work item can be reshaped.`);
+      }
+      // The shape job must be able to start before anything changes.
+      const checked = this.checkJobInput(
+        { projectId, type: "shape", budgetUsd: input.budgetUsd, params: { workItemId: work.id, reshape: instructions } },
+        { shapeFrom: "ready" },
+      );
+      this.assertProjectFree(projectId, checked.input);
+
+      // A build waiting to start automatically would build from the spec being replaced.
+      const waiting = this.loadPending(projectId);
+      const kept = waiting.filter((entry) => entry.workItemId !== work.id);
+      if (kept.length !== waiting.length) {
+        this.savePending(projectId, kept);
+        for (const entry of waiting.filter((candidate) => candidate.workItemId === work.id)) {
+          this.record({
+            actor,
+            projectId,
+            action: "automation.cancelled",
+            subject: work.id,
+            ref: { type: "work", id: work.id },
+            detail: `${entry.type} no longer waits to start (${AUTOMATION_LABELS[entry.setting]}): the work item is being reshaped`,
+          });
+        }
+      }
+      work.specNeedsOwner = true;
+      this.moveWork(work, "new", actor);
+      this.record({ actor, projectId, action: "work.reshaped", subject: work.id, ref: { type: "work", id: work.id }, detail: instructions });
+      await this.yard.commit(`work.reshaped ${projectId}/${work.id} by ${describe(actor)}`);
+      const job = await this.createJob(checked.project, checked.input, actor, { detail: "reshape" });
+      return { item: work, job, project: checked.project, handler: checked.handler };
+    });
+    const snapshot = structuredClone(started.job);
+    this.schedule(started.job, started.project, started.handler);
+    return { item: started.item, job: snapshot };
+  }
+
   async dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem> {
     ownerOnly(actor, "drop a work item");
     this.loadProject(projectId);
@@ -6550,7 +6609,7 @@ function autoAcceptProblem(project: Project, policy: Policy, work: WorkItem, spe
   const not = "Not accepted automatically:";
   if (project.mode.access !== "act") return `${not} the project is in observe mode.`;
   if (work.specNeedsOwner === true) {
-    return `${not} a change built from an automatically accepted spec of this work item was rejected, so its specs wait for the owner.`;
+    return `${not} the owner reshaped this work item, or rejected a change built from an automatically accepted spec of it, so its specs wait for the owner.`;
   }
   if (spec.openQuestions.length > 0) {
     return `${not} the spec has ${spec.openQuestions.length} open question${spec.openQuestions.length === 1 ? "" : "s"}.`;
