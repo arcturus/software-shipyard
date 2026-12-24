@@ -2609,6 +2609,12 @@ describe("automation", () => {
       await expectCode(core.startJob({ projectId: "mike", type: "build", budgetUsd: 1, params: { workItemId: workId } }, owner), "conflict");
       const reshaped = (await core.listActivity({ projectId: "mike" })).find((entry) => entry.action === "work.reshaped");
       expect(reshaped).toMatchObject({ subject: workId, detail: "Only CSV, no JSON.", ref: { type: "work", id: workId } });
+      // Now new: it cannot be reshaped again, and nobody can pass reshape instructions through a plain shape job.
+      await expectCode(core.reshapeWorkItem("mike", workId, { instructions: "Again", budgetUsd: 1 }, owner), "conflict");
+      const shapeWithReshape = { projectId: "mike", type: "shape" as const, budgetUsd: 1, params: { workItemId: workId, reshape: "Mine" } };
+      await expectCode(core.startJob(shapeWithReshape, agent), "forbidden");
+      await expectCode(core.startJob(shapeWithReshape, owner), "forbidden");
+      expect(seen).toHaveLength(1);
     });
 
     it("reshaping is refused, changing nothing, for a work item that is not ready, for an agent, or with bad input", async () => {
