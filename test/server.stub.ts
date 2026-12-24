@@ -655,7 +655,9 @@ export function createStubCore(): StubCore {
         throw new ShipyardError("conflict", "A job is already running for this project.");
       }
       const usesWorker = input.type !== "intake" && input.type !== "open-pr" && input.type !== "merge" && input.type !== "adopt";
-      if (usesWorker && !(input.budgetUsd !== undefined && input.budgetUsd > 0)) {
+      // Like the core: a chat turn has no budget, and is stored with 0.
+      const capped = usesWorker && input.type !== "chat";
+      if (capped && !(input.budgetUsd !== undefined && input.budgetUsd > 0)) {
         throw new ShipyardError("invalid", "This job needs a budget above zero.");
       }
       if (input.type === "shape") {
@@ -690,7 +692,7 @@ export function createStubCore(): StubCore {
       const job: Job = {
         ...makeJob(input.projectId, `job-${jobs.length + 1}`),
         type: input.type,
-        budgetUsd: usesWorker ? (input.budgetUsd ?? 0) : 0,
+        budgetUsd: capped ? (input.budgetUsd ?? 0) : 0,
         ...(input.params ? { params: input.params } : {}),
         startedBy: actor,
       };

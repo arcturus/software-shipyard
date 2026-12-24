@@ -169,7 +169,8 @@ function createApi(state: MockState) {
     const p = project(projectId);
     if (!JOB_TYPES.includes(type)) throw new HttpError(400, "invalid", "Unknown job type.");
     const free = FREE.includes(type);
-    if (!free && !(typeof budgetUsd === "number" && budgetUsd > 0)) throw new HttpError(400, "invalid", "The budget must be above zero.");
+    const capped = !free && type !== "chat"; // a chat turn has no budget
+    if (capped && !(typeof budgetUsd === "number" && budgetUsd > 0)) throw new HttpError(400, "invalid", "The budget must be above zero.");
     if (!free && !p.repo.path) throw new HttpError(400, "invalid", "This project has no local checkout path.");
     if (state.jobs.some((j) => j.projectId === projectId && (j.status === "queued" || j.status === "running"))) {
       throw new HttpError(409, "conflict", "A job is already running for this project.");
@@ -212,7 +213,7 @@ function createApi(state: MockState) {
       projectId,
       type,
       status: "queued",
-      budgetUsd: free ? 0 : (budgetUsd as number),
+      budgetUsd: capped ? (budgetUsd as number) : 0,
       spentUsd: 0,
       worker: free ? "none" : "fake",
       startedBy: by,
@@ -1415,10 +1416,10 @@ function createApi(state: MockState) {
     if (a === "projects" && b && c === "chat" && !d) {
       project(b);
       if (method === "POST") {
-        const input = (body ?? {}) as { message?: unknown; budgetUsd?: number };
+        const input = (body ?? {}) as { message?: unknown; budgetUsd?: unknown };
         if (typeof input.message !== "string" || !input.message.trim()) throw new HttpError(400, "invalid", "Write a message.");
-        if (typeof input.budgetUsd !== "number" || !(input.budgetUsd > 0)) throw new HttpError(400, "invalid", "Set a budget above $0.");
-        return [202, { job: startJob(b, "chat", input.budgetUsd, { message: input.message.trim() }) }];
+        if (input.budgetUsd !== undefined) throw new HttpError(400, "invalid", "A chat turn takes no budget.");
+        return [202, { job: startJob(b, "chat", undefined, { message: input.message.trim() }) }];
       }
       const turns = state.jobs
         .filter((j) => j.projectId === b && j.type === "chat")
@@ -1428,6 +1429,7 @@ function createApi(state: MockState) {
           message: String(j.params?.message ?? ""),
           ...(j.chat ? { reply: j.chat.reply } : {}),
           status: j.status,
+          spentUsd: j.spentUsd,
           ...(j.error ? { error: j.error } : {}),
           createdAt: j.createdAt,
         }));

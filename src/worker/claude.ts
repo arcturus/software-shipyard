@@ -422,7 +422,8 @@ export function claudeOptions(task: WorkerTask, root: string, abortController: A
     // The SDK honours allowNestedUserNamespaces only from user, managed or --settings sources; `settings` is the --settings layer.
     ...(sandbox?.localSockets === true ? { settings: { sandbox: { allowNestedUserNamespaces: true } } } : {}),
     outputFormat: { type: "json_schema", schema: task.outputSchema },
-    maxBudgetUsd: task.budgetUsd,
+    // An infinite budget (a chat turn) means no cap, so the SDK gets none.
+    ...(Number.isFinite(task.budgetUsd) ? { maxBudgetUsd: task.budgetUsd } : {}),
     // Only a chat turn is kept in Claude Code's session store, so no other task becomes a session a chat resumes.
     persistSession: task.session !== undefined,
     ...(task.session?.resume ? { resume: task.session.resume } : {}),

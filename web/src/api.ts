@@ -185,6 +185,8 @@ export interface ChatTurn {
   message: string;
   reply?: string;
   status: Job["status"];
+  /** What the turn has cost so far, in US dollars. A chat turn has no budget. */
+  spentUsd: number;
   error?: string;
   createdAt: string;
 }
@@ -346,7 +348,7 @@ export const api = {
 
   listChat: (projectId: string) =>
     request<{ turns: ChatTurn[] }>("GET", `/api/projects/${enc(projectId)}/chat`).then((r) => r.turns),
-  sendChat: (projectId: string, input: { message: string; budgetUsd: number }) =>
+  sendChat: (projectId: string, input: { message: string }) =>
     request<{ job: Job }>("POST", `/api/projects/${enc(projectId)}/chat`, input).then((r) => r.job),
   listJobs: (projectId?: string) =>
     request<{ jobs: Job[] }>("GET", `/api/jobs${query({ projectId })}`).then((r) => r.jobs),

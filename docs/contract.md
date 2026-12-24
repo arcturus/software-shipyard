@@ -1078,17 +1078,18 @@ Each project has a chat with an agent, for the owner to brainstorm. A turn is a 
 
 ### Core
 
-- `startJob` refuses (`forbidden`) a `chat` job to anyone but the owner in the web app, so no agent starts one, through MCP `start_job` or otherwise. `params.message` must be a non-empty string (`invalid`); the budget is required as for every job that uses a worker, and the project's one-job-per-type rule means one turn at a time.
+- `startJob` refuses (`forbidden`) a `chat` job to anyone but the owner in the web app, so no agent starts one, through MCP `start_job` or otherwise. `params.message` must be a non-empty string (`invalid`), and the project's one-job-per-type rule means one turn at a time.
+- A chat turn has no spending cap. `startJob` ignores `budgetUsd` for a `chat` job and stores `0`; while it runs, `JobContext.remainingBudgetUsd()` is `Infinity`, so it never ends as `stopped-budget` nor adds a budget item. Only its turn limit and the owner's cancel stop it. `addSpend` still records every cost in `spentUsd`, also when the run fails. The `job.started` detail reads "chat, no budget cap". Past chat jobs keep the `budgetUsd` they were stored with; it is ignored.
 - When a chat job runs, `JobContext.chatSessionId` is the `chat.sessionId` of the project's newest chat job that recorded one, and absent for the first turn. A succeeded handler's `chat: { reply, sessionId? }` is stored on the job as `Job.chat`.
 
 ### Job and worker
 
 - The `chat` handler (`src/jobs/chat.ts`) sends only the owner's message, fenced with `wrapUntrusted`, as a read-only task in the project's checkout with the output schema `{ reply }` and `session: { resume: chatSessionId }` (or `{}` for the first turn). It sends no history: the resumed session holds it.
-- The claude worker sets `persistSession: true` only for a task with `session`, and `resume` when it names a session; every other task keeps `persistSession: false`, so it never becomes a session a chat resumes. It never uses `continue`, so a chat turn never picks up a session started from a terminal in the same folder. A chat task gets a companion system prompt but the same read-only tools and gate. `WorkerResult.sessionId` is the result message's `session_id`, for a task with `session` only.
+- The claude worker sets `persistSession: true` only for a task with `session`, and `resume` when it names a session; every other task keeps `persistSession: false`, so it never becomes a session a chat resumes. It never uses `continue`, so a chat turn never picks up a session started from a terminal in the same folder. A chat task gets a companion system prompt but the same read-only tools and gate. The worker sets `maxBudgetUsd` only for a finite `budgetUsd`, so a chat task (`Infinity`) runs with no SDK budget. `WorkerResult.sessionId` is the result message's `session_id`, for a task with `session` only.
 
 ### HTTP API and web
 
-- `POST /api/projects/:id/chat { message, budgetUsd }` starts the job (202, `{ job }`); a missing or blank message or a budget of 0 or less is a 400.
-- `GET /api/projects/:id/chat` returns `{ turns: { jobId, message, reply?, status, error?, createdAt }[] }`, that project's chat jobs, oldest first.
-- On the project page a "Chat" button fixed at the bottom right opens and closes a panel with the history, a budget field and a send box. It polls while a turn runs.
+- `POST /api/projects/:id/chat { message }` starts the job with no budget (202, `{ job }`); a missing or blank message, or any other field such as `budgetUsd`, is a 400.
+- `GET /api/projects/:id/chat` returns `{ turns: { jobId, message, reply?, status, spentUsd, error?, createdAt }[] }`, that project's chat jobs, oldest first.
+- On the project page a "Chat" button fixed at the bottom right opens and closes a panel with the history, each turn's cost, a line "This chat has used $X" summing the turns, and a send box. There is no budget field. It polls while a turn runs.
 - Turns typed in a terminal into the same session are not shown. Every turn re-reads the whole session, so turns cost more as the chat grows.

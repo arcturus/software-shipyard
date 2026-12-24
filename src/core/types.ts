@@ -1449,7 +1449,7 @@ export type JobTranscript =
 export interface StartJobInput {
   projectId: string;
   type: JobType;
-  /** Must be > 0 for jobs that use a worker. Ignored (0) for the rest. */
+  /** Must be > 0 for jobs that use a worker, except chat, which has no cap. Ignored (0) for the rest. */
   budgetUsd?: number;
   params?: Record<string, unknown>;
 }

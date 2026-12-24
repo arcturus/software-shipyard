@@ -4358,8 +4358,8 @@ export class Core implements ShipyardCore {
     if (input.params !== undefined && (input.params === null || typeof input.params !== "object" || Array.isArray(input.params))) {
       throw new ShipyardError("invalid", "The job's params must be an object.");
     }
-    let budgetUsd = 0; // a job that uses no worker costs nothing
-    if (handler.usesWorker !== false) {
+    let budgetUsd = 0; // a job that uses no worker costs nothing; a chat turn has no cap (see runJob)
+    if (handler.usesWorker !== false && input.type !== "chat") {
       if (typeof input.budgetUsd !== "number" || !Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0) {
         throw new ShipyardError("invalid", "The budget must be a number of US dollars greater than 0.");
       }
@@ -4695,7 +4695,11 @@ export class Core implements ShipyardCore {
         subject: created.id,
         ref: { type: "job", id: created.id },
         detail:
-          (created.budgetUsd > 0 ? `${created.type}, budget $${created.budgetUsd}` : `${created.type}, no cost`) +
+          (created.budgetUsd > 0
+            ? `${created.type}, budget $${created.budgetUsd}`
+            : created.type === "chat"
+              ? `${created.type}, no budget cap`
+              : `${created.type}, no cost`) +
           (options.detail ? `, ${options.detail}` : ""),
       });
       await this.yard.commit(`job.started ${project.id}/${created.id} by ${describe(actor)}`);
@@ -5361,7 +5365,8 @@ export class Core implements ShipyardCore {
         policy: this.loadPolicy(project.id),
         worker: this.worker,
         actor,
-        remainingBudgetUsd: () => Math.max(0, job.budgetUsd - job.spentUsd),
+        // A chat turn has no spending cap: only its turn limit and the owner's cancel stop it.
+        remainingBudgetUsd: () => (job.type === "chat" ? Infinity : Math.max(0, job.budgetUsd - job.spentUsd)),
         // Spend is recorded whatever the job's status, so a cancelled or failing run still shows its cost.
         addSpend: (usd: number) => {
           if (Number.isFinite(usd) && usd > 0) {
