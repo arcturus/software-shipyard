@@ -179,6 +179,15 @@ export interface ChangeDiff {
   available: boolean;
 }
 export type JobItemSummary = Pick<QueueItem, "id" | "title" | "kind" | "status">;
+/** One turn of a project's chat, from its chat job: the reply is there once the job succeeded. */
+export interface ChatTurn {
+  jobId: string;
+  message: string;
+  reply?: string;
+  status: Job["status"];
+  error?: string;
+  createdAt: string;
+}
 /** A project that turned a guide on, and for which role. */
 export interface GuideUse {
   projectId: string;
@@ -335,6 +344,10 @@ export const api = {
   retireMemoryEntry: (projectId: string, kind: MemoryKind, entryId: string, input: { reason: string }) =>
     request<void>("DELETE", `/api/projects/${enc(projectId)}/memory/${enc(kind)}/${enc(entryId)}`, input),
 
+  listChat: (projectId: string) =>
+    request<{ turns: ChatTurn[] }>("GET", `/api/projects/${enc(projectId)}/chat`).then((r) => r.turns),
+  sendChat: (projectId: string, input: { message: string; budgetUsd: number }) =>
+    request<{ job: Job }>("POST", `/api/projects/${enc(projectId)}/chat`, input).then((r) => r.job),
   listJobs: (projectId?: string) =>
     request<{ jobs: Job[] }>("GET", `/api/jobs${query({ projectId })}`).then((r) => r.jobs),
   startJob: (projectId: string, input: { type: JobType; budgetUsd?: number; params?: Record<string, unknown> }) =>

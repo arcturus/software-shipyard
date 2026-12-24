@@ -143,7 +143,7 @@ function createApi(state: MockState) {
       ? { allowed: false, reason: `this item is already ${i.status}.` }
       : { allowed: true, reason: i.tier === 3 ? "Tier 3: the owner decides in the web app." : "Tier 2: the owner may decide." };
 
-  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape", "build", "open-pr", "review", "revise", "merge", "learn"];
+  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape", "build", "open-pr", "review", "revise", "merge", "learn", "chat"];
   /** The tasks of a built change. Each runs only when it is the change's `next`. */
   const CHAIN: JobType[] = ["open-pr", "review", "revise", "merge"];
   const FREE: JobType[] = ["intake", "open-pr", "merge"];
@@ -231,6 +231,7 @@ function createApi(state: MockState) {
     else if (type === "revise") simulateRevise(created);
     else if (type === "merge") simulateMerge(created);
     else if (type === "relearn-policy") simulatePolicy(created);
+    else if (type === "chat") simulateChat(created);
     else simulateJob(created);
     return created;
   }
@@ -247,6 +248,16 @@ function createApi(state: MockState) {
     setTimeout(() => {
       if (j.status === "queued" || j.status === "running") step();
     }, delay);
+  }
+
+  /** A chat turn: a canned reply, and the session the next turn would resume. */
+  function simulateChat(j: Job) {
+    later(j, 300, () => ((j.status = "running"), (j.startedAt = now())));
+    later(j, 1500, () => {
+      j.spentUsd = 0.04;
+      j.chat = { reply: `Mock reply to: "${String(j.params?.message ?? "")}". No model read it.`, sessionId: "mock-session" };
+      finish(j, "Replied in the project's chat.");
+    });
   }
 
   function simulateIntake(j: Job) {
@@ -1399,6 +1410,28 @@ function createApi(state: MockState) {
     if (a === "jobs" && !b && method === "GET") {
       const projectId = q.get("projectId");
       return [200, { jobs: state.jobs.filter((j) => !projectId || j.projectId === projectId) }];
+    }
+
+    if (a === "projects" && b && c === "chat" && !d) {
+      project(b);
+      if (method === "POST") {
+        const input = (body ?? {}) as { message?: unknown; budgetUsd?: number };
+        if (typeof input.message !== "string" || !input.message.trim()) throw new HttpError(400, "invalid", "Write a message.");
+        if (typeof input.budgetUsd !== "number" || !(input.budgetUsd > 0)) throw new HttpError(400, "invalid", "Set a budget above $0.");
+        return [202, { job: startJob(b, "chat", input.budgetUsd, { message: input.message.trim() }) }];
+      }
+      const turns = state.jobs
+        .filter((j) => j.projectId === b && j.type === "chat")
+        .sort((x, y) => x.createdAt.localeCompare(y.createdAt))
+        .map((j) => ({
+          jobId: j.id,
+          message: String(j.params?.message ?? ""),
+          ...(j.chat ? { reply: j.chat.reply } : {}),
+          status: j.status,
+          ...(j.error ? { error: j.error } : {}),
+          createdAt: j.createdAt,
+        }));
+      return [200, { turns }];
     }
 
     if (a === "projects" && b && c === "jobs" && !d && method === "POST") {

@@ -1690,3 +1690,46 @@ describe("skills loaded in a run", () => {
     expect((cancelled as WorkerError).skillsLoaded).toEqual(["docx"]);
   });
 });
+
+describe("a chat turn's session", () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-chat-session-")));
+
+  it("keeps only a chat turn in the session store, and resumes the recorded session", () => {
+    const plain = claudeOptions(task({ cwd: root }), root, new AbortController());
+    expect(plain.persistSession).toBe(false);
+    expect(plain.resume).toBeUndefined();
+    expect(plain.continue).toBeUndefined();
+
+    const first = claudeOptions(task({ cwd: root, session: {} }), root, new AbortController());
+    expect(first.persistSession).toBe(true);
+    expect(first.resume).toBeUndefined();
+    // Never the folder's most recent session, which may be the owner's own terminal session.
+    expect(first.continue).toBeUndefined();
+    expect(String(first.systemPrompt)).toContain("chat that continues across turns");
+
+    const next = claudeOptions(task({ cwd: root, session: { resume: "session-1" } }), root, new AbortController());
+    expect(next).toMatchObject({ persistSession: true, resume: "session-1", tools: ["Read", "Grep", "Glob"] });
+    expect(next.disallowedTools).toEqual(expect.arrayContaining(["Bash", "Write", "Edit"]));
+
+    // A write task never keeps a session, whatever it is given.
+    expect(claudeOptions(task({ cwd: root, access: "write" }), root, new AbortController()).persistSession).toBe(false);
+  });
+
+  it("returns the session id of the run for a chat turn only", async () => {
+    const success = { type: "result", subtype: "success", total_cost_usd: 0.1, structured_output: { reply: "Hi" }, session_id: "session-2" };
+    sdk.messages = [success];
+    try {
+      expect(await createClaudeWorker().run(task({ cwd: root, session: { resume: "session-1" } }))).toEqual({
+        output: { reply: "Hi" },
+        costUsd: 0.1,
+        stoppedForBudget: false,
+        sessionId: "session-2",
+      });
+      expect((await createClaudeWorker().run(task({ cwd: root }))).sessionId).toBeUndefined();
+      sdk.messages = [{ type: "result", subtype: "error_max_budget_usd", total_cost_usd: 1, session_id: "session-2" }];
+      expect(await createClaudeWorker().run(task({ cwd: root, session: {} }))).toEqual({ costUsd: 1, stoppedForBudget: true, sessionId: "session-2" });
+    } finally {
+      sdk.messages = undefined;
+    }
+  });
+});

@@ -1071,3 +1071,24 @@ The owner chooses, once for the whole shipyard, which Claude skills installed on
 - Under an always-loaded row, for each of its `refs` that exactly matches an installed skill's name and that no installed skill of that name has on one of the row's roles, the page says "`X` points to `Y`, which is not enabled for <roles>" (shaping, building or review, joined with "or"), as the switches stand. `skillRefNotes` (`web/src/lib/model.ts`) computes it. It is a note only: saving is not blocked by it.
 - The job page has a "Skills" section with three groups, "Used (always loaded)" (`loadedBy: "shipyard"`), "Used" and "Offered, not used", each skill with name, source and the start of the hash; a job recorded without `loaded` lists its skills as "Offered, use not recorded". A job offered no skills has no section, and a skipped skill is in the job's log.
 - `skillsUsedLine(jobs)` (`web/src/lib/model.ts`) gives one line per phase: the union of loaded names, an always-loaded one marked ` (always loaded)`, "No skill used" when skills were offered and none loaded, "Skill use not recorded" for older jobs, and nothing when none was offered. The work item page shows it in the pipeline rows of build, revise and review, and for the latest shape job next to the shaping panel or the spec. A change's review card shows a "Build" line (the current attempt's build and revise jobs) and a "Review" line (its review rounds).
+
+## The project's chat
+
+Each project has a chat with an agent, for the owner to brainstorm. A turn is a `chat` job; Claude Code's own session store holds the conversation, and the job records are the history the shipyard shows. Nothing new is stored in the yard. This overrides anything above that disagrees. Types: `JOB_TYPES` (`chat`), `Job.chat`, `ChatResult`, `WorkerTask.session`, `WorkerResult.sessionId`, `JobContext.chatSessionId`, `JobHandler.run`'s `chat`.
+
+### Core
+
+- `startJob` refuses (`forbidden`) a `chat` job to anyone but the owner in the web app, so no agent starts one, through MCP `start_job` or otherwise. `params.message` must be a non-empty string (`invalid`); the budget is required as for every job that uses a worker, and the project's one-job-per-type rule means one turn at a time.
+- When a chat job runs, `JobContext.chatSessionId` is the `chat.sessionId` of the project's newest chat job that recorded one, and absent for the first turn. A succeeded handler's `chat: { reply, sessionId? }` is stored on the job as `Job.chat`.
+
+### Job and worker
+
+- The `chat` handler (`src/jobs/chat.ts`) sends only the owner's message, fenced with `wrapUntrusted`, as a read-only task in the project's checkout with the output schema `{ reply }` and `session: { resume: chatSessionId }` (or `{}` for the first turn). It sends no history: the resumed session holds it.
+- The claude worker sets `persistSession: true` only for a task with `session`, and `resume` when it names a session; every other task keeps `persistSession: false`, so it never becomes a session a chat resumes. It never uses `continue`, so a chat turn never picks up a session started from a terminal in the same folder. A chat task gets a companion system prompt but the same read-only tools and gate. `WorkerResult.sessionId` is the result message's `session_id`, for a task with `session` only.
+
+### HTTP API and web
+
+- `POST /api/projects/:id/chat { message, budgetUsd }` starts the job (202, `{ job }`); a missing or blank message or a budget of 0 or less is a 400.
+- `GET /api/projects/:id/chat` returns `{ turns: { jobId, message, reply?, status, error?, createdAt }[] }`, that project's chat jobs, oldest first.
+- On the project page a "Chat" button fixed at the bottom right opens and closes a panel with the history, a budget field and a send box. It polls while a turn runs.
+- Turns typed in a terminal into the same session are not shown. Every turn re-reads the whole session, so turns cost more as the chat grows.

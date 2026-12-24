@@ -458,6 +458,40 @@ describe("jobs", () => {
   });
 });
 
+describe("a project's chat", () => {
+  it("starts a chat job with the message and the budget, as the owner", async () => {
+    const res = await call("POST", "/api/projects/mike/chat", { message: "What should we build next?", budgetUsd: 0.5 });
+    expect(res.status).toBe(202);
+    expect((await res.json()).job).toMatchObject({ type: "chat", projectId: "mike" });
+    expect(lastCall("startJob")!.args).toEqual([{ projectId: "mike", type: "chat", budgetUsd: 0.5, params: { message: "What should we build next?" } }, OWNER]);
+  });
+
+  it("refuses a missing message or a budget of 0 or less", async () => {
+    const before = core.calls.filter((c) => c.method === "startJob").length;
+    for (const body of [{ budgetUsd: 1 }, { message: "  ", budgetUsd: 1 }, { message: "Hi", budgetUsd: 0 }, { message: "Hi", budgetUsd: -1 }, { message: "Hi" }]) {
+      expect((await call("POST", "/api/projects/mike/chat", body)).status).toBe(400);
+    }
+    expect(core.calls.filter((c) => c.method === "startJob")).toHaveLength(before);
+    expect((await call("POST", "/api/projects/mike/chat", { message: "Hi", budgetUsd: 1 }, MANAGER_TOKEN)).status).toBe(401);
+  });
+
+  it("lists the project's chat turns oldest first, and no other project's", async () => {
+    const turn = (projectId: string, id: string, createdAt: string, message: string, extra: object = {}) =>
+      core.jobs.push({ ...core.jobs[0]!, id, projectId, type: "chat", status: "succeeded", createdAt, params: { message }, ...extra });
+    turn("mike", "chat-2", "2026-12-05T10:02:00.000Z", "Second", { status: "running" });
+    turn("mike", "chat-1", "2026-12-05T10:01:00.000Z", "First", { chat: { reply: "An answer", sessionId: "s-1" } });
+    turn("ship", "chat-other", "2026-12-05T10:00:00.000Z", "Not mine", { chat: { reply: "No" } });
+
+    const res = await call("GET", "/api/projects/mike/chat");
+    expect(res.status).toBe(200);
+    expect((await res.json()).turns).toEqual([
+      { jobId: "chat-1", message: "First", reply: "An answer", status: "succeeded", createdAt: "2026-12-05T10:01:00.000Z" },
+      { jobId: "chat-2", message: "Second", status: "running", createdAt: "2026-12-05T10:02:00.000Z" },
+    ]);
+    expect((await call("GET", "/api/projects/ghost/chat")).status).toBe(404);
+  });
+});
+
 describe("activity", () => {
   it("lists with projectId and limit", async () => {
     const body = await (await call("GET", "/api/activity?projectId=mike&limit=5")).json();

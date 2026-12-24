@@ -17,6 +17,7 @@ import {
   TierLegend,
 } from "../components/ui";
 import { ActivityTable } from "../components/activity";
+import { ProjectChat } from "../components/chat";
 import { WorkTable } from "../components/work";
 import {
   DEFAULT_EXCLUDE_LABELS,
@@ -329,6 +330,8 @@ export function ProjectPage() {
         </section>
       </Tabs.Panel>
       </Tabs>
+
+      <ProjectChat key={project.id} project={project} onStarted={() => void jobs.reload()} />
     </div>
   );
 }

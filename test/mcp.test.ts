@@ -1,7 +1,13 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createCore, shutdownCore } from "../src/core/index.js";
 import type { ChangePayload } from "../src/core/types.js";
+import { chatHandler } from "../src/jobs/chat.js";
+import { createFakeWorker } from "../src/worker/fake.js";
 import { matchArea } from "../src/mcp/server.js";
 import { createApp } from "../src/server/app.js";
 import { MANAGER_TOKEN, OWNER_TOKEN, SCOPED_TOKEN, TOKENS, seedChange, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
@@ -1062,5 +1068,24 @@ describe("the review pipeline", () => {
     );
     expect(result.isError).toBe(true);
     expect(core.calls.length).toBe(before);
+  });
+});
+
+describe("the project's chat", () => {
+  it("is refused to an agent on start_job, by the real core", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "shipyard-mcp-chat-"));
+    const real = await createCore({ yardPath: path.join(dir, "yard"), worker: createFakeWorker(), handlers: [chatHandler] });
+    try {
+      await real.createProject({ id: "mike", name: "Mike", owner: { name: "Owner" }, entry: "relearn", repo: { path: dir } }, { kind: "human", id: "owner", via: "web" });
+      app = createApp({ core: real, tokens: TOKENS });
+      const client = await connect(MANAGER_TOKEN);
+      const refused = await callTool(client, "start_job", { projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "Hi" } });
+      expect(refused.isError).toBe(true);
+      expect(refused.data.error.code).toBe("forbidden");
+      expect(await real.listJobs({ projectId: "mike" })).toEqual([]);
+    } finally {
+      await shutdownCore(real);
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
