@@ -1,4 +1,4 @@
-import { SegmentedControl, Table } from "@mantine/core";
+import { SegmentedControl, Table, Tooltip } from "@mantine/core";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import type { Coverage, Headline, MetricsDays, ProjectMetrics } from "../../../src/server/metrics";
@@ -39,16 +39,35 @@ function headlineValues(h: Headline): string[] {
   ];
 }
 
+/** In the order of headlineValues; each help follows the Flow metrics table of docs/contract.md. */
 const HEADLINE_LABELS = [
-  "Merged changes",
-  "Dropped",
-  "Time to merge",
-  "Time waiting for a person",
-  "Untouched",
-  "Decisions per merged change",
-  "Rounds per change",
-  "Cost per merged change",
-  "Spent on work not merged",
+  { label: "Merged changes", help: "Work items merged in the period." },
+  { label: "Dropped", help: "Work items dropped in the period." },
+  {
+    label: "Time to merge",
+    help: "From when a work item was created until it was merged. Shown as the median and the slowest.",
+  },
+  {
+    label: "Time waiting for a person",
+    help: "Per merged item, the time its queue items waited until a person decided them. Time before an automatic decision is not counted. Shown as the median.",
+  },
+  {
+    label: "Untouched",
+    help: "Merged items where no person decided any of their queue items. Shown as a count and as a share of the items it covers.",
+  },
+  {
+    label: "Decisions per merged change",
+    help: "Decisions a person made on a merged item's queue items: spec, change, budget and replaced items. Shown as the average.",
+  },
+  {
+    label: "Rounds per change",
+    help: "Rounds a merged change used: its reviews plus its send-backs. Shown as the median, and how many changes used 1 or none, 2, or 3 and more.",
+  },
+  {
+    label: "Cost per merged change",
+    help: "What all the jobs of a merged item spent. Shown as the median and the total.",
+  },
+  { label: "Spent on work not merged", help: "What the jobs of items dropped in the period spent." },
 ];
 
 /** The Metrics tab of a project: how its finished work flowed in the chosen period. */
@@ -104,9 +123,16 @@ function MetricsBody({ projectId, m }: { projectId: string; m: ProjectMetrics })
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
-            {HEADLINE_LABELS.map((label, i) => (
+            {HEADLINE_LABELS.map(({ label, help }, i) => (
               <Table.Tr key={label}>
-                <Table.Td>{label}</Table.Td>
+                <Table.Td>
+                  {label}{" "}
+                  <Tooltip label={help} multiline w={280} withArrow events={{ hover: true, focus: true, touch: false }}>
+                    <span className="metric-help" tabIndex={0} aria-label={`What is ${label}?`}>
+                      ?
+                    </span>
+                  </Tooltip>
+                </Table.Td>
                 <Table.Td>{current[i]}</Table.Td>
                 {previous ? <Table.Td className="muted">{previous[i]}</Table.Td> : null}
               </Table.Tr>
