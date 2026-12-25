@@ -78,6 +78,7 @@ import {
   specAssumptionsOf,
   specQuestionsOf,
   tierReasonsNote,
+  unmappedExisting,
 } from "../lib/model";
 import { splitAttempts } from "../components/pipeline";
 import { useAsync } from "../lib/useAsync";
@@ -572,6 +573,11 @@ function ItemReviewLoaded({
       {tierNote ? (
         <Note tone="info">
           <Markdown text={tierNote} />
+          {unmappedExisting(change) ? (
+            <p>
+              <Link to={`/projects/${item.projectId}?tab=policy`}>Map them under "Files in no area" on the Policy tab</Link>
+            </p>
+          ) : null}
         </Note>
       ) : null}
       {card ? <DecisionCardView card={card} overruns={overruns} /> : null}

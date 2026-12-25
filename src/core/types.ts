@@ -780,7 +780,8 @@ export type TierReasonCode =
   | "outside-commits"
   | "beyond-auto-spec"
   | "conflict-by-hand"
-  | "hand-resolution-failed";
+  | "hand-resolution-failed"
+  | "unmapped-existing";
 
 /** One reason a change waits for a person: a stable code and a sentence that names the concrete thing. */
 export interface TierReason {

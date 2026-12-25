@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Job } from "../../../src/core/types";
-import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, reviewFamilyOf, skillRefNotes, skillsUsedLine, tierReasonsNote, totalSpentUsd } from "./model";
+import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, reviewFamilyOf, skillRefNotes, skillsUsedLine, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
 
 describe("reviewFamilyOf", () => {
   it("puts the six knowledge kinds in the memory family", () => {
@@ -83,6 +83,19 @@ describe("tierReasonsNote and firstTierReason", () => {
   it("lists several reasons", () => {
     expect(tierReasonsNote({ files: tier1, tierReasons: [dependency, review] })).toBe(
       "Every file is in a tier 1 area. This change waits for you because:\n\n- it adds a dependency: `basketeer`\n- no agent review has passed for this exact commit",
+    );
+  });
+
+  it("shows the reasons when existing files in no area are all that keeps the files from tier 1", () => {
+    const files = [...tier1, { path: "loose.txt", status: "modified" as const, areaId: null, tier: 3 as const }];
+    const unmapped = { code: "unmapped-existing" as const, text: "existing files in no area are governed as tier 3: `loose.txt`" };
+    expect(unmappedExisting({ files, tierReasons: [unmapped] })).toBe(true);
+    expect(unmappedExisting({ files, tierReasons: [dependency] })).toBe(false);
+    expect(tierReasonsNote({ files, tierReasons: [unmapped] })).toBe(
+      "Every file but the existing ones in no area is in a tier 1 area. This change waits for you because existing files in no area are governed as tier 3: `loose.txt`.",
+    );
+    expect(tierReasonsNote({ files, tierReasons: [unmapped, review] })).toBe(
+      "Every file but the existing ones in no area is in a tier 1 area. This change waits for you because:\n\n- existing files in no area are governed as tier 3: `loose.txt`\n- no agent review has passed for this exact commit",
     );
   });
 

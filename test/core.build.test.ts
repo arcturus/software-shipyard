@@ -28,6 +28,7 @@ import {
   type WorkChange,
   type Worker,
 } from "../src/core/index.js";
+import { classifyPaths } from "../src/core/paths.js";
 
 const owner: Actor = { kind: "human", id: "owner", via: "web" };
 const agent: Actor = { kind: "agent", id: "local-agent", via: "mcp" };
@@ -721,12 +722,72 @@ describe("changes built from an automatically accepted spec", () => {
     expect(await status(workItemId)).toBe("change-review");
   });
 
-  it("are held when the change modifies a path in no area: new files then stay in no area", async () => {
-    const workItemId = await autoReadyWork(["docs"]);
-    const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "loose.txt": "changed\n", "docs-extra/x.md": "x\n" });
-    expect(change!.files.find((file) => file.path === "docs-extra/x.md")).toEqual({ path: "docs-extra/x.md", status: "added", areaId: null, tier: 3 });
-    expect(item).toMatchObject({ status: "pending" });
-    expect(await status(workItemId)).toBe("change-review");
+  for (const [what, loose] of [
+    ["modifies", "changed\n"],
+    ["deletes", null],
+  ] as const) {
+    it(`are held when the change ${what} a path in no area, which is no source: new files still inherit, and map to their area after the merge`, async () => {
+      const workItemId = await autoReadyWork(["docs"]);
+      const { item, change } = await build(workItemId, { "docs/readme.md": "# Better\n", "loose.txt": loose, "docs-extra/x.md": "x\n" });
+      expect(change!.files.find((file) => file.path === "docs-extra/x.md")).toEqual({ path: "docs-extra/x.md", status: "added", areaId: "docs", tier: 1, inherited: true });
+      expect(change!.files.find((file) => file.path === "loose.txt")).toEqual({ path: "loose.txt", status: loose === null ? "deleted" : "modified", areaId: null, tier: 3 });
+      expect(change!.tier).toBe(3);
+      expect(item).toMatchObject({ status: "pending", tier: 3 });
+      expect(change!.card!.attention).toContain("Existing files in no area, governed as tier 3: `loose.txt`.");
+      expect(change!.card!.attention.some((line) => line.startsWith("Paths in (no area)"))).toBe(false);
+      expect(change!.tierReasons![0]).toEqual({ code: "unmapped-existing", text: "existing files in no area are governed as tier 3: `loose.txt`" });
+      expect(change!.tierReasons!.filter((reason) => reason.code === "unmapped-existing")).toHaveLength(1);
+      // The spec was accepted automatically, so the tier 3 file also holds it as beyond that spec.
+      expect(change!.tierReasons!.map((reason) => reason.code)).toContain("beyond-auto-spec");
+      expect(await status(workItemId)).toBe("change-review");
+
+      await core.decideQueueItem("ship", item!.id, { decision: "accept" }, owner);
+      expect(await status(workItemId)).toBe("done");
+      const areas = (await core.getPolicy("ship")).codeAreas;
+      expect(areas.find((entry) => entry.id === "docs")!.paths).toEqual(["docs", "docs-extra/x.md"]);
+      expect(areas.some((entry) => entry.paths.includes("loose.txt"))).toBe(false);
+    });
+  }
+
+  it("new files stay in no area when the only modified path is in no area and the spec names no area", async () => {
+    const workItemId = await readyWork([]);
+    const { change } = await build(workItemId, { "loose.txt": "changed\n", "fresh/a.ts": "x\n" });
+    expect(change!.files).toEqual([
+      { path: "fresh/a.ts", status: "added", areaId: null, tier: 3 },
+      { path: "loose.txt", status: "modified", areaId: null, tier: 3 },
+    ]);
+    expect(change!.tier).toBe(3);
+    expect(change!.card!.attention).toContain("Existing files in no area, governed as tier 3: `loose.txt`.");
+    expect(change!.card!.attention).toContain("Paths in (no area), governed as tier 3: `fresh/a.ts`.");
+  });
+
+  it("new files stay in no area when the strictest source is tier 0, even beside a modified path in no area", async () => {
+    const policy = await core.getPolicy("ship");
+    const files = classifyPaths(
+      policy,
+      [
+        { path: "loose.txt", status: "modified" },
+        { path: "fresh/a.ts", status: "added" },
+      ],
+      ["vault"],
+    );
+    expect(files.find((file) => file.path === "fresh/a.ts")).toEqual({ path: "fresh/a.ts", status: "added", areaId: null, tier: 3 });
+  });
+
+  it("the Cookilucky case: one modified file in no area leaves seven new files inherited at tier 1", async () => {
+    const policy = await core.getPolicy("ship");
+    const tier1 = ["docs/a.md", "docs/b.md", "docs/c.md", "docs/d.md", "guide/e.md", "guide/f.md", "guide/g.md", "guide/h.md"];
+    const added = ["db/migration.sql", "app/route.ts", "lib/storage.ts", "test/migration.test.ts", "test/route.test.ts", "test/storage.test.ts", "lib/storage.d.ts"];
+    const files = classifyPaths(policy, [
+      ...tier1.map((file, i) => ({ path: file, status: i % 2 === 0 ? ("modified" as const) : ("added" as const) })),
+      { path: "src-privacy/page.tsx", status: "modified" as const },
+      ...added.map((file) => ({ path: file, status: "added" as const })),
+    ], []);
+    expect(files).toHaveLength(16);
+    expect(files.filter((file) => file.tier === 3)).toEqual([{ path: "src-privacy/page.tsx", status: "modified", areaId: null, tier: 3 }]);
+    const inherited = files.filter((file) => file.inherited);
+    expect(inherited.map((file) => file.path)).toEqual(added);
+    expect(inherited.every((file) => file.tier === 1 && file.areaId === "docs")).toBe(true);
   });
 
   it("new files take the strictest tier of the rest of the change; they never lower it", async () => {
@@ -1740,7 +1801,7 @@ describe("the decision card and the accounts of a change", () => {
     expect(card.attention).toContain("Check failed: `npm test`.");
     expect(card.attention).toContain("Check not run: `npm run lint`.");
     expect(card.attention).toContain("Touches areas the spec did not name: docs.");
-    expect(card.attention.some((line) => line.includes("(no area)") && line.includes("`loose.txt`") && line.includes("`package.json`"))).toBe(true);
+    expect(card.attention).toContain("Existing files in no area, governed as tier 3: `loose.txt`, `package.json`.");
     expect(card.attention).toContain("Deletes `src/app.ts`.");
     expect(card.attention).toContain("New dependency: `leftpad` in `package.json`.");
     // The agent's own bullets come after the core's.

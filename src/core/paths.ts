@@ -80,9 +80,10 @@ export function governingTier(policy: Policy, repoPath: string): { areaId: strin
 
 /**
  * The area and tier new paths in no area inherit: the strictest among the spec's named areas
- * (those in the policy) and the areas of the modified and deleted paths. On a tie the first
- * named area wins, then the first modified path. None when there is no such area, when a
- * modified or deleted path is in no area, or when the strictest is tier 0.
+ * (those in the policy) and the areas of the modified and deleted paths that are in an area. On a
+ * tie the first named area wins, then the first modified path. A modified or deleted path in no area
+ * is not a source; it stays governed as tier 3 by itself. None when there is no source, or when the
+ * strictest is tier 0.
  */
 function inheritedSource(
   policy: Policy,
@@ -96,7 +97,7 @@ function inheritedSource(
   }
   for (const file of governed) {
     if (file.status !== "modified" && file.status !== "deleted") continue;
-    if (file.areaId === null) return undefined;
+    if (file.areaId === null) continue;
     sources.push({ areaId: file.areaId, tier: file.tier });
   }
   let strictest = sources[0];
