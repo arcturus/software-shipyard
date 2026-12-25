@@ -84,6 +84,8 @@ import {
   type GuidePayload,
   type GuideRole,
   type GuideSource,
+  type GithubCheck,
+  type GithubChecksState,
   type GuideVersion,
   type HandResolution,
   type ImageType,
@@ -260,6 +262,10 @@ const AUTOMATION_ACTOR: Actor = { kind: "system", id: "automation", via: "job" }
 const SCHEDULER_ACTOR: Actor = { kind: "system", id: "scheduler", via: "job" };
 /** How often the schedule's timer looks for projects whose turn has come. Turns fall on whole minutes. */
 const SCHEDULE_TICK_MS = 60_000;
+/** After a push, how long GitHub may take to report a check before a pull request counts as having none. */
+const GITHUB_CHECKS_GRACE_MS = 2 * 60_000;
+/** How long after a push a merge waits for the checks on GitHub to finish before a person is asked. */
+const GITHUB_CHECKS_LIMIT_MS = 30 * 60_000;
 /** How the activity log names each setting. */
 const AUTOMATION_LABELS: Record<AutomationSetting, string> = {
   buildOnSpecAccepted: "Build when a spec is accepted",
@@ -432,6 +438,41 @@ export class Core implements ShipyardCore {
       if (!turnBetween(project.id, intake.everyMinutes, from, minute)) continue;
       await this.startScheduledIntake(project.id, intake.everyMinutes);
     }
+    await this.recheckGithubChecks();
+  }
+
+  /**
+   * Starts `merge` again for changes whose merge waits for checks on GitHub, one per project and
+   * only when the project has no job running, so it never runs beside another job. Never throws.
+   */
+  private async recheckGithubChecks(): Promise<void> {
+    const starts: { job: Job; project: Project; handler: JobHandler }[] = [];
+    try {
+      await this.yard.exclusive(async () => {
+        if (this.scheduleTimer === undefined) return;
+        for (const project of await this.listProjects()) {
+          if (project.mode.access !== "act" || this.projectBusy(project.id)) continue;
+          for (const work of this.allWork(project.id)) {
+            const change = work.status === "in-review" ? this.changeOf(project.id, work.id) : undefined;
+            if (change?.next !== "merge" || !change.githubChecks?.waitingSince || change.held !== undefined) continue;
+            try {
+              const checked = this.checkJobInput({ projectId: project.id, type: "merge", params: { workItemId: work.id } });
+              const job = await this.createJob(checked.project, checked.input, SCHEDULER_ACTOR, {
+                manual: false,
+                detail: "started again to read the checks on GitHub",
+              });
+              starts.push({ job, project: checked.project, handler: checked.handler });
+            } catch (error) {
+              console.warn(`shipyard: could not start the merge of ${work.id} again: ${errorText(error)}`);
+            }
+            break;
+          }
+        }
+      });
+    } catch (error) {
+      console.warn(`shipyard: could not look for changes waiting for checks on GitHub: ${errorText(error)}`);
+    }
+    for (const start of starts) this.schedule(start.job, start.project, start.handler);
   }
 
   /** A scheduled turn: starts `intake`, or, when the project is busy, skips the turn and logs it. Never throws. */
@@ -1278,6 +1319,9 @@ export class Core implements ShipyardCore {
       throw new ShipyardError("invalid", "keepBranch must be true or false.");
     }
     const keepBranch = input.keepBranch === true;
+    if (input.confirmChecks !== undefined && typeof input.confirmChecks !== "boolean") {
+      throw new ShipyardError("invalid", "confirmChecks must be true or false.");
+    }
     // Keeping a branch is the owner's action, in the web app. An agent always gets the plain reject.
     if (keepBranch) ownerOnly(actor, "keep the branch of a rejected change");
     return this.yard.exclusive(async () => {
@@ -1363,6 +1407,7 @@ export class Core implements ShipyardCore {
         if (!change || change.itemId !== item.id || change.next !== "decision") {
           throw new ShipyardError("conflict", "This change is no longer the one waiting for a decision. It can be rejected.");
         }
+        if (input.confirmChecks !== true) await this.refuseUnconfirmedChecks(projectId, item, change);
         const merged: QueueItem = { ...item, status: "accepted", decision: clean({ by: actor, at, note, edited: false, mode }) };
         // A conflict recorded by an earlier attempt does not describe what merges now.
         const recorded = change.conflict;
@@ -3102,7 +3147,9 @@ export class Core implements ShipyardCore {
           this.yard.writeJson({ ...record, baseCommit }, ".state", "builds", project.id, `${work.id}.json`);
         }
         const after = existing.sentBack
-          ? `the shipyard sent it back (${existing.sentBack.reason === "conflict" ? "a conflict with" : "checks failing after merging"} \`${existing.sentBack.target}\`)`
+          ? existing.sentBack.reason === "github-checks"
+            ? "the shipyard sent it back (checks failing on GitHub)"
+            : `the shipyard sent it back (${existing.sentBack.reason === "conflict" ? "a conflict with" : "checks failing after merging"} \`${existing.sentBack.target}\`)`
           : `review round ${existing.reviews.length}`;
         // Earlier accounts are kept as they were written; this round's is added after them.
         const accounts = [...(existing.accounts ?? []), entry];
@@ -3116,6 +3163,7 @@ export class Core implements ShipyardCore {
         // The send-back is answered, and an earlier update no longer describes the head.
         delete change.sentBack;
         delete change.update;
+        delete change.githubChecks;
         // So is a conflict the owner asked an agent to resolve, and the branch state read for the old head.
         delete change.conflict;
         delete change.branchState;
@@ -3641,6 +3689,15 @@ export class Core implements ShipyardCore {
         }
       }
       if (blockedNow) tier = 3;
+      // Before merging on its own, the checks GitHub runs on the pull request must pass.
+      if (tier === 1 && project.mode.access === "act") {
+        const gate = await this.githubChecksGate(project, work, change, actor);
+        if (gate === "wait" || gate === "sent-back") return { merged: false, change };
+        if (gate === "escalated") {
+          tier = 2;
+          if (byFiles) reasons.push({ code: "escalated", text: `it was escalated to a person: ${oneLine(change.escalated ?? "")}` });
+        }
+      }
       change.files = now;
       change.tier = tier;
       if (reasons.length > 0) change.tierReasons = reasons;
@@ -3695,6 +3752,114 @@ export class Core implements ShipyardCore {
       await this.yard.commit(`item.proposed ${project.id}/${item.id} by ${describe(actor)}`);
       return { merged: false, change };
     });
+  }
+
+  /**
+   * The checks GitHub reports for a change's head commit, before it merges on its own. Running (or
+   * none reported yet, within the grace period): stores `githubChecks.waitingSince` and keeps
+   * `next: "merge"`; the merge job ends and the schedule's tick starts it again. Past the limit, or
+   * failed at the round limit: escalated. Failed: sent back to `revise`. Passed or none: "go". A host
+   * that cannot read checks reports none. Call only while holding the yard's lock. Mutates `change`.
+   */
+  private async githubChecksGate(project: Project, work: WorkItem, change: WorkChange, actor: Actor): Promise<"go" | "wait" | "sent-back" | "escalated"> {
+    const host = this.changeHost;
+    const pr = change.pr;
+    if (!pr || !host?.getChecks) return "go";
+    const ref = { type: "work" as const, id: work.id };
+    const earlier = change.githubChecks?.headCommit === change.headCommit ? change.githubChecks : undefined;
+    // From the push: the update's checks (which push it) or the latest account (a build or revision, pushed then).
+    const pushed = change.update?.commit === change.headCommit ? change.update.checkedAt : change.accounts?.at(-1)?.at;
+    const since = earlier?.waitingSince ?? pushed ?? this.iso();
+    const elapsed = this.now().getTime() - Date.parse(since);
+    let checks: GithubCheck[] = [];
+    let unreadable: string | undefined;
+    try {
+      const read = await host.getChecks(pr);
+      // Checks of another commit (GitHub has not seen the push yet) say nothing about this one.
+      if (read.headCommit === change.headCommit) checks = read.checks;
+    } catch (error) {
+      unreadable = errorText(error);
+    }
+    const names = (list: GithubCheck[]) => list.map((check) => `\`${check.name}\``).join(", ");
+    const failed = checks.filter((check) => check.state === "failed");
+    const running = checks.filter((check) => check.state === "running");
+
+    if (failed.length > 0) {
+      for (const check of failed) {
+        if (!host.failedLog) break;
+        try {
+          const tail = await host.failedLog(pr, check);
+          if (tail?.trim()) check.logTail = tail;
+        } catch (error) {
+          check.logTail = `(The failed log could not be read: ${errorText(error)})`;
+        }
+      }
+      change.githubChecks = { headCommit: change.headCommit, checks };
+      const why = `${failed.length} of ${checks.length} check(s) on GitHub failed on ${change.headCommit.slice(0, 12)}: ${names(failed)}.`;
+      this.record({ actor, projectId: project.id, action: "change.github-checks-failed", subject: work.id, ref, detail: why });
+      if (roundsUsed(change) + 1 > MAX_REVIEW_ROUNDS) {
+        change.escalated = `${why} The change has already used ${roundsUsed(change)} of ${MAX_REVIEW_ROUNDS} rounds, so it is not sent back again. A person has to decide.`;
+        return "escalated";
+      }
+      const target = await this.mergeTarget(project, project.repo.path ?? "", work.id).catch(() => "the target branch");
+      const sentBack: SentBack = { reason: "github-checks", at: this.iso(), target, targetCommit: change.headCommit, files: [], checks: [], githubChecks: failed };
+      await this.sendBack(project.id, work, change, sentBack, why, actor);
+      return "sent-back";
+    }
+    if (running.length === 0 && unreadable === undefined && (checks.length > 0 || elapsed >= GITHUB_CHECKS_GRACE_MS)) {
+      change.githubChecks = { headCommit: change.headCommit, checks };
+      if (checks.length > 0) {
+        this.record({
+          actor,
+          projectId: project.id,
+          action: "change.github-checks-passed",
+          subject: work.id,
+          ref,
+          detail: `${checks.length} check(s) passed on GitHub on ${change.headCommit.slice(0, 12)}: ${names(checks)}`,
+        });
+      }
+      return "go";
+    }
+    if (elapsed > GITHUB_CHECKS_LIMIT_MS) {
+      const minutes = GITHUB_CHECKS_LIMIT_MS / 60_000;
+      change.githubChecks = { headCommit: change.headCommit, checks };
+      change.escalated = running.length
+        ? `${running.length} check(s) on GitHub did not finish within ${minutes} minutes of the push: ${names(running)}. The change was not merged. A person has to decide.`
+        : `The checks on GitHub could not be read within ${minutes} minutes of the push: ${unreadable ?? "none were reported"} The change was not merged. A person has to decide.`;
+      return "escalated";
+    }
+    const waiting: GithubChecksState = { headCommit: change.headCommit, checks, waitingSince: since };
+    if (JSON.stringify(waiting) !== JSON.stringify(change.githubChecks)) {
+      change.githubChecks = waiting;
+      this.saveChange(project.id, change);
+      await this.yard.commit(`change.github-checks-waiting ${project.id}/${work.id}`);
+    }
+    return "wait";
+  }
+
+  /**
+   * When the owner (or an agent) accepts a change: refuses while checks on GitHub for its head commit
+   * failed or are still running, naming them, unless `confirmChecks` was given. Checks that cannot be
+   * read do not stop the accept. Call only while holding the yard's lock.
+   */
+  private async refuseUnconfirmedChecks(projectId: string, item: QueueItem, change: WorkChange): Promise<void> {
+    const host = this.changeHost;
+    if (!change.pr || !host?.getChecks) return;
+    const read = await host.getChecks(change.pr).catch(() => undefined);
+    if (!read || read.headCommit !== change.headCommit) return;
+    change.githubChecks = { headCommit: read.headCommit, checks: read.checks };
+    const failed = read.checks.filter((check) => check.state === "failed").map((check) => `\`${check.name}\``);
+    const running = read.checks.filter((check) => check.state === "running").map((check) => `\`${check.name}\``);
+    if (failed.length === 0 && running.length === 0) return;
+    this.saveChange(projectId, change);
+    item.payload = changePayload(change);
+    this.saveItem(item);
+    await this.yard.commit(`change.github-checks ${projectId}/${change.workItemId}`);
+    const parts = [...(failed.length ? [`failed: ${failed.join(", ")}`] : []), ...(running.length ? [`still running: ${running.join(", ")}`] : [])];
+    throw new ShipyardError(
+      "conflict",
+      `Checks on GitHub for ${change.pr.url} ${parts.join("; ")}. Nothing was merged. Confirm to merge it anyway (confirmChecks).`,
+    );
   }
 
   /**
@@ -4057,6 +4222,8 @@ export class Core implements ShipyardCore {
         // The adopt task ended without recording its checks: the head stays as it was, and the change goes back to a person.
         const how = job.status === "succeeded" ? "ended without recording the checks" : job.status === "cancelled" ? "was cancelled" : "failed";
         await this.handBackHandResolution(project.id, change, job, `The adopt task ${how}${job.error ? `: ${job.error}` : "."}`, [], pipeline);
+      } else if (job.type === "merge" && job.status === "succeeded" && change.next === "merge" && change.githubChecks?.waitingSince) {
+        // The merge waits for checks on GitHub without holding a slot: the schedule's tick starts it again.
       } else if (change.next !== null && change.next !== "decision") {
         const next = change.next;
         if (job.status !== "succeeded") {
@@ -6126,6 +6293,7 @@ function changePayload(change: WorkChange): ChangePayload {
     card: change.card,
     lengthOverruns: change.lengthOverruns,
     tierReasons: change.tierReasons,
+    githubChecks: change.githubChecks,
   });
 }
 

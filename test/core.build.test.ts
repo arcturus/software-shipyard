@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
   ShipyardError,
@@ -10,11 +10,13 @@ import {
   TooLongError,
   createCore,
   lengthCeiling,
+  shutdownCore,
   tighten,
   type Actor,
   type ChangeHost,
   type ChangePayload,
   type CheckResult,
+  type GithubCheck,
   type GuidePayload,
   type GuideSource,
   type Job,
@@ -2062,5 +2064,186 @@ describe("guides in the chain", () => {
     const workItemId = await readyWork(["docs"]);
     const { job } = await build(workItemId, { "docs/readme.md": "# Better\n" });
     expect(job.guides).toBeUndefined();
+  });
+});
+
+describe("checks on GitHub before a merge", () => {
+  const MINUTE = 60_000;
+  const RUN = "https://github.com/acme/ship/actions/runs/9/job/1";
+  const running: GithubCheck = { name: "ci / test", state: "running", url: RUN };
+  const green: GithubCheck = { name: "ci / test", state: "passed", url: RUN };
+  const red: GithubCheck = { name: "ci / test", state: "failed", url: RUN, workflowPath: ".github/workflows/ci.yml" };
+  let clock: number;
+
+  /** GitHub with checks: `checks` answers for the pull request's head commit; `reads` lists the commits asked about. */
+  class ChecksHost extends FakeHost {
+    checks: (head: string) => GithubCheck[] = () => [];
+    reads: string[] = [];
+    logs = new Map<string, string>();
+    async getChecks(pr: PullRequestRef) {
+      const head = this.remote.get(this.prs.get(pr.number)!.head)!;
+      this.reads.push(head);
+      return { headCommit: head, checks: structuredClone(this.checks(head)) };
+    }
+    async failedLog(_pr: PullRequestRef, check: GithubCheck) {
+      return this.logs.get(check.name);
+    }
+  }
+
+  async function withChecksHost(): Promise<ChecksHost> {
+    await shutdownCore(core);
+    // Only the schedule's timer is fake; jobs, git and polling run on real time.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    clock = Date.UTC(2026, 11, 25, 10);
+    const gh = new ChecksHost();
+    gh.remote.set("main", git(["rev-parse", "main"]));
+    host = gh;
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers, changeHost: gh, now: () => new Date(clock) });
+    await core.updateProject("ship", { repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" } }, owner);
+    return gh;
+  }
+
+  afterEach(async () => {
+    await shutdownCore(core);
+    vi.useRealTimers();
+  });
+
+  /** Moves the clock and the schedule's timer on, then waits for any job the tick started to finish. */
+  async function tick(minutes = 1): Promise<void> {
+    const before = (await core.listJobs({ projectId: "ship" })).length;
+    clock += minutes * MINUTE;
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    for (let i = 0; i < 50 && (await core.listJobs({ projectId: "ship" })).length === before; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    await settle();
+  }
+
+  /** Job types, sorted: the frozen clock gives every job the same start time. */
+  const typesSorted = async (): Promise<string[]> => (await jobTypes()).sort();
+  const actions = async (): Promise<string[]> => (await core.listActivity({ projectId: "ship", limit: 500 })).map((entry) => entry.action);
+
+  it("a running check holds a tier 1 change without holding a slot, and it merges once the check passed", async () => {
+    const gh = await withChecksHost();
+    gh.checks = () => [running];
+    const workItemId = await readyWork(["docs"]);
+    const { change, job } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(job.status).toBe("succeeded");
+    expect(await typesSorted()).toEqual(["build", "merge", "open-pr", "review"]);
+    expect((await core.listJobs({ projectId: "ship" })).find((entry) => entry.type === "merge")).toMatchObject({ status: "succeeded" });
+    expect(change!.next).toBe("merge");
+    expect(change!.githubChecks).toMatchObject({ headCommit: change!.headCommit, checks: [running] });
+    expect(change!.githubChecks!.waitingSince).toBeDefined();
+    expect(gh.calls).not.toContain("merge 1");
+    expect(await status(workItemId)).toBe("in-review");
+
+    // Meanwhile another job of the project can start.
+    const other = await core.createWorkItem("ship", { title: "Other", intent: "x" }, owner);
+    run = async () => ({ summary: "shaped" });
+    const shape = await core.startJob({ projectId: "ship", type: "shape", budgetUsd: 1, params: { workItemId: other.id } }, owner);
+    expect((await waitForJob(shape.id)).status).toBe("succeeded");
+
+    // Still running at the next tick: read again, still not merged.
+    await tick();
+    expect(gh.reads.length).toBe(2);
+    expect(gh.calls).not.toContain("merge 1");
+
+    gh.checks = () => [green];
+    await tick();
+    expect(gh.calls).toContain("merge 1");
+    expect(await status(workItemId)).toBe("done");
+    expect(await actions()).toContain("change.github-checks-passed");
+    const merges = (await core.listJobs({ projectId: "ship" })).filter((entry) => entry.type === "merge");
+    expect(merges.filter((entry) => entry.startedBy.kind === "system" && entry.startedBy.id === "scheduler")).toHaveLength(2);
+  });
+
+  it("a failed check sends the change back to revise; after the review the checks of the new head are read", async () => {
+    const gh = await withChecksHost();
+    let failing: string | undefined;
+    gh.checks = (head) => {
+      failing ??= head;
+      return head === failing ? [red] : [green];
+    };
+    gh.logs.set("ci / test", "FAIL src/lib/client.test.ts: Promise resolution is still pending");
+    const workItemId = await readyWork(["docs"]);
+    await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(await typesSorted()).toEqual(["build", "merge", "merge", "open-pr", "review", "review", "revise"]);
+    const change = await changeOf(workItemId);
+    expect(change.sendBacks).toHaveLength(1);
+    expect(change.sendBacks![0]).toMatchObject({
+      reason: "github-checks",
+      targetCommit: failing,
+      githubChecks: [{ name: "ci / test", url: RUN, workflowPath: ".github/workflows/ci.yml", logTail: "FAIL src/lib/client.test.ts: Promise resolution is still pending" }],
+    });
+    expect(gh.reads).toEqual([failing, change.headCommit]);
+    expect(change.headCommit).not.toBe(failing);
+    expect(change.reviews.at(-1)!.headCommit).toBe(change.headCommit);
+    expect(gh.calls).toContain("merge 1");
+    expect(await status(workItemId)).toBe("done");
+    const logged = await actions();
+    expect(logged).toContain("change.github-checks-failed");
+    expect(logged).toContain("change.sent-back");
+    expect(logged).toContain("change.github-checks-passed");
+  });
+
+  it("at the round limit a failed check escalates the change, naming the check, and it is not merged", async () => {
+    const gh = await withChecksHost();
+    gh.checks = () => [red];
+    reviewOf = (round) => (round === 1 ? fail : pass);
+    const workItemId = await readyWork(["docs"]);
+    const { change, item } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(await typesSorted()).toEqual(["build", "merge", "merge", "open-pr", "review", "review", "review", "revise", "revise"]);
+    expect(change!.sendBacks).toHaveLength(1);
+    expect(change!.next).toBe("decision");
+    expect(change!.escalated).toMatch(/check\(s\) on GitHub failed .*`ci \/ test`.*A person has to decide\./);
+    expect(change!.tierReasons?.some((reason) => reason.code === "escalated" && reason.text.includes("ci / test"))).toBe(true);
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    expect(gh.calls).not.toContain("merge 1");
+  });
+
+  it("a pull request with no checks merges as today, once the grace period has passed", async () => {
+    const gh = await withChecksHost();
+    const workItemId = await readyWork(["docs"]);
+    const { change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(change!.githubChecks).toMatchObject({ checks: [] });
+    expect(gh.calls).not.toContain("merge 1");
+    await tick(2);
+    expect(gh.calls).toContain("merge 1");
+    expect(await status(workItemId)).toBe("done");
+    expect(await actions()).not.toContain("change.github-checks-passed");
+  });
+
+  it("a check still running past the limit escalates the change, naming that check", async () => {
+    const gh = await withChecksHost();
+    gh.checks = () => [running, { ...green, name: "lint" }];
+    const workItemId = await readyWork(["docs"]);
+    await build(workItemId, { "docs/readme.md": "# Better\n" });
+    await tick(31);
+    const change = await changeOf(workItemId);
+    expect(change.next).toBe("decision");
+    expect(change.escalated).toContain("did not finish within 30 minutes of the push: `ci / test`.");
+    expect(change.escalated).not.toContain("lint");
+    expect(change.githubChecks?.waitingSince).toBeUndefined();
+    expect(gh.calls).not.toContain("merge 1");
+    // Escalated: the tick starts nothing more.
+    const jobs = (await core.listJobs({ projectId: "ship" })).length;
+    await tick();
+    expect((await core.listJobs({ projectId: "ship" })).length).toBe(jobs);
+  });
+
+  it("the owner's accept is refused while checks failed or run, naming them, and merges once confirmed", async () => {
+    const gh = await withChecksHost();
+    gh.checks = () => [red, { ...running, name: "ci / build" }];
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    const refused = await expectCode(core.decideQueueItem("ship", item!.id, { decision: "accept" }, owner), "conflict");
+    expect(refused.message).toContain("failed: `ci / test`");
+    expect(refused.message).toContain("still running: `ci / build`");
+    expect(gh.calls).not.toContain("merge 1");
+    expect((await core.getQueueItem("ship", item!.id)).status).toBe("pending");
+    expect((await changeOf(workItemId)).githubChecks?.checks.map((check) => check.state)).toEqual(["failed", "running"]);
+
+    const accepted = await core.decideQueueItem("ship", item!.id, { decision: "accept", confirmChecks: true }, owner);
+    expect(accepted.status).toBe("accepted");
+    expect(gh.calls).toContain("merge 1");
   });
 });

@@ -217,6 +217,95 @@ describe("gh change host", () => {
     await conflict(failing.deleteBranch("acme/demo", "shipyard/w-1"), /could not delete the branch shipyard\/w-1 of acme\/demo\. HTTP 422/);
   });
 
+  describe("reading a pull request's checks", () => {
+    const CHECKS_ARGS = ["pr", "view", "7", "--repo", "acme/demo", "--json", "headRefOid,statusCheckRollup"];
+    const RUN = "https://github.com/acme/demo/actions/runs/123/job/456";
+    const run = (name: string, status: string, conclusion: string | null, url = RUN) => ({
+      __typename: "CheckRun",
+      name,
+      workflowName: "ci",
+      status,
+      conclusion,
+      detailsUrl: url,
+    });
+    const status = (context: string, state: string) => ({ __typename: "StatusContext", context, state, targetUrl: `https://ci.example/${context}` });
+    const rollup = (entries: unknown[] | null) => JSON.stringify({ headRefOid: SHA, statusCheckRollup: entries });
+    const host = (entries: unknown[] | null, workflow = ".github/workflows/ci.yml") => {
+      const rec = recorder((call) => (call.args[0] === "api" ? JSON.stringify({ path: workflow }) : rollup(entries)));
+      return { host: createGhChangeHost({ exec: rec.exec }), calls: rec.calls };
+    };
+
+    it("all passed", async () => {
+      const { host: h, calls } = host([run("test", "COMPLETED", "SUCCESS"), status("deploy/preview", "SUCCESS")]);
+      expect(await h.getChecks!(pr)).toEqual({
+        headCommit: SHA,
+        checks: [
+          { name: "ci / test", state: "passed", url: RUN },
+          { name: "deploy/preview", state: "passed", url: "https://ci.example/deploy/preview" },
+        ],
+      });
+      expect(calls).toEqual([{ file: "gh", args: CHECKS_ARGS, options: { cwd: tmpdir() } }]);
+    });
+
+    it("one failed, with the workflow file of its run", async () => {
+      const { host: h, calls } = host([run("test", "COMPLETED", "FAILURE"), run("lint", "COMPLETED", "SUCCESS", "https://github.com/acme/demo/actions/runs/124/job/1")]);
+      const { checks } = await h.getChecks!(pr);
+      expect(checks).toEqual([
+        { name: "ci / test", state: "failed", url: RUN, workflowPath: ".github/workflows/ci.yml" },
+        { name: "ci / lint", state: "passed", url: "https://github.com/acme/demo/actions/runs/124/job/1" },
+      ]);
+      expect(calls[1]!.args).toEqual(["api", "-X", "GET", "repos/acme/demo/actions/runs/123"]);
+      expect(calls).toHaveLength(2);
+    });
+
+    it("some running: queued, in progress and pending statuses", async () => {
+      const { host: h } = host([run("test", "IN_PROGRESS", null), run("build", "QUEUED", ""), status("ext", "PENDING"), run("lint", "COMPLETED", "SUCCESS")]);
+      expect((await h.getChecks!(pr)).checks.map((check) => check.state)).toEqual(["running", "running", "running", "passed"]);
+    });
+
+    it("none reported", async () => {
+      expect(await host(null).host.getChecks!(pr)).toEqual({ headCommit: SHA, checks: [] });
+      expect(await host([]).host.getChecks!(pr)).toEqual({ headCommit: SHA, checks: [] });
+    });
+
+    it("skipped and neutral count as passed", async () => {
+      const { host: h } = host([run("a", "COMPLETED", "SKIPPED"), run("b", "COMPLETED", "NEUTRAL")]);
+      expect((await h.getChecks!(pr)).checks.map((check) => check.state)).toEqual(["passed", "passed"]);
+    });
+
+    it("cancelled and timed out count as failed, as does a failing status", async () => {
+      const { host: h } = host([run("a", "COMPLETED", "CANCELLED"), run("b", "COMPLETED", "TIMED_OUT"), status("ext", "ERROR")]);
+      expect((await h.getChecks!(pr)).checks.map((check) => check.state)).toEqual(["failed", "failed", "failed"]);
+    });
+
+    it("ignores a workflow path that is not a plain file path, and a check run of another repository", async () => {
+      const odd = host([run("test", "COMPLETED", "FAILURE")], "../../etc/passwd");
+      expect((await odd.host.getChecks!(pr)).checks[0]!.workflowPath).toBeUndefined();
+      const other = host([run("test", "COMPLETED", "FAILURE", "https://github.com/evil/repo/actions/runs/1/job/2")]);
+      expect((await other.host.getChecks!(pr)).checks[0]!.workflowPath).toBeUndefined();
+      expect(other.calls).toHaveLength(1);
+    });
+
+    it("reads the failed log of an Actions check, cut to its last 4000 characters", async () => {
+      const { exec, calls } = recorder(() => `${"x".repeat(5000)}END`);
+      const h = createGhChangeHost({ exec });
+      const log = await h.failedLog!(pr, { name: "ci / test", state: "failed", url: RUN });
+      expect(log).toHaveLength(4000);
+      expect(log!.endsWith("END")).toBe(true);
+      expect(calls[0]!.args).toEqual(["run", "view", "123", "--repo", "acme/demo", "--log-failed"]);
+      expect(await h.failedLog!(pr, { name: "ext", state: "failed", url: "https://ci.example/ext" })).toBeUndefined();
+      expect(calls).toHaveLength(1);
+    });
+
+    it("refuses a bad pull request and reports what gh said", async () => {
+      const { host: h, calls } = host([]);
+      await expect(h.getChecks!({ ...pr, number: 0 })).rejects.toThrow(ShipyardError);
+      expect(calls).toEqual([]);
+      const failing = createGhChangeHost({ exec: recorder(() => new Error("HTTP 502")).exec });
+      await conflict(failing.getChecks!(pr), /could not read the checks of pull request #7 of acme\/demo\. HTTP 502/);
+    });
+  });
+
   it("refuses bad names before running anything", async () => {
     const { exec, calls } = recorder();
     const host = createGhChangeHost({ exec });

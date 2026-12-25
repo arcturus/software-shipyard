@@ -1429,6 +1429,50 @@ export function seed(empty: boolean): MockState {
     chainJob("job-20261205-rev051", "skiff", "review", SEARCH, "2026-12-05T13:11:00.000Z", { budget: 0.5, spent: 0.46, summary: "Round 1: changes requested. 1 blocking finding, 1 of 3 criteria not met." }),
   );
 
+  // Bookmarks: tier 1, review passed, and the merge waits for the checks GitHub runs on the pull request.
+  const MARKS = "w-20261205-mark01";
+  const MARKS_HEAD = "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70";
+  work.push({
+    ...lanternWork(MARKS, "Bookmark a page", "Readers want to come back to a page later.", "in-review", { specItemId: "q-20261205-spec16", createdAt: "2026-12-05T14:00:00.000Z", updatedAt: "2026-12-05T14:31:00.000Z" }),
+    projectId: "skiff",
+  });
+  specs[MARKS] = lanternSpec(MARKS, "q-20261205-spec16", "## What changes\n\nA bookmark button keeps the current page.", ["The bookmark button keeps the current page."], ["reader"], 1);
+  changes[MARKS] = {
+    workItemId: MARKS,
+    branch: `shipyard/${MARKS}`,
+    baseCommit: LANTERN_COMMIT,
+    headCommit: MARKS_HEAD,
+    files: [{ path: "app/reader/Bookmark.tsx", status: "added", areaId: "reader", tier: 1 }],
+    tier: 1,
+    checks: [{ command: "npm test", ok: true, exitCode: 0, durationMs: 9100, outputTail: " Tests  99 passed (99)\n" }],
+    outsideSpec: [],
+    pr: { repo: "sample/skiff", number: 3, url: "https://github.com/sample/skiff/pull/3" },
+    reviews: [
+      reviewRound(1, "job-20261205-rev061", "2026-12-05T14:25:00.000Z", MARKS_HEAD, "The bookmark button keeps the page, with a test.", [], [
+        { criterion: "The bookmark button keeps the current page.", met: true, evidence: "Bookmark.tsx and its test." },
+      ]),
+    ],
+    githubChecks: {
+      headCommit: MARKS_HEAD,
+      waitingSince: "2026-12-05T14:21:00.000Z",
+      checks: [
+        { name: "ci / test", state: "running", url: "https://github.com/sample/skiff/actions/runs/812/job/1" },
+        { name: "ci / lint", state: "passed", url: "https://github.com/sample/skiff/actions/runs/812/job/2" },
+      ],
+    },
+    account: "## What I did\n\nAdded a bookmark button to the reader.",
+    next: "merge",
+    budgetUsd: 2,
+    spentUsd: 0.71,
+    updatedAt: "2026-12-05T14:31:00.000Z",
+  };
+  jobs.push(
+    chainJob("job-20261205-bld061", "skiff", "build", MARKS, "2026-12-05T14:10:00.000Z", { by: OWNER, budget: 2, spent: 0.5, summary: "Built \"Bookmark a page\": 1 file changed, 1 check passed, governing tier 1." }),
+    chainJob("job-20261205-opr061", "skiff", "open-pr", MARKS, "2026-12-05T14:21:00.000Z", { summary: "Opened pull request #3: https://github.com/sample/skiff/pull/3" }),
+    chainJob("job-20261205-rev061", "skiff", "review", MARKS, "2026-12-05T14:22:00.000Z", { budget: 1.5, spent: 0.21, summary: "Round 1: passed. No findings, 1 of 1 criteria met." }),
+    chainJob("job-20261205-mrg061", "skiff", "merge", MARKS, "2026-12-05T14:31:00.000Z", { summary: "\"Bookmark a page\" is waiting for checks on GitHub: ci / test. The merge is tried again on the schedule's next tick; this job ends meanwhile." }),
+  );
+
   // Keyboard shortcut: built before the project had a GitHub address, so no pull request (local flow).
   const KEYS = "w-20261203-keys01";
   work.push(

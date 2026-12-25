@@ -59,8 +59,13 @@ export function createMergeHandler(deps: { runner: CommandRunner }): JobHandler 
         const why =
           sent.reason === "conflict"
             ? `merging ${sent.target} into it conflicts in ${plural(sent.files.length, "file")}: ${sent.files.join(", ")}`
-            : `after merging ${sent.target} into it, ${plural(sent.checks.length, "command")} failed: ${sent.checks.map((check) => check.command).join(", ")}`;
+            : sent.reason === "github-checks"
+              ? `${plural(sent.githubChecks?.length ?? 0, "check")} failed on GitHub: ${(sent.githubChecks ?? []).map((check) => check.name).join(", ")}`
+              : `after merging ${sent.target} into it, ${plural(sent.checks.length, "command")} failed: ${sent.checks.map((check) => check.command).join(", ")}`;
         summary = `"${item.title}" was sent back for revision: ${why}. Next: a revision, then the agent review again.${where}`;
+      } else if (change.next === "merge" && change.githubChecks?.waitingSince) {
+        const running = change.githubChecks.checks.filter((check) => check.state === "running").map((check) => check.name);
+        summary = `"${item.title}" is waiting for checks on GitHub${running.length ? `: ${running.join(", ")}` : " to be reported"}. The merge is tried again on the schedule's next tick; this job ends meanwhile.${where}`;
       } else {
         const why = change.escalated
           ? change.escalated

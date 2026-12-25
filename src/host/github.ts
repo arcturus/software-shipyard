@@ -12,7 +12,7 @@
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { z } from "zod";
-import { ShipyardError, type ChangeHost, type GuideSource, type PullRequestRef } from "../core/types.js";
+import { ShipyardError, type ChangeHost, type GithubCheck, type GuideSource, type PullRequestRef } from "../core/types.js";
 
 // ------------------------------------------------------------- validation
 
@@ -210,6 +210,39 @@ export function deleteBranchArgs(repo: string, branch: string): string[] {
   return ["api", "-X", "DELETE", `repos/${repo}/git/refs/heads/${branch}`];
 }
 
+/** The head commit and the checks of a pull request (check runs and commit statuses, as `gh pr checks` reads them). */
+export function checksArgs(pr: PullRequestRef): string[] {
+  assertPr(pr);
+  return ["pr", "view", String(pr.number), "--repo", pr.repo, "--json", "headRefOid,statusCheckRollup"];
+}
+
+/** A GitHub Actions run, for its workflow file. */
+export function runArgs(repo: string, runId: string): string[] {
+  assertRepo(repo);
+  assertRunId(runId);
+  return ["api", "-X", "GET", `repos/${repo}/actions/runs/${runId}`];
+}
+
+/** The failed steps' log of a GitHub Actions run. */
+export function failedLogArgs(repo: string, runId: string): string[] {
+  assertRepo(repo);
+  assertRunId(runId);
+  return ["run", "view", runId, "--repo", repo, "--log-failed"];
+}
+
+function assertRunId(runId: string): void {
+  if (typeof runId !== "string" || !/^[0-9]{1,20}$/.test(runId)) throw new ShipyardError("invalid", `"${String(runId)}" is not a workflow run id.`);
+}
+
+/** The run id in a GitHub Actions link of this repository, or undefined for any other check. */
+export function actionsRunId(repo: string, url: string): string | undefined {
+  const match = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/actions\/runs\/([0-9]{1,20})(?:[/?#]|$)/.exec(url);
+  return match && match[1]!.toLowerCase() === repo.toLowerCase() ? match[2] : undefined;
+}
+
+/** The failed log tail kept per check, as for the output of a check command. */
+export const FAILED_LOG_CHARS = 4000;
+
 // ------------------------------------------------------------------- host
 
 const viewSchema = z.object({
@@ -218,6 +251,46 @@ const viewSchema = z.object({
   state: z.string(),
   mergeCommit: z.object({ oid: z.string() }).nullish(),
 });
+
+const rollupSchema = z.object({
+  headRefOid: z.string().regex(/^[0-9a-f]{40,64}$/),
+  statusCheckRollup: z
+    .array(
+      z.object({
+        __typename: z.string().nullish(),
+        // CheckRun
+        name: z.string().nullish(),
+        workflowName: z.string().nullish(),
+        status: z.string().nullish(),
+        conclusion: z.string().nullish(),
+        detailsUrl: z.string().nullish(),
+        // StatusContext
+        context: z.string().nullish(),
+        state: z.string().nullish(),
+        targetUrl: z.string().nullish(),
+      }),
+    )
+    .nullish(),
+});
+
+type RollupEntry = NonNullable<z.infer<typeof rollupSchema>["statusCheckRollup"]>[number];
+
+/** Skipped and neutral count as passed; cancelled, timed out and anything else that ended badly, as failed. */
+function checkOf(entry: RollupEntry, fallbackUrl: string): GithubCheck {
+  const upper = (value: string | null | undefined) => (value ?? "").toUpperCase();
+  if (entry.__typename === "StatusContext" || (entry.context && !entry.name)) {
+    const state = upper(entry.state);
+    return {
+      name: entry.context || "(unnamed status)",
+      state: state === "SUCCESS" ? "passed" : state === "PENDING" || state === "EXPECTED" ? "running" : "failed",
+      url: entry.targetUrl || fallbackUrl,
+    };
+  }
+  const name = entry.workflowName ? `${entry.workflowName} / ${entry.name ?? "(unnamed)"}` : entry.name || "(unnamed check)";
+  const conclusion = upper(entry.conclusion);
+  const state = upper(entry.status) !== "COMPLETED" ? "running" : ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(conclusion) ? "passed" : "failed";
+  return { name, state, url: entry.detailsUrl || fallbackUrl };
+}
 
 type View = { number: number; url: string; state: "open" | "merged" | "closed"; mergeCommit?: string };
 
@@ -348,6 +421,44 @@ export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
         throw refused(`delete the branch ${branch} of ${repo}`, error);
       }
     },
+
+    async getChecks(pr) {
+      const args = checksArgs(pr);
+      let parsed: z.infer<typeof rollupSchema>;
+      try {
+        parsed = rollupSchema.parse(JSON.parse((await gh(args)).stdout));
+      } catch (error) {
+        throw refused(`read the checks of pull request #${pr.number} of ${pr.repo}`, error);
+      }
+      const checks = (parsed.statusCheckRollup ?? []).map((entry) => checkOf(entry, `${pr.url}/checks`));
+      // A failed GitHub Actions check also gets its workflow file, so the agent fixing it knows what ran.
+      const paths = new Map<string, string | undefined>();
+      for (const check of checks) {
+        const runId = check.state === "failed" ? actionsRunId(pr.repo, check.url) : undefined;
+        if (!runId) continue;
+        if (!paths.has(runId)) {
+          const found = await gh(runArgs(pr.repo, runId)).then(
+            ({ stdout }) => z.object({ path: z.string() }).parse(JSON.parse(stdout)).path.replace(/@.*$/, ""),
+            () => undefined,
+          );
+          paths.set(runId, found && isFilePath(found) ? found : undefined);
+        }
+        const workflowPath = paths.get(runId);
+        if (workflowPath) check.workflowPath = workflowPath;
+      }
+      return { headCommit: parsed.headRefOid, checks };
+    },
+
+    async failedLog(pr, check) {
+      assertPr(pr);
+      const runId = actionsRunId(pr.repo, check.url);
+      if (!runId) return undefined;
+      try {
+        return (await gh(failedLogArgs(pr.repo, runId))).stdout.slice(-FAILED_LOG_CHARS);
+      } catch (error) {
+        throw refused(`read the failed log of ${check.name} on pull request #${pr.number} of ${pr.repo}`, error);
+      }
+    },
   };
 }
 
@@ -366,6 +477,15 @@ export function assertFilePath(file: string): void {
     file.length > 300 ||
     file.split("/").some((part) => part === "." || part === "..");
   if (bad) throw new ShipyardError("invalid", `"${String(file)}" is not a file path the shipyard will read.`);
+}
+
+function isFilePath(file: string): boolean {
+  try {
+    assertFilePath(file);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function assertCommit(commit: string): void {

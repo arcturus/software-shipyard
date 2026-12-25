@@ -1095,3 +1095,37 @@ Each project has a chat with an agent, for the owner to brainstorm. A turn is a 
 - `GET /api/projects/:id/chat` returns `{ turns: { jobId, message, reply?, status, spentUsd, error?, createdAt }[] }`, that project's chat jobs, oldest first.
 - On the project page a "Chat" button fixed at the bottom right opens and closes a panel with the history, each turn's cost, a line "This chat has used $X" summing the turns, and a send box. There is no budget field. It polls while a turn runs.
 - Turns typed in a terminal into the same session are not shown. Every turn re-reads the whole session, so turns cost more as the chat grows.
+
+## Checks on GitHub before a merge
+
+These override anything above that disagrees about when a tier 1 change merges on its own and what the owner's accept does. Types: `GithubCheck`, `GithubChecks`, `GithubChecksState`, `WorkChange.githubChecks` (also on `ChangePayload`), `SentBack.reason` `"github-checks"` with `SentBack.githubChecks`, `DecideInput.confirmChecks`, and the optional `ChangeHost.getChecks` and `ChangeHost.failedLog`.
+
+### GitHub host
+
+- `getChecks(pr)` runs `gh pr view <n> --repo <repo> --json headRefOid,statusCheckRollup` and returns `{ headCommit, checks: [{ name, state, url, workflowPath? }] }`: check runs and commit statuses. A check run not completed, or a status pending or expected, is `running`; success, skipped and neutral are `passed`; everything else (failure, cancelled, timed out, an error status) is `failed`. A failed GitHub Actions check of the same repository also gets `workflowPath`, read with `gh api repos/<repo>/actions/runs/<id>`.
+- `failedLog(pr, check)` runs `gh run view <id> --repo <repo> --log-failed` for a GitHub Actions check and returns the last 4000 characters; for any other check it returns undefined.
+- A host without these methods reports no checks, so the merge goes on as before.
+
+### The wait (core)
+
+- In `finalizeChange`, after the tier is computed and only when the change would merge on its own (tier 1, project in `act`) and has a pull request, the core reads the checks. Checks reported for another commit than `headCommit` count as none.
+- **Running**, or **none reported** within 2 minutes of the push: `githubChecks` is stored with `waitingSince`, `next` stays `"merge"`, and nothing merges. The merge job ends, and the chain does not start another merge. On each schedule tick (every minute) the core starts `merge` again for one waiting change per project, only when the project has no job running, so the wait holds no slot and the re-check never runs beside another job of the project. Such a job is started by the scheduler.
+- **Past 30 minutes** from the push with a check still running (or the checks unreadable): `escalated` is set, naming the checks that did not finish, and the change goes to a person with the `escalated` tier reason. It is not merged.
+- **None reported after the grace period**: the change merges as without CI.
+- **All passed**: logged as `change.github-checks-passed`, and the change merges.
+- **Failed**: each failed check gets its failed log tail, `change.github-checks-failed` is logged, and the change is sent back (`reason: "github-checks"`, `target` the target branch, `targetCommit` the head commit, `githubChecks` the failed checks). It counts as a round. At `MAX_REVIEW_ROUNDS` it is not sent back: `escalated` names the failing checks and ends with "A person has to decide.", and the change goes to a person.
+- The revision clears `githubChecks`; after it the agent review runs again, and the next merge reads the checks of the new head commit.
+- The 2-minute grace period and the 30-minute limit are constants in `src/core/core.ts`.
+
+### The revise prompt
+
+- After a `github-checks` send-back the revise agent is told that the project's commands passed on the shipyard's machine and failed on GitHub, so the environment likely differs (runtime version, a command the workflow runs that the checks do not, a missing variable). For each failed check it gets the name, the link, the workflow file when known, and the log tail as material to analyse.
+
+### Owner accept
+
+- Accepting a `change` reads its checks first. When any failed or is still running for the head commit, the accept is refused (409) with a message naming them, the checks are stored on the change, and nothing merges, unless `confirmChecks: true` is given. Checks that cannot be read do not stop an accept. `POST /api/projects/:id/queue/:itemId/decision` accepts `confirmChecks`.
+
+### Web
+
+- The work item's pipeline lists the checks GitHub reported for the head commit with their state and link, and says "Waiting for checks on GitHub" while the merge waits. A `github-checks` send-back shows the failed checks and their logs.
+- In the review queue, "Accept and merge" on a change whose stored checks failed or still run opens a confirmation naming them; "Merge anyway" sends `confirmChecks`.

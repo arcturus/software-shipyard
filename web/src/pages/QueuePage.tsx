@@ -441,6 +441,7 @@ function ItemReviewLoaded({
   const [error, setError] = useState<Error | undefined>(undefined);
   const [decideFailed, setDecideFailed] = useState<DecideInput["decision"] | undefined>(undefined);
   const [confirmReject, setConfirmReject] = useState(false);
+  const [confirmChecks, setConfirmChecks] = useState(false);
 
   const pending = item.status === "pending";
   // The state of a pending change's branch: as just read, or else as last stored. Accept follows it.
@@ -449,6 +450,11 @@ function ItemReviewLoaded({
   // Work worth keeping: a change whose last agent review passed, or one blocked only because its target moved.
   const lastReviewPassed = change ? reviewsOf(change).at(-1)?.passed === true : false;
   const rejectNeedsConfirm = !!change && (lastReviewPassed || !!change.conflict);
+  // Checks on GitHub for the head commit that failed or still run, as last read: accepting asks to confirm.
+  const unfinishedChecks =
+    change?.githubChecks && change.githubChecks.headCommit === change.headCommit
+      ? change.githubChecks.checks.filter((c) => c.state !== "passed")
+      : [];
   const canDecide = pending && permission.allowed;
   // What was built is accepted or rejected as it is; a change cannot be edited here.
   const canEdit = canDecide && !isChange;
@@ -492,13 +498,15 @@ function ItemReviewLoaded({
     setEditing(false);
   }
 
-  async function decide(decision: DecideInput["decision"], options: { keepBranch?: boolean } = {}) {
+  async function decide(decision: DecideInput["decision"], options: { keepBranch?: boolean; confirmChecks?: boolean } = {}) {
     setBusy(decision);
     setError(undefined);
     setConfirmReject(false);
+    setConfirmChecks(false);
     const input: DecideInput = { decision };
     if (note.trim()) input.note = note.trim();
     if (decision === "reject" && options.keepBranch) input.keepBranch = true;
+    if (decision === "accept" && options.confirmChecks) input.confirmChecks = true;
     if (decision === "accept" && editing) {
       if (titleChanged) input.editedTitle = title.trim();
       if (bodyChanged) input.editedBody = body;
@@ -1106,7 +1114,7 @@ function ItemReviewLoaded({
                 {acceptBlocked ? null : (
                 <Button
                   disabled={busy !== undefined || invalid || blockedFiles.length > 0}
-                  onClick={() => void decide("accept")}
+                  onClick={() => (unfinishedChecks.length > 0 ? setConfirmChecks(true) : void decide("accept"))}
                 >
                   {busy === "accept"
                     ? change
@@ -1133,6 +1141,32 @@ function ItemReviewLoaded({
                 </Button>
                 {invalid ? <span className="field-error">A title{area ? ", a name and at least one path are" : " is"} needed.</span> : null}
               </div>
+              {change ? (
+                <Modal opened={confirmChecks} onClose={() => setConfirmChecks(false)} title="Merge with checks failing on GitHub?" size="lg">
+                  <p>
+                    <strong>These checks on GitHub have not passed for this change's head commit:</strong>
+                  </p>
+                  <ul>
+                    {unfinishedChecks.map((c, index) => (
+                      <li key={`${c.name}-${index}`}>
+                        <a href={c.url} target="_blank" rel="noreferrer noopener">
+                          {c.name} ↗
+                        </a>{" "}
+                        {c.state === "failed" ? "failed" : "is still running"}
+                      </li>
+                    ))}
+                  </ul>
+                  <p>Merging now puts the change on the target branch as it is.</p>
+                  <Group justify="flex-end" mt="md">
+                    <Button variant="subtle" disabled={busy !== undefined} onClick={() => setConfirmChecks(false)}>
+                      Cancel
+                    </Button>
+                    <Button color="danger" disabled={busy !== undefined} onClick={() => void decide("accept", { confirmChecks: true })}>
+                      Merge anyway
+                    </Button>
+                  </Group>
+                </Modal>
+              ) : null}
               {change ? (
                 <Modal
                   opened={confirmReject}

@@ -768,6 +768,34 @@ export interface ChangePayload {
    * made before reasons were recorded.
    */
   tierReasons?: TierReason[];
+  /**
+   * The checks GitHub reported for the pull request's head commit, as last read before a merge.
+   * `waitingSince` is set while the merge waits for them to finish. Absent on changes from before.
+   */
+  githubChecks?: GithubChecksState;
+}
+
+/** One check GitHub reports for a commit: a check run or a commit status. */
+export interface GithubCheck {
+  name: string;
+  /** Skipped and neutral count as passed; cancelled and timed out as failed. */
+  state: "running" | "passed" | "failed";
+  url: string;
+  /** For a GitHub Actions run: the workflow file, such as `.github/workflows/ci.yml`. */
+  workflowPath?: string;
+  /** For a failed check: the tail of its failed log, when it could be read. */
+  logTail?: string;
+}
+
+export interface GithubChecks {
+  /** The pull request's head commit, which the checks belong to. */
+  headCommit: string;
+  checks: GithubCheck[];
+}
+
+export interface GithubChecksState extends GithubChecks {
+  /** While the merge waits for running checks (or for checks to be reported): since when. */
+  waitingSince?: string;
 }
 
 /** A rule that kept a change whose files are all tier 1 from merging without a person. */
@@ -825,18 +853,21 @@ export interface ChangeUpdate {
 
 /**
  * Why the shipyard, not a review, sent a change back to the `revise` task: the target branch
- * moved, and merging it into the change conflicted, or the checks failed on the result.
+ * moved, and merging it into the change conflicted, or the checks failed on the result; or
+ * (`github-checks`) the checks GitHub ran on the pull request failed.
  */
 export interface SentBack {
-  reason: "conflict" | "checks";
+  reason: "conflict" | "checks" | "github-checks";
   at: string;
-  /** The target branch and the tip of it that was merged in. */
+  /** The target branch and the tip of it that was merged in. github-checks: the target branch and the change's head commit. */
   target: string;
   targetCommit: string;
   /** conflict: the files git could not merge. */
   files: string[];
   /** checks: the setup or check commands that failed, with their output. */
   checks: CheckResult[];
+  /** github-checks: the checks that failed on GitHub, with their links and log tails. */
+  githubChecks?: GithubCheck[];
 }
 
 /**
@@ -1124,6 +1155,11 @@ export interface DecideInput {
    * closed, but the branch (local and remote) and its worktree are kept (`WorkItem.keptBranch`).
    */
   keepBranch?: boolean;
+  /**
+   * Only on an accept of a change: merge even though checks on GitHub failed or are still running.
+   * Without it, such an accept is refused with a message naming the checks.
+   */
+  confirmChecks?: boolean;
 }
 
 /** Whether an actor may decide an item, and why not. */
@@ -1919,6 +1955,13 @@ export interface ChangeHost {
   close(pr: PullRequestRef, comment: string, options?: { keepBranch?: boolean }): Promise<void>;
   /** Deletes a branch of the shipyard (`shipyard/...`) on the remote. */
   deleteBranch(repo: string, branch: string): Promise<void>;
+  /**
+   * The checks GitHub reports for the pull request's head commit: check runs and commit statuses.
+   * A host without it is treated as reporting none.
+   */
+  getChecks?(pr: PullRequestRef): Promise<GithubChecks>;
+  /** The tail of a failed GitHub Actions check's failed log, cut to 4000 characters; undefined for other checks. */
+  failedLog?(pr: PullRequestRef, check: GithubCheck): Promise<string | undefined>;
 }
 
 export interface JobHandler {

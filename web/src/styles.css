@@ -1229,6 +1229,13 @@ details summary:hover {
 .pipeline-table td {
   vertical-align: top;
 }
+.github-checks {
+  list-style: none;
+  padding-left: 0;
+  display: grid;
+  gap: 0.25rem;
+  overflow-wrap: anywhere;
+}
 .pipeline-table .num {
   text-align: right;
 }
