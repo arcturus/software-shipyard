@@ -3249,6 +3249,23 @@ describe("the pull request description", () => {
     expect(plain).toContain("Nothing unusual.");
     expect(plain).not.toContain("BUILDER-ACCOUNT-TEXT");
   });
+
+  it("counts the screenshots of the latest job and links to the work item, with no image in it", () => {
+    const shot = { criterion: 1, caption: "The page is blue.", url: "http://127.0.0.1:4173/", viewport: "1280x800", type: "image/png" as const };
+    const proved: WorkChange = {
+      ...change,
+      proofs: [
+        { jobId: "job-build", commit: "old", at: "2026-12-05T00:00:00.000Z", shots: [{ ...shot, file: "01.png" }] },
+        { jobId: "job-revise", commit: "head", at: "2026-12-05T01:00:00.000Z", shots: [{ ...shot, file: "01.png" }, { ...shot, file: "02.png" }] },
+      ],
+    };
+    const body = pullRequestBody(work, spec(), proved, "acme/mike", "https://yard.example");
+    const line = body.split("\n").find((entry) => entry.startsWith("**Proof of work:**"))!;
+    expect(line).toContain("2 screenshots by the building agent");
+    expect(line).toContain("(https://yard.example/projects/mike/work/w-1)");
+    expect(body).not.toMatch(/!\[|\.png|\/proof\/|image\/|data:/);
+    expect(pullRequestBody(work, spec(), change, "acme/mike")).toContain("**Proof of work:** 0 screenshots");
+  });
 });
 
 describe("a change whose target moved after it reached a person", () => {

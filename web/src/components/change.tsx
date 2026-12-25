@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type {
   BranchState,
   BranchStateKind,
@@ -9,6 +9,8 @@ import type {
   CodeArea,
   DecisionCard,
   LengthOverrun,
+  ProofSet,
+  ProofShot,
   PullRequestRef,
   ReviewFinding,
   ReviewRound,
@@ -859,5 +861,105 @@ export function ChangeDiffView({
         </details>
       ))}
     </div>
+  );
+}
+
+// ---------------------------------------------------------- proof of work
+
+/**
+ * The building agent's screenshots of the change's latest build or revision, under the acceptance
+ * criterion each shows. A criterion with none says so; with none at all, the agent's note or the
+ * shipyard's reason is shown. Absent on changes from before proof was kept.
+ */
+export function ProofOfWork({ projectId, workItemId, change, criteria }: { projectId: string; workItemId: string; change: WorkChange; criteria: string[] }) {
+  const set = change.proofs?.at(-1);
+  if (!set) return null;
+  // Kept apart from the core's grouping helper: the contract is imported for types only.
+  const groups = criteria.map((criterion, index) => ({ criterion, shots: set.shots.filter((shot) => shot.criterion === index + 1) }));
+  return (
+    <section aria-label="Proof of work">
+      <h3>Proof of work</h3>
+      <p className="muted">
+        Taken by the building agent at commit <code title={set.commit}>{shortCommit(set.commit)}</code>. The shipyard checked
+        only that each is an image; the captions are the agent&apos;s.
+      </p>
+      {set.commit !== change.headCommit ? (
+        <Note tone="warn" role="status">
+          <p>
+            These screenshots are from an earlier commit: the branch is now at{" "}
+            <code title={change.headCommit}>{shortCommit(change.headCommit)}</code>.
+          </p>
+        </Note>
+      ) : null}
+      {set.shots.length === 0 ? (
+        <Note tone="info">
+          <p>
+            No screenshots. {set.noteBy === "agent" ? "The agent said: " : ""}
+            {set.note ?? "No reason was recorded."}
+          </p>
+        </Note>
+      ) : (
+        <ol className="proof-criteria">
+          {groups.map((group, index) => (
+            <li key={index}>
+              <p>{group.criterion}</p>
+              {group.shots.length === 0 ? (
+                <p className="muted">No screenshot shows this criterion.</p>
+              ) : (
+                group.shots.map((shot) => <ProofImage key={shot.file} projectId={projectId} workItemId={workItemId} set={set} shot={shot} />)
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
+      {set.skipped?.length ? (
+        <Note tone="warn">
+          <p>These screenshots were not kept:</p>
+          <ul>
+            {set.skipped.map((entry, index) => (
+              <li key={index}>
+                <code>{entry.file}</code>: {entry.reason}
+              </li>
+            ))}
+          </ul>
+        </Note>
+      ) : null}
+    </section>
+  );
+}
+
+function ProofImage({ projectId, workItemId, set, shot }: { projectId: string; workItemId: string; set: ProofSet; shot: ProofShot }) {
+  const [url, setUrl] = useState<string | undefined>(undefined);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  useEffect(() => {
+    let current: string | undefined;
+    let live = true;
+    api.proofImageUrl(projectId, workItemId, set.jobId, shot.file).then(
+      (made) => {
+        if (live) setUrl((current = made));
+        else URL.revokeObjectURL(made);
+      },
+      (e: unknown) => live && setError(e instanceof Error ? e : new Error(String(e))),
+    );
+    return () => {
+      live = false;
+      if (current) URL.revokeObjectURL(current);
+    };
+  }, [projectId, workItemId, set.jobId, shot.file]);
+  return (
+    <figure className="body-box">
+      {url ? (
+        <a href={url} target="_blank" rel="noreferrer" title="Open at full size">
+          <img src={url} alt={shot.caption} style={{ maxWidth: "100%" }} />
+        </a>
+      ) : null}
+      {error ? <ErrorNote error={error} /> : null}
+      <figcaption>
+        {shot.caption}{" "}
+        <span className="muted">
+          ({shot.url || "no address given"}, {shot.viewport || "window size not given"})
+        </span>
+      </figcaption>
+    </figure>
   );
 }

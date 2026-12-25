@@ -728,6 +728,37 @@ describe("the sandboxed shell", () => {
     expect(HOST_BROWSER).toMatch(/If no browser is installed, say so in `notes`/);
   });
 
+  it("names the proof folder in build and revise instructions only with the sandbox and local sockets on, and hands the proof to the core", async () => {
+    const dir = "/tmp/shipyard-proof/job-1";
+    const shot = { file: "home.png", criterion: 1, caption: "The form refuses -1.", url: "http://127.0.0.1:4173/", viewport: "1280x800" };
+    for (const [project, on] of [[{}, false], [{ sandbox }, false], [{ sandbox: { ...sandbox, localSockets: true } }, true]] as const) {
+      const seen: WorkerTask[] = [];
+      const stub = setup(writingWorker([{ files: { "src/api/jobs.ts": "x" }, output: output({ proof: [shot] }) }], seen), { project });
+      // The core sets the folder only when both are on; the instructions check again.
+      stub.ctx.proofDir = dir;
+      await handler(fakeRunner().runner).run(stub.ctx);
+      expect(seen[0]!.instructions.includes(dir)).toBe(on);
+      expect(seen[0]!.instructions.includes("`proofNote`")).toBe(on);
+      expect(stub.submitted[0]!.proof).toEqual([shot]);
+      const revise = reviseInstructions({
+        project: stub.project,
+        item: workItem("w-1"),
+        spec: spec(),
+        areas: [],
+        review: { round: 1, jobId: "j-1", at: "2026-12-20T00:00:00Z", headCommit: "abc", passed: false, summary: "Fix it.", findings: [], criteria: [] },
+        cited: [],
+        decisions: [],
+        allowedDomains: stub.ctx.allowedDomains,
+        proofDir: dir,
+      });
+      expect(revise.includes(dir)).toBe(on);
+    }
+    const stub = setup(createFakeWorker(), { project: { sandbox: { ...sandbox, localSockets: true } } });
+    const without = buildInstructions({ project: stub.project, item: workItem("w-1"), spec: spec(), areas: [], cited: [], decisions: [], rejected: [], allowedDomains: [] });
+    expect(without).not.toContain("shipyard-proof");
+    expect(buildJsonSchema).toMatchObject({ properties: { proof: { type: "array" }, proofNote: { type: "string" } } });
+  });
+
   it("says when no host can be reached", () => {
     const stub = setup(createFakeWorker(), { project: { sandbox: { enabled: true, allowedDomains: [] } } });
     const text = buildInstructions({ project: stub.project, item: workItem("w-1"), spec: spec(), areas: [], cited: [], decisions: [], rejected: [], allowedDomains: stub.ctx.allowedDomains });

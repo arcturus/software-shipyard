@@ -19,6 +19,7 @@ import {
   type StagedImage,
 } from "../core/types.js";
 import {
+  PROOF_RETURN,
   SANDBOX_CLAIMS,
   buildOutputSchema,
   cardInstruction,
@@ -26,6 +27,7 @@ import {
   list,
   memoryBlock,
   memoryForSpec,
+  proofFolder,
   sandboxLines,
   sandboxOf,
   type BuildDeps,
@@ -94,6 +96,8 @@ export function reviseInstructions(input: {
   images?: readonly StagedImage[];
   /** The project's effective hosts (`JobContext.allowedDomains`). */
   allowedDomains: readonly string[];
+  /** The job's proof folder (`JobContext.proofDir`). */
+  proofDir?: string;
   marker?: string;
 }): string {
   const { project, item, spec, areas, review } = input;
@@ -174,7 +178,7 @@ export function reviseInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...checksSection(sandboxOf(project, input.allowedDomains), checks),
+    ...checksSection(sandboxOf(project, input.allowedDomains), checks, input.proofDir),
     "",
     "## What to return",
     "",
@@ -185,6 +189,7 @@ export function reviseInstructions(input: {
     "- `criteria`: one entry for each acceptance criterion, with its text copied exactly, whether the change meets it, and how.",
     "- `answers`: one entry for each blocking finding, with its title copied from the review, `fixed` or `declined`, and what you changed and where, or the evidence that the finding is wrong. Add an entry for any suggestion you acted on.",
     "- `notes`: anything the next reviewer should know. Empty if none.",
+    ...(proofFolder(sandboxOf(project, input.allowedDomains), input.proofDir) ? [PROOF_RETURN] : []),
     "",
     claimLine(sandboxOf(project, input.allowedDomains)),
   ]
@@ -193,9 +198,9 @@ export function reviseInstructions(input: {
 }
 
 /** The "Checks" section of a revision: the shell when the sandbox is on, then the commands the shipyard runs. */
-function checksSection(sandbox: SandboxSettings | undefined, checks: string[]): string[] {
+function checksSection(sandbox: SandboxSettings | undefined, checks: string[], proofDir?: string): string[] {
   return [
-    ...(sandbox ? sandboxLines(sandbox) : []),
+    ...(sandbox ? sandboxLines(sandbox, proofFolder(sandbox, proofDir)) : []),
     ...(checks.length
       ? [
           sandbox
@@ -232,6 +237,8 @@ export function updateReviseInstructions(input: {
   images?: readonly StagedImage[];
   /** The project's effective hosts (`JobContext.allowedDomains`). */
   allowedDomains: readonly string[];
+  /** The job's proof folder (`JobContext.proofDir`). */
+  proofDir?: string;
   marker?: string;
 }): string {
   const { project, item, spec, areas, sentBack } = input;
@@ -332,7 +339,7 @@ export function updateReviseInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...checksSection(sandboxOf(project, input.allowedDomains), checks),
+    ...checksSection(sandboxOf(project, input.allowedDomains), checks, input.proofDir),
     "",
     "## What to return",
     "",
@@ -343,6 +350,7 @@ export function updateReviseInstructions(input: {
     "- `criteria`: one entry for each acceptance criterion, with its text copied exactly, whether the change meets it, and how.",
     `- \`answers\`: one entry for each ${sentBack.reason === "conflict" ? "conflicting file, with its path" : onGithub ? "failed check, with its name" : "failing command, with the command"} as \`finding\`, \`fixed\`, and what you did.`,
     "- `notes`: anything the next reviewer should know. Empty if none.",
+    ...(proofFolder(sandboxOf(project, input.allowedDomains), input.proofDir) ? [PROOF_RETURN] : []),
     "",
     claimLine(sandboxOf(project, input.allowedDomains)),
   ]
@@ -441,6 +449,7 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
       const images = await stageImages(ctx, workItemId);
       // The revising agent is a build agent: it gets the skills enabled for build.
       const skills = await ctx.stageSkills?.("build");
+      const proofDir = ctx.proofDir ? { proofDir: ctx.proofDir } : {};
       let instructions: string;
       if (sentBack) {
         ctx.log(
@@ -450,11 +459,11 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
               ? `Revising "${item.title}": ${plural(sentBack.githubChecks?.length ?? 0, "check")} failed on GitHub`
               : `Revising "${item.title}": ${plural(sentBack.checks.length, "command")} failed after merging ${sentBack.target} into it`,
         );
-        instructions = updateReviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, sentBack, cited, decisions, images, allowedDomains: ctx.allowedDomains });
+        instructions = updateReviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, sentBack, cited, decisions, images, allowedDomains: ctx.allowedDomains, ...proofDir });
       } else {
         const blocking = review!.findings.filter((finding) => finding.severity === "blocking").length;
         ctx.log(`Revising "${item.title}" after review round ${review!.round}: ${plural(blocking, "blocking finding")}`);
-        instructions = reviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, review: review!, cited, decisions, images, allowedDomains: ctx.allowedDomains });
+        instructions = reviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, review: review!, cited, decisions, images, allowedDomains: ctx.allowedDomains, ...proofDir });
       }
       // The revising agent is a build agent: it gets the build guides, after the shipyard's own instructions.
       instructions = withGuides(instructions, ctx.guides, "build");
@@ -518,6 +527,8 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
               details: sentBack ? sentBackAccount(answer, spec, sentBack) : revisedAccount(answer, spec, review!),
               ...(answer.card ? { card: answer.card } : {}),
               checks,
+              ...(answer.proof ? { proof: answer.proof } : {}),
+              ...(answer.proofNote ? { proofNote: answer.proofNote } : {}),
             },
             options,
           );

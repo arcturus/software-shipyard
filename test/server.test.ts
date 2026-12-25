@@ -896,6 +896,18 @@ describe("policy pass, work items and Shape", () => {
     expect((await call("GET", "/api/projects/mike/work/w-issue/images/item.md")).status).toBe(404);
   });
 
+  it("serves a kept screenshot only to the owner, with its stored type and nosniff", async () => {
+    const url = "/api/projects/mike/work/w-issue/proof/job-proof/01.webp";
+    expect((await call("GET", url, undefined, null)).status).toBe(401);
+    expect((await call("GET", url, undefined, MANAGER_TOKEN)).status).toBe(401);
+    const res = await call("GET", url);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/webp");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(lastCall("getProofImage")!.args).toEqual(["mike", "w-issue", "job-proof", "01.webp"]);
+    expect((await call("GET", "/api/projects/mike/work/w-issue/proof/job-proof/item.md")).status).toBe(404);
+  });
+
   it("starts an intake job with no budget", async () => {
     const res = await call("POST", "/api/projects/mike/jobs", { type: "intake" });
     expect(res.status).toBe(202);

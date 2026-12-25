@@ -1538,6 +1538,9 @@ function readBody(req: IncomingMessage): Promise<unknown> {
   });
 }
 
+/** A 1x1 grey PNG, served for every screenshot the mock lists. */
+const MOCK_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mN4+PDhfwAJBQPYyTrCVwAAAABJRU5ErkJggg==";
+
 export function mockApi(): Plugin {
   const route = createApi(seed(process.env.SHIPYARD_MOCK_EMPTY === "1"));
 
@@ -1553,6 +1556,13 @@ export function mockApi(): Plugin {
       try {
         if (req.headers.authorization !== `Bearer ${MOCK_TOKEN}`) {
           throw new HttpError(401, "unauthorized", "The owner token is missing or wrong.");
+        }
+        // A kept screenshot: the same 1x1 PNG for every one the mock lists, with the headers the server sends.
+        if (req.method === "GET" && /^\/api\/projects\/[^/]+\/work\/[^/]+\/proof\/[^/]+\/[^/]+$/.test(req.url!.split("?")[0]!)) {
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "image/png");
+          res.setHeader("X-Content-Type-Options", "nosniff");
+          return void res.end(Buffer.from(MOCK_PNG, "base64"));
         }
         const body = req.method === "POST" || req.method === "PATCH" || req.method === "DELETE" ? await readBody(req) : undefined;
         const [status, result] = route(req.method ?? "GET", new URL(req.url!, "http://mock"), body);

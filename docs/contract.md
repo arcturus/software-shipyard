@@ -1167,3 +1167,35 @@ These override anything above that disagrees about when a tier 1 change merges o
 ### Web
 
 - The project page has a **Metrics** tab (`?tab=metrics`) with a period selector (7 days, 30 days, 90 days, all time), the headline numbers beside the previous period's, the reasons table with links to the work items, the specs line, the send-backs, the weekly table and the empty state. A number that covers fewer items than it is about shows "(11 of 14)". Durations read in minutes, hours or days; money as elsewhere in the app. The labels for each reason code are `TIER_REASON_LABELS` in `web/src/lib/model.ts`.
+
+## Proof of work: the building agent's screenshots
+
+A build or revise agent takes screenshots of the running application and the shipyard keeps them with the change. They are for the reviewing agent and the owner to see; no tier rule reads them, and a change with no screenshots is not held or failed for that reason.
+
+### The agent's side
+
+- The core gives a build or revise job a proof folder, `/tmp/shipyard-proof/<jobId>/` (`JobContext.proofDir`), only when the project's sandbox and `sandbox.localSockets` are both on, so a browser can start. It creates the folder outside every checkout, so nothing in it is committed, and removes it when the job ends.
+- Only then do the instructions name the folder (next to the host browser line, under "Checks"): one or more screenshots for each acceptance criterion a person would check by looking at the running application, taken after the job's last code change. A revise job lists its own; earlier ones are not carried over.
+- The agent's result (`buildOutputSchema`, which `reviseOutputSchema` extends) gains two optional fields:
+  - `proof`: a list of `{ file, criterion, caption, url, viewport }`: the file name in the proof folder, the acceptance criterion it shows by its position in the spec (the first is 1), one sentence saying what the picture shows, and the address and window size it was taken at.
+  - `proofNote`: one sentence saying why, required when `proof` is empty.
+- With the sandbox or local sockets off, the agent is not asked for screenshots and its list is ignored; the shipyard records its own reason (`NO_PROOF_SANDBOX` or `NO_PROOF_SOCKETS` in `src/core/core.ts`).
+
+### Storing (core)
+
+- `submitChange` takes `proof` and `proofNote`. The core reads each listed file and keeps it only when it resolves (links followed) inside the proof folder, exists, is at most 2 MB, is a PNG, JPEG or WebP by its first bytes (`sniffImage`; GIF is refused), names a criterion of the spec, and the job has kept fewer than 12 (`PROOF_LIMITS`). Any other entry is recorded in the set's `skipped` with the reason and written to the job's log; the change is submitted all the same.
+- Kept files are written to `.state/proof/<projectId>/<workItemId>/<jobId>/<nn>.<ext>` in the yard, which is never committed. They sit under the work item's folder so that removing a work item can clear them (removal itself is not built).
+- The change records one `ProofSet` per build or revise job in `WorkChange.proofs`, oldest first: `jobId`, `commit` (the branch head when the job submitted), `at`, `shots` (each a `ProofShot`: the input fields plus `type` and the stored `file` name), `skipped`, and with no shots a `note` with `noteBy` `agent` or `shipyard`. The last set is the one the change shows; earlier sets stay reachable by their job. `proofByCriterion(criteria, set)` lists a set's shots under each criterion, with an empty list for a criterion with none.
+- The pull request's description gains one line, `**Proof of work:** N screenshots by the building agent`, with the link to the work item in the shipyard. No picture or picture address is sent to GitHub.
+
+### Review
+
+- The review job gets copies of the screenshots of the latest set when its `commit` is the change's head (`JobContext.stageProof`), in a new folder under the system's temporary folder, readable through `readFiles`, as the issue's images are. Its instructions list each with its path, criterion, caption, address and window size, say the agent that wrote the change made them, and ask for a finding when a screenshot does not show what its caption or criterion says.
+
+### HTTP API
+
+- `GET /api/projects/:id/work/:workItemId/proof/:jobId/:file` (owner token only): one kept screenshot, by the job that took it and its stored file name, with its stored `Content-Type`, `X-Content-Type-Options: nosniff` and `Cache-Control: private`. Anything the job's set does not list is 404.
+
+### Web
+
+- The change on the work item's page and in the review queue has a **Proof of work** section: the screenshots under the acceptance criterion each shows, with its caption, address and window size, and the line "Taken by the building agent at commit `<short id>`". A click opens the picture at full size. A criterion with none says so. With no screenshot at all, the section shows the agent's note or the shipyard's reason. When the change's head is newer than the set's commit, it says the screenshots are from an earlier commit. Skipped files are listed with their reasons.

@@ -621,6 +621,12 @@ export function createStubCore(): StubCore {
       if (!image) throw new ShipyardError("not_found", "No such image.");
       return { data: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), type: image.type };
     },
+    async getProofImage(projectId, workItemId, jobId, file) {
+      record("getProofImage", projectId, workItemId, jobId, file);
+      needWork(projectId, workItemId);
+      if (jobId !== "job-proof" || file !== "01.webp") throw new ShipyardError("not_found", "No such screenshot.");
+      return { data: new Uint8Array([0x52, 0x49, 0x46, 0x46]), type: "image/webp" };
+    },
     async rereadIssue(projectId, workItemId, actor) {
       record("rereadIssue", projectId, workItemId, actor);
       const item = needWork(projectId, workItemId);

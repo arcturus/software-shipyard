@@ -353,6 +353,13 @@ export function createApp(options: AppOptions): Hono {
     return c.body(new Uint8Array(data), 200, { "Content-Type": type, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600" });
   });
 
+  api.get("/projects/:id/work/:workItemId/proof/:jobId/:file", async (c) => {
+    const { id, workItemId, jobId, file } = c.req.param();
+    const { data, type } = await core.getProofImage(id, workItemId, jobId, file);
+    // As an issue's images: the type was checked from the bytes when the screenshot was kept.
+    return c.body(new Uint8Array(data), 200, { "Content-Type": type, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600" });
+  });
+
   api.post("/projects/:id/work/:workItemId/reread", async (c) => {
     const { id, workItemId } = c.req.param();
     return c.json(await core.rereadIssue(id, workItemId, OWNER));

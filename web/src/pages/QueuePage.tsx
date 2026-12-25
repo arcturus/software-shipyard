@@ -39,6 +39,7 @@ import {
   BranchStateNote,
   ChangeAlerts,
   ChangeDetails,
+  ProofOfWork,
   ChangeDiffView,
   DecisionCardView,
   FoldedDetails,
@@ -900,6 +901,14 @@ function ItemReviewLoaded({
 
       {change ? (
         <>
+          {workItem.data?.change ? (
+            <ProofOfWork
+              projectId={item.projectId}
+              workItemId={workItem.data.item.id}
+              change={workItem.data.change}
+              criteria={workItem.data.spec?.acceptanceCriteria ?? []}
+            />
+          ) : null}
           <ChangeDetails change={change} areas={codeAreas} />
           <section>
             <h3>Diff</h3>
