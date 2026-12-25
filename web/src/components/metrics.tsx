@@ -148,9 +148,6 @@ function MetricsBody({ projectId, m }: { projectId: string; m: ProjectMetrics })
           </Table>
         </div>
       )}
-      {m.reasons.rows.length > 0 && m.reasons.of < m.reasons.total ? (
-        <p className="muted">Covers {m.reasons.of} of {m.reasons.total} changes: the rest were made before reasons were recorded.</p>
-      ) : null}
       <p>
         {m.specWaits.waited} {m.specWaits.waited === 1 ? "spec" : "specs"} waited for the owner: {m.specWaits.openQuestions}{" "}
         had open questions, {m.specWaits.aboveTier1} named an area above tier 1{covers(m.specWaits)}.

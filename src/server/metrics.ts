@@ -194,15 +194,15 @@ function headlineOf(finished: Finished[], facts: Map<string, Facts>): Headline {
 
 function reasonsOf(finished: Finished[]): ProjectMetrics["reasons"] {
   const withChange = finished.filter((f) => f.record.change !== undefined);
-  const recorded = withChange.filter((f) => Array.isArray(f.record.change!.tierReasons));
   const rows = new Map<ReasonRowCode, Finished[]>();
-  for (const f of recorded) {
-    const codes = new Set<ReasonRowCode>(f.record.change!.tierReasons!.map((r) => r.code));
+  for (const f of withChange) {
+    // The core leaves `tierReasons` out when there are none (tier 1 merges, files above tier 1, older changes).
+    const codes = new Set<ReasonRowCode>((f.record.change!.tierReasons ?? []).map((r) => r.code));
     if (f.record.change!.escalated && !codes.has("escalated")) codes.add("escalated-other");
     for (const code of codes) rows.set(code, [...(rows.get(code) ?? []), f]);
   }
   return {
-    of: recorded.length,
+    of: withChange.length,
     total: withChange.length,
     rows: [...rows.entries()]
       .map(([code, list]) => ({

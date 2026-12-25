@@ -51,7 +51,7 @@ function job(id: string, workItemId: string | undefined, spentUsd: number): Job 
 }
 
 function change(extra: Partial<WorkChange> = {}): WorkChange {
-  return { reviews: [{ passed: true }], sendBacks: [], tierReasons: [], ...extra } as unknown as WorkChange;
+  return { reviews: [{ passed: true }], sendBacks: [], ...extra } as unknown as WorkChange;
 }
 
 function spec(mode: Mode, extra: Partial<WorkSpec> = {}): WorkSpec {
@@ -179,6 +179,20 @@ describe("computeMetrics", () => {
     expect(codes).not.toContain("escalated-other");
   });
 
+  it("counts a change with no tierReasons field, and puts it in the uncoded row when escalated", () => {
+    const records = example();
+    // As the core stores a change above tier 1: no `tierReasons` field at all.
+    delete records.work[2]!.change!.tierReasons;
+    const m = computeMetrics(records, 30, NOW);
+    expect(m.reasons.of).toBe(3);
+    expect(m.reasons.total).toBe(3);
+    expect(m.reasons.rows).toEqual([
+      { code: "checks", count: 1, recent: [{ id: "B", title: "Title B" }] },
+      { code: "dependency", count: 1, recent: [{ id: "B", title: "Title B" }] },
+      { code: "escalated-other", count: 1, recent: [{ id: "C", title: "Title C" }] },
+    ]);
+  });
+
   it("counts waiting time only for pending time ended by a person's decision", () => {
     const records: MetricsRecords = {
       work: [{ item: work("W", "done", "2026-12-20T00:00:00.000Z", { changeItemId: "c" }), change: change() }],
@@ -212,16 +226,13 @@ describe("computeMetrics", () => {
 
   it("leaves a record that lacks a field out of that number and lowers its of-N count", () => {
     const records = example();
-    // B's spec decision has no mode; A has no jobs recorded and its change no tier reasons.
+    // B's spec decision has no mode; A has no jobs recorded.
     delete (records.queue.find((q) => q.id === "sB")!.decision as { mode?: string }).mode;
     records.jobs = records.jobs.filter((j) => !j.id.startsWith("jA"));
-    delete records.work[0]!.change!.tierReasons;
     const m = computeMetrics(records, 30, NOW);
     expect(m.headline.untouched).toEqual({ count: 1, share: 1 / 2, of: 2, total: 3 });
     expect(m.headline.waitingMs).toEqual({ median: 0.5 * H, of: 2, total: 3 });
     expect(m.headline.costUsd).toEqual({ median: 4, sumUsd: 8, of: 2, total: 3 });
-    expect(m.reasons.of).toBe(2);
-    expect(m.reasons.total).toBe(3);
     // Time to merge does not need those fields.
     expect(m.headline.timeToMergeMs.of).toBe(3);
   });
