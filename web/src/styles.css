@@ -118,6 +118,10 @@ code {
 .nowrap {
   white-space: nowrap;
 }
+.metric-help {
+  color: var(--muted);
+  cursor: help;
+}
 
 /* The ring shows at once: it never animates. */
 :focus-visible {
