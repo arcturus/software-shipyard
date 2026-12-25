@@ -477,18 +477,31 @@ export function skillRefNotes(skill: SkillRefRow, rows: readonly SkillRefRow[]):
 /** The part of a change payload the tier note reads; an item from before tier reasons has none. */
 type TierReasonsOf = Partial<Pick<ChangePayload, "files" | "tierReasons">> | undefined;
 
-/** The reasons to show: only when every file is tier 1 (otherwise the file list explains the tier) and some were recorded. */
+/** Whether the core recorded that existing files in no area are all that keeps the change's files from tier 1. */
+export function unmappedExisting(payload: TierReasonsOf): boolean {
+  return Array.isArray(payload?.tierReasons) && payload.tierReasons.some((reason) => reason.code === "unmapped-existing");
+}
+
+/**
+ * The reasons to show: only when every file is tier 1, or the core recorded `unmapped-existing`
+ * (otherwise the file list explains the tier), and some were recorded.
+ */
 function shownTierReasons(payload: TierReasonsOf): string[] {
   const files = Array.isArray(payload?.files) ? payload.files : [];
   const reasons = Array.isArray(payload?.tierReasons) ? payload.tierReasons : [];
-  if (files.length === 0 || files.some((file) => file.tier !== 1)) return [];
+  if (files.length === 0 || (!unmappedExisting(payload) && files.some((file) => file.tier !== 1))) return [];
   return reasons.map((reason) => reason.text);
 }
 
-/** The note above a change's card, in markdown, saying why a change whose files are all tier 1 waits; undefined when there is none. */
+/**
+ * The note above a change's card, in markdown, saying why a change whose files are all tier 1 (or
+ * all but existing files in no area) waits; undefined when there is none.
+ */
 export function tierReasonsNote(payload: TierReasonsOf): string | undefined {
   const reasons = shownTierReasons(payload);
-  const lead = "Every file is in a tier 1 area. This change waits for you because";
+  const lead = unmappedExisting(payload)
+    ? "Every file but the existing ones in no area is in a tier 1 area. This change waits for you because"
+    : "Every file is in a tier 1 area. This change waits for you because";
   if (reasons.length === 0) return undefined;
   if (reasons.length === 1) return `${lead} ${reasons[0]}.`;
   return [`${lead}:`, "", ...reasons.map((reason) => `- ${reason}`)].join("\n");

@@ -3610,9 +3610,9 @@ export class Core implements ShipyardCore {
       const reviewed =
         last !== undefined && last.passed === true && (last.headCommit === change.headCommit || (await this.coveredByUpdate(project, change, last)));
       // Why a change tier 1 by its files waits: every rule that holds is recorded, even after an earlier one raised the tier.
-      const byFiles = allTier1(now);
-      const reasons: TierReason[] = [];
-      if (byFiles && current !== 1) reasons.push(checksReason(change.checks));
+      const byFiles = tier1BesidesUnmapped(now);
+      const reasons: TierReason[] = [...(byFiles?.reasons ?? [])];
+      if (byFiles && changeTier(byFiles.rest, change.checks) !== 1) reasons.push(checksReason(change.checks));
       if (byFiles) reasons.push(...sinceSubmit(change.tierReasons));
       // Without a passed review of exactly this commit, or once escalated, a person decides.
       if (tier === 1 && (change.escalated !== undefined || !reviewed)) tier = 2;
@@ -6134,11 +6134,30 @@ function allTier1(files: ChangedFile[]): boolean {
   return files.length > 0 && files.every((file) => file.tier === 1);
 }
 
+/** Modified or deleted files in no area: each is governed as tier 3, and gives new files no tier (see `classifyPaths`). */
+function existingUnmapped(files: ChangedFile[]): ChangedFile[] {
+  return files.filter((file) => file.areaId === null && (file.status === "modified" || file.status === "deleted"));
+}
+
+/**
+ * Whether every file besides the existing ones in no area is tier 1: only then do tier reasons explain
+ * why a change waits. `rest` is the other files; `reasons` holds `unmapped-existing` when there are such files.
+ */
+function tier1BesidesUnmapped(files: ChangedFile[]): { rest: ChangedFile[]; reasons: TierReason[] } | undefined {
+  const existing = existingUnmapped(files);
+  const rest = files.filter((file) => !existing.includes(file));
+  if (files.length === 0 || rest.some((file) => file.tier !== 1)) return undefined;
+  if (existing.length === 0) return { rest, reasons: [] };
+  const paths = existing.map((file) => `\`${file.path}\``).join(", ");
+  return { rest, reasons: [{ code: "unmapped-existing", text: `existing files in no area are governed as tier 3: ${paths}` }] };
+}
+
 /** The reasons a submitted change waits, from its files, checks and dependencies, in the order the rules run. */
 function submitReasons(files: ChangedFile[], checks: CheckResult[], dependencies: { added: string[]; changed: string[] }): TierReason[] {
-  if (!allTier1(files)) return [];
-  const reasons: TierReason[] = [];
-  if (changeTier(files, checks) !== 1) reasons.push(checksReason(checks));
+  const byFiles = tier1BesidesUnmapped(files);
+  if (!byFiles) return [];
+  const reasons: TierReason[] = [...byFiles.reasons];
+  if (changeTier(byFiles.rest, checks) !== 1) reasons.push(checksReason(checks));
   const parts = [
     ...(dependencies.added.length > 0 ? [`it adds a dependency: ${dependencies.added.join(", ")}`] : []),
     ...(dependencies.changed.length > 0 ? [`it changes a dependency's version: ${dependencies.changed.join(", ")}`] : []),
@@ -6405,7 +6424,9 @@ function requiredAttention(input: {
   for (const command of skippedChecks(input.configured, input.checks)) lines.push(`Check not run: \`${oneLine(command)}\`.`);
   const areas = input.outsideSpec.filter((id) => id !== NO_AREA);
   if (areas.length) lines.push(`Touches areas the spec did not name: ${areas.join(", ")}.`);
-  const unmapped = input.files.filter((file) => file.areaId === null).map((file) => `\`${file.path}\``);
+  const existing = existingUnmapped(input.files);
+  if (existing.length) lines.push(`Existing files in no area, governed as tier 3: ${shortList(existing.map((file) => `\`${file.path}\``))}.`);
+  const unmapped = input.files.filter((file) => file.areaId === null && !existing.includes(file)).map((file) => `\`${file.path}\``);
   if (unmapped.length) lines.push(`Paths in ${NO_AREA}, governed as tier 3: ${shortList(unmapped)}.`);
   // Every one is listed: each is a tier the policy did not set.
   const inherited = input.files.filter((file) => file.inherited).map((file) => `\`${file.path}\` (${file.areaId}, tier ${file.tier})`);
