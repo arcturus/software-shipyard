@@ -6565,9 +6565,12 @@ export function pullRequestBody(
   // The card first; the agent's full account stays in the shipyard, behind the link.
   if (change.card) lines.push("", cardMarkdown(change.card));
   lines.push("", itemLink(publicUrl, work.projectId, work.id));
-  // A count and a link only: the pictures stay in the shipyard.
-  const shots = change.proofs?.at(-1)?.shots.length ?? 0;
-  lines.push("", `**Proof of work:** ${shots === 1 ? "1 screenshot" : `${shots} screenshots`} by the building agent, shown with the work item in the Software Shipyard: ${itemLink(publicUrl, work.projectId, work.id)}`);
+  // A count only, behind the link above: the pictures stay in the shipyard. No line when none were asked for.
+  const proof = change.proofs?.at(-1);
+  if (proof && proof.noteBy !== "shipyard") {
+    const shots = proof.shots.length;
+    lines.push("", `**Proof of work:** ${shots === 1 ? "1 screenshot" : `${shots} screenshots`} by the building agent, shown with the work item in the Software Shipyard (link above).`);
+  }
   lines.push("", "## Acceptance criteria", "");
   const criteria = spec?.acceptanceCriteria ?? [];
   lines.push(...(criteria.length > 0 ? criteria.map((criterion) => `- ${oneLine(criterion)}`) : ["None recorded."]));

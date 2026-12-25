@@ -3262,9 +3262,14 @@ describe("the pull request description", () => {
     const body = pullRequestBody(work, spec(), proved, "acme/mike", "https://yard.example");
     const line = body.split("\n").find((entry) => entry.startsWith("**Proof of work:**"))!;
     expect(line).toContain("2 screenshots by the building agent");
-    expect(line).toContain("(https://yard.example/projects/mike/work/w-1)");
+    expect(body).toContain("(https://yard.example/projects/mike/work/w-1)");
+    expect(body.split("(https://yard.example/projects/mike/work/w-1)").length).toBe(2);
     expect(body).not.toMatch(/!\[|\.png|\/proof\/|image\/|data:/);
-    expect(pullRequestBody(work, spec(), change, "acme/mike")).toContain("**Proof of work:** 0 screenshots");
+    // The agent was asked and took none: the count says 0. Never asked, or a change from before proof: no line.
+    const none = { jobId: "job-build", commit: "head", at: "2026-12-05T00:00:00.000Z", shots: [] };
+    expect(pullRequestBody(work, spec(), { ...change, proofs: [{ ...none, note: "No page changed.", noteBy: "agent" }] }, "acme/mike")).toContain("**Proof of work:** 0 screenshots");
+    expect(pullRequestBody(work, spec(), { ...change, proofs: [{ ...none, note: "The sandbox is off.", noteBy: "shipyard" }] }, "acme/mike")).not.toContain("Proof of work");
+    expect(pullRequestBody(work, spec(), change, "acme/mike")).not.toContain("Proof of work");
   });
 });
 
