@@ -20,6 +20,7 @@ import type {
   WorkItem,
   WorkStatus,
 } from "../../../src/core/types";
+import type { ReasonRowCode } from "../../../src/server/metrics";
 
 // Kept as local lists (the contract file is imported for types only). The
 // `satisfies` checks fail the build if the contract gains or loses a kind.
@@ -428,6 +429,33 @@ export function formatDate(iso: string | undefined): string {
 export function formatUsd(value: number): string {
   return `$${value.toFixed(2)}`;
 }
+
+/** A duration in whichever unit reads best: "45 min", "3 h 20 min", "2.4 days". */
+export function formatDuration(ms: number): string {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 24 * 60) {
+    const rest = minutes % 60;
+    return rest ? `${Math.floor(minutes / 60)} h ${rest} min` : `${minutes / 60} h`;
+  }
+  const days = Math.round((ms / 86_400_000) * 10) / 10;
+  return `${days} ${days === 1 ? "day" : "days"}`;
+}
+
+/** A short label for each reason a change waited for a person, as the Metrics tab lists them. */
+export const TIER_REASON_LABELS: Record<ReasonRowCode, string> = {
+  checks: "Checks failed or did not run",
+  dependency: "Adds or changes a dependency",
+  "not-reviewed": "No passing agent review of its last commit",
+  escalated: "Escalated to a person",
+  "length-overrun": "An account or card over the length limit",
+  "outside-commits": "Commits no shipyard agent wrote",
+  "beyond-auto-spec": "Goes beyond an automatically accepted spec",
+  "conflict-by-hand": "Conflicts left to a person",
+  "hand-resolution-failed": "A hand resolution failed its checks",
+  "unmapped-existing": "Existing files in no area",
+  "escalated-other": "Escalated for another reason",
+};
 
 /**
  * What a project's jobs have cost so far, whatever their status. Rounded to 1e-6 as the core rounds

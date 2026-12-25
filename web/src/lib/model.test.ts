@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Job } from "../../../src/core/types";
-import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, reviewFamilyOf, skillRefNotes, skillsUsedLine, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
+import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, formatDuration, reviewFamilyOf, skillRefNotes, skillsUsedLine, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
 
 describe("reviewFamilyOf", () => {
   it("puts the six knowledge kinds in the memory family", () => {
@@ -158,5 +158,15 @@ describe("skillRefNotes", () => {
     expect(skillRefNotes(row("router", ["build"], { refs: ["pdf"] }), rows)).toEqual([]);
     // A skill enabled but no longer installed does not count as installed.
     expect(skillRefNotes(row("router", ["build"], { always: true, refs: ["gone"] }), [row("gone", [], { missing: true })])).toEqual([]);
+  });
+});
+
+describe("formatDuration", () => {
+  it("reads in minutes, hours or days, whichever fits", () => {
+    expect(formatDuration(45 * 60_000)).toBe("45 min");
+    expect(formatDuration(3 * 3_600_000)).toBe("3 h");
+    expect(formatDuration(3 * 3_600_000 + 20 * 60_000)).toBe("3 h 20 min");
+    expect(formatDuration(24 * 3_600_000)).toBe("1 day");
+    expect(formatDuration(2.4 * 86_400_000)).toBe("2.4 days");
   });
 });

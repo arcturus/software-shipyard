@@ -1,0 +1,198 @@
+import { SegmentedControl, Table } from "@mantine/core";
+import { useState } from "react";
+import { Link } from "react-router-dom";
+import type { Coverage, Headline, MetricsDays, ProjectMetrics } from "../../../src/server/metrics";
+import { api } from "../api";
+import { formatDuration, formatUsd, TIER_REASON_LABELS } from "../lib/model";
+import { useAsync } from "../lib/useAsync";
+import { Empty, ErrorNote, Loading } from "./ui";
+
+const PERIODS = [
+  { value: "7", label: "7 days" },
+  { value: "30", label: "30 days" },
+  { value: "90", label: "90 days" },
+  { value: "all", label: "All time" },
+];
+
+const NONE = "—";
+const duration = (ms: number | null) => (ms === null ? NONE : formatDuration(ms));
+const usd = (value: number | null) => (value === null ? NONE : formatUsd(value));
+
+/** "covers 11 of 14", only when some items were left out for lack of a recorded field. */
+function covers(c: Coverage): string {
+  return c.of < c.total ? ` (${c.of} of ${c.total})` : "";
+}
+
+/** The headline numbers of one period, one line each, in the order of the table. */
+function headlineValues(h: Headline): string[] {
+  const share = h.untouched.share === null ? "" : `, ${Math.round(h.untouched.share * 100)}%`;
+  return [
+    String(h.merged),
+    String(h.dropped),
+    `median ${duration(h.timeToMergeMs.median)}, slowest ${duration(h.timeToMergeMs.slowest)}${covers(h.timeToMergeMs)}`,
+    `median ${duration(h.waitingMs.median)}${covers(h.waitingMs)}`,
+    `${h.untouched.count}${share}${covers(h.untouched)}`,
+    `${h.decisionsPerMerged.average === null ? NONE : h.decisionsPerMerged.average.toFixed(1)}${covers(h.decisionsPerMerged)}`,
+    `median ${h.rounds.median ?? NONE} (1 or none: ${h.rounds.oneOrNone}, 2: ${h.rounds.two}, 3 or more: ${h.rounds.threeOrMore})${covers(h.rounds)}`,
+    `median ${usd(h.costUsd.median)}, total ${formatUsd(h.costUsd.sumUsd)}${covers(h.costUsd)}`,
+    `${formatUsd(h.spentNotMergedUsd.sumUsd)}${covers(h.spentNotMergedUsd)}`,
+  ];
+}
+
+const HEADLINE_LABELS = [
+  "Merged changes",
+  "Dropped",
+  "Time to merge",
+  "Time waiting for a person",
+  "Untouched",
+  "Decisions per merged change",
+  "Rounds per change",
+  "Cost per merged change",
+  "Spent on work not merged",
+];
+
+/** The Metrics tab of a project: how its finished work flowed in the chosen period. */
+export function MetricsPanel({ projectId }: { projectId: string }) {
+  const [period, setPeriod] = useState("30");
+  const days: MetricsDays = period === "all" ? "all" : (Number(period) as 7 | 30 | 90);
+  const metrics = useAsync(() => api.getMetrics(projectId, days), [projectId, period]);
+  return (
+    <section>
+      <div className="section-head">
+        <h2>Metrics</h2>
+        <SegmentedControl aria-label="Period" data={PERIODS} value={period} onChange={setPeriod} />
+      </div>
+      <p className="section-lead">
+        Computed from the yard's records when the page is opened. A work item counts in the period in which it
+        was merged or dropped. A number marked "(11 of 14)" covers only the items whose records hold what it needs.
+      </p>
+      {metrics.error ? <ErrorNote error={metrics.error} onRetry={() => void metrics.reload()} /> : null}
+      {!metrics.data && !metrics.error ? <Loading what="Computing metrics" /> : null}
+      {metrics.data ? <MetricsBody projectId={projectId} m={metrics.data} /> : null}
+    </section>
+  );
+}
+
+function MetricsBody({ projectId, m }: { projectId: string; m: ProjectMetrics }) {
+  const unplaced =
+    m.unplaced > 0 ? (
+      <p className="muted">
+        {m.unplaced} finished {m.unplaced === 1 ? "work item has" : "work items have"} no recorded finish time and
+        {m.unplaced === 1 ? " is" : " are"} left out.
+      </p>
+    ) : null;
+  if (m.empty) {
+    return (
+      <>
+        <Empty title="No finished work in this period" />
+        {unplaced}
+      </>
+    );
+  }
+  const current = headlineValues(m.headline);
+  const previous = m.previous ? headlineValues(m.previous) : undefined;
+  return (
+    <>
+      <h3>Headline numbers</h3>
+      <div className="table-wrap">
+        <Table>
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th>Number</Table.Th>
+              <Table.Th>This period</Table.Th>
+              {previous ? <Table.Th>Previous period</Table.Th> : null}
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
+            {HEADLINE_LABELS.map((label, i) => (
+              <Table.Tr key={label}>
+                <Table.Td>{label}</Table.Td>
+                <Table.Td>{current[i]}</Table.Td>
+                {previous ? <Table.Td className="muted">{previous[i]}</Table.Td> : null}
+              </Table.Tr>
+            ))}
+          </Table.Tbody>
+        </Table>
+      </div>
+      {unplaced}
+
+      <h3>Why changes waited</h3>
+      {m.reasons.rows.length === 0 ? (
+        <p className="muted">No change in this period waited for a reason other than its files' tier{covers(m.reasons)}.</p>
+      ) : (
+        <div className="table-wrap">
+          <Table>
+            <Table.Thead>
+              <Table.Tr>
+                <Table.Th>Reason</Table.Th>
+                <Table.Th>Changes</Table.Th>
+                <Table.Th>Most recent</Table.Th>
+              </Table.Tr>
+            </Table.Thead>
+            <Table.Tbody>
+              {m.reasons.rows.map((row) => (
+                <Table.Tr key={row.code}>
+                  <Table.Td>{TIER_REASON_LABELS[row.code] ?? row.code}</Table.Td>
+                  <Table.Td>{row.count}</Table.Td>
+                  <Table.Td>
+                    {row.recent.map((w, i) => (
+                      <span key={w.id}>
+                        {i > 0 ? ", " : null}
+                        <Link to={`/projects/${projectId}/work/${w.id}`}>{w.title}</Link>
+                      </span>
+                    ))}
+                  </Table.Td>
+                </Table.Tr>
+              ))}
+            </Table.Tbody>
+          </Table>
+        </div>
+      )}
+      {m.reasons.rows.length > 0 && m.reasons.of < m.reasons.total ? (
+        <p className="muted">Covers {m.reasons.of} of {m.reasons.total} changes: the rest were made before reasons were recorded.</p>
+      ) : null}
+      <p>
+        {m.specWaits.waited} {m.specWaits.waited === 1 ? "spec" : "specs"} waited for the owner: {m.specWaits.openQuestions}{" "}
+        had open questions, {m.specWaits.aboveTier1} named an area above tier 1{covers(m.specWaits)}.
+      </p>
+
+      <h3>Send-backs</h3>
+      <p>
+        Review findings: {m.sendBacks.reviewFindings}. Conflict: {m.sendBacks.conflict}. Checks failed after merging the
+        target: {m.sendBacks.checks}. Checks failed on GitHub: {m.sendBacks.githubChecks}.
+      </p>
+
+      <h3>By week</h3>
+      <div className="table-wrap">
+        <Table>
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th>Week of</Table.Th>
+              <Table.Th>Merged</Table.Th>
+              <Table.Th>Untouched</Table.Th>
+              <Table.Th>Median time to merge</Table.Th>
+              <Table.Th>Total cost</Table.Th>
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
+            {m.weeks.map((week) => (
+              <Table.Tr key={week.weekStart}>
+                <Table.Td>{week.weekStart}</Table.Td>
+                <Table.Td>{week.merged}</Table.Td>
+                <Table.Td>
+                  {week.untouched.count}
+                  {covers(week.untouched)}
+                </Table.Td>
+                <Table.Td>{duration(week.medianTimeToMergeMs)}</Table.Td>
+                <Table.Td>
+                  {formatUsd(week.costUsd.sumUsd)}
+                  {covers(week.costUsd)}
+                </Table.Td>
+              </Table.Tr>
+            ))}
+          </Table.Tbody>
+        </Table>
+      </div>
+    </>
+  );
+}

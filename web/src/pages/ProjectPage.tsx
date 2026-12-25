@@ -17,6 +17,7 @@ import {
   TierLegend,
 } from "../components/ui";
 import { ActivityTable } from "../components/activity";
+import { MetricsPanel } from "../components/metrics";
 import { ProjectChat } from "../components/chat";
 import { WorkTable } from "../components/work";
 import {
@@ -323,6 +324,10 @@ export function ProjectPage() {
       </section>
       </Tabs.Panel>
 
+      <Tabs.Panel value="metrics">
+        {tab === "metrics" ? <MetricsPanel projectId={project.id} /> : null}
+      </Tabs.Panel>
+
       <Tabs.Panel value="definition">
         <section>
           <h2>Definition</h2>
@@ -342,6 +347,7 @@ const OVERVIEW_TABS = [
   { value: "relearn", label: "Relearn and jobs" },
   { value: "policy", label: "Autonomy policy" },
   { value: "memory", label: "Memory" },
+  { value: "metrics", label: "Metrics" },
   { value: "definition", label: "Definition" },
 ] as const;
 

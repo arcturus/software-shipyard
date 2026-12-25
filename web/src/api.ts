@@ -36,6 +36,7 @@ import type {
   WorkSpec,
   WorkStatus,
 } from "../../src/core/types";
+import type { MetricsDays, ProjectMetrics } from "../../src/server/metrics";
 
 const TOKEN_KEY = "shipyard.ownerToken";
 export const UNAUTHORIZED_EVENT = "shipyard:unauthorized";
@@ -238,6 +239,9 @@ export const api = {
   /** Tracked files of the checkout in no code area, each with a suggested area. At most 500; `total` counts all. */
   unmappedFiles: (projectId: string) => request<UnmappedFiles>("GET", `/api/projects/${enc(projectId)}/unmapped-files`),
 
+  /** Flow metrics of the work items finished in the last `days` (default 30 on the server). */
+  getMetrics: (projectId: string, days: MetricsDays) =>
+    request<ProjectMetrics>("GET", `/api/projects/${enc(projectId)}/metrics${query({ days })}`),
   listWork: (projectId: string, filter: { status?: WorkStatus } = {}) =>
     request<{ items: WorkItem[] }>("GET", `/api/projects/${enc(projectId)}/work${query(filter)}`).then(
       (r) => r.items,

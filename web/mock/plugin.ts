@@ -44,6 +44,7 @@ import type {
   WorkChange,
   WorkItem,
 } from "../../src/core/types";
+import { computeMetrics } from "../../src/server/metrics";
 import { seed, type MockState } from "./fixtures.ts";
 
 /**
@@ -1209,6 +1210,26 @@ function createApi(state: MockState) {
       log({ actor: OWNER, projectId: b, action: "item.accepted", subject: tierItem.id, detail: tierItem.title, ref });
       log({ actor: OWNER, projectId: b, action: strictness[to] < strictness[from] ? "policy.loosened" : "policy.tier-changed", subject: `code:${area.id}`, detail: `tier ${from} to ${to}`, ref });
       return [200, { policy: pol }];
+    }
+
+    if (method === "GET" && a === "projects" && b && c === "metrics" && !d) {
+      project(b);
+      const raw = q.get("days") || "30";
+      if (!["7", "30", "90", "all"].includes(raw)) throw new HttpError(400, "invalid", "days: must be 7, 30, 90 or all.");
+      const work = state.work
+        .filter((w) => w.projectId === b && (w.status === "done" || w.status === "dropped"))
+        .map((item) => ({
+          item,
+          ...(state.specs[item.id] ? { spec: state.specs[item.id] } : {}),
+          ...(state.changes[item.id] ? { change: state.changes[item.id] } : {}),
+        }));
+      const records = {
+        work,
+        queue: state.queue.filter((i) => i.projectId === b),
+        jobs: state.jobs.filter((j) => j.projectId === b),
+        activity: state.activity.filter((x) => x.projectId === b),
+      };
+      return [200, computeMetrics(records, raw === "all" ? "all" : (Number(raw) as 7 | 30 | 90), new Date())];
     }
 
     if (a === "projects" && b && c === "work") {
