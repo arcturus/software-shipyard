@@ -2018,6 +2018,8 @@ export interface ChangeHost {
   pushBranch(repo: string, checkoutPath: string, branch: string): Promise<void>;
   openPullRequest(repo: string, input: { head: string; base: string; title: string; body: string }): Promise<PullRequestRef>;
   comment(pr: PullRequestRef, body: string): Promise<void>;
+  /** Posts a comment on an issue. A host without it posts nothing on issues. */
+  commentOnIssue?(repo: string, issue: number, body: string): Promise<void>;
   getState(pr: PullRequestRef): Promise<{ state: "open" | "merged" | "closed"; mergeCommit?: string }>;
   /** Merges with a merge commit and deletes the remote branch. */
   merge(pr: PullRequestRef, input: { title: string; body: string }): Promise<{ mergeCommit: string }>;

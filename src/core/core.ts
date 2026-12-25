@@ -3070,6 +3070,17 @@ export class Core implements ShipyardCore {
     }
   }
 
+  /** Posts the latest screenshots' list on the work item's source issue. A comment that cannot be posted never stops the work. */
+  private async commentProofOnIssue(project: Project, work: WorkItem, change: WorkChange): Promise<void> {
+    const body = proofIssueComment(work, change.proofs?.at(-1), this.publicUrl);
+    if (!body || work.source.type !== "github-issue" || project.mode.access !== "act" || !this.changeHost?.commentOnIssue) return;
+    try {
+      await this.changeHost.commentOnIssue(work.source.repo, work.source.number, body);
+    } catch (error) {
+      console.warn(`shipyard: could not comment on ${work.source.url}: ${errorText(error)}`);
+    }
+  }
+
   /** For build and revise: records what was built. Files, tier and outsideSpec are computed here, never taken from the job. */
   private async submitChange(
     job: Job,
@@ -3236,6 +3247,8 @@ export class Core implements ShipyardCore {
             ? `**Revised** after ${after}. Now at \`${headCommit.slice(0, 12)}\`.\n\n${summary}`
             : `**No revision** after ${after}: the builder changed nothing.\n\n${summary}`,
         );
+        // Before the pull request is open, its opening posts them instead.
+        if (existing.pr) await this.commentProofOnIssue(project, work, change);
       }
       if (overruns.length > 0) {
         this.record({ actor, projectId: project.id, action: "change.over-limit", subject: work.id, ref, detail: overruns.map(overrunExcess).join("; ") });
@@ -3350,6 +3363,7 @@ export class Core implements ShipyardCore {
       delete change.held;
       this.saveChange(project.id, change);
       this.record({ actor, projectId: project.id, action: "change.pr-opened", subject: work.id, ref: { type: "work", id: work.id }, detail: change.pr.url });
+      await this.commentProofOnIssue(project, work, change);
       await this.yard.commit(`change.pr-opened ${project.id}/${work.id} by ${describe(actor)}`);
       return change;
     });
@@ -6547,6 +6561,24 @@ function whoAccepts(tier: Tier): string {
 /** One line of text taken from a model or an issue, safe to put in a markdown list. */
 function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * The comment posted on a work item's source issue about its latest screenshots: each one's
+ * criterion, caption and page, with the link to see them. Text only: GitHub has no image upload
+ * for `gh`, so the pictures stay in the shipyard. Undefined when there is no issue or no screenshot.
+ * Exported for tests.
+ */
+export function proofIssueComment(work: WorkItem, set: ProofSet | undefined, publicUrl?: string): string | undefined {
+  if (work.source.type !== "github-issue" || !set || set.shots.length === 0) return undefined;
+  const count = set.shots.length === 1 ? "1 screenshot" : `${set.shots.length} screenshots`;
+  return [
+    `**Proof of work:** ${count} by the building agent, at commit \`${set.commit.slice(0, 12)}\`.`,
+    "",
+    ...set.shots.map((shot) => `- Criterion ${shot.criterion}: ${oneLine(shot.caption)} (${oneLine(shot.url)}, ${oneLine(shot.viewport)})`),
+    "",
+    itemLink(publicUrl, work.projectId, work.id),
+  ].join("\n");
 }
 
 /** The description of a change's pull request. Exported for tests. */

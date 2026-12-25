@@ -56,7 +56,7 @@ import {
 } from "../src/core/index.js";
 import { createApp } from "../src/server/app.js";
 import { OWNER_TOKEN, TOKENS } from "./server.stub.js";
-import { pullRequestBody } from "../src/core/core.js";
+import { proofIssueComment, pullRequestBody } from "../src/core/core.js";
 import { classifyPaths } from "../src/core/paths.js";
 import { skillRefs } from "../src/core/skills.js";
 
@@ -3270,6 +3270,20 @@ describe("the pull request description", () => {
     expect(pullRequestBody(work, spec(), { ...change, proofs: [{ ...none, note: "No page changed.", noteBy: "agent" }] }, "acme/mike")).toContain("**Proof of work:** 0 screenshots");
     expect(pullRequestBody(work, spec(), { ...change, proofs: [{ ...none, note: "The sandbox is off.", noteBy: "shipyard" }] }, "acme/mike")).not.toContain("Proof of work");
     expect(pullRequestBody(work, spec(), change, "acme/mike")).not.toContain("Proof of work");
+  });
+
+  it("lists the latest screenshots for the source issue as text, with the link, and nothing without an issue or a screenshot", () => {
+    const shot = { criterion: 2, caption: "The page\nis blue.", url: "http://127.0.0.1:4173/", viewport: "1280x800", type: "image/png" as const, file: "01.png" };
+    const set = { jobId: "job-revise", commit: "0123456789abcdef", at: "2026-12-05T01:00:00.000Z", shots: [shot] };
+    const fromIssue: WorkItem = { ...work, source: { type: "github-issue", repo: "acme/mike", number: 4, url: "https://github.com/acme/mike/issues/4", labels: [] } };
+    const comment = proofIssueComment(fromIssue, set, "https://yard.example")!;
+    expect(comment).toContain("**Proof of work:** 1 screenshot by the building agent, at commit `0123456789ab`.");
+    expect(comment).toContain("- Criterion 2: The page is blue. (http://127.0.0.1:4173/, 1280x800)");
+    expect(comment).toContain("(https://yard.example/projects/mike/work/w-1)");
+    expect(comment).not.toMatch(/!\[|\.png|\/proof\/|image\/|data:/);
+    expect(proofIssueComment(work, set)).toBeUndefined();
+    expect(proofIssueComment(fromIssue, { ...set, shots: [] })).toBeUndefined();
+    expect(proofIssueComment(fromIssue, undefined)).toBeUndefined();
   });
 });
 
