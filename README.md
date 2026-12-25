@@ -50,6 +50,7 @@ On start it prints:
 - The tiers for code: tier 0 paths cannot be written; a tier 1 change merges once its checks, the agent review and the checks GitHub runs on its pull request pass; tier 2 needs the owner, in the web app or through an agent on instruction; tier 3, and any path in no area, needs the owner in the web app. A change that still fails review after three rounds goes to the owner whatever its tier.
 - GitHub: for a project with a GitHub repository the shipyard pushes `shipyard/...` branches, opens pull requests, comments on them with each review, and merges them when the policy or the owner allows. Pull requests merged or closed on GitHub are noticed by "Check GitHub". Without a GitHub repository the same chain runs and merges locally.
 - A spending cap on every job that uses an agent.
+- Flow metrics: the project page's Metrics tab (`GET /api/projects/:id/metrics?days=7|30|90|all`) shows, for work merged or dropped in the period, time to merge, time waiting for a person, the untouched share, decisions and rounds per change, cost per merged change and spend on dropped work, why changes waited, send-backs and a weekly table. Each number is defined in [`docs/contract.md`](docs/contract.md#flow-metrics).
 - Scheduled intake: the owner can have the shipyard run "Check GitHub" by itself every N minutes (at least 5), per project. Each project's check falls at its own fixed minute inside the interval, and a check that finds the project busy is skipped.
 - A backup of the yard: if it has an `origin` remote, it is pushed after each commit.
 

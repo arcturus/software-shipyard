@@ -111,6 +111,7 @@ All routes under `/api` need `Authorization: Bearer <ownerToken>`. JSON in and o
 | `GET /api/projects` | | `{ projects: Project[] }` |
 | `POST /api/projects` | `CreateProjectInput` | `{ project: Project }` (201) |
 | `GET /api/projects/:id` | | `{ project: Project, policy: Policy, counts: { pending: number, memory: number } }` |
+| `GET /api/projects/:id/metrics?days=` | | `ProjectMetrics` (see "Flow metrics"); `days` is `7`, `30` (default), `90` or `all`, otherwise 400 |
 | `GET /api/queue?status=&projectId=&kind=` | | `{ items: QueueItem[] }` |
 | `GET /api/projects/:id/queue/:itemId` | | `{ item: QueueItem, permission: Permission, branchState?: BranchState }` (for a pending change, `readBranchState` runs first, so the item carries the state just read) |
 | `POST /api/projects/:id/queue/:itemId/decision` | `DecideInput` | `{ item: QueueItem }` |
@@ -1129,3 +1130,40 @@ These override anything above that disagrees about when a tier 1 change merges o
 
 - The work item's pipeline lists the checks GitHub reported for the head commit with their state and link, and says "Waiting for checks on GitHub" while the merge waits. A `github-checks` send-back shows the failed checks and their logs.
 - In the review queue, "Accept and merge" on a change whose stored checks failed or still run opens a confirmation naming them; "Merge anyway" sends `confirmChecks`.
+
+## Flow metrics
+
+`GET /api/projects/:id/metrics?days=7|30|90|all` (owner token only, like all of `/api`; no MCP tool) returns `ProjectMetrics`, defined in `src/server/metrics.ts`. `days` defaults to 30; any other value is 400. The numbers are computed on each request by the pure `computeMetrics(records, days, now)` from records read through the core (`listWorkItems`, `getWorkItem` for done and dropped items, `listQueue`, `listJobs`, `listActivity`). Nothing is stored, cached or recorded.
+
+### Ties and finish times
+
+- A queue item belongs to a work item by `payload.workItemId` (spec and change), and a budget item through `payload.jobId` and that job's `params.workItemId`. A job belongs to a work item by `params.workItemId`.
+- A work item is **merged** when its status is `done`; it finished at the `decision.at` of its `changeItemId` item. It is **dropped** when its status is `dropped`; it finished at its latest `work.dropped` activity line. A rejected spec or change sends the item back to be shaped or built, so it is not finished.
+- A work item is in the period when it finished in `(now - days, now]`. The previous period is the one of equal length before it; there is none for `all`. A finished item with no finish time is counted in `unplaced` and in no period.
+- A decision is a **person's** when its `mode` is `human-web`, `agent-on-instruction` or `outside`. `auto` is not.
+
+### Numbers
+
+| Number | Definition |
+|---|---|
+| Merged changes | Work items merged in the period. |
+| Dropped | Work items dropped in the period. |
+| Time to merge | From the work item's `createdAt` to its finish time. Median and slowest. |
+| Time waiting for a person | Per merged item, the sum over its queue items decided by a person of `decision.at - createdAt`. Median. Time pending before an automatic decision is not counted. |
+| Untouched | Merged items none of whose queue items a person decided. Count, and share of the items it covers. |
+| Decisions per merged change | Person decisions on the item's queue items (spec, change, budget, and replaced items). Average. |
+| Rounds per change | `roundsUsed` of the merged change (reviews plus send-backs). Median, and how many used at most 1, 2, or 3 and more. |
+| Cost per merged change | Sum of `spentUsd` of every job of the work item. Median and total. |
+| Spent on work not merged | Sum of `spentUsd` of the jobs of items dropped in the period. |
+| Why changes waited | Changes of items finished in the period, one row per `tierReasons` code, each change counted once per code, most frequent first, with the three most recently finished items. An `escalated` change with no `escalated` reason counts in one `escalated-other` row ("Escalated for another reason"). The core records `escalated` only for a change whose files are all tier 1, so an escalated change above tier 1 lands in that row too. A change with no `tierReasons` field has no reasons (the core leaves it out when the list is empty) and still counts in the total. |
+| Specs that waited | Specs of items finished in the period whose `acceptance.mode` is not `auto`; of those, how many had open questions and how many had a `tier` other than 1. |
+| Send-backs | For changes of items finished in the period: failed agent reviews (review findings) and `sendBacks` by reason (`conflict`, `checks`, `github-checks`). |
+| By week | One row per calendar week, Monday to Sunday in UTC, that overlaps the period, newest first, at most 13: merged, untouched, median time to merge, total cost. |
+
+- Every number carries `of` and `total`: it covers `of` of the `total` items it is about. A record that lacks a field a number needs is left out of that number, not counted as zero: a decided queue item with no `mode` (waiting, untouched, decisions), a work item with no job (cost), a spec with no `acceptance.mode` (specs that waited).
+- `empty` is true when no work item finished in the period; the page then shows "No finished work in this period".
+- Known limits: with no cache, each request reads every finished work item. A spec draft replaced at the owner's request carries the owner's decision, so each draft counts its own pending time; the time an agent spends writing the new draft is not counted as waiting.
+
+### Web
+
+- The project page has a **Metrics** tab (`?tab=metrics`) with a period selector (7 days, 30 days, 90 days, all time), the headline numbers beside the previous period's, the reasons table with links to the work items, the specs line, the send-backs, the weekly table and the empty state. A number that covers fewer items than it is about shows "(11 of 14)". Durations read in minutes, hours or days; money as elsewhere in the app. The labels for each reason code are `TIER_REASON_LABELS` in `web/src/lib/model.ts`.

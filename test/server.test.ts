@@ -1557,3 +1557,43 @@ describe("shipyard settings", () => {
     expect(core.calls.length).toBe(before);
   });
 });
+
+describe("flow metrics", () => {
+  it("defaults to 30 days and accepts 7, 30, 90 and all", async () => {
+    const res = await call("GET", "/api/projects/shipyard/metrics");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.days).toBe(30);
+    expect(body.headline).toEqual(expect.objectContaining({ merged: expect.any(Number), dropped: expect.any(Number) }));
+    for (const [days, expected] of [["7", 7], ["30", 30], ["90", 90], ["all", "all"]] as const) {
+      const r = await call("GET", `/api/projects/shipyard/metrics?days=${days}`);
+      expect(r.status).toBe(200);
+      const m = await r.json();
+      expect(m.days).toBe(expected);
+      expect("previous" in m).toBe(days !== "all");
+    }
+  });
+
+  it("refuses any other days with 400, without reading the project", async () => {
+    const before = core.calls.length;
+    for (const days of ["14", "0", "-7", "7.0", "ALL", "abc"]) {
+      const res = await call("GET", `/api/projects/shipyard/metrics?days=${days}`);
+      expect(res.status, days).toBe(400);
+      expect((await res.json()).error.code).toBe("invalid");
+    }
+    expect(core.calls.length).toBe(before);
+  });
+
+  it("returns 404 for an unknown project", async () => {
+    expect((await call("GET", "/api/projects/nope/metrics")).status).toBe(404);
+  });
+
+  it("refuses an agent token, or none, without calling the core", async () => {
+    for (const token of [MANAGER_TOKEN, null]) {
+      const res = await call("GET", "/api/projects/shipyard/metrics", undefined, token);
+      expect(res.status).toBe(401);
+      expect((await res.json()).error.code).toBe("unauthorized");
+    }
+    expect(core.calls).toHaveLength(0);
+  });
+});

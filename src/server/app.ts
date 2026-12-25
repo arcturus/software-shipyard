@@ -33,6 +33,7 @@ import {
   updateProjectSchema,
   workQuerySchema,
 } from "./schemas.js";
+import { computeMetrics, loadMetricsRecords } from "./metrics.js";
 import { countOpenWork, waitingStarts, workItemView } from "./views.js";
 import { bearerToken, findAgent, isOwnerToken, type Tokens } from "./tokens.js";
 
@@ -141,6 +142,13 @@ const activityQuerySchema = z.object({
     .transform((value) => (value === "true" ? true : undefined))
     .optional(),
   offset: z.coerce.number().int().min(0).optional(),
+});
+
+const metricsQuerySchema = z.object({
+  days: z
+    .enum(["7", "30", "90", "all"])
+    .default("30")
+    .transform((value) => (value === "all" ? value : (Number(value) as 7 | 30 | 90))),
 });
 
 const transcriptQuerySchema = z.object({
@@ -295,6 +303,13 @@ export function createApp(options: AppOptions): Hono {
   });
 
   api.get("/projects/:id/unmapped-files", async (c) => c.json(await core.unmappedFiles(c.req.param("id"))));
+
+  api.get("/projects/:id/metrics", async (c) => {
+    const { days } = parse(metricsQuerySchema, query(c, "days"));
+    const id = c.req.param("id");
+    await core.getProject(id);
+    return c.json(computeMetrics(await loadMetricsRecords(core, id), days, new Date()));
+  });
 
   api.get("/projects/:id/work", async (c) => {
     const filter = parse(workQuerySchema, query(c, "status"));
