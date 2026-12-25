@@ -29,6 +29,7 @@ import {
   BROWSER_NEEDS_SOCKETS,
 } from "../src/jobs/build.js";
 import { reviseInstructions } from "../src/jobs/revise.js";
+import { findSecretInPatch } from "../src/jobs/implement.js";
 import { handlers } from "../src/jobs/index.js";
 import type { CommandRunner } from "../src/jobs/runner.js";
 import { createFakeWorker } from "../src/worker/fake.js";
@@ -763,6 +764,77 @@ describe("the sandboxed shell", () => {
     const stub = setup(createFakeWorker(), { project: { sandbox: { enabled: true, allowedDomains: [] } } });
     const text = buildInstructions({ project: stub.project, item: workItem("w-1"), spec: spec(), areas: [], cited: [], decisions: [], rejected: [], allowedDomains: stub.ctx.allowedDomains });
     expect(text).toContain("can reach no host at all");
+  });
+});
+
+describe("project secrets", () => {
+  const sandbox = { enabled: true, allowedDomains: ["registry.npmjs.org"] };
+  const SECRETS = [{ name: "COOKIDOO_PASSWORD", value: "s3cr3t-value-123" }];
+  const git = (args: string[], cwd: string) =>
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false", ...args], { cwd }).toString().trim();
+
+  /** The stub's workspace as a real git repository, so the push guard can read its commits. */
+  const withGit = (stub: ReturnType<typeof setup>) => {
+    const { openWorkspace, commitWorkspace } = stub.ctx;
+    let dir = "";
+    stub.ctx.openWorkspace = async (id) => {
+      const workspace = await openWorkspace(id);
+      dir = workspace.path;
+      git(["init", "-q"], dir);
+      git(["commit", "-q", "--allow-empty", "-m", "base"], dir);
+      return { ...workspace, baseCommit: git(["rev-parse", "HEAD"], dir) };
+    };
+    stub.ctx.commitWorkspace = async (id, message) => {
+      git(["add", "-A"], dir);
+      git(["commit", "-q", "--allow-empty", "-m", message], dir);
+      return commitWorkspace(id, message);
+    };
+    return stub;
+  };
+
+  it("are given to the build agent's sandboxed commands and named, without values, in its instructions", async () => {
+    const seen: WorkerTask[] = [];
+    const { runner, calls } = fakeRunner();
+    const stub = withGit(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], seen), { project: { sandbox } }));
+    stub.ctx.secrets = SECRETS;
+    await handler(runner).run(stub.ctx);
+    expect(seen[0]!.sandbox?.env).toEqual({ COOKIDOO_PASSWORD: "s3cr3t-value-123" });
+    expect(seen[0]!.instructions).toContain("`COOKIDOO_PASSWORD`");
+    expect(seen[0]!.instructions).toContain("never write one to a file in the working copy");
+    expect(seen[0]!.instructions).not.toContain("s3cr3t-value-123");
+    expect(calls.length).toBeGreaterThan(0);
+    expect(stub.submitted).toHaveLength(1);
+
+    const plain: WorkerTask[] = [];
+    await handler(fakeRunner().runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], plain), { project: { sandbox } }).ctx);
+    expect(plain[0]!.sandbox?.env).toBeUndefined();
+    expect(plain[0]!.instructions).not.toContain("The owner set secrets");
+  });
+
+  it("stop a build whose commits add a value: nothing is submitted, and the message names the secret and the file", async () => {
+    const stub = withGit(setup(writingWorker([{ files: { "src/api/jobs.ts": "const p = 's3cr3t-value-123';\n" } }]), { project: { sandbox } }));
+    stub.ctx.secrets = SECRETS;
+    const error = await handler(fakeRunner().runner).run(stub.ctx).then(() => undefined, (caught: Error) => caught);
+    expect(error?.message).toMatch(/secret COOKIDOO_PASSWORD in src\/api\/jobs\.ts, so nothing was pushed/);
+    expect(error?.message).not.toContain("s3cr3t-value-123");
+    expect(stub.submitted).toHaveLength(0);
+  });
+
+  it("are found on added lines only, in any commit's patch", () => {
+    const patch = [
+      "diff --git a/old.txt b/old.txt",
+      "--- a/old.txt",
+      "+++ b/old.txt",
+      "@@ -1 +0,0 @@",
+      "-s3cr3t-value-123",
+      "diff --git a/docs/a.md b/docs/a.md",
+      "--- /dev/null",
+      "+++ b/docs/a.md",
+      "@@ -0,0 +1 @@",
+      "+pass s3cr3t-value-123",
+    ].join("\n");
+    expect(findSecretInPatch(patch, SECRETS)).toEqual({ name: "COOKIDOO_PASSWORD", file: "docs/a.md" });
+    expect(findSecretInPatch(patch.split("\n").slice(0, 5).join("\n"), SECRETS)).toBeUndefined();
   });
 });
 

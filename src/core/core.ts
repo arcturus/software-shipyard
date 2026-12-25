@@ -39,6 +39,8 @@ import {
   REVIEW_KINDS,
   SKILLS_PLUGIN,
   SKILL_ROLES,
+  SECRET_LIMITS,
+  redactSecrets,
   ShipyardError,
   TEXT_LIMITS,
   TooLongError,
@@ -117,6 +119,7 @@ import {
   type UnmappedFiles,
   type Project,
   type ProjectGuides,
+  type ProjectSecret,
   type ProposeInput,
   type QueueItem,
   type QueueStatus,
@@ -3090,6 +3093,8 @@ export class Core implements ShipyardCore {
     options: SubmitOptions = {},
     /** The job's proof folder, or the shipyard's reason for not asking for screenshots. */
     proofFrom: { dir: string } | { reason: string } = { reason: NO_PROOF_FOLDER },
+    /** The job ran with the project's secrets: the change is marked so the owner checks its screenshots. */
+    withSecrets = false,
   ): Promise<WorkChange> {
     this.assertJobFor(job, workItemId, ["build", "revise"], "submit its change");
     if (!input || typeof input !== "object" || typeof input.account !== "string") {
@@ -3192,6 +3197,7 @@ export class Core implements ShipyardCore {
           account: latest,
           accounts: [entry],
           proofs: [proof],
+          ...(withSecrets ? { builtWithSecrets: true } : {}),
           next: this.hostRepo(project) ? "open-pr" : "review",
           budgetUsd: job.budgetUsd,
           spentUsd: 0,
@@ -3224,6 +3230,7 @@ export class Core implements ShipyardCore {
         // This job's screenshots are the ones shown; earlier jobs' stay stored, reachable by their job.
         const proofs = [...(existing.proofs ?? []), proof];
         change = { ...existing, baseCommit, headCommit, files, tier, checks, outsideSpec, card, account: latest, accounts, proofs, next: "review" };
+        if (withSecrets) change.builtWithSecrets = true;
         // The mark describes the latest round's text only.
         if (overruns.length > 0) change.lengthOverruns = overruns;
         else delete change.lengthOverruns;
@@ -5473,6 +5480,97 @@ export class Core implements ShipyardCore {
 
   // ------------------------------------------------------------ shipyard settings
 
+  // ---------------------------------------------------------------- secrets
+  // Values live in `.state/secrets.json`, never in a commit, a log line or a response.
+
+  async listSecrets(projectId: string, actor: Actor): Promise<ProjectSecret[]> {
+    ownerOnly(actor, "see a project's secrets");
+    this.loadProject(projectId);
+    return (this.readSecrets()[projectId] ?? []).map(({ name, setAt }) => ({ name, setAt }));
+  }
+
+  async setSecret(projectId: string, input: { name: string; value: string; replace?: boolean }, actor: Actor): Promise<ProjectSecret> {
+    ownerOnly(actor, "set a project's secrets");
+    const name = typeof input?.name === "string" ? input.name : "";
+    if (!SECRET_NAME.test(name)) {
+      throw new ShipyardError("invalid", "A secret's name is an environment variable name: capital letters, digits and underscores, not starting with a digit.");
+    }
+    if (RESERVED_SECRET_PREFIX.test(name) || RESERVED_SECRET_NAMES.has(name)) {
+      throw new ShipyardError("invalid", `${name} is a name the shipyard or the worker uses for itself. Choose another name.`);
+    }
+    const value = input.value;
+    if (typeof value !== "string" || value.length < SECRET_LIMITS.minValue || value.length > SECRET_LIMITS.maxValue) {
+      throw new ShipyardError(
+        "invalid",
+        `A secret's value must be ${SECRET_LIMITS.minValue} to ${SECRET_LIMITS.maxValue} characters long, so that hiding it in stored text cannot damage ordinary words.`,
+      );
+    }
+    return this.yard.exclusive(async () => {
+      const project = this.loadProject(projectId);
+      if (project.sandbox?.enabled !== true) {
+        throw new ShipyardError("conflict", "Secrets need the project's sandbox: turn it on first. Only sandboxed commands get them.");
+      }
+      const all = this.readSecrets();
+      const list = all[projectId] ?? [];
+      const index = list.findIndex((entry) => entry.name === name);
+      if (index >= 0 && input.replace !== true) throw new ShipyardError("conflict", `The project already has a secret named ${name}.`);
+      if (index < 0 && input.replace === true) throw new ShipyardError("not_found", `The project has no secret named ${name}.`);
+      if (index < 0 && list.length >= SECRET_LIMITS.perProject) {
+        throw new ShipyardError("invalid", `A project can have at most ${SECRET_LIMITS.perProject} secrets. Remove one first.`);
+      }
+      const entry = { name, value, setAt: this.iso() };
+      all[projectId] = index < 0 ? [...list, entry] : list.map((one, at) => (at === index ? entry : one));
+      this.writeSecrets(all);
+      const action = index < 0 ? "project.secret-added" : "project.secret-replaced";
+      this.record({ actor, projectId, action, subject: projectId, ref: { type: "project", id: projectId }, detail: name });
+      await this.yard.commit(`${action} ${projectId} ${name} by ${describe(actor)}`);
+      return { name, setAt: entry.setAt };
+    });
+  }
+
+  async removeSecret(projectId: string, name: string, actor: Actor): Promise<void> {
+    ownerOnly(actor, "remove a project's secrets");
+    this.loadProject(projectId);
+    await this.yard.exclusive(async () => {
+      const all = this.readSecrets();
+      const list = all[projectId] ?? [];
+      if (!list.some((entry) => entry.name === name)) throw new ShipyardError("not_found", `The project has no secret named ${String(name)}.`);
+      const rest = list.filter((entry) => entry.name !== name);
+      if (rest.length) all[projectId] = rest;
+      else delete all[projectId];
+      this.writeSecrets(all);
+      this.record({ actor, projectId, action: "project.secret-removed", subject: projectId, ref: { type: "project", id: projectId }, detail: name });
+      await this.yard.commit(`project.secret-removed ${projectId} ${name} by ${describe(actor)}`);
+    });
+  }
+
+  /** `.state/secrets.json`; a missing file means none. A malformed file is an error and is never replaced. */
+  private readSecrets(): Record<string, StoredSecret[]> {
+    const file = this.yard.path(...SECRETS_FILE);
+    let raw: string;
+    try {
+      raw = fs.readFileSync(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+      throw error;
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, StoredSecret[]>;
+    } catch {
+      // reported below
+    }
+    throw new Error(`${file} is not a valid secrets file. Fix it or delete it.`);
+  }
+
+  /** Written like `.state/tokens.json`: readable by its owner only (mode 0600). */
+  private writeSecrets(all: Record<string, StoredSecret[]>): void {
+    const file = this.yard.path(...SECRETS_FILE);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(all, null, 2) + "\n", { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+  }
+
   async getShipyardSettings(): Promise<ShipyardSettings> {
     if (!this.yard.exists(SHIPYARD_FILE)) return { allowedDomains: [], skills: [] };
     const settings = this.yard.readYaml<{ allowedDomains?: unknown; skills?: unknown } | null>(SHIPYARD_FILE);
@@ -5571,11 +5669,16 @@ export class Core implements ShipyardCore {
       this.saveJob(job);
 
       const actor: Actor = { kind: "system", id: job.type, via: "job", jobId: job.id };
+      // Read when the job starts, as other project settings are: only build and revise, only with the sandbox on.
+      const secrets =
+        (job.type === "build" || job.type === "revise") && project.sandbox?.enabled === true
+          ? (this.readSecrets()[project.id] ?? []).map(({ name, value }) => ({ name, value }))
+          : [];
       // The transcript is kept under `.state/`, which the yard's .gitignore leaves out of every commit.
       let transcriptWarned = false;
       const writeTranscript = (line: TranscriptLine) => {
         try {
-          this.yard.appendLine(JSON.stringify(line), ...transcriptFile(job.id));
+          this.yard.appendLine(JSON.stringify(redactSecrets(line, secrets)), ...transcriptFile(job.id));
           if (!job.hasTranscript) {
             job.hasTranscript = true;
             this.saveJob(job);
@@ -5595,7 +5698,7 @@ export class Core implements ShipyardCore {
       // Read for each job, so a change to the shipyard's hosts reaches the next job without a restart.
       const shipyard = await this.getShipyardSettings();
       const log = (text: string) => {
-        job.log.push({ at: this.iso(), message: text });
+        job.log.push({ at: this.iso(), message: redactSecrets(text, secrets) });
         this.saveJob(job);
       };
       // Build and revise agents keep screenshots only with a browser that can start: sandbox and local sockets on.
@@ -5614,6 +5717,7 @@ export class Core implements ShipyardCore {
         project,
         ...((job.type === "build" || job.type === "revise") && "dir" in proofFrom ? { proofDir: proofFrom.dir } : {}),
         allowedDomains: [...new Set([...shipyard.allowedDomains, ...(project.sandbox?.allowedDomains ?? [])])],
+        ...(secrets.length > 0 ? { secrets } : {}),
         policy: this.loadPolicy(project.id),
         worker: this.worker,
         actor,
@@ -5738,7 +5842,7 @@ export class Core implements ShipyardCore {
         commitWorkspace: (workItemId, message) => this.commitWorkspace(job, workItemId, message),
         getWorkspace: (workItemId, options) => this.getWorkspace(job, workItemId, options),
         submitChange: (workItemId, input, options) =>
-          this.submitChange(job, workItemId, input, actor, { acceptOverLimit: options?.acceptOverLimit === true }, proofFrom),
+          this.submitChange(job, workItemId, redactSecrets(input, secrets), actor, { acceptOverLimit: options?.acceptOverLimit === true }, proofFrom, secrets.length > 0),
         getChange: async (workItemId) => this.requireChange(project.id, workItemId),
         getChangeDiff: (workItemId) => this.getWorkChangeDiff(project.id, workItemId),
         openPullRequest: (workItemId) => this.openPullRequest(job, workItemId, actor),
@@ -5769,6 +5873,7 @@ export class Core implements ShipyardCore {
       } catch (error) {
         outcome = { status: isBudgetStop(error) ? "stopped-budget" : "failed", error: errorText(error) };
       }
+      outcome = redactSecrets(outcome, secrets);
 
       if (outcome.status === "stopped-budget" && job.status === "running") {
         try {
@@ -7012,6 +7117,29 @@ function checkSchedule(schedule: unknown): ScheduleSettings {
 }
 
 /** A host name of letters, digits and dashes, optionally after a leading `*.`; nothing else. */
+/** Where the secrets' values are kept: under `.state/`, which the yard's .gitignore leaves out of every commit. */
+const SECRETS_FILE = [".state", "secrets.json"];
+interface StoredSecret {
+  name: string;
+  value: string;
+  setAt: string;
+}
+/** An environment variable name: capital letters, digits and underscores, not starting with a digit. */
+const SECRET_NAME = /^[A-Z_][A-Z0-9_]*$/;
+/** Names `sandboxEnv` and the worker treat as their own (`src/worker/sandbox.ts`). */
+const RESERVED_SECRET_PREFIX = /^(SHIPYARD_|GH_|GITHUB_|CLAUDE_|ANTHROPIC_)/;
+const RESERVED_SECRET_NAMES = new Set([
+  "DBUS_SESSION_BUS_ADDRESS",
+  "XDG_RUNTIME_DIR",
+  "SSH_AUTH_SOCK",
+  "GPG_AGENT_INFO",
+  "DOCKER_HOST",
+  "PATH",
+  "HOME",
+  "NODE_OPTIONS",
+  "NPM_CONFIG_CACHE",
+]);
+
 const SANDBOX_DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
 /** The shipyard-wide settings, at the root of the yard. */

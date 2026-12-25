@@ -740,6 +740,14 @@ describe("sandboxed shell: options and gate", () => {
     (await options.canUseTool!(tool, input, { signal: new AbortController().signal } as never))?.behavior;
   const on = { enabled: true, allowedDomains: ["registry.npmjs.org"] };
 
+  it("adds the project's secrets (sandbox.env) to a write task's environment only, over the cleaned one", () => {
+    const env = { COOKIDOO_PASSWORD: "s3cr3t-value-123" };
+    const write = claudeOptions(task({ cwd: root, access: "write", sandbox: { ...on, env } }), root, new AbortController());
+    expect(write.env).toMatchObject({ ...env, npm_config_cache: SANDBOX_NPM_CACHE });
+    expect(claudeOptions(task({ cwd: root, access: "write", sandbox: on }), root, new AbortController()).env?.["COOKIDOO_PASSWORD"]).toBeUndefined();
+    expect(claudeOptions(task({ cwd: root, sandbox: { ...on, env } }), root, new AbortController()).env).toBeUndefined();
+  });
+
   it("with the setting absent or off, gives the same tools, denied tools and gate as before, and Bash stays denied", async () => {
     const absent = claudeOptions(task({ cwd: root, access: "write" }), root, new AbortController());
     const off = claudeOptions(task({ cwd: root, access: "write", sandbox: { enabled: false, allowedDomains: ["x.org"] } }), root, new AbortController());

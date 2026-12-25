@@ -844,6 +844,27 @@ describe("skills enabled for the job's role", () => {
   });
 });
 
+describe("project secrets in a revision", () => {
+  it("are given to the revising agent's sandboxed commands, and a change whose commits cannot be checked is not submitted", async () => {
+    const seen: WorkerTask[] = [];
+    const revise = setup(writingWorker([{ files: { "src/api/jobs.ts": "fixed" } }], seen), {
+      type: "revise",
+      change: workChange("w-1", { reviews: [round(1)], next: "revise" }),
+      project: { sandbox: { enabled: true, allowedDomains: [] } },
+    });
+    revise.ctx.secrets = [{ name: "API_TEST_KEY", value: "s3cr3t-value-123" }];
+    const error = await createReviseHandler({ runner: fakeRunner().runner, isIgnored: () => false })
+      .run(revise.ctx)
+      .then(() => undefined, (caught: Error) => caught);
+    expect(seen[0]!.sandbox?.env).toEqual({ API_TEST_KEY: "s3cr3t-value-123" });
+    expect(seen[0]!.instructions).toContain("`API_TEST_KEY`");
+    // The stub's workspace is no git repository: the guard fails closed.
+    expect(error?.message).toMatch(/could not be checked for the project's secrets, so nothing was pushed/);
+    expect(revise.submitted).toHaveLength(0);
+    revise.cleanup();
+  });
+});
+
 describe("images attached to the issue", () => {
   const LINK = "https://github.com/user-attachments/assets/0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b";
 

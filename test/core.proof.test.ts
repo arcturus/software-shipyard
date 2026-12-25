@@ -40,13 +40,18 @@ let reviewOf: () => ReviewInput;
 let staged: StagedProof[] | undefined;
 let checksRun: CheckResult[];
 const submittedBy: Record<string, WorkChange> = {};
+/** Called by the build job before it commits, and the secrets each job type was given. */
+let during: (ctx: JobContext) => void;
+const secretsOf: Record<string, JobContext["secrets"]> = {};
 
 const wid = (ctx: JobContext): string => String(ctx.job.params?.workItemId);
 const handlers: JobHandler[] = [
   {
     type: "build",
     run: async (ctx) => {
+      secretsOf.build = ctx.secrets;
       const workspace = await ctx.openWorkspace(wid(ctx));
+      during(ctx);
       fs.writeFileSync(path.join(workspace.path, "docs", `${wid(ctx)}.md`), "hello\n");
       await ctx.commitWorkspace(wid(ctx), "Build");
       submittedBy[ctx.job.id] = await ctx.submitChange(wid(ctx), { account: "Done.", checks: checksRun, ...prove(ctx.proofDir) });
@@ -56,6 +61,7 @@ const handlers: JobHandler[] = [
   {
     type: "review",
     run: async (ctx) => {
+      secretsOf.review = ctx.secrets;
       await ctx.getWorkspace(wid(ctx));
       staged = await ctx.stageProof?.(wid(ctx));
       await ctx.recordReview(wid(ctx), reviewOf());
@@ -141,6 +147,7 @@ beforeEach(async () => {
   git(["add", "-A"]);
   git(["commit", "-q", "-m", "first"]);
   prove = () => ({});
+  during = () => undefined;
   reviewOf = () => pass;
   staged = undefined;
   checksRun = passed;
@@ -310,5 +317,103 @@ describe("proof of work", () => {
     expect(b.tier).toBe(a.tier);
     expect(b.tierReasons).toEqual(a.tierReasons);
     expect(a.tierReasons?.map((reason) => reason.code)).toEqual(["checks"]);
+  });
+});
+
+describe("project secrets", () => {
+  const VALUE = "s3cr3t-value-123";
+  const add = (name: string, value = VALUE, actor: Actor = owner) => core.setSecret("ship", { name, value }, actor);
+  const refused = async (promise: Promise<unknown>, pattern: RegExp) => {
+    const error = await promise.then(() => undefined, (caught: unknown) => caught);
+    expect((error as Error).message).toMatch(pattern);
+    expect((error as Error).message).not.toContain(VALUE);
+  };
+
+  it("keeps the value in .state/secrets.json (mode 0600) and shows only names and dates; history has the name only", async () => {
+    const added = await add("COOKIDOO_PASSWORD");
+    expect(added).toEqual({ name: "COOKIDOO_PASSWORD", setAt: expect.any(String) });
+    await core.setSecret("ship", { name: "COOKIDOO_PASSWORD", value: "another-value-456", replace: true }, owner);
+    await add("API_KEY_TEST");
+    await core.removeSecret("ship", "API_KEY_TEST", owner);
+
+    const listed = await core.listSecrets("ship", owner);
+    expect(listed).toEqual([{ name: "COOKIDOO_PASSWORD", setAt: expect.any(String) }]);
+    expect(JSON.stringify(await core.getProject("ship"))).not.toContain("another-value-456");
+
+    const file = path.join(yardPath, ".state", "secrets.json");
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(fs.readFileSync(file, "utf8")).ship[0]).toMatchObject({ name: "COOKIDOO_PASSWORD", value: "another-value-456" });
+
+    const actions = (await core.listActivity({ projectId: "ship" })).filter((entry) => entry.action.startsWith("project.secret-"));
+    expect(actions.map((entry) => `${entry.action} ${entry.detail}`).sort()).toEqual([
+      "project.secret-added API_KEY_TEST",
+      "project.secret-added COOKIDOO_PASSWORD",
+      "project.secret-removed API_KEY_TEST",
+      "project.secret-replaced COOKIDOO_PASSWORD",
+    ]);
+    const history = execFileSync("git", ["log", "-p", "--all"], { cwd: yardPath }).toString();
+    expect(history).toContain("project.secret-replaced ship COOKIDOO_PASSWORD");
+    expect(history).not.toContain(VALUE);
+    expect(history).not.toContain("another-value-456");
+    expect(execFileSync("git", ["ls-files"], { cwd: yardPath }).toString()).not.toContain("secrets.json");
+  });
+
+  it("refuses an agent, a bad or reserved name, a name in use, a short or long value, a 21st secret and a project without the sandbox", async () => {
+    await refused(add("TEST_KEY", VALUE, agent), /Only the owner/);
+    await refused(core.listSecrets("ship", agent), /Only the owner/);
+    await refused(add("lower_case"), /environment variable name/);
+    await refused(add("1ST"), /environment variable name/);
+    await refused(add("GITHUB_TOKEN"), /uses for itself/);
+    await refused(add("SHIPYARD_X"), /uses for itself/);
+    await refused(add("PATH"), /uses for itself/);
+    await refused(add("SSH_AUTH_SOCK"), /uses for itself/);
+    await refused(add("SHORT", "1234567"), /8 to 8192 characters/);
+    await refused(add("LONG", "x".repeat(8193)), /8 to 8192 characters/);
+    await add("TEST_KEY");
+    await refused(add("TEST_KEY"), /already has a secret named TEST_KEY/);
+    await refused(core.setSecret("ship", { name: "NONE", value: VALUE, replace: true }, owner), /no secret named NONE/);
+    for (let i = 1; i < 20; i++) await add(`KEY_${i}`);
+    await refused(add("KEY_20"), /at most 20 secrets/);
+    await sockets(false, false);
+    await refused(add("OTHER"), /sandbox/);
+  });
+
+  it("are given to build but not review, and their values are hidden in the log, transcript, notes and captions", async () => {
+    await add("COOKIDOO_PASSWORD");
+    during = (ctx) => {
+      ctx.log(`Signed in with ${VALUE}`);
+      ctx.transcript.append({ type: "assistant", text: `the value is ${VALUE}` });
+    };
+    prove = (dir) => {
+      fs.writeFileSync(path.join(dir!, "a.png"), PNG);
+      return {
+        proof: [{ file: "a.png", criterion: 1, caption: `Signed in as ${VALUE}`, url: "http://127.0.0.1/", viewport: "800x600" }],
+        proofNote: `used ${VALUE}`,
+      };
+    };
+    reviewOf = () => fail; // stop before the merge
+    const workItemId = await readyWork();
+    const { job, change } = await build(workItemId);
+    expect(job.status).toBe("succeeded");
+    expect(secretsOf.build).toEqual([{ name: "COOKIDOO_PASSWORD", value: VALUE }]);
+    expect(secretsOf.review).toBeUndefined();
+
+    expect(change.builtWithSecrets).toBe(true);
+    expect(change.proofs!.at(-1)!.shots[0]!.caption).toBe("Signed in as [secret COOKIDOO_PASSWORD]");
+    expect(job.log.map((line) => line.message)).toContain("Signed in with [secret COOKIDOO_PASSWORD]");
+    const transcript = await core.getJobTranscript(job.id);
+    expect(JSON.stringify(transcript)).toContain("the value is [secret COOKIDOO_PASSWORD]");
+    for (const text of [job, change, transcript, await core.getWorkItem("ship", workItemId), await core.listJobs({ projectId: "ship" })]) {
+      expect(JSON.stringify(text)).not.toContain(VALUE);
+    }
+  });
+
+  it("are not given to a project whose sandbox is off, and its change is not marked", async () => {
+    await add("COOKIDOO_PASSWORD");
+    await sockets(false, false);
+    reviewOf = () => fail;
+    const { change } = await build(await readyWork());
+    expect(secretsOf.build).toBeUndefined();
+    expect(change.builtWithSecrets).toBeUndefined();
   });
 });

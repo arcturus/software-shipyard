@@ -1504,6 +1504,63 @@ describe("guides", () => {
   });
 });
 
+describe("project secrets", () => {
+  it("lists, sets and removes as the owner, and refuses an agent token", async () => {
+    expect((await call("GET", "/api/projects/shipyard/secrets")).status).toBe(200);
+    expect(lastCall("listSecrets")!.args).toEqual(["shipyard", OWNER]);
+    const set = await call("PUT", "/api/projects/shipyard/secrets/API_TEST_KEY", { value: "s3cr3t-value-123" });
+    expect(set.status).toBe(200);
+    expect(await set.json()).toEqual({ secret: { name: "API_TEST_KEY", setAt: NOW } });
+    expect((await call("PUT", "/api/projects/shipyard/secrets/API_TEST_KEY", { value: "x", extra: 1 })).status).toBe(400);
+    expect((await call("DELETE", "/api/projects/shipyard/secrets/API_TEST_KEY")).status).toBe(204);
+    expect(lastCall("removeSecret")!.args).toEqual(["shipyard", "API_TEST_KEY", OWNER]);
+
+    const before = core.calls.length;
+    for (const [method, body] of [["GET"], ["PUT", { value: "s3cr3t-value-123" }], ["DELETE"]] as const) {
+      const url = method === "GET" ? "/api/projects/shipyard/secrets" : "/api/projects/shipyard/secrets/API_TEST_KEY";
+      expect((await call(method, url, body, MANAGER_TOKEN)).status).toBe(401);
+    }
+    expect(core.calls.length).toBe(before);
+  });
+
+  it("with the real core, no response of the server contains a value", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "shipyard-secrets-"));
+    const real = await createCore({ yardPath: path.join(dir, "yard"), worker: createFakeWorker(), handlers: [relearnMapHandler] });
+    try {
+      const web = createApp({ core: real, tokens: TOKENS });
+      const send = (method: string, url: string, body?: unknown) =>
+        web.request(url, {
+          method,
+          headers: { authorization: `Bearer ${OWNER_TOKEN}`, "content-type": "application/json" },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        });
+      await mkdir(path.join(dir, "repo"));
+      await real.createProject({ id: "mike", name: "Mike", owner: { name: "Owner" }, entry: "relearn", repo: { path: path.join(dir, "repo") } }, OWNER as never);
+
+      const refused = await send("PUT", "/api/projects/mike/secrets/API_TEST_KEY", { value: "s3cr3t-value-123" });
+      expect(refused.status).toBe(409);
+      expect((await refused.json()).error.message).toMatch(/sandbox/);
+      await real.updateProject("mike", { sandbox: { enabled: true, allowedDomains: [] } }, OWNER as never);
+      expect((await send("PUT", "/api/projects/mike/secrets/API_TEST_KEY", { value: "s3cr3t-value-123" })).status).toBe(200);
+      const short = await send("PUT", "/api/projects/mike/secrets/OTHER", { value: "short" });
+      expect(short.status).toBe(400);
+
+      const texts: string[] = [];
+      for (const url of ["/api/projects/mike/secrets", "/api/projects/mike", "/api/projects", "/api/jobs", "/api/activity?projectId=mike"]) {
+        const res = await send("GET", url);
+        expect(res.status).toBe(200);
+        texts.push(await res.text());
+      }
+      expect(JSON.parse(texts[0]!)).toEqual({ secrets: [{ name: "API_TEST_KEY", setAt: expect.any(String) }] });
+      expect(texts.join("\n")).toContain("API_TEST_KEY");
+      expect(texts.join("\n")).not.toContain("s3cr3t-value-123");
+    } finally {
+      await shutdownCore(real);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("shipyard settings", () => {
   it("reads and replaces the shipyard's hosts as the owner, and refuses a bad body before calling the core", async () => {
     const empty = await call("GET", "/api/shipyard/settings");

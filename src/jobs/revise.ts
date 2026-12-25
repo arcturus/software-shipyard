@@ -98,6 +98,8 @@ export function reviseInstructions(input: {
   allowedDomains: readonly string[];
   /** The job's proof folder (`JobContext.proofDir`). */
   proofDir?: string;
+  /** The names of the secrets the agent's commands get (`JobContext.secrets`). */
+  secretNames?: readonly string[];
   marker?: string;
 }): string {
   const { project, item, spec, areas, review } = input;
@@ -178,7 +180,7 @@ export function reviseInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...checksSection(sandboxOf(project, input.allowedDomains), checks, input.proofDir),
+    ...checksSection(sandboxOf(project, input.allowedDomains), checks, input.proofDir, input.secretNames),
     "",
     "## What to return",
     "",
@@ -198,9 +200,9 @@ export function reviseInstructions(input: {
 }
 
 /** The "Checks" section of a revision: the shell when the sandbox is on, then the commands the shipyard runs. */
-function checksSection(sandbox: SandboxSettings | undefined, checks: string[], proofDir?: string): string[] {
+function checksSection(sandbox: SandboxSettings | undefined, checks: string[], proofDir?: string, secretNames?: readonly string[]): string[] {
   return [
-    ...(sandbox ? sandboxLines(sandbox, proofFolder(sandbox, proofDir)) : []),
+    ...(sandbox ? sandboxLines(sandbox, proofFolder(sandbox, proofDir), secretNames) : []),
     ...(checks.length
       ? [
           sandbox
@@ -239,6 +241,8 @@ export function updateReviseInstructions(input: {
   allowedDomains: readonly string[];
   /** The job's proof folder (`JobContext.proofDir`). */
   proofDir?: string;
+  /** The names of the secrets the agent's commands get (`JobContext.secrets`). */
+  secretNames?: readonly string[];
   marker?: string;
 }): string {
   const { project, item, spec, areas, sentBack } = input;
@@ -339,7 +343,7 @@ export function updateReviseInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...checksSection(sandboxOf(project, input.allowedDomains), checks, input.proofDir),
+    ...checksSection(sandboxOf(project, input.allowedDomains), checks, input.proofDir, input.secretNames),
     "",
     "## What to return",
     "",
@@ -449,7 +453,10 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
       const images = await stageImages(ctx, workItemId);
       // The revising agent is a build agent: it gets the skills enabled for build.
       const skills = await ctx.stageSkills?.("build");
-      const proofDir = ctx.proofDir ? { proofDir: ctx.proofDir } : {};
+      const extra = {
+        ...(ctx.proofDir ? { proofDir: ctx.proofDir } : {}),
+        ...(ctx.secrets?.length ? { secretNames: ctx.secrets.map((secret) => secret.name) } : {}),
+      };
       let instructions: string;
       if (sentBack) {
         ctx.log(
@@ -459,16 +466,17 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
               ? `Revising "${item.title}": ${plural(sentBack.githubChecks?.length ?? 0, "check")} failed on GitHub`
               : `Revising "${item.title}": ${plural(sentBack.checks.length, "command")} failed after merging ${sentBack.target} into it`,
         );
-        instructions = updateReviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, sentBack, cited, decisions, images, allowedDomains: ctx.allowedDomains, ...proofDir });
+        instructions = updateReviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, sentBack, cited, decisions, images, allowedDomains: ctx.allowedDomains, ...extra });
       } else {
         const blocking = review!.findings.filter((finding) => finding.severity === "blocking").length;
         ctx.log(`Revising "${item.title}" after review round ${review!.round}: ${plural(blocking, "blocking finding")}`);
-        instructions = reviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, review: review!, cited, decisions, images, allowedDomains: ctx.allowedDomains, ...proofDir });
+        instructions = reviseInstructions({ project: ctx.project, item, spec, areas: ctx.policy.codeAreas, review: review!, cited, decisions, images, allowedDomains: ctx.allowedDomains, ...extra });
       }
       // The revising agent is a build agent: it gets the build guides, after the shipyard's own instructions.
       instructions = withGuides(instructions, ctx.guides, "build");
       const writeGuard = writeGuardFor(ctx, workspace, deps.isIgnored);
-      const sandbox = sandboxOf(ctx.project, ctx.allowedDomains);
+      const sandbox = sandboxOf(ctx.project, ctx.allowedDomains, ctx.secrets);
+      if (sandbox?.env) ctx.log(`The agent's commands get the project's secrets: ${Object.keys(sandbox.env).join(", ")}`);
 
       const runAgent = async (text: string, repairRound?: number): Promise<ReviseOutput> => {
         const { output } = await runWorkerTask(ctx, {

@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import type { AutomationSettings, CodeArea, Policy, Project, Signal, Tier, UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
 import { ProjectGuidesSection } from "../components/guides";
+import { ProjectSecretsSection } from "../components/secrets";
 import { HostHelpers, SANDBOX_DOMAIN, parseDomains } from "../components/hosts";
 import { ErrorNote, Loading, Note, PageHeader, Tag } from "../components/ui";
 import {
@@ -98,12 +99,13 @@ export function ProjectEditPage() {
   return <EditForm project={detail.data.project} policy={detail.data.policy} />;
 }
 
-/** The edit page's tabs. The first three are one form with one Save; guides and the checkout save on their own. */
+/** The edit page's tabs. The first three are one form with one Save; guides, secrets and the checkout save on their own. */
 const EDIT_TABS = [
   { value: "general", label: "General" },
   { value: "agents", label: "Agents" },
   { value: "build", label: "Build and sandbox" },
   { value: "guides", label: "Guides" },
+  { value: "secrets", label: "Secrets" },
   { value: "checkout", label: "Checkout" },
 ] as const;
 type EditTab = (typeof EDIT_TABS)[number]["value"];
@@ -307,6 +309,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     agents: !!(needsConfirm || needsTierConfirmTick || autoBuildError || autoShapeError || autoLearnError),
     build: !!(buildError || sandboxError),
     guides: false,
+    secrets: false,
     checkout: false,
   };
   const githubNote = githubRepo ? (
@@ -981,6 +984,9 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
       </form>
         <Tabs.Panel value="guides">
           <ProjectGuidesSection project={project} />
+        </Tabs.Panel>
+        <Tabs.Panel value="secrets">
+          <ProjectSecretsSection project={project} />
         </Tabs.Panel>
         {hasCheckout ? (
           <Tabs.Panel value="checkout">

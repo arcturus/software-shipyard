@@ -126,6 +126,8 @@ describe("tool listing", () => {
   it("gives a manager every tool", async () => {
     const { tools } = await (await connect(MANAGER_TOKEN)).listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([...MANAGEMENT_TOOLS, ...MEMORY_TOOLS].sort());
+    // Secrets are owner-only, through /api: no tool reads or changes them.
+    expect(tools.filter((t) => /secret/i.test(t.name))).toEqual([]);
   });
 
   it("hides the management tools when manage is false", async () => {

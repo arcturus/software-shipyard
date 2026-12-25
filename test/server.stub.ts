@@ -825,6 +825,23 @@ export function createStubCore(): StubCore {
       shipyardSkills.splice(0, shipyardSkills.length, ...skills);
       return { allowedDomains: [...shipyardHosts], skills: [...shipyardSkills] };
     },
+    async listSecrets(projectId, actor) {
+      record("listSecrets", projectId, actor);
+      needProject(projectId);
+      ownerOnly(actor);
+      return [];
+    },
+    async setSecret(projectId, input, actor) {
+      record("setSecret", projectId, { ...input, value: "(hidden)" }, actor);
+      needProject(projectId);
+      ownerOnly(actor);
+      return { name: input.name, setAt: NOW };
+    },
+    async removeSecret(projectId, name, actor) {
+      record("removeSecret", projectId, name, actor);
+      needProject(projectId);
+      ownerOnly(actor);
+    },
     async listInstalledSkills(actor) {
       record("listInstalledSkills", actor);
       ownerOnly(actor);

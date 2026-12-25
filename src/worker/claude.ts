@@ -415,9 +415,10 @@ export function claudeOptions(task: WorkerTask, root: string, abortController: A
     canUseTool: writing
       ? writeGate(root, task.writeGuard, sandbox !== undefined, task.readFiles, skillRoots, skillNames)
       : readOnlyGate(root, task.readFiles, [...(task.readRoots ?? []), ...skillRoots], fetch !== undefined, skillNames),
-    // The shell's commands run in the SDK's sandbox (see `sandboxSettings`), with no secrets in their environment.
+    // The shell's commands run in the SDK's sandbox (see `sandboxSettings`), with no secrets in their environment
+    // except the project's own (`sandbox.env`), which only build and revise jobs set.
     ...(sandbox
-      ? { sandbox: sandboxSettings(root, sandbox) as NonNullable<Options["sandbox"]>, env: sandboxEnv() }
+      ? { sandbox: sandboxSettings(root, sandbox) as NonNullable<Options["sandbox"]>, env: { ...sandboxEnv(), ...sandbox.env } }
       : {}),
     // The SDK honours allowNestedUserNamespaces only from user, managed or --settings sources; `settings` is the --settings layer.
     ...(sandbox?.localSockets === true ? { settings: { sandbox: { allowNestedUserNamespaces: true } } } : {}),
