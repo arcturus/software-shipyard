@@ -172,6 +172,8 @@ export function buildInstructions(input: {
   allowedDomains: readonly string[];
   /** The job's proof folder (`JobContext.proofDir`). */
   proofDir?: string;
+  /** The names of the secrets the agent's commands get (`JobContext.secrets`). */
+  secretNames?: readonly string[];
   marker?: string;
 }): string {
   const { project, item, spec, areas, cited, decisions, rejected } = input;
@@ -319,7 +321,7 @@ export function buildInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...(sandbox ? sandboxLines(sandbox, proofDir) : []),
+    ...(sandbox ? sandboxLines(sandbox, proofDir, input.secretNames) : []),
     ...(checks.length
       ? [
           sandbox
@@ -358,10 +360,22 @@ export function buildInstructions(input: {
 
 // ----------------------------------------------------------------- helpers
 
-/** The sandbox with the effective hosts when the project's sandbox is on; undefined when it is absent or off. */
-export function sandboxOf(project: Project, allowedDomains: readonly string[]): SandboxSettings | undefined {
+/**
+ * The sandbox with the effective hosts when the project's sandbox is on; undefined when it is absent or off.
+ * `secrets` (`JobContext.secrets`) become variables of the sandboxed commands' environment.
+ */
+export function sandboxOf(
+  project: Project,
+  allowedDomains: readonly string[],
+  secrets: readonly { name: string; value: string }[] = [],
+): SandboxSettings | undefined {
   if (project.sandbox?.enabled !== true) return undefined;
-  return { enabled: true, allowedDomains: [...allowedDomains], ...(project.sandbox.localSockets === true ? { localSockets: true } : {}) };
+  return {
+    enabled: true,
+    allowedDomains: [...allowedDomains],
+    ...(project.sandbox.localSockets === true ? { localSockets: true } : {}),
+    ...(secrets.length ? { env: Object.fromEntries(secrets.map((secret) => [secret.name, secret.value])) } : {}),
+  };
 }
 
 /** The proof folder to name in the instructions: only with the sandbox and local sockets both on, so a browser can start. */
@@ -382,13 +396,16 @@ export const PROOF_RETURN =
   "- `proof`: the screenshots in the proof folder, as described under \"Checks\". `proofNote`: one sentence saying why, required when `proof` is empty.";
 
 /** What a build or revise agent with the sandboxed shell is told under "Checks", in place of "you cannot run anything". */
-export function sandboxLines(sandbox: SandboxSettings, proofDir?: string): string[] {
+export function sandboxLines(sandbox: SandboxSettings, proofDir?: string, secretNames: readonly string[] = []): string[] {
   const hosts = sandbox.allowedDomains.length
     ? `only these hosts: ${sandbox.allowedDomains.map((domain) => `\`${domain}\``).join(", ")}`
     : "no host at all";
   return [
-    `You have a shell, the Bash tool. Its commands run in a sandbox: they can write only in this working copy and \`/tmp\`, cannot read the rest of the home folder, have no secrets in their environment, and can reach ${hosts}. Do not try to get around it; when a command is refused, work without it and say so in \`notes\`.`,
+    `You have a shell, the Bash tool. Its commands run in a sandbox: they can write only in this working copy and \`/tmp\`, cannot read the rest of the home folder, have no secrets in their environment${
+      secretNames.length ? " other than the project's secrets named below" : ""
+    }, and can reach ${hosts}. Do not try to get around it; when a command is refused, work without it and say so in \`notes\`.`,
     "",
+    ...(secretNames.length ? [secretsLine(secretNames), ""] : []),
     ...(sandbox.localSockets === true ? [] : [LOCAL_SOCKETS_OFF, ""]),
     HOST_BROWSER,
     "",
@@ -397,6 +414,13 @@ export function sandboxLines(sandbox: SandboxSettings, proofDir?: string): strin
     "Before you finish, run the project's type check and tests with it, and fix what fails. Report what they actually printed in `notes`.",
     "",
   ];
+}
+
+/** Told to a build or revise agent whose commands get the project's secrets: their names, and how to use them. */
+export function secretsLine(names: readonly string[]): string {
+  return `The owner set secrets for this project. Your shell commands have them as environment variables: ${names
+    .map((name) => `\`${name}\``)
+    .join(", ")}. Use them only in commands. Never print a value, and never write one to a file in the working copy, to \`notes\`, to a caption or to a commit. A change whose commits contain a value is stopped and nothing is pushed. A test that needs a secret must skip itself when the variable is absent: the shipyard's own checks run without them.`;
 }
 
 /** Told to an agent whose sandbox does not allow local sockets. */
@@ -535,13 +559,15 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
           images,
           allowedDomains: ctx.allowedDomains,
           ...(ctx.proofDir ? { proofDir: ctx.proofDir } : {}),
+          ...(ctx.secrets?.length ? { secretNames: ctx.secrets.map((secret) => secret.name) } : {}),
         }),
         ctx.guides,
         "build",
       );
 
       const writeGuard = writeGuardFor(ctx, workspace, deps.isIgnored);
-      const sandbox = sandboxOf(ctx.project, ctx.allowedDomains);
+      const sandbox = sandboxOf(ctx.project, ctx.allowedDomains, ctx.secrets);
+      if (sandbox?.env) ctx.log(`The agent's commands get the project's secrets: ${Object.keys(sandbox.env).join(", ")}`);
 
       const runAgent = async (instructions: string, repairRound?: number): Promise<BuildOutput> => {
         const { output } = await runWorkerTask(ctx, {

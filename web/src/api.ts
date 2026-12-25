@@ -22,6 +22,7 @@ import type {
   Policy,
   Project,
   ProjectGuides,
+  ProjectSecret,
   QueueItem,
   QueueStatus,
   ReviewKind,
@@ -416,4 +417,13 @@ export const api = {
   /** Replaces the project's guides: per role, in order. A role left out means none. */
   setProjectGuides: (projectId: string, guides: ProjectGuides) =>
     request<{ project: Project }>("PUT", `/api/projects/${enc(projectId)}/guides`, guides).then((r) => r.project),
+  /** The project's secrets: names and dates, never values. */
+  listSecrets: (projectId: string) =>
+    request<{ secrets: ProjectSecret[] }>("GET", `/api/projects/${enc(projectId)}/secrets`).then((r) => r.secrets),
+  /** Adds a secret, or with `replace` replaces the value of one that exists. The value is never sent back. */
+  setSecret: (projectId: string, name: string, value: string, replace: boolean) =>
+    request<{ secret: ProjectSecret }>("PUT", `/api/projects/${enc(projectId)}/secrets/${enc(name)}`, { value, ...(replace ? { replace: true } : {}) }).then(
+      (r) => r.secret,
+    ),
+  removeSecret: (projectId: string, name: string) => request<void>("DELETE", `/api/projects/${enc(projectId)}/secrets/${enc(name)}`),
 };

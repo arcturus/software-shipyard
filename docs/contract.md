@@ -47,6 +47,7 @@ The yard is a git repository. The core creates it (and runs `git init`) if it do
   .gitignore                     # contains: .state/
   .state/                        # not committed
     tokens.json                  # see "Tokens"
+    secrets.json                 # project secrets' values, mode 0600 (see "Project secrets")
     jobs/<jobId>.json            # Job
     jobs/<jobId>.transcript.jsonl # the job's agent transcript, one TranscriptLine per line (see "Job transcripts")
   activity.jsonl                 # one Activity per line, append-only
@@ -910,7 +911,7 @@ These override anything above that disagrees, in particular "no shell, no git an
 ### Worker
 
 - With `WorkerTask.sandbox.enabled` on a write task, `claudeOptions` adds `Bash` to the tools, takes it off `disallowedTools`, uses a system prompt that describes the sandbox, and sets the SDK's `sandbox` option (`sandboxSettings` in `src/worker/sandbox.ts`): `failIfUnavailable: true`, `allowUnsandboxedCommands: false`, `autoAllowBashIfSandboxed: false` (every command still goes to the gate), `network.allowedDomains` from the setting, writes allowed only to the worktree and `/tmp` (the worktree's `.git` is denied), reads of the home folder denied. The worktree, and the Node installation (found from `process.execPath`) or npm's prefix (`npm_config_prefix`) when they sit under the home folder, are added back as readable. Without the setting, or off, the options are exactly as before and Bash stays denied.
-- The Claude Code process, and so every command, gets a filtered `env` (`sandboxEnv`): no variable whose name looks like a secret (token, secret, password, credential, key, auth), none starting with `SHIPYARD_`, `GH_` or `GITHUB_`, none of `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `SSH_AUTH_SOCK`, `GPG_AGENT_INFO` and `DOCKER_HOST` (whether or not `localSockets` is on), and `npm_config_cache=/tmp/shipyard-npm-cache`, because the home folder's npm cache is neither readable nor writable inside. Claude Code then signs in from its login on disk; a login kept only in `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` does not reach it.
+- The Claude Code process, and so every command, gets a filtered `env` (`sandboxEnv`): no variable whose name looks like a secret (token, secret, password, credential, key, auth), none starting with `SHIPYARD_`, `GH_` or `GITHUB_`, none of `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `SSH_AUTH_SOCK`, `GPG_AGENT_INFO` and `DOCKER_HOST` (whether or not `localSockets` is on), and `npm_config_cache=/tmp/shipyard-npm-cache`, then the project's secrets (`sandbox.env`, see "Project secrets"), because the home folder's npm cache is neither readable nor writable inside. Claude Code then signs in from its login on disk; a login kept only in `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` does not reach it.
 - `writeGate(root, writeGuard, sandboxed)` allows `Bash` only when `sandboxed`, and refuses a call with `dangerouslyDisableSandbox` or `run_in_background` set, or without a command. A prompt for anything else, including a host that is not listed, is denied, so a headless run never widens the sandbox.
 - Before starting, the worker checks that the sandbox can run (`sandboxUnavailable`): on Linux `bwrap` (bubblewrap) and `socat` must be on the `PATH`; macOS has its own; other platforms are refused. When it cannot, the run throws a `WorkerError` naming what is missing and the job fails; no command runs. A start failure inside the SDK is also a `WorkerError`.
 - The job log shows each command as `Running <command>`.
@@ -928,6 +929,35 @@ These override anything above that disagrees, in particular "no shell, no git an
 ### Web
 
 - **Edit project**: a "Shell for build agents" section with the switch and the hosts, what the commands can and cannot reach, and a warning that a listed host that accepts uploads can be used to send source code out.
+
+## Project secrets
+
+Values the owner sets for a project, given only to the sandboxed commands of its `build` and `revise` jobs, for a test that calls a real service or a screenshot of a page behind a sign-in. Types: `ProjectSecret`, `SECRET_LIMITS`, `SandboxSettings.env`, `JobContext.secrets`, `WorkChange.builtWithSecrets`, `redactSecrets`.
+
+### Setting them
+
+- `listSecrets(projectId, actor)`, `setSecret(projectId, { name, value, replace? }, actor)` and `removeSecret(projectId, name, actor)` are for the owner in the web app only (`forbidden` otherwise). Every response carries `{ name, setAt }`, never a value.
+- `GET /api/projects/:id/secrets` returns `{ secrets }`; `PUT /api/projects/:id/secrets/:name` with `{ value, replace? }` returns `{ secret }`; `DELETE /api/projects/:id/secrets/:name` returns 204. `/api` refuses agent tokens, and there is no MCP tool for secrets.
+- Refused with a reason: a name that is not an environment variable name (`^[A-Z_][A-Z0-9_]*$`); a reserved name (prefix `SHIPYARD_`, `GH_`, `GITHUB_`, `CLAUDE_` or `ANTHROPIC_`, the socket variables `sandboxEnv` removes, `PATH`, `HOME`, `NODE_OPTIONS`, `NPM_CONFIG_CACHE`); a name in use without `replace` (`conflict`), or `replace` for a name not in use (`not_found`); a value under 8 or over 8192 characters (short values could match ordinary text when hidden); a 21st secret; a project whose sandbox is off (`conflict`). Removing works with the sandbox off.
+- Values are kept in `<yard>/.state/secrets.json`, `{ [projectId]: [{ name, value, setAt }] }`, written with mode 0600 like `tokens.json`. `.state/` is never committed. A malformed file is an error, never replaced. Each change logs `project.secret-added`, `project.secret-replaced` or `project.secret-removed` with the name as `detail`, and commits `activity.jsonl` with the name in the message: never the value.
+
+### Giving them
+
+- `runJob` reads the project's secrets when a `build` or `revise` job starts, only with the project's sandbox on, and sets `JobContext.secrets`. No other job type gets them.
+- The job passes them as `SandboxSettings.env` on its write runs (never stored on the project), and the worker sets the Claude Code process's environment to `{ ...sandboxEnv(), ...env }`, so every sandboxed command has them. Read-only tasks (shorten rounds, review, shape, chat) get no `env`. The setup and check commands (`src/jobs/runner.ts`) run on the host as before, without them: a test that needs a secret must skip itself when the variable is absent.
+- The instructions list the names and say to use them only in commands, never print a value, and never write one to a file in the working copy, to `notes`, to a caption or to a commit.
+
+### Keeping values out of what is stored
+
+- For a job with secrets, the core replaces every occurrence of a value with `[secret NAME]` (`redactSecrets`) in each job log line, each transcript line, the job's summary and error, and the whole input of `submitChange` (account, details, card, captions, proof note, check output) before it is stored. The pull request's description and comments are made from that stored text.
+- Push guard: at the end of `implementAndCheck`, before `submitChange` records or pushes anything, `assertNoSecrets` reads every commit's patch since the base (`git log -p base..HEAD`, not only the net diff, so a value removed by a later commit still counts) and checks the added lines. A match fails the job with a message naming the secret and the file, not the value; nothing is pushed. A failed build is cleaned up like any other failure. A failure to read the commits fails closed.
+- `WorkChange.builtWithSecrets` is set once a build or revise job with secrets submits. The change's Proof of work section then says: "This change was built with secrets. Check that no picture shows one."
+
+### Limits of the protection
+
+- Only exact values are found. An encoded value (base64, URL-encoded, split across lines) is not hidden and not caught by the push guard. Screenshots are not checked.
+- A sandboxed command can send a value to any host the project allows. Use test accounts and keys with a spending limit.
+- Values are stored unencrypted, readable by the owner's user, like `tokens.json`.
 
 ## Images attached to a GitHub issue
 

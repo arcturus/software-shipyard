@@ -883,6 +883,11 @@ export function ProofOfWork({ projectId, workItemId, change, criteria }: { proje
         Taken by the building agent at commit <code title={set.commit}>{shortCommit(set.commit)}</code>. The shipyard checked
         only that each is an image; the captions are the agent&apos;s.
       </p>
+      {change.builtWithSecrets ? (
+        <Note tone="warn" role="status">
+          <p>This change was built with secrets. Check that no picture shows one.</p>
+        </Note>
+      ) : null}
       {set.commit !== change.headCommit ? (
         <Note tone="warn" role="status">
           <p>

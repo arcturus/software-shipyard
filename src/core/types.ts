@@ -124,6 +124,43 @@ export interface SandboxSettings {
    * Absent means off.
    */
   localSockets?: boolean;
+  /**
+   * Never stored on a project: set by the build and revise jobs only, to the project's secrets
+   * (`ProjectSecret`), as extra variables of the sandboxed commands' environment.
+   */
+  env?: Record<string, string>;
+}
+
+/**
+ * A project secret as every response shows it: its name and when its value was last set. The value
+ * is kept in `.state/secrets.json` (mode 0600, never committed) and only ever reaches the sandboxed
+ * commands of build and revise jobs.
+ */
+export interface ProjectSecret {
+  name: string;
+  setAt: string;
+}
+
+/** The limits on a project's secrets: how many, and the length of a value in characters. */
+export const SECRET_LIMITS = { perProject: 20, minValue: 8, maxValue: 8192 } as const;
+
+/**
+ * Replaces every occurrence of each secret's value with `[secret NAME]`, in a text or in every
+ * text inside arrays and plain objects. Longer values are replaced first.
+ * shortcut: exact values only; an encoded value (base64, URL-encoded) is not found.
+ */
+export function redactSecrets<T>(value: T, secrets: readonly { name: string; value: string }[]): T {
+  if (secrets.length === 0) return value;
+  const sorted = [...secrets].sort((a, b) => b.value.length - a.value.length);
+  const walk = (input: unknown): unknown => {
+    if (typeof input === "string") return sorted.reduce((text, secret) => text.split(secret.value).join(`[secret ${secret.name}]`), input);
+    if (Array.isArray(input)) return input.map(walk);
+    if (input && typeof input === "object" && Object.getPrototypeOf(input) === Object.prototype) {
+      return Object.fromEntries(Object.entries(input).map(([key, entry]) => [key, walk(entry)]));
+    }
+    return input;
+  };
+  return walk(value) as T;
 }
 
 /** One automation switch. `budgetUsd` is the budget of each job it starts; it must be > 0 when on. */
@@ -1057,6 +1094,8 @@ export interface WorkChange extends ChangePayload {
    * rule reads it.
    */
   proofs?: ProofSet[];
+  /** Set once a build or revise job ran with the project's secrets: its screenshots may show one. */
+  builtWithSecrets?: boolean;
   updatedAt: string;
 }
 
@@ -1986,6 +2025,12 @@ export interface JobContext {
    * were when the job started; recorded on `job.guides`. Absent or empty: none.
    */
   guides?: Guide[];
+  /**
+   * build and revise only, with the project's sandbox on: the project's secrets, read when the job
+   * started. The job gives them to the sandboxed commands; the core replaces their values in the
+   * job's log, transcript and submitted change with `[secret NAME]`. Absent when there are none.
+   */
+  secrets?: { name: string; value: string }[];
   /** chat only: the session the project's last chat turn recorded (`Job.chat.sessionId`). Absent for the first turn. */
   chatSessionId?: string;
 }
@@ -2272,6 +2317,17 @@ export interface ShipyardCore {
   removeGuide(guideId: string, actor: Actor): Promise<void>;
   /** Owner in the web app only. Sets which guides the project's agents use, per role, in order. */
   setProjectGuides(projectId: string, guides: ProjectGuides, actor: Actor): Promise<Project>;
+  /** Owner in the web app only. The project's secrets, names and dates only, never values. Not exposed through MCP. */
+  listSecrets(projectId: string, actor: Actor): Promise<ProjectSecret[]>;
+  /**
+   * Owner in the web app only, with the project's sandbox on. Adds a secret, or with `replace` replaces
+   * the value of one that exists. Refuses an invalid or reserved name, a name already in use (without
+   * `replace`), a value outside `SECRET_LIMITS` and a secret over the per-project limit. Logs
+   * `project.secret-added` or `-replaced` with the name only and commits. Not exposed through MCP.
+   */
+  setSecret(projectId: string, input: { name: string; value: string; replace?: boolean }, actor: Actor): Promise<ProjectSecret>;
+  /** Owner in the web app only. Removes a secret, logs `project.secret-removed` with its name and commits. */
+  removeSecret(projectId: string, name: string, actor: Actor): Promise<void>;
 
   /** The shipyard-wide settings in `shipyard.yaml`. A missing file means no hosts. Not exposed through MCP. */
   getShipyardSettings(): Promise<ShipyardSettings>;

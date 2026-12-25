@@ -27,6 +27,7 @@ import {
   redraftSpecSchema,
   reshapeWorkItemSchema,
   settleAssumptionSchema,
+  setSecretSchema,
   settleQuestionSchema,
   shipyardSettingsSchema,
   startJobSchema,
@@ -578,6 +579,22 @@ export function createApp(options: AppOptions): Hono {
   api.put("/projects/:id/guides", async (c) => {
     const input = parse(projectGuidesSchema, await jsonBody(c));
     return c.json({ project: await core.setProjectGuides(c.req.param("id"), compact(input), OWNER) });
+  });
+
+  // ---------------------------------------------------------------- secrets
+  // Owner only, like the rest of /api. No MCP tool reads or changes them. Responses carry names and dates, never values.
+
+  api.get("/projects/:id/secrets", async (c) => c.json({ secrets: await core.listSecrets(c.req.param("id"), OWNER) }));
+
+  api.put("/projects/:id/secrets/:name", async (c) => {
+    const input = parse(setSecretSchema, await jsonBody(c));
+    const secret = await core.setSecret(c.req.param("id"), { name: c.req.param("name"), value: input.value, replace: input.replace === true }, OWNER);
+    return c.json({ secret });
+  });
+
+  api.delete("/projects/:id/secrets/:name", async (c) => {
+    await core.removeSecret(c.req.param("id"), c.req.param("name"), OWNER);
+    return c.body(null, 204);
   });
 
   // ---------------------------------------------------------------- shipyard settings

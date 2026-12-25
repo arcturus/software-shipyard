@@ -198,5 +198,53 @@ export async function implementAndCheck<T>(
     results = await runChecks();
   }
 
+  // Last, before the core records the change and anything is pushed.
+  assertNoSecrets(workspace, ctx.secrets ?? [], what);
   return { output, change, checks: results };
+}
+
+/**
+ * The push guard of a job with secrets: throws, naming the secret and the file but never the value,
+ * when a line added by any commit since the base contains a secret's value. Every commit is read, not
+ * only the net diff, because a value removed by a later commit would still be pushed in the history.
+ * A failure to read the commits fails closed.
+ */
+export function assertNoSecrets(workspace: Workspace, secrets: readonly { name: string; value: string }[], what: string): void {
+  if (secrets.length === 0) return;
+  const result = spawnSync(
+    "git",
+    ["-C", workspace.path, "log", "-p", "--format=", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0", `${workspace.baseCommit}..HEAD`],
+    { encoding: "utf8", maxBuffer: 1024 * 1024 * 1024, timeout: 120_000 },
+  );
+  if (result.status !== 0) {
+    throw new Error(`The commits could not be checked for the project's secrets, so nothing was pushed and the ${what} was stopped.`);
+  }
+  const found = findSecretInPatch(result.stdout, secrets);
+  if (found) {
+    throw new Error(
+      `The change adds the value of the secret ${found.name} in ${found.file}, so nothing was pushed and the ${what} was stopped.`,
+    );
+  }
+}
+
+/** The first secret whose value is on a line a patch (`git log -p` or `git diff`) adds, and the file. */
+export function findSecretInPatch(patch: string, secrets: readonly { name: string; value: string }[]): { name: string; file: string } | undefined {
+  let file = "";
+  let header = false;
+  for (const line of patch.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      header = true;
+      file = line.replace(/^diff --git "?a\/.*? "?b\//, "").replace(/"$/, "");
+      continue;
+    }
+    if (header) {
+      if (line.startsWith("+++ ")) file = line.slice(4).replace(/^"?b\//, "").replace(/"$/, "");
+      else if (line.startsWith("@@")) header = false;
+      continue;
+    }
+    if (!line.startsWith("+")) continue;
+    const secret = secrets.find((one) => line.includes(one.value));
+    if (secret) return { name: secret.name, file };
+  }
+  return undefined;
 }

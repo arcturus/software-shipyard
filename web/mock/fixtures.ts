@@ -281,6 +281,7 @@ export function seed(empty: boolean): MockState {
       mode: { storage: "overlay", access: "act" },
       build: { setup: ["npm ci"], checks: ["npm run typecheck", "npm test"] },
       automation: { acceptTier1Specs: { enabled: true, budgetUsd: 0 }, assumeInTier1: { enabled: true, budgetUsd: 0 } },
+      sandbox: { enabled: true, allowedDomains: ["registry.npmjs.org"], localSockets: true },
       entry: "relearn",
       createdAt: "2026-12-02T09:00:00.000Z",
       createdBy: OWNER,
@@ -1353,6 +1354,7 @@ export function seed(empty: boolean): MockState {
     budgetUsd: 5,
     spentUsd: 3.31,
     updatedAt: "2026-12-05T11:07:00.000Z",
+    builtWithSecrets: true,
     // The build's screenshots stay reachable by its job; the revision's are the ones shown.
     proofs: [
       { jobId: "job-20261205-bld001", commit: LANTERN_COMMIT, at: "2026-12-05T10:40:00.000Z", shots: [], note: "The browser could not start: local sockets are off.", noteBy: "agent" },

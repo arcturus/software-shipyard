@@ -187,3 +187,10 @@ export const guideDecisionSchema = z.strictObject({
   decision: z.enum(["accept", "reject"]),
   note: z.string().optional(),
 });
+
+/** Form only: the core checks the name, the value's length and the limits, and decides who may set a secret. */
+export const setSecretSchema = z.strictObject({
+  value: z.string(),
+  /** true replaces the value of a secret that exists; otherwise a name in use is refused. */
+  replace: z.boolean().optional(),
+});

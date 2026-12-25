@@ -987,6 +987,10 @@ function createApi(state: MockState) {
 
   /** The shipyard's hosts, as in `shipyard.yaml`. */
   let shipyardHosts: string[] = [];
+  /** Project secrets by project id, as in `.state/secrets.json`. The mock never sends a value back either. */
+  const secrets: Record<string, { name: string; value: string; setAt: string }[]> = {
+    lantern: [{ name: "LANTERN_TEST_API_KEY", value: "mock-value-123", setAt: "2026-12-04T16:20:00.000Z" }],
+  };
   /** The shipyard's enabled skills, as in `shipyard.yaml`; one is no longer installed. */
   let shipyardSkills: { name: string; source: string; roles: string[]; always?: boolean }[] = [
     { name: "old-checklist", source: "user", roles: ["review"] },
@@ -1016,6 +1020,40 @@ function createApi(state: MockState) {
       if (method === "GET" || method === "PUT") return [200, { settings: { allowedDomains: shipyardHosts, skills: shipyardSkills } }];
     }
     if (method === "GET" && a === "shipyard" && b === "skills" && !c) return [200, { skills: installedSkills }];
+
+    if (a === "projects" && b && c === "secrets" && !e) {
+      const p = project(b);
+      const list = (secrets[b] ??= []);
+      const shown = (entry: { name: string; setAt: string }) => ({ name: entry.name, setAt: entry.setAt });
+      if (method === "GET" && !d) return [200, { secrets: list.map(shown) }];
+      if (method === "PUT" && d) {
+        const input = (body ?? {}) as { value?: string; replace?: boolean };
+        if (p.sandbox?.enabled !== true) throw new HttpError(409, "conflict", "Secrets need the project's sandbox: turn it on first. Only sandboxed commands get them.");
+        if (!/^[A-Z_][A-Z0-9_]*$/.test(d)) throw new HttpError(400, "invalid", "A secret's name is an environment variable name: capital letters, digits and underscores, not starting with a digit.");
+        if (/^(SHIPYARD_|GH_|GITHUB_|CLAUDE_|ANTHROPIC_)/.test(d) || ["PATH", "HOME", "NODE_OPTIONS", "NPM_CONFIG_CACHE"].includes(d)) {
+          throw new HttpError(400, "invalid", `${d} is a name the shipyard or the worker uses for itself. Choose another name.`);
+        }
+        if (typeof input.value !== "string" || input.value.length < 8 || input.value.length > 8192) {
+          throw new HttpError(400, "invalid", "A secret's value must be 8 to 8192 characters long, so that hiding it in stored text cannot damage ordinary words.");
+        }
+        const at = list.findIndex((entry) => entry.name === d);
+        if (at >= 0 && !input.replace) throw new HttpError(409, "conflict", `The project already has a secret named ${d}.`);
+        if (at < 0 && input.replace) throw notFound(`The secret ${d}`);
+        if (at < 0 && list.length >= 20) throw new HttpError(400, "invalid", "A project can have at most 20 secrets. Remove one first.");
+        const entry = { name: d, value: input.value, setAt: now() };
+        if (at >= 0) list[at] = entry;
+        else list.push(entry);
+        log({ actor: OWNER, projectId: b, action: at >= 0 ? "project.secret-replaced" : "project.secret-added", subject: b, detail: d, ref: { type: "project", id: b } });
+        return [200, { secret: shown(entry) }];
+      }
+      if (method === "DELETE" && d) {
+        const at = list.findIndex((entry) => entry.name === d);
+        if (at < 0) throw notFound(`The secret ${d}`);
+        list.splice(at, 1);
+        log({ actor: OWNER, projectId: b, action: "project.secret-removed", subject: b, detail: d, ref: { type: "project", id: b } });
+        return [204, undefined];
+      }
+    }
 
     if (a === "projects" && !b) {
       if (method === "GET") {
@@ -1564,7 +1602,7 @@ export function mockApi(): Plugin {
           res.setHeader("X-Content-Type-Options", "nosniff");
           return void res.end(Buffer.from(MOCK_PNG, "base64"));
         }
-        const body = req.method === "POST" || req.method === "PATCH" || req.method === "DELETE" ? await readBody(req) : undefined;
+        const body = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE" ? await readBody(req) : undefined;
         const [status, result] = route(req.method ?? "GET", new URL(req.url!, "http://mock"), body);
         send(status, result);
       } catch (e) {
