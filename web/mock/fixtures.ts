@@ -1345,7 +1345,30 @@ export function seed(empty: boolean): MockState {
   const changes: Record<string, WorkChange> = {};
 
   // Font size: failed round 1, was revised, passed round 2, and now waits for the owner (tier 2).
-  changes["w-20261205-font01"] = { ...fontChange, account: itemBody("q-20261205-chg001"), next: "decision", itemId: "q-20261205-chg001", budgetUsd: 5, spentUsd: 3.31, updatedAt: "2026-12-05T11:07:00.000Z" };
+  changes["w-20261205-font01"] = {
+    ...fontChange,
+    account: itemBody("q-20261205-chg001"),
+    next: "decision",
+    itemId: "q-20261205-chg001",
+    budgetUsd: 5,
+    spentUsd: 3.31,
+    updatedAt: "2026-12-05T11:07:00.000Z",
+    // The build's screenshots stay reachable by its job; the revision's are the ones shown.
+    proofs: [
+      { jobId: "job-20261205-bld001", commit: LANTERN_COMMIT, at: "2026-12-05T10:40:00.000Z", shots: [], note: "The browser could not start: local sockets are off.", noteBy: "agent" },
+      {
+        jobId: "job-20261205-rvs011",
+        commit: fontChange.headCommit,
+        at: "2026-12-05T10:53:00.000Z",
+        shots: [
+          { file: "01.png", type: "image/png", criterion: 1, caption: "The reader settings show Small, Medium and Large, with Medium chosen.", url: "http://127.0.0.1:4173/reader/settings", viewport: "1280x800" },
+          { file: "02.png", type: "image/png", criterion: 1, caption: "The same settings on a narrow phone screen.", url: "http://127.0.0.1:4173/reader/settings", viewport: "390x844" },
+          { file: "03.png", type: "image/png", criterion: 3, caption: "A chapter at Medium, matching the reader before the change.", url: "http://127.0.0.1:4173/reader/1", viewport: "1280x800" },
+        ],
+        skipped: [{ file: "reload.gif", reason: "it is not a PNG, JPEG or WebP image" }],
+      },
+    ],
+  };
   jobs.push(
     chainJob("job-20261205-opr011", "lantern", "open-pr", "w-20261205-font01", "2026-12-05T10:41:00.000Z", { summary: "Pushed shipyard/w-20261205-font01 and opened pull request #12: https://github.com/sample/lantern/pull/12" }),
     chainJob("job-20261205-rev011", "lantern", "review", "w-20261205-font01", "2026-12-05T10:42:00.000Z", { spent: 0.52, summary: "Round 1: changes requested. 1 blocking finding, 1 suggestion, 1 of 3 criteria not met.", skills: [skill("code-review", true)] }),

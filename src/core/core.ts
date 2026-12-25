@@ -10,7 +10,9 @@ import path from "node:path";
 import { classifyPaths, matchArea } from "./paths.js";
 import { SKILL_NAME, copySkill, findSkills, hashSkill, skillBody } from "./skills.js";
 import { Yard, trimEnd } from "./store.js";
+import { sniffImage } from "../jobs/github.js";
 import {
+  PROOF_LIMITS,
   AUTOMATION_SETTINGS,
   BUDGETLESS_AUTOMATION_SETTINGS,
   BudgetStop,
@@ -132,6 +134,11 @@ import {
   type SkippedImage,
   type SkillRole,
   type StagedImage,
+  type ProofInput,
+  type ProofSet,
+  type ProofShot,
+  type SkippedProof,
+  type StagedProof,
   type StagedSkillRecord,
   type StagedSkills,
   type Signal,
@@ -2514,6 +2521,52 @@ export class Core implements ShipyardCore {
     });
   }
 
+  async getProofImage(projectId: string, workItemId: string, jobId: string, file: string): Promise<{ data: Uint8Array; type: ImageType }> {
+    this.loadProject(projectId);
+    this.loadWork(projectId, workItemId);
+    // Only a file the job's set lists: nothing else under `.state` can be reached this way.
+    const set = this.changeOf(projectId, workItemId)?.proofs?.find((entry) => entry.jobId === jobId);
+    const shot = set?.shots.find((entry) => entry.file === file);
+    if (!set || !shot) throw new ShipyardError("not_found", `Work item ${workItemId} has no screenshot "${String(file)}" from job "${String(jobId)}".`);
+    return { data: this.yard.readBytes(...proofPath(projectId, workItemId, set.jobId), shot.file), type: shot.type };
+  }
+
+  /**
+   * Reads the screenshots a build or revise job listed from its proof folder, keeps those within
+   * `PROOF_LIMITS` under `.state/` (never committed), and logs each skipped one with the reason.
+   * Call only while holding the lock, after the job's state was checked.
+   */
+  private keepProof(
+    job: Job,
+    projectId: string,
+    workItemId: string,
+    commit: string,
+    criteria: number,
+    input: { proof?: unknown; proofNote?: unknown },
+    from: { dir: string } | { reason: string },
+  ): ProofSet {
+    const set: ProofSet = { jobId: job.id, commit, at: this.iso(), shots: [] };
+    if ("reason" in from) return { ...set, note: from.reason, noteBy: "shipyard" };
+    const { shots, skipped } = readProof(from.dir, Array.isArray(input.proof) ? input.proof : [], criteria);
+    shots.forEach(({ shot, data }) => this.yard.writeBytes(data, ...proofPath(projectId, workItemId, job.id), shot.file));
+    if (shots.length > 0) {
+      job.log.push({ at: this.iso(), message: `Kept ${shots.length === 1 ? "1 screenshot" : `${shots.length} screenshots`} from the agent's proof folder.` });
+    }
+    for (const entry of skipped) job.log.push({ at: this.iso(), message: `Skipped the screenshot "${entry.file}": ${entry.reason}.` });
+    if (shots.length > 0 || skipped.length > 0) this.saveJob(job);
+    const note = typeof input.proofNote === "string" && input.proofNote.trim() ? oneLine(input.proofNote) : undefined;
+    return clean({
+      ...set,
+      shots: shots.map(({ shot }) => shot),
+      skipped: skipped.length > 0 ? skipped : undefined,
+      ...(shots.length === 0
+        ? note
+          ? { note, noteBy: "agent" as const }
+          : { note: "The building agent kept no screenshot and gave no reason.", noteBy: "shipyard" as const }
+        : {}),
+    });
+  }
+
   async getWorkImage(projectId: string, workItemId: string, file: string): Promise<{ data: Uint8Array; type: ImageType }> {
     this.loadProject(projectId);
     // Only a file named in the manifest: nothing else under the work item can be reached this way.
@@ -3017,13 +3070,26 @@ export class Core implements ShipyardCore {
     }
   }
 
+  /** Posts the latest screenshots' list on the work item's source issue. A comment that cannot be posted never stops the work. */
+  private async commentProofOnIssue(project: Project, work: WorkItem, change: WorkChange): Promise<void> {
+    const body = proofIssueComment(work, change.proofs?.at(-1), this.publicUrl);
+    if (!body || work.source.type !== "github-issue" || project.mode.access !== "act" || !this.changeHost?.commentOnIssue) return;
+    try {
+      await this.changeHost.commentOnIssue(work.source.repo, work.source.number, body);
+    } catch (error) {
+      console.warn(`shipyard: could not comment on ${work.source.url}: ${errorText(error)}`);
+    }
+  }
+
   /** For build and revise: records what was built. Files, tier and outsideSpec are computed here, never taken from the job. */
   private async submitChange(
     job: Job,
     workItemId: string,
-    input: { account: string; details?: string; card?: DecisionCardInput; checks: CheckResult[] },
+    input: { account: string; details?: string; card?: DecisionCardInput; checks: CheckResult[]; proof?: ProofInput[]; proofNote?: string },
     actor: Actor,
     options: SubmitOptions = {},
+    /** The job's proof folder, or the shipyard's reason for not asking for screenshots. */
+    proofFrom: { dir: string } | { reason: string } = { reason: NO_PROOF_FOLDER },
   ): Promise<WorkChange> {
     this.assertJobFor(job, workItemId, ["build", "revise"], "submit its change");
     if (!input || typeof input !== "object" || typeof input.account !== "string") {
@@ -3105,6 +3171,7 @@ export class Core implements ShipyardCore {
         first,
       });
       const entry: ChangeAccount = clean({ round, account, details, at: this.iso(), jobId: job.id });
+      const proof = this.keepProof(job, project.id, work.id, headCommit, spec?.acceptanceCriteria.length ?? 0, input, proofFrom);
       // The latest account in full, as older readers expect it.
       const latest = details ? `${account}\n\n${details}` : account;
       let change: WorkChange;
@@ -3124,6 +3191,7 @@ export class Core implements ShipyardCore {
           ...(tierReasons.length > 0 ? { tierReasons } : {}),
           account: latest,
           accounts: [entry],
+          proofs: [proof],
           next: this.hostRepo(project) ? "open-pr" : "review",
           budgetUsd: job.budgetUsd,
           spentUsd: 0,
@@ -3153,7 +3221,9 @@ export class Core implements ShipyardCore {
           : `review round ${existing.reviews.length}`;
         // Earlier accounts are kept as they were written; this round's is added after them.
         const accounts = [...(existing.accounts ?? []), entry];
-        change = { ...existing, baseCommit, headCommit, files, tier, checks, outsideSpec, card, account: latest, accounts, next: "review" };
+        // This job's screenshots are the ones shown; earlier jobs' stay stored, reachable by their job.
+        const proofs = [...(existing.proofs ?? []), proof];
+        change = { ...existing, baseCommit, headCommit, files, tier, checks, outsideSpec, card, account: latest, accounts, proofs, next: "review" };
         // The mark describes the latest round's text only.
         if (overruns.length > 0) change.lengthOverruns = overruns;
         else delete change.lengthOverruns;
@@ -3177,6 +3247,8 @@ export class Core implements ShipyardCore {
             ? `**Revised** after ${after}. Now at \`${headCommit.slice(0, 12)}\`.\n\n${summary}`
             : `**No revision** after ${after}: the builder changed nothing.\n\n${summary}`,
         );
+        // Before the pull request is open, its opening posts them instead.
+        if (existing.pr) await this.commentProofOnIssue(project, work, change);
       }
       if (overruns.length > 0) {
         this.record({ actor, projectId: project.id, action: "change.over-limit", subject: work.id, ref, detail: overruns.map(overrunExcess).join("; ") });
@@ -3291,6 +3363,7 @@ export class Core implements ShipyardCore {
       delete change.held;
       this.saveChange(project.id, change);
       this.record({ actor, projectId: project.id, action: "change.pr-opened", subject: work.id, ref: { type: "work", id: work.id }, detail: change.pr.url });
+      await this.commentProofOnIssue(project, work, change);
       await this.yard.commit(`change.pr-opened ${project.id}/${work.id} by ${describe(actor)}`);
       return change;
     });
@@ -5525,9 +5598,21 @@ export class Core implements ShipyardCore {
         job.log.push({ at: this.iso(), message: text });
         this.saveJob(job);
       };
+      // Build and revise agents keep screenshots only with a browser that can start: sandbox and local sockets on.
+      let proofFrom: { dir: string } | { reason: string } =
+        project.sandbox?.enabled !== true ? { reason: NO_PROOF_SANDBOX } : project.sandbox.localSockets !== true ? { reason: NO_PROOF_SOCKETS } : { dir: path.join(PROOF_ROOT, job.id) };
+      if ((job.type === "build" || job.type === "revise") && "dir" in proofFrom) {
+        try {
+          fs.mkdirSync(proofFrom.dir, { recursive: true });
+          staged.push(proofFrom.dir);
+        } catch (error) {
+          proofFrom = { reason: `The proof folder could not be created (${errorText(error)}), so the building agent was not asked for screenshots.` };
+        }
+      }
       const ctx: JobContext = {
         job,
         project,
+        ...((job.type === "build" || job.type === "revise") && "dir" in proofFrom ? { proofDir: proofFrom.dir } : {}),
         allowedDomains: [...new Set([...shipyard.allowedDomains, ...(project.sandbox?.allowedDomains ?? [])])],
         policy: this.loadPolicy(project.id),
         worker: this.worker,
@@ -5567,6 +5652,19 @@ export class Core implements ShipyardCore {
             const target = path.join(dir, image.file);
             fs.writeFileSync(target, this.yard.readBytes("projects", project.id, "work", workItemId, "images", image.file));
             return { path: target, link: image.link };
+          });
+        },
+        stageProof: async (workItemId): Promise<StagedProof[]> => {
+          const change = this.changeOf(project.id, workItemId);
+          const set = change?.proofs?.at(-1);
+          // Only screenshots of the commit under review: older ones show code that is no longer there.
+          if (!change || !set || set.commit !== change.headCommit || set.shots.length === 0) return [];
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-proof-"));
+          staged.push(dir);
+          return set.shots.map(({ file, type: _type, ...shot }) => {
+            const target = path.join(dir, file);
+            fs.writeFileSync(target, this.yard.readBytes(...proofPath(project.id, workItemId, set.jobId), file));
+            return { path: target, ...shot };
           });
         },
         stageSkills: async (role: SkillRole): Promise<StagedSkills | undefined> => {
@@ -5640,7 +5738,7 @@ export class Core implements ShipyardCore {
         commitWorkspace: (workItemId, message) => this.commitWorkspace(job, workItemId, message),
         getWorkspace: (workItemId, options) => this.getWorkspace(job, workItemId, options),
         submitChange: (workItemId, input, options) =>
-          this.submitChange(job, workItemId, input, actor, { acceptOverLimit: options?.acceptOverLimit === true }),
+          this.submitChange(job, workItemId, input, actor, { acceptOverLimit: options?.acceptOverLimit === true }, proofFrom),
         getChange: async (workItemId) => this.requireChange(project.id, workItemId),
         getChangeDiff: (workItemId) => this.getWorkChangeDiff(project.id, workItemId),
         openPullRequest: (workItemId) => this.openPullRequest(job, workItemId, actor),
@@ -6465,6 +6563,24 @@ function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+/**
+ * The comment posted on a work item's source issue about its latest screenshots: each one's
+ * criterion, caption and page, with the link to see them. Text only: GitHub has no image upload
+ * for `gh`, so the pictures stay in the shipyard. Undefined when there is no issue or no screenshot.
+ * Exported for tests.
+ */
+export function proofIssueComment(work: WorkItem, set: ProofSet | undefined, publicUrl?: string): string | undefined {
+  if (work.source.type !== "github-issue" || !set || set.shots.length === 0) return undefined;
+  const count = set.shots.length === 1 ? "1 screenshot" : `${set.shots.length} screenshots`;
+  return [
+    `**Proof of work:** ${count} by the building agent, at commit \`${set.commit.slice(0, 12)}\`.`,
+    "",
+    ...set.shots.map((shot) => `- Criterion ${shot.criterion}: ${oneLine(shot.caption)} (${oneLine(shot.url)}, ${oneLine(shot.viewport)})`),
+    "",
+    itemLink(publicUrl, work.projectId, work.id),
+  ].join("\n");
+}
+
 /** The description of a change's pull request. Exported for tests. */
 export function pullRequestBody(
   work: WorkItem,
@@ -6481,6 +6597,12 @@ export function pullRequestBody(
   // The card first; the agent's full account stays in the shipyard, behind the link.
   if (change.card) lines.push("", cardMarkdown(change.card));
   lines.push("", itemLink(publicUrl, work.projectId, work.id));
+  // A count only, behind the link above: the pictures stay in the shipyard. No line when none were asked for.
+  const proof = change.proofs?.at(-1);
+  if (proof && proof.noteBy !== "shipyard") {
+    const shots = proof.shots.length;
+    lines.push("", `**Proof of work:** ${shots === 1 ? "1 screenshot" : `${shots} screenshots`} by the building agent, shown with the work item in the Software Shipyard (link above).`);
+  }
   lines.push("", "## Acceptance criteria", "");
   const criteria = spec?.acceptanceCriteria ?? [];
   lines.push(...(criteria.length > 0 ? criteria.map((criterion) => `- ${oneLine(criterion)}`) : ["None recorded."]));
@@ -7168,6 +7290,103 @@ const IMAGE_EXTENSIONS: Record<ImageType, string> = { "image/png": "png", "image
 /** A stored image's file name: fixed by its link, so a reread finds the same file. */
 function imageFile(link: string, type: ImageType): string {
   return `${createHash("sha256").update(link).digest("hex").slice(0, 16)}.${IMAGE_EXTENSIONS[type]}`;
+}
+
+/** Where a job's kept screenshots are, under the yard's ignored `.state` folder. */
+function proofPath(projectId: string, workItemId: string, jobId: string): string[] {
+  return [".state", "proof", projectId, workItemId, jobId];
+}
+
+/** The root of every job's proof folder: under `/tmp`, which the sandboxed shell may write, outside every checkout. */
+export const PROOF_ROOT = "/tmp/shipyard-proof";
+
+/** The shipyard's reason when a job had no proof folder because the project's sandbox is off. */
+export const NO_PROOF_SANDBOX = "The project's sandbox is off, so the building agent had no browser and was not asked for screenshots.";
+/** The same, when the sandbox is on but local sockets are off. */
+export const NO_PROOF_SOCKETS = "Local sockets are off for this project, so the building agent's browser could not start and it was not asked for screenshots.";
+/** The same, for a job given no proof folder for another reason. */
+const NO_PROOF_FOLDER = "The job had no proof folder, so the building agent was not asked for screenshots.";
+
+/**
+ * The screenshots listed in `entries` that may be kept, read from `dir`, and the rest with why:
+ * outside the folder (after resolving links), missing, over the size limit, not a PNG, JPEG or WebP
+ * by its bytes, an unknown criterion, or past the count limit. Exported for tests.
+ */
+export function readProof(dir: string, entries: unknown[], criteria: number): { shots: { shot: ProofShot; data: Buffer }[]; skipped: SkippedProof[] } {
+  const shots: { shot: ProofShot; data: Buffer }[] = [];
+  const skipped: SkippedProof[] = [];
+  const inside = (root: string, target: string) => {
+    const relative = path.relative(root, target);
+    return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+  };
+  let root: string;
+  try {
+    root = fs.realpathSync(dir);
+  } catch {
+    root = path.resolve(dir);
+  }
+  for (const raw of entries) {
+    const entry = (raw && typeof raw === "object" ? raw : {}) as Partial<Record<keyof ProofInput, unknown>>;
+    const file = typeof entry.file === "string" ? entry.file : "";
+    const skip = (reason: string) => skipped.push({ file: oneLine(file) || "(no name)", reason });
+    if (!file.trim()) {
+      skip("the entry names no file");
+      continue;
+    }
+    if (shots.length >= PROOF_LIMITS.files) {
+      skip(`the job already has ${PROOF_LIMITS.files} screenshots, the most that are kept`);
+      continue;
+    }
+    const criterion = entry.criterion;
+    if (typeof criterion !== "number" || !Number.isInteger(criterion) || criterion < 1 || criterion > criteria) {
+      skip(`it names no acceptance criterion of the spec (${criteria === 1 ? "only 1" : `1 to ${criteria}`})`);
+      continue;
+    }
+    const target = path.resolve(root, file);
+    if (!inside(root, target)) {
+      skip("it is outside the proof folder");
+      continue;
+    }
+    let real: string;
+    try {
+      real = fs.realpathSync(target);
+    } catch {
+      skip("it is missing from the proof folder");
+      continue;
+    }
+    if (!inside(root, real)) {
+      skip("it is outside the proof folder");
+      continue;
+    }
+    const stat = fs.statSync(real);
+    if (!stat.isFile()) {
+      skip("it is not a file");
+      continue;
+    }
+    if (stat.size > PROOF_LIMITS.bytes) {
+      skip(`it is over the limit of ${PROOF_LIMITS.bytes / (1024 * 1024)} MB`);
+      continue;
+    }
+    const data = fs.readFileSync(real);
+    const type = sniffImage(data);
+    if (!type || type === "image/gif") {
+      skip("it is not a PNG, JPEG or WebP image");
+      continue;
+    }
+    const text = (value: unknown) => (typeof value === "string" ? oneLine(value) : "");
+    shots.push({
+      shot: {
+        file: `${String(shots.length + 1).padStart(2, "0")}.${IMAGE_EXTENSIONS[type]}`,
+        type,
+        criterion,
+        caption: text(entry.caption),
+        url: text(entry.url),
+        viewport: text(entry.viewport),
+      },
+      data,
+    });
+  }
+  return { shots, skipped };
 }
 
 function checkIssueImages(value: unknown): IssueImages | undefined {

@@ -1051,7 +1051,58 @@ export interface WorkChange extends ChangePayload {
    * second one at the limit is refused.
    */
   roundLimitWaived?: boolean;
+  /**
+   * The proof of work each build and revise job handed over, oldest first. The last one is what the
+   * change shows; earlier ones stay reachable by their job. Absent on changes from before. No tier
+   * rule reads it.
+   */
+  proofs?: ProofSet[];
   updatedAt: string;
+}
+
+/** Limits on the screenshots one build or revise job may keep. */
+export const PROOF_LIMITS = { files: 12, bytes: 2 * 1024 * 1024 } as const;
+
+/** One screenshot as the building agent lists it: a file in its proof folder, and what it shows. */
+export interface ProofInput {
+  file: string;
+  /** The acceptance criterion it shows, by its position in the spec (the first is 1). */
+  criterion: number;
+  caption: string;
+  url: string;
+  /** The window size, such as "1280x800". */
+  viewport: string;
+}
+
+/**
+ * One kept screenshot: `.state/proof/<projectId>/<workItemId>/<jobId>/<file>` in the yard, which is
+ * never committed. `file` is the name the shipyard gave it; the type was checked from the bytes.
+ */
+export interface ProofShot extends ProofInput {
+  type: ImageType;
+}
+
+/** A listed screenshot that was not kept, and why. `file` is the name the agent gave. */
+export interface SkippedProof {
+  file: string;
+  reason: string;
+}
+
+/** The screenshots one build or revise job handed over, all taken at `commit`, the head of the branch when it ended. */
+export interface ProofSet {
+  jobId: string;
+  commit: string;
+  at: string;
+  shots: ProofShot[];
+  skipped?: SkippedProof[];
+  /** Why there are none: the agent's `proofNote` (`noteBy: "agent"`), or the shipyard's own reason. */
+  note?: string;
+  noteBy?: "agent" | "shipyard";
+}
+
+/** A proof set's screenshots under each acceptance criterion, in the spec's order; a criterion with none has an empty list. */
+export function proofByCriterion(criteria: readonly string[], set: ProofSet | undefined): { criterion: string; shots: ProofShot[] }[] {
+  return criteria.map((criterion, index) => ({ criterion, shots: (set?.shots ?? []).filter((shot) => shot.criterion === index + 1) }));
 }
 
 /** Rounds a change has used: its agent reviews plus the shipyard's send-backs. */
@@ -1343,6 +1394,11 @@ export interface WorkImage {
 export interface StagedImage {
   path: string;
   link: string;
+}
+
+/** A change's screenshot copied for the reviewing agent: `path` is a file it may Read. */
+export interface StagedProof extends Omit<ProofShot, "file" | "type"> {
+  path: string;
 }
 
 /** Where one issue is read from, to read a work item's issue again. Read-only. */
@@ -1829,6 +1885,17 @@ export interface JobContext {
    */
   stageImages?(workItemId: string): Promise<StagedImage[]>;
   /**
+   * build and revise only: the folder the agent puts its screenshots in, `/tmp/shipyard-proof/<job id>`,
+   * outside every checkout. Set, and created, only when the project's sandbox and local sockets are
+   * both on; removed when the job ends.
+   */
+  proofDir?: string;
+  /**
+   * For review: copies the screenshots taken at the change's head commit into a new folder under the
+   * system's temporary folder, for the agent to Read, as `stageImages` does. Empty when there are none.
+   */
+  stageProof?(workItemId: string): Promise<StagedProof[]>;
+  /**
    * Copies the installed skills enabled in `shipyard.yaml` for `role` into a new folder under the
    * system's temporary folder, laid out as a local plugin, and records each on the job with a hash of
    * its content. An enabled skill that is not installed is named in the job's log and skipped. The
@@ -1872,10 +1939,13 @@ export interface JobContext {
    * `acceptOverLimit` is set: then it is stored as written, with `lengthOverruns` on the change,
    * and it does not merge without a person. The core adds the facts and its required attention
    * lines to the card, and makes a headline when none is given.
+   * `proof` lists screenshots in `proofDir`; the core keeps those within `PROOF_LIMITS` and logs the
+   * rest as skipped, with the reason. Without `proofDir` the list is ignored and the shipyard's reason
+   * is recorded instead. The proof never changes the tier.
    */
   submitChange(
     workItemId: string,
-    input: { account: string; details?: string; card?: DecisionCardInput; checks: CheckResult[] },
+    input: { account: string; details?: string; card?: DecisionCardInput; checks: CheckResult[]; proof?: ProofInput[]; proofNote?: string },
     options?: SubmitOptions,
   ): Promise<WorkChange>;
   getChange(workItemId: string): Promise<WorkChange>;
@@ -1948,6 +2018,8 @@ export interface ChangeHost {
   pushBranch(repo: string, checkoutPath: string, branch: string): Promise<void>;
   openPullRequest(repo: string, input: { head: string; base: string; title: string; body: string }): Promise<PullRequestRef>;
   comment(pr: PullRequestRef, body: string): Promise<void>;
+  /** Posts a comment on an issue. A host without it posts nothing on issues. */
+  commentOnIssue?(repo: string, issue: number, body: string): Promise<void>;
   getState(pr: PullRequestRef): Promise<{ state: "open" | "merged" | "closed"; mergeCommit?: string }>;
   /** Merges with a merge commit and deletes the remote branch. */
   merge(pr: PullRequestRef, input: { title: string; body: string }): Promise<{ mergeCommit: string }>;
@@ -2151,6 +2223,8 @@ export interface ShipyardCore {
   rereadIssue(projectId: string, workItemId: string, actor: Actor): Promise<IssueReread>;
   /** One stored image of a work item, by its file name in `item.images`. */
   getWorkImage(projectId: string, workItemId: string, file: string): Promise<{ data: Uint8Array; type: ImageType }>;
+  /** One kept screenshot of a work item's change, by the job that took it and its file name in that job's `ProofSet`. */
+  getProofImage(projectId: string, workItemId: string, jobId: string, file: string): Promise<{ data: Uint8Array; type: ImageType }>;
 
   /**
    * The unified diff of a `change` item, base to head. `available` is false once the branch is

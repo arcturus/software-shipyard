@@ -294,6 +294,23 @@ describe("review instructions", () => {
     });
   };
 
+  it("lists the head commit's screenshots with captions and criteria, says the building agent made them, and lets the agent read them", async () => {
+    const shot = { path: "/tmp/shipyard-proof-x/01.png", criterion: 1, caption: "The form shows a 400 error for -1.", url: "http://127.0.0.1:4173/jobs", viewport: "1280x800" };
+    const text = base({ proof: [shot] });
+    const section = text.slice(text.indexOf("## Screenshots by the building agent"), text.indexOf("## Checks"));
+    expect(section).toContain("The agent that wrote the change took these screenshots");
+    expect(section).toContain(`- \`${shot.path}\`, for criterion 1 (${CRITERIA[0]}): ${shot.caption} Taken at ${shot.url}, window 1280x800.`);
+    expect(section).toContain("Report as a finding a screenshot that does not show what its caption or its criterion says.");
+    expect(base()).not.toContain("## Screenshots by the building agent");
+
+    const seen: WorkerTask[] = [];
+    const stub = setup(createFakeWorker((task) => (seen.push(task), { output: passing() })));
+    stub.ctx.stageProof = async () => [shot];
+    await reviewHandler.run(stub.ctx);
+    expect(seen[0]!.readFiles).toContain(shot.path);
+    expect(seen[0]!.instructions).toContain(shot.caption);
+  });
+
   it("lists the owner's answers as binding, and keeps discarded and open questions apart", () => {
     const text = base({
       spec: spec({

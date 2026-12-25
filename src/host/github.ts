@@ -179,6 +179,12 @@ export function commentArgs(pr: PullRequestRef): string[] {
   return ["pr", "comment", String(pr.number), "--repo", pr.repo, "--body-file", "-"];
 }
 
+export function issueCommentArgs(repo: string, issue: number): string[] {
+  assertRepo(repo);
+  if (!Number.isInteger(issue) || issue < 1) throw new ShipyardError("invalid", `"${String(issue)}" is not an issue number.`);
+  return ["issue", "comment", String(issue), "--repo", repo, "--body-file", "-"];
+}
+
 export function mergeArgs(pr: PullRequestRef, title: string): string[] {
   assertPr(pr);
   return [
@@ -366,6 +372,15 @@ export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
         await gh(args, body);
       } catch (error) {
         throw refused(`comment on pull request #${pr.number} of ${pr.repo}`, error);
+      }
+    },
+
+    async commentOnIssue(repo, issue, body) {
+      const args = issueCommentArgs(repo, issue);
+      try {
+        await gh(args, body);
+      } catch (error) {
+        throw refused(`comment on issue #${issue} of ${repo}`, error);
       }
     },
 

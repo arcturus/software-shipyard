@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  PROOF_LIMITS,
   ShipyardError,
   TEXT_LIMITS,
   specAssumptions,
@@ -61,6 +62,22 @@ export const buildOutputSchema = z.object({
   notes: z
     .array(z.string())
     .describe("What the reviewer should know: anything left undone, a write that was refused, a doubt, a risk. Empty if none."),
+  proof: z
+    .array(
+      z.object({
+        file: z.string().min(1).describe("The screenshot's file name in the proof folder."),
+        criterion: z.number().int().min(1).describe("The acceptance criterion it shows, by its position in the spec (the first is 1)."),
+        caption: z.string().min(1).describe("One sentence saying what the picture shows."),
+        url: z.string().describe("The address it was taken at."),
+        viewport: z.string().describe("The window size it was taken at, such as 1280x800."),
+      }),
+    )
+    .optional()
+    .describe("Only when you were given a proof folder: the screenshots in it, for the acceptance criteria a person would check by looking."),
+  proofNote: z
+    .string()
+    .optional()
+    .describe("Only when you were given a proof folder: one sentence, required when `proof` is empty, saying why there are none."),
 });
 
 export type BuildOutput = z.infer<typeof buildOutputSchema>;
@@ -153,11 +170,14 @@ export function buildInstructions(input: {
   images?: readonly StagedImage[];
   /** The project's effective hosts (`JobContext.allowedDomains`). */
   allowedDomains: readonly string[];
+  /** The job's proof folder (`JobContext.proofDir`). */
+  proofDir?: string;
   marker?: string;
 }): string {
   const { project, item, spec, areas, cited, decisions, rejected } = input;
   const checks = project.build?.checks ?? [];
   const sandbox = sandboxOf(project, input.allowedDomains);
+  const proofDir = proofFolder(sandbox, input.proofDir);
   const closed = areas.filter((area) => area.tierInEffect === 0);
   const citedIds = new Set(cited.map(({ entry }) => `${entry.kind}/${entry.id}`));
   const otherDecisions = decisions.filter((entry) => !citedIds.has(`decision/${entry.id}`));
@@ -299,7 +319,7 @@ export function buildInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...(sandbox ? sandboxLines(sandbox) : []),
+    ...(sandbox ? sandboxLines(sandbox, proofDir) : []),
     ...(checks.length
       ? [
           sandbox
@@ -328,6 +348,7 @@ export function buildInstructions(input: {
     `- \`summary\`: your account, markdown, at most ${TEXT_LIMITS.builderAccountWords} words: why the change is shaped as it is, what was left out, and what you are unsure about. Do not list files or describe edits the diff shows. Cover the whole change, not only your last edit.`,
     "- `criteria`: one entry for each acceptance criterion, with its text copied exactly, whether the change meets it, and how (the file and test) or why not. Say `met: false` when you are not sure.",
     "- `notes`: anything the reviewer should know: what you left undone, a write that was refused, a doubt, a risk, an open question you met. Empty if none.",
+    ...(proofDir ? [PROOF_RETURN] : []),
     "",
     sandbox ? SANDBOX_CLAIMS : "Do not claim that tests pass or that anything was run: you cannot run them.",
   ]
@@ -343,8 +364,25 @@ export function sandboxOf(project: Project, allowedDomains: readonly string[]): 
   return { enabled: true, allowedDomains: [...allowedDomains], ...(project.sandbox.localSockets === true ? { localSockets: true } : {}) };
 }
 
+/** The proof folder to name in the instructions: only with the sandbox and local sockets both on, so a browser can start. */
+export function proofFolder(sandbox: SandboxSettings | undefined, proofDir: string | undefined): string | undefined {
+  return sandbox?.localSockets === true ? proofDir : undefined;
+}
+
+/** Told next to `HOST_BROWSER` when the job has a proof folder: what to put there and how to list it. */
+export function proofLines(proofDir: string): string[] {
+  return [
+    `Proof of work: the shipyard keeps the screenshots you put in \`${proofDir}\` and list in \`proof\`, and shows them with the change to the reviewing agent and to the owner. The folder is outside the working copy, so nothing in it is committed. For each acceptance criterion a person would check by looking at the running application, take one or more screenshots there after your last code change. List each with its file name in that folder, the criterion's position in the list of acceptance criteria (the first is 1), a caption of one sentence saying what the picture shows, and the address and window size it was taken at. At most ${PROOF_LIMITS.files} are kept, each a PNG, JPEG or WebP file of at most ${PROOF_LIMITS.bytes / (1024 * 1024)} MB; anything else is skipped. Screenshots from an earlier job are not carried over. When you list none, say why in \`proofNote\`, in one sentence.`,
+    "",
+  ];
+}
+
+/** The line of "What to return" for the proof, when the job has a proof folder. */
+export const PROOF_RETURN =
+  "- `proof`: the screenshots in the proof folder, as described under \"Checks\". `proofNote`: one sentence saying why, required when `proof` is empty.";
+
 /** What a build or revise agent with the sandboxed shell is told under "Checks", in place of "you cannot run anything". */
-export function sandboxLines(sandbox: SandboxSettings): string[] {
+export function sandboxLines(sandbox: SandboxSettings, proofDir?: string): string[] {
   const hosts = sandbox.allowedDomains.length
     ? `only these hosts: ${sandbox.allowedDomains.map((domain) => `\`${domain}\``).join(", ")}`
     : "no host at all";
@@ -355,6 +393,7 @@ export function sandboxLines(sandbox: SandboxSettings): string[] {
     HOST_BROWSER,
     "",
     ...(sandbox.localSockets === true ? [] : [BROWSER_NEEDS_SOCKETS, ""]),
+    ...(proofDir ? proofLines(proofDir) : []),
     "Before you finish, run the project's type check and tests with it, and fix what fails. Report what they actually printed in `notes`.",
     "",
   ];
@@ -495,6 +534,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
           rejected,
           images,
           allowedDomains: ctx.allowedDomains,
+          ...(ctx.proofDir ? { proofDir: ctx.proofDir } : {}),
         }),
         ctx.guides,
         "build",
@@ -550,6 +590,8 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
               details: changeReport(answer, spec),
               ...(answer.card ? { card: answer.card } : {}),
               checks: results,
+              ...(answer.proof ? { proof: answer.proof } : {}),
+              ...(answer.proofNote ? { proofNote: answer.proofNote } : {}),
             },
             options,
           );

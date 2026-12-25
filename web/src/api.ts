@@ -269,6 +269,9 @@ export const api = {
   /** An object URL for one of the work item's stored images; revoke it when done. */
   workImageUrl: (projectId: string, workItemId: string, file: string) =>
     imageUrl(`/api/projects/${enc(projectId)}/work/${enc(workItemId)}/images/${enc(file)}`),
+  /** An object URL for one screenshot the building agent kept, by the job that took it; revoke it when done. */
+  proofImageUrl: (projectId: string, workItemId: string, jobId: string, file: string) =>
+    imageUrl(`/api/projects/${enc(projectId)}/work/${enc(workItemId)}/proof/${enc(jobId)}/${enc(file)}`),
 
   listQueue: (filter: { status?: QueueStatus; projectId?: string; kind?: ReviewKind } = {}) =>
     request<{ items: QueueItem[] }>("GET", `/api/queue${query(filter)}`).then((r) => r.items),

@@ -8,6 +8,7 @@ import {
   AccountsByRound,
   ChangeAlerts,
   ChangeDetails,
+  ProofOfWork,
   ChangeDiffView,
   DecisionCardView,
   FoldedDetails,
@@ -510,6 +511,7 @@ export function WorkItemPage() {
               )}
             </p>
             {cardOf(change) ? <DecisionCardView card={cardOf(change)!} overruns={overrunsOf(change)} /> : null}
+            <ProofOfWork projectId={projectId} workItemId={item.id} change={change} criteria={spec?.acceptanceCriteria ?? []} />
             <FoldedDetails folded={!!cardOf(change)}>
               <h3>
                 {Array.isArray(change.accounts) && change.accounts.length > 0 ? "The accounts, by round" : "The builder's account"}{" "}

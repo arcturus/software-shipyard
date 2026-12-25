@@ -145,6 +145,18 @@ describe("gh change host", () => {
     ]);
   });
 
+  it("comments on an issue through standard input, and refuses a bad issue number", async () => {
+    const { exec, calls } = recorder();
+    const host = createGhChangeHost({ exec });
+    await host.commentOnIssue!("acme/demo", 12, "**Proof of work:** 1 screenshot");
+    expect(calls).toEqual([
+      { file: "gh", args: ["issue", "comment", "12", "--repo", "acme/demo", "--body-file", "-"], options: { cwd: tmpdir(), input: "**Proof of work:** 1 screenshot" } },
+    ]);
+    await expect(host.commentOnIssue!("acme/demo", 0, "B")).rejects.toBeInstanceOf(ShipyardError);
+    await expect(host.commentOnIssue!("acme/demo/x", 3, "B")).rejects.toBeInstanceOf(ShipyardError);
+    expect(calls).toHaveLength(1);
+  });
+
   it("reads a pull request's state", async () => {
     const host = (answer: string) => createGhChangeHost({ exec: recorder(() => answer).exec });
     expect(await host(view("OPEN")).getState(pr)).toEqual({ state: "open" });
