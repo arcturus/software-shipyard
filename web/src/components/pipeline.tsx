@@ -1,7 +1,7 @@
 import { Button, Table } from "@mantine/core";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import type { ChangeTask, Job, Project, QueueItem, WorkChange, WorkItem } from "../../../src/core/types";
+import type { ChangeTask, GithubCheck, Job, Project, QueueItem, WorkChange, WorkItem } from "../../../src/core/types";
 import { api } from "../api";
 import type { Tone } from "../theme";
 import {
@@ -117,6 +117,9 @@ export function pipelineRows(
     } else if (step === "merge" && job.status === "succeeded") {
       if (changeItem?.decision?.mode === "auto" || (item.status === "done" && !changeItem)) {
         stateLabel = "Merged";
+      } else if (item.status === "in-review") {
+        // Still in review: this merge did not hand the change over; it waits for checks on GitHub or was sent back.
+        stateLabel = change?.next === "merge" && change.githubChecks?.waitingSince ? "Waiting" : "Sent back";
       } else {
         stateLabel = "Handed to a person";
       }
@@ -149,7 +152,8 @@ export function pipelineRows(
       label,
       help: CHANGE_TASK_HELP[step],
       state: change.held ? "held" : "next",
-      detail: change.held ?? "Not started yet.",
+      stateLabel: !change.held && step === "merge" && change.githubChecks?.waitingSince ? "Waiting" : undefined,
+      detail: change.held ?? (step === "merge" && change.githubChecks?.waitingSince ? "Waiting for checks on GitHub." : "Not started yet."),
       free: FREE_JOB_TYPES.includes(step),
     });
   }
@@ -298,6 +302,8 @@ export function ChangePipeline({
 
       {change ? <SendBackNotes change={change} /> : null}
 
+      {change?.githubChecks && !change.sentBack ? <GithubChecksNote change={change} /> : null}
+
       {change ? (
         <p className="pipeline-budget">
           <strong>
@@ -360,7 +366,9 @@ function SendBackNotes({ change }: { change: WorkChange }) {
               Sent back before merging:{" "}
               {current.reason === "conflict"
                 ? `bringing ${current.target} into the change conflicts.`
-                : `the checks failed after bringing ${current.target} into the change.`}
+                : current.reason === "github-checks"
+                  ? "checks failed on GitHub."
+                  : `the checks failed after bringing ${current.target} into the change.`}
             </strong>{" "}
             A revision resolves it, then the agent reviews the change again. Each send-back counts as one of the
             change's review rounds.
@@ -374,6 +382,15 @@ function SendBackNotes({ change }: { change: WorkChange }) {
               ))}
             </ul>
           ) : null}
+          {current.githubChecks?.length ? <GithubCheckList checks={current.githubChecks} /> : null}
+          {(current.githubChecks ?? []).filter((c) => c.logTail).map((c) => (
+            <details key={`log-${c.name}`}>
+              <summary>
+                Failed log of <code>{c.name}</code>
+              </summary>
+              <pre className="preserve">{c.logTail}</pre>
+            </details>
+          ))}
           {current.checks.filter((c) => !c.ok).map((c) => (
             <details key={c.command}>
               <summary>
@@ -403,13 +420,70 @@ function SendBackNotes({ change }: { change: WorkChange }) {
           <ul>
             {earlier.map((s) => (
               <li key={s.at}>
-                {formatDateTime(s.at)}: {s.reason === "conflict" ? `conflict in ${s.files.join(", ") || "the branch"}` : "failing checks"}
+                {formatDateTime(s.at)}: {s.reason === "conflict"
+                  ? `conflict in ${s.files.join(", ") || "the branch"}`
+                  : s.reason === "github-checks"
+                    ? `checks failing on GitHub: ${(s.githubChecks ?? []).map((c) => c.name).join(", ")}`
+                    : "failing checks"}
               </li>
             ))}
           </ul>
         </details>
       ) : null}
     </>
+  );
+}
+
+const CHECK_STATE: Record<GithubCheck["state"], { label: string; tone: Tone }> = {
+  running: { label: "Running", tone: "accent" },
+  passed: { label: "Passed", tone: "ok" },
+  failed: { label: "Failed", tone: "danger" },
+};
+
+/** The checks GitHub reported for one commit: name, state and link. */
+function GithubCheckList({ checks }: { checks: GithubCheck[] }) {
+  return (
+    <ul className="github-checks">
+      {checks.map((check, index) => (
+        <li key={`${check.name}-${index}`}>
+          <Tag tone={CHECK_STATE[check.state].tone}>{CHECK_STATE[check.state].label}</Tag>{" "}
+          <a href={check.url} target="_blank" rel="noreferrer noopener">
+            {check.name} ↗
+          </a>
+          {check.workflowPath ? (
+            <>
+              {" "}
+              <span className="muted">
+                (<code>{check.workflowPath}</code>)
+              </span>
+            </>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** The checks GitHub reported for the change's head commit, and whether the merge waits for them. */
+function GithubChecksNote({ change }: { change: WorkChange }) {
+  const state = change.githubChecks!;
+  if (state.headCommit !== change.headCommit) return null;
+  const waiting = change.next === "merge" && state.waitingSince !== undefined;
+  if (!waiting && state.checks.length === 0) return null;
+  return (
+    <Note tone={waiting ? "info" : state.checks.some((c) => c.state === "failed") ? "warn" : "info"} role="status">
+      <p>
+        <strong>{waiting ? "Waiting for checks on GitHub" : "Checks on GitHub"}</strong>{" "}
+        <span className="muted">
+          {waiting
+            ? state.checks.length === 0
+              ? `for ${state.headCommit.slice(0, 7)}: none reported yet. Without any after two minutes, the change merges as without CI.`
+              : `for ${state.headCommit.slice(0, 7)}, since ${formatDateTime(state.waitingSince!)}. The merge is tried again each minute; after 30 minutes the change goes to a person.`
+            : `for ${state.headCommit.slice(0, 7)}.`}
+        </span>
+      </p>
+      {state.checks.length > 0 ? <GithubCheckList checks={state.checks} /> : null}
+    </Note>
   );
 }
 

@@ -176,6 +176,14 @@ describe("queue", () => {
     expect(args[3]).toEqual(OWNER);
   });
 
+  it("passes the owner's confirmation of checks failing on GitHub through, and refuses one that is not true or false", async () => {
+    const res = await call("POST", "/api/projects/mike/queue/q-map/decision", { decision: "accept", confirmChecks: true });
+    expect(res.status).toBe(200);
+    expect(lastCall("decideQueueItem")!.args[2]).toEqual({ decision: "accept", confirmChecks: true });
+    const bad = await call("POST", "/api/projects/mike/queue/q-area/decision", { decision: "accept", confirmChecks: "yes" });
+    expect(bad.status).toBe(400);
+  });
+
   it("returns 409 when the item was already decided and 400 for a bad decision", async () => {
     await call("POST", "/api/projects/mike/queue/q-map/decision", { decision: "reject" });
     const again = await call("POST", "/api/projects/mike/queue/q-map/decision", { decision: "accept" });
