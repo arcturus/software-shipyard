@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Software Shipyard: build, run and keep improving products, with agents doing much of the work and a shared memory.",
+  "license": "MIT",
   "engines": {
     "node": ">=22"
   },
