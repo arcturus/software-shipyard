@@ -4,15 +4,18 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  NoAttachError,
   PROOF_LIMITS,
   createCore,
   proofByCriterion,
   type Actor,
+  type ChangeHost,
   type CheckResult,
   type Job,
   type JobContext,
   type JobHandler,
   type ProofInput,
+  type PullRequestRef,
   type ReviewInput,
   type ShipyardCore,
   type StagedProof,
@@ -20,7 +23,7 @@ import {
   type WorkChange,
   type Worker,
 } from "../src/core/index.js";
-import { NO_PROOF_SANDBOX, NO_PROOF_SOCKETS } from "../src/core/core.js";
+import { NO_PROOF_SANDBOX, NO_PROOF_SOCKETS, PROOF_SECRETS_SENTENCE, pullRequestBody } from "../src/core/core.js";
 
 const owner: Actor = { kind: "human", id: "owner", via: "web" };
 const agent: Actor = { kind: "agent", id: "local-agent", via: "mcp" };
@@ -76,6 +79,14 @@ const handlers: JobHandler[] = [
       await ctx.commitWorkspace(wid(ctx), "Revise");
       submittedBy[ctx.job.id] = await ctx.submitChange(wid(ctx), { account: "Revised.", checks: passed, ...prove(ctx.proofDir) });
       return { summary: "revised" };
+    },
+  },
+  {
+    type: "open-pr",
+    usesWorker: false,
+    run: async (ctx) => {
+      await ctx.openPullRequest(wid(ctx));
+      return { summary: "opened" };
     },
   },
   { type: "merge", usesWorker: false, run: async (ctx) => ({ summary: String((await ctx.finalizeChange(wid(ctx))).merged) }) },
@@ -415,5 +426,155 @@ describe("project secrets", () => {
     const { change } = await build(await readyWork());
     expect(secretsOf.build).toBeUndefined();
     expect(change.builtWithSecrets).toBeUndefined();
+  });
+});
+
+describe("proof of work on the pull request", () => {
+  /** A GitHub that records what is posted; `refuse` makes the picture upload fail. */
+  class FakeHost implements ChangeHost {
+    calls: string[] = [];
+    prBody = "";
+    texts: string[] = [];
+    withImages: { body: string; images: { path: string; alt: string }[]; found: boolean[] }[] = [];
+    refuse: Error | undefined;
+    async fetchBranch(): Promise<string> {
+      return git(["rev-parse", "main"]);
+    }
+    async pushBranch(): Promise<void> {}
+    async openPullRequest(repo: string, input: { body: string }): Promise<PullRequestRef> {
+      this.calls.push("open");
+      this.prBody = input.body;
+      return { repo, number: 1, url: `https://github.com/${repo}/pull/1` };
+    }
+    async comment(_pr: PullRequestRef, body: string): Promise<void> {
+      this.calls.push("comment");
+      this.texts.push(body);
+    }
+    async commentWithImages(_pr: PullRequestRef, body: string, images: { path: string; alt: string }[]): Promise<void> {
+      this.calls.push("commentWithImages");
+      if (this.refuse) throw this.refuse;
+      this.withImages.push({ body, images, found: images.map((image) => fs.existsSync(image.path)) });
+    }
+    async getState(): Promise<{ state: "open" }> {
+      return { state: "open" };
+    }
+    async merge(): Promise<{ mergeCommit: string }> {
+      this.calls.push("merge");
+      throw new Error("not in this test");
+    }
+    async close(): Promise<void> {
+      this.calls.push("close");
+    }
+    async deleteBranch(): Promise<void> {
+      this.calls.push("delete");
+    }
+  }
+  let host: FakeHost;
+  const shots = (count: number) => (dir: string | undefined) => {
+    const proof: ProofInput[] = [];
+    for (let i = 1; i <= count; i++) {
+      fs.writeFileSync(path.join(dir!, `s${i}.png`), PNG);
+      proof.push({ file: `s${i}.png`, criterion: i === 1 ? 1 : 2, caption: `Shot ${i} in ${path.basename(dir!)}.`, url: "http://127.0.0.1/", viewport: "800x600" });
+    }
+    return { proof };
+  };
+  const jobOf = async (type: string) => (await core.listJobs({ projectId: "ship" })).filter((job) => job.type === type);
+
+  beforeEach(async () => {
+    host = new FakeHost();
+    core = await createCore({ yardPath, worker: fakeWorker, handlers, changeHost: host });
+    await core.updateProject("ship", { repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" } }, owner);
+    reviewOf = () => fail; // stop before the merge
+  });
+
+  it("posts one comment with the three pictures under their criteria, captions as alt text, and the commit", async () => {
+    prove = shots(3);
+    const { job, change } = await build(await readyWork());
+    expect(job.status).toBe("succeeded");
+    const posted = host.withImages[0]!;
+    const set = change.proofs![0]!;
+    expect(posted.images.map((image) => [path.basename(image.path), image.alt])).toEqual([
+      ["01.png", `Shot 1 in ${job.id}.`],
+      ["02.png", `Shot 2 in ${job.id}.`],
+      ["03.png", `Shot 3 in ${job.id}.`],
+    ]);
+    expect(posted.found).toEqual([true, true, true]);
+    expect(posted.body.split("\n")[0]).toBe(`Proof of work: screenshots by the building agent at commit \`${set.commit.slice(0, 12)}\``);
+    expect(posted.body).toContain(`### Criterion 1: The page greets\n\n![Shot 1 in ${job.id}.](./01.png)\n\nShot 1 in ${job.id}.`);
+    expect(posted.body).toContain(`### Criterion 2: The greeting is blue\n\n![Shot 2 in ${job.id}.](./02.png)`);
+    expect(posted.body).toContain(`![Shot 3 in ${job.id}.](./03.png)`);
+    // The open-pr job posted it once, after opening the pull request.
+    expect(host.calls.slice(0, 2)).toEqual(["open", "commentWithImages"]);
+    const [openPr] = await jobOf("open-pr");
+    expect(openPr!.log.map((line) => line.message)).toContain("Posted 3 screenshots in a comment on https://github.com/acme/ship/pull/1.");
+  });
+
+  it("posts one more comment for each revise job with shots, and never edits or deletes the earlier ones", async () => {
+    prove = shots(1);
+    await build(await readyWork());
+    const revises = await jobOf("revise");
+    expect(revises.length).toBeGreaterThan(0);
+    expect(host.withImages).toHaveLength(1 + revises.length);
+    const first = host.withImages[0]!.body;
+    const latest = host.withImages.at(-1)!;
+    expect(latest.images[0]!.alt).toMatch(/^Shot 1 in job-/);
+    expect(latest.images[0]!.alt).not.toBe(host.withImages[0]!.images[0]!.alt);
+    expect(host.withImages[0]!.body).toBe(first);
+    expect(host.calls.filter((call) => !["open", "comment", "commentWithImages"].includes(call))).toEqual([]);
+  });
+
+  it("says why there are no pictures for a change built with secrets, and passes no image", async () => {
+    await core.setSecret("ship", { name: "COOKIDOO_PASSWORD", value: "s3cr3t-value-123" }, owner);
+    prove = shots(2);
+    const { change } = await build(await readyWork());
+    expect(change.builtWithSecrets).toBe(true);
+    expect(host.withImages).toEqual([]);
+    expect(host.calls).not.toContain("commentWithImages");
+    const proofComments = host.texts.filter((text) => text.startsWith("Proof of work:"));
+    // One for the build, one for each revise.
+    expect(proofComments).toHaveLength(1 + (await jobOf("revise")).length);
+    for (const text of proofComments) {
+      expect(text).toContain(PROOF_SECRETS_SENTENCE);
+      expect(text).not.toContain("![");
+    }
+  });
+
+  it("posts no proof comment when the latest set has no shots", async () => {
+    prove = () => ({ proof: [], proofNote: "Nothing to see." });
+    await build(await readyWork());
+    expect(host.calls).not.toContain("commentWithImages");
+    expect(host.texts.filter((text) => text.startsWith("Proof of work:"))).toEqual([]);
+  });
+
+  it("finishes with the same tier and reasons when gh has no --attach or the upload fails, and logs what was not posted", async () => {
+    prove = shots(2);
+    const posted = await build(await readyWork());
+    host.refuse = new NoAttachError("GitHub: the installed gh has no --attach option, so it cannot upload pictures.");
+    const noAttach = await build(await readyWork());
+    host.refuse = new Error("upload failed: HTTP 500");
+    const failed = await build(await readyWork());
+    const opens = await jobOf("open-pr");
+    expect(opens.map((job) => job.status)).toEqual(["succeeded", "succeeded", "succeeded"]);
+    const logOf = (workItemId: string) =>
+      opens.find((job) => job.params?.workItemId === workItemId)!.log.map((line) => line.message).filter((message) => /not posted|No screenshot/.test(message));
+    expect(logOf(noAttach.change.workItemId)).toEqual([expect.stringMatching(/^No screenshot was posted on .*no --attach option/)]);
+    expect(logOf(failed.change.workItemId)).toEqual([
+      expect.stringMatching(/^The screenshot "01\.png" was not posted on .*upload failed: HTTP 500/),
+      expect.stringMatching(/^The screenshot "02\.png" was not posted on .*upload failed: HTTP 500/),
+    ]);
+    // The same as the change whose pictures were posted.
+    for (const { change } of [noAttach, failed]) {
+      expect(change.tier).toBe(posted.change.tier);
+      expect(change.tierReasons).toEqual(posted.change.tierReasons);
+    }
+    expect(posted.change.tierReasons?.length).toBeGreaterThan(0);
+  });
+
+  it("says in the pull request description that the screenshots are in a comment below and in the shipyard", async () => {
+    prove = shots(2);
+    const { change } = await build(await readyWork());
+    expect(host.prBody).toContain("**Proof of work:** 2 screenshots by the building agent, in a comment below and in the Software Shipyard (link above).");
+    const work = (await core.getWorkItem("ship", change.workItemId)).item;
+    expect(pullRequestBody(work, undefined, change, "acme/ship")).toContain("in a comment below and in the Software Shipyard");
   });
 });
