@@ -1,0 +1,14 @@
+node_modules
+web/node_modules
+web/dist
+.git
+.env
+.state
+**/.state
+*.log
+# A local yard or checkouts folder must never enter the image.
+yard
+checkouts
+shipyard-yard
+shipyard-checkouts
+.shipyard

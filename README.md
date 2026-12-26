@@ -130,6 +130,23 @@ On start the server prints:
 
 A project starts in `observe` mode, where agents read and record but never write to it.
 
+## Running with Docker
+
+```bash
+docker compose up --build
+```
+
+This starts the shipyard with the free `fake` worker and no other setup. Set `SHIPYARD_WORKER=claude` in your shell or in a `.env` file to use real agents. The image is built and tested for linux/amd64 only.
+
+- **The yard lives on a volume.** `compose.yaml` mounts the named volume `shipyard-data` on `/data`, which holds the yard (`/data/yard`), its owner and agent tokens (`/data/yard/.state/tokens.json`) and the project clones (`/data/checkouts`). The yard is never part of the image. `docker compose down` keeps the volume, so the same yard and owner token come back on the next `up`. `docker compose down -v` deletes them. With plain `docker run`, always pass `-v shipyard-data:/data`, or the yard is lost with the container.
+- **Bind address.** Inside the container the server listens on `0.0.0.0`, because a server on `127.0.0.1` there cannot be reached from the host at all. Compose publishes the port on `127.0.0.1:4780` only, so it is reachable from your machine and not from your network: the shipyard speaks plain HTTP and the tokens are its only protection.
+- **Logging in to Claude and GitHub.** Uncomment the lines in `compose.yaml`: for Claude, either `ANTHROPIC_API_KEY` or the read-only mount of `~/.claude` on `/home/shipyard/.claude`; for GitHub, either `GH_TOKEN` or the mount of `~/.config/gh`. Git pushes need credentials too: the yard backup to its `origin` and the project branches the shipyard pushes. With a GitHub login, run `docker compose exec shipyard gh auth setup-git` once so git pushes over HTTPS through `gh`. Otherwise set `SHIPYARD_YARD_PUSH=off` and `SHIPYARD_GITHUB_WRITE=off`.
+- **Skills** are read from `~/.claude` in the container (its `skills/` folder and installed plugins). Without the `~/.claude` mount the skills list is empty.
+- **Local repositories.** A project registered with a local `repo.path` needs that path mounted in the container at the same location, for example `- /home/me/code/app:/home/me/code/app`. Otherwise register it with a remote, so it is cloned into the volume.
+- **Other tools.** The image only has Node, plus git, gh, ripgrep, socat and bubblewrap. A project whose setup or check commands need anything else (Python, Go, a browser for screenshots) needs an image extended from this one, with `FROM` this image and the tools installed, set as `image:` in `compose.yaml`.
+- **The sandbox is limited in Docker for now.** bubblewrap usually cannot create its namespaces inside a container, so with the sandbox turned on a project's setup and check commands may fail. See the sandbox investigation issue.
+- **The printed link.** Until the owner-link issue is done, the link the server prints shows the container's own address, which your browser cannot open. Open `http://localhost:4780/?token=…` instead, with the token from the printed link (`docker compose logs shipyard`).
+
 ## Configuration
 
 Environment variables, read when the server starts:
