@@ -206,7 +206,7 @@ function checksSection(sandbox: SandboxSettings | undefined, checks: string[], p
     ...(checks.length
       ? [
           sandbox
-            ? "After you finish, the shipyard also runs these commands again, outside the sandbox, and each must succeed:"
+            ? "After you finish, the shipyard also runs these commands again, in the sandbox, and each must succeed:"
             : "You cannot run anything. After you finish, the shipyard runs these commands again, and each must succeed:",
           "",
           ...checks.map((command) => `- \`${command}\``),

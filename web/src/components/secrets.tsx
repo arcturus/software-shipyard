@@ -69,7 +69,7 @@ export function ProjectSecretsSection({ project }: { project: Project }) {
         <p className="field-hint">
           Values the sandboxed commands of build and revise agents get as environment variables, for a test that calls a
           real service or a screenshot of a page behind a sign-in. Shaping, review and chat agents never get them, nor do
-          the setup and check commands, which run outside the sandbox. Values are kept on this machine in{" "}
+          the setup and check commands, even when those run in the sandbox. Values are kept on this machine in{" "}
           <code>.state/secrets.json</code>, readable only by your user, and never committed. After saving, a value is never
           shown again.
         </p>

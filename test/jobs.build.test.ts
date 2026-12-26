@@ -12,6 +12,7 @@ import {
   type ChangePayload,
   type CheckResult,
   type QueueItem,
+  type SandboxSettings,
   type WorkSpec,
   type Worker,
   type WorkerTask,
@@ -129,7 +130,8 @@ const setup = (worker: ReturnType<typeof createFakeWorker>, options: StubOptions
   });
 
 const handler = (runner: CommandRunner, isIgnored: (worktree: string, rel: string) => boolean = () => false) =>
-  createBuildHandler({ runner, isIgnored });
+  // With the sandbox on, the same fake stands in for the sandboxed runner.
+  createBuildHandler({ runner, isIgnored, sandboxedRunner: () => runner, sandboxUnavailable: () => undefined });
 
 describe("build handler", () => {
   it("is registered as a worker job that needs a checkout", () => {
@@ -870,5 +872,69 @@ describe("gitIgnores", () => {
     expect(gitIgnores(path.join(notARepo, "missing"), "src/a.ts")).toBe(true);
     rmSync(dir, { recursive: true, force: true });
     rmSync(notARepo, { recursive: true, force: true });
+  });
+});
+
+describe("setup and check commands and the project's sandbox", () => {
+  const sandbox = { enabled: true, allowedDomains: ["registry.npmjs.org"] };
+  const twoRounds = (seen: WorkerTask[] = []) => writingWorker([{ files: { "src/api/jobs.ts": "x" } }, { files: { "src/api/jobs.ts": "y" } }], seen);
+  const deps = (host: CommandRunner, inSandbox: CommandRunner, given: SandboxSettings[] = [], unavailable?: string) => ({
+    runner: host,
+    isIgnored: () => false,
+    sandboxedRunner: (settings: SandboxSettings) => {
+      given.push(settings);
+      return inSandbox;
+    },
+    sandboxUnavailable: () => unavailable,
+  });
+
+  it("run in the sandbox, repair rounds included, with the project's hosts, and every result is marked", async () => {
+    const host = fakeRunner();
+    const inSandbox = fakeRunner({ "npm test": [false, true] });
+    const given: SandboxSettings[] = [];
+    const stub = setup(twoRounds(), { project: { sandbox } });
+    await createBuildHandler(deps(host.runner, inSandbox.runner, given)).run(stub.ctx);
+    expect(host.calls).toEqual([]);
+    expect(inSandbox.calls.map((call) => call.command)).toEqual(["npm ci", "npm run typecheck", "npm test", "npm run typecheck", "npm test"]);
+    expect(given[0]!.allowedDomains).toContain("registry.npmjs.org");
+    expect(stub.submitted[0]!.checks.length).toBe(2);
+    expect(stub.submitted[0]!.checks.every((check) => check.sandboxed === true)).toBe(true);
+  });
+
+  it("are not given the project's secrets", async () => {
+    const given: SandboxSettings[] = [];
+    const stub = setup(twoRounds(), { project: { sandbox } });
+    stub.ctx.secrets = [{ name: "API_TEST_KEY", value: "s3cr3t-value-123" }];
+    // The stub's workspace is no git repository, so the push guard stops the build after the checks.
+    await createBuildHandler(deps(fakeRunner().runner, fakeRunner().runner, given))
+      .run(stub.ctx)
+      .catch(() => undefined);
+    expect(given.length).toBeGreaterThan(0);
+    for (const settings of given) expect(settings.env).toBeUndefined();
+  });
+
+  it("fail the job with the reason when the sandbox cannot start, and nothing runs", async () => {
+    const host = fakeRunner();
+    const inSandbox = fakeRunner();
+    const seen: WorkerTask[] = [];
+    const stub = setup(twoRounds(seen), { project: { sandbox } });
+    const error = await createBuildHandler(deps(host.runner, inSandbox.runner, [], "bubblewrap (bwrap) is not installed."))
+      .run(stub.ctx)
+      .then(() => undefined, (caught: Error) => caught);
+    expect(error?.message).toBe("bubblewrap (bwrap) is not installed.");
+    expect(host.calls).toEqual([]);
+    expect(inSandbox.calls).toEqual([]);
+    expect(seen).toHaveLength(0);
+    expect(stub.submitted).toHaveLength(0);
+  });
+
+  it("run on the host, unmarked, while the sandbox is off", async () => {
+    const host = fakeRunner();
+    const inSandbox = fakeRunner();
+    const stub = setup(twoRounds(), { project: { sandbox: { enabled: false, allowedDomains: [] } } });
+    await createBuildHandler(deps(host.runner, inSandbox.runner, [], "never asked")).run(stub.ctx);
+    expect(inSandbox.calls).toEqual([]);
+    expect(host.calls.map((call) => call.command)).toEqual(["npm ci", "npm run typecheck", "npm test"]);
+    expect(stub.submitted[0]!.checks.every((check) => !("sandboxed" in check))).toBe(true);
   });
 });

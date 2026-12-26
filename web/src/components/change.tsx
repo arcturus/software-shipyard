@@ -668,6 +668,7 @@ function CheckRow({ check }: { check: CheckResult }) {
           <code>{check.command}</code>
           <span className="muted">
             {formatDuration(check.durationMs)}
+            {check.sandboxed ? " · in the sandbox" : " · on the host"}
             {check.ok ? "" : check.exitCode === null ? " · stopped before it exited" : ` · exit code ${check.exitCode}`}
           </span>
         </summary>
