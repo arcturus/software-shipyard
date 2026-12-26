@@ -875,33 +875,33 @@ export const OWNER_TOKEN = "owner-token-0123456789abcdef";
 export const MANAGER_TOKEN = "agent-manager-0123456789abcdef";
 export const SCOPED_TOKEN = "agent-scoped-0123456789abcdef";
 
-/** One manager that sees everything, and one memory-only agent limited to project "mike". */
+/** One manager that sees everything, and one memory-only agent limited to project "demo". */
 export const TOKENS: Tokens = {
   ownerToken: OWNER_TOKEN,
   agents: [
     { id: "local-agent", token: MANAGER_TOKEN, manage: true, projects: "*" },
-    { id: "mike-worker", token: SCOPED_TOKEN, manage: false, projects: ["mike"] },
+    { id: "demo-worker", token: SCOPED_TOKEN, manage: false, projects: ["demo"] },
   ],
 };
 
 /** A stub with two projects and a little of everything. */
 export function seededCore(): StubCore {
   const core = createStubCore();
-  for (const id of ["mike", "shipyard"]) {
+  for (const id of ["demo", "shipyard"]) {
     core.projects.set(id, makeProject(id));
     core.policies.set(id, { projectId: id, codeAreas: [], knowledgeAreas: DEFAULT_KNOWLEDGE_AREAS, updatedAt: NOW });
   }
-  core.policies.get("mike")!.codeAreas = [
+  core.policies.get("demo")!.codeAreas = [
     { id: "backend", name: "Backend", paths: ["backend"], description: "The API.", tierInEffect: 2 },
     { id: "billing", name: "Billing", paths: ["backend/src/Billing/**"], description: "Stripe.", tierInEffect: 3 },
     { id: "admin", name: "Admin", paths: ["admin-interface/src/**/*.tsx"], description: "Backoffice.", tierInEffect: 1 },
   ];
   core.items.push(
-    makeItem("mike", "q-map", "system-map", 2),
-    makeItem("mike", "q-area", "area", 3),
+    makeItem("demo", "q-map", "system-map", 2),
+    makeItem("demo", "q-area", "area", 3),
     makeItem("shipyard", "q-ship", "system-map", 2),
     {
-      ...makeItem("mike", "q-spec", "spec", 3),
+      ...makeItem("demo", "q-spec", "spec", 3),
       payload: {
         workItemId: "w-review",
         acceptanceCriteria: ["It works."],
@@ -914,24 +914,24 @@ export function seededCore(): StubCore {
     },
   );
   core.memory.push(
-    makeEntry("mike", "billing-overview", "system-map", "billing"),
-    makeEntry("mike", "why-stripe", "decision", "billing"),
+    makeEntry("demo", "billing-overview", "system-map", "billing"),
+    makeEntry("demo", "why-stripe", "decision", "billing"),
     makeEntry("shipyard", "central-memory", "decision"),
   );
   core.work.push(
     {
-      ...makeWorkItem("mike", "w-issue"),
+      ...makeWorkItem("demo", "w-issue"),
       title: "Invoices show the wrong VAT",
       source: {
         type: "github-issue",
-        repo: "acme/mike",
+        repo: "acme/demo",
         number: 12,
-        url: "https://github.com/acme/mike/issues/12",
+        url: "https://github.com/acme/demo/issues/12",
         labels: ["bug"],
       },
     },
-    { ...makeWorkItem("mike", "w-review", "spec-review"), specItemId: "q-spec" },
-    makeWorkItem("mike", "w-done", "done"),
+    { ...makeWorkItem("demo", "w-review", "spec-review"), specItemId: "q-spec" },
+    makeWorkItem("demo", "w-done", "done"),
     makeWorkItem("shipyard", "w-ship", "ready"),
   );
   core.specs.set("shipyard/w-ship", {
@@ -947,12 +947,12 @@ export function seededCore(): StubCore {
     acceptance: { by: { kind: "human", id: "owner", via: "web" }, at: NOW, edited: false },
     source: { itemId: "q-ship-spec" },
   });
-  core.jobs.push(makeJob("mike", "job-mike"), makeJob("shipyard", "job-ship"));
+  core.jobs.push(makeJob("demo", "job-demo"), makeJob("shipyard", "job-ship"));
   core.jobs[0]!.status = "succeeded";
   core.jobs[1]!.status = "succeeded";
   const owner: Actor = { kind: "human", id: "owner", via: "web" };
   core.activity.push(
-    { at: NOW, actor: owner, projectId: "mike", action: "project.created" },
+    { at: NOW, actor: owner, projectId: "demo", action: "project.created" },
     { at: NOW, actor: owner, projectId: "shipyard", action: "project.created" },
     { at: NOW, actor: owner, action: "yard.created" },
   );

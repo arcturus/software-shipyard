@@ -33,14 +33,14 @@ export function createCore(options: {
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SHIPYARD_YARD` | `~/playground/shipyard-yard` | Path of the private yard |
-| `SHIPYARD_CHECKOUTS` | `~/playground/shipyard-checkouts` | Folder projects are cloned into (`<folder>/<id>`). The server refuses to start when it is inside the yard |
+| `SHIPYARD_YARD` | `~/.shipyard/yard` | Path of the private yard. When unset, the server refuses to start if this default is missing but the folder earlier versions used exists, and names the variable to set |
+| `SHIPYARD_CHECKOUTS` | `~/.shipyard/checkouts` | Folder projects are cloned into (`<folder>/<id>`). The server refuses to start when it is inside the yard, and applies the same legacy-folder refusal as `SHIPYARD_YARD` |
 | `SHIPYARD_PORT` | `4780` | HTTP port; the server binds to 127.0.0.1 only |
 | `SHIPYARD_WORKER` | `claude` | `claude` or `fake` |
 
 ## The yard (private data)
 
-The yard is a git repository. The core creates it (and runs `git init`) if it does not exist. Every change the core makes to tracked files is one git commit whose message names the action and the actor, for example `item.accepted mike/q-20261205-ab12 by human:owner via web`. Commits use `-c user.name=shipyard -c user.email=shipyard@localhost` so they never depend on global git config. Git failures must not lose data: write the files first, then commit.
+The yard is a git repository. The core creates it (and runs `git init`) if it does not exist. Every change the core makes to tracked files is one git commit whose message names the action and the actor, for example `item.accepted demo/q-20261205-ab12 by human:owner via web`. Commits use `-c user.name=shipyard -c user.email=shipyard@localhost` so they never depend on global git config. Git failures must not lose data: write the files first, then commit.
 
 ```
 <yard>/
@@ -870,7 +870,7 @@ The shipyard keeps a local copy of a project that only has a remote. Checkouts l
 |---|---|---|
 | `POST /api/projects/:id/checkout` | `{ discardLocal?: boolean }` | `{ checkout: CheckoutUpdate }` |
 
-`main.ts` reads `SHIPYARD_CHECKOUTS` (default `~/playground/shipyard-checkouts`) and refuses to start when it is inside the yard.
+`main.ts` reads `SHIPYARD_CHECKOUTS` (default `~/.shipyard/checkouts`) and refuses to start when it is inside the yard, or when it is unset, the default is missing and the earlier default folder exists.
 
 ### MCP
 

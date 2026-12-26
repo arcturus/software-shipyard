@@ -62,7 +62,7 @@ async function callTool(client: Client, name: string, args: Record<string, unkno
 
 const lastCall = (method: string) => core.calls.filter((c) => c.method === method).at(-1);
 const MANAGER = { kind: "agent", id: "local-agent", via: "mcp" };
-const SCOPED = { kind: "agent", id: "mike-worker", via: "mcp" };
+const SCOPED = { kind: "agent", id: "demo-worker", via: "mcp" };
 
 const MANAGEMENT_TOOLS = [
   "list_projects",
@@ -176,9 +176,9 @@ describe("management tools", () => {
   it("lists and gets projects", async () => {
     const client = await connect(MANAGER_TOKEN);
     const list = await callTool(client, "list_projects");
-    expect(list.data.projects.map((p: { id: string }) => p.id)).toEqual(["mike", "shipyard"]);
-    const one = await callTool(client, "get_project", { projectId: "mike" });
-    expect(one.data.project.id).toBe("mike");
+    expect(list.data.projects.map((p: { id: string }) => p.id)).toEqual(["demo", "shipyard"]);
+    const one = await callTool(client, "get_project", { projectId: "demo" });
+    expect(one.data.project.id).toBe("demo");
     expect(one.data.policy.codeAreas).toHaveLength(3);
     expect(one.data.counts).toEqual({ pending: 3, memory: 2, work: 2 });
   });
@@ -207,37 +207,37 @@ describe("management tools", () => {
     const client = await connect(MANAGER_TOKEN);
     const { tools } = await client.listTools();
     expect(JSON.stringify(tools.find((t) => t.name === "update_checkout")!.inputSchema)).not.toContain("discard");
-    const updated = await callTool(client, "update_checkout", { projectId: "mike" });
+    const updated = await callTool(client, "update_checkout", { projectId: "demo" });
     expect(updated.isError).toBe(false);
     expect(updated.data.checkout).toMatchObject({ branch: "main", reset: false });
-    expect(lastCall("updateCheckout")!.args).toEqual(["mike", {}, MANAGER]);
+    expect(lastCall("updateCheckout")!.args).toEqual(["demo", {}, MANAGER]);
     // An extra discardLocal is either refused or dropped: it never reaches the core.
-    await callTool(client, "update_checkout", { projectId: "mike", discardLocal: true }).catch(() => undefined);
+    await callTool(client, "update_checkout", { projectId: "demo", discardLocal: true }).catch(() => undefined);
     expect(core.calls.filter((c) => c.method === "updateCheckout").every((c) => JSON.stringify(c.args[1]) === "{}")).toBe(true);
 
     core.jobs.push({ ...core.jobs[0]!, id: "job-busy", status: "running" });
-    const busy = await callTool(client, "update_checkout", { projectId: "mike" });
+    const busy = await callTool(client, "update_checkout", { projectId: "demo" });
     expect(busy.isError).toBe(true);
     expect(busy.data.error.code).toBe("conflict");
   });
 
   it("starts, gets and lists jobs as the agent", async () => {
     const client = await connect(MANAGER_TOKEN);
-    const started = await callTool(client, "start_job", { projectId: "mike", type: "relearn-map", budgetUsd: 2 });
-    expect(started.data.job.projectId).toBe("mike");
-    expect(lastCall("startJob")!.args).toEqual([{ projectId: "mike", type: "relearn-map", budgetUsd: 2 }, MANAGER]);
-    expect((await callTool(client, "get_job", { jobId: "job-mike" })).data.job.id).toBe("job-mike");
+    const started = await callTool(client, "start_job", { projectId: "demo", type: "relearn-map", budgetUsd: 2 });
+    expect(started.data.job.projectId).toBe("demo");
+    expect(lastCall("startJob")!.args).toEqual([{ projectId: "demo", type: "relearn-map", budgetUsd: 2 }, MANAGER]);
+    expect((await callTool(client, "get_job", { jobId: "job-demo" })).data.job.id).toBe("job-demo");
     expect((await callTool(client, "list_jobs", { projectId: "shipyard" })).data.jobs).toHaveLength(1);
   });
 
   it("lists the queue with whether this agent may decide each item", async () => {
     const client = await connect(MANAGER_TOKEN);
-    const list = await callTool(client, "list_queue", { projectId: "mike", status: "pending" });
+    const list = await callTool(client, "list_queue", { projectId: "demo", status: "pending" });
     const byId = Object.fromEntries(list.data.items.map((i: { id: string }) => [i.id, i]));
     expect(byId["q-map"].canDecide).toBe(true);
     expect(byId["q-area"].canDecide).toBe(false);
     expect(byId["q-area"].canDecideReason).toMatch(/web app/);
-    const one = await callTool(client, "get_queue_item", { projectId: "mike", itemId: "q-area" });
+    const one = await callTool(client, "get_queue_item", { projectId: "demo", itemId: "q-area" });
     expect(one.data.permission.allowed).toBe(false);
     expect(one.data.branchState).toBeUndefined();
     expect(lastCall("canDecide")!.args[2]).toEqual(MANAGER);
@@ -246,7 +246,7 @@ describe("management tools", () => {
   it("passes the agent as the actor when deciding, and leaves the rule to the core", async () => {
     const client = await connect(MANAGER_TOKEN);
     const accepted = await callTool(client, "decide_queue_item", {
-      projectId: "mike",
+      projectId: "demo",
       itemId: "q-map",
       decision: "accept",
       note: "Owner said yes",
@@ -255,13 +255,13 @@ describe("management tools", () => {
     expect(accepted.data.item.status).toBe("accepted");
     expect(accepted.data.item.decision.mode).toBe("agent-on-instruction");
     expect(lastCall("decideQueueItem")!.args).toEqual([
-      "mike",
+      "demo",
       "q-map",
       { decision: "accept", note: "Owner said yes" },
       MANAGER,
     ]);
 
-    const refused = await callTool(client, "decide_queue_item", { projectId: "mike", itemId: "q-area", decision: "accept" });
+    const refused = await callTool(client, "decide_queue_item", { projectId: "demo", itemId: "q-area", decision: "accept" });
     expect(refused.isError).toBe(true);
     expect(refused.data.error.code).toBe("forbidden");
     expect(core.items.find((i) => i.id === "q-area")!.status).toBe("pending");
@@ -270,18 +270,18 @@ describe("management tools", () => {
   it("lists activity", async () => {
     const client = await connect(MANAGER_TOKEN);
     expect((await callTool(client, "list_activity")).data.activity).toHaveLength(3);
-    expect((await callTool(client, "list_activity", { projectId: "mike", limit: 10 })).data.activity).toHaveLength(1);
+    expect((await callTool(client, "list_activity", { projectId: "demo", limit: 10 })).data.activity).toHaveLength(1);
   });
 });
 
 describe("project scoping", () => {
   it("lets a scoped agent read its own project's memory", async () => {
     const client = await connect(SCOPED_TOKEN);
-    const list = await callTool(client, "list_memory", { projectId: "mike", kind: "decision" });
+    const list = await callTool(client, "list_memory", { projectId: "demo", kind: "decision" });
     expect(list.data.entries.map((e: { id: string }) => e.id)).toEqual(["why-stripe"]);
-    const entry = await callTool(client, "read_memory", { projectId: "mike", kind: "decision", entryId: "why-stripe" });
+    const entry = await callTool(client, "read_memory", { projectId: "demo", kind: "decision", entryId: "why-stripe" });
     expect(entry.data.entry.id).toBe("why-stripe");
-    const found = await callTool(client, "search_memory", { projectId: "mike", query: "billing" });
+    const found = await callTool(client, "search_memory", { projectId: "demo", query: "billing" });
     expect(found.data.entries.map((e: { id: string }) => e.id)).toEqual(["billing-overview"]);
   });
 
@@ -304,14 +304,14 @@ describe("project scoping", () => {
   it("filters management results for a manager limited to some projects", async () => {
     const limited = createApp({
       core,
-      tokens: { ownerToken: OWNER_TOKEN, agents: [{ id: "mike-lead", token: "lead-token-0123456789abcdef", manage: true, projects: ["mike"] }] },
+      tokens: { ownerToken: OWNER_TOKEN, agents: [{ id: "demo-lead", token: "lead-token-0123456789abcdef", manage: true, projects: ["demo"] }] },
     });
     app = limited;
     const client = await connect("lead-token-0123456789abcdef");
 
-    expect((await callTool(client, "list_projects")).data.projects.map((p: { id: string }) => p.id)).toEqual(["mike"]);
-    expect((await callTool(client, "list_queue")).data.items.every((i: { projectId: string }) => i.projectId === "mike")).toBe(true);
-    expect((await callTool(client, "list_jobs")).data.jobs.map((j: { id: string }) => j.id)).toEqual(["job-mike"]);
+    expect((await callTool(client, "list_projects")).data.projects.map((p: { id: string }) => p.id)).toEqual(["demo"]);
+    expect((await callTool(client, "list_queue")).data.items.every((i: { projectId: string }) => i.projectId === "demo")).toBe(true);
+    expect((await callTool(client, "list_jobs")).data.jobs.map((j: { id: string }) => j.id)).toEqual(["job-demo"]);
     // Activity with no project (yard-wide) is hidden too.
     expect((await callTool(client, "list_activity")).data.activity).toHaveLength(1);
 
@@ -339,7 +339,7 @@ describe("memory tools", () => {
   it("proposes what an agent learned, as that agent", async () => {
     const client = await connect(SCOPED_TOKEN);
     const proposed = await callTool(client, "propose", {
-      projectId: "mike",
+      projectId: "demo",
       kind: "hotspot",
       title: "Webhook retries",
       body: "Stripe webhooks are retried without idempotency keys.",
@@ -349,7 +349,7 @@ describe("memory tools", () => {
     expect(proposed.isError).toBe(false);
     expect(proposed.data.item.status).toBe("pending");
     expect(lastCall("propose")!.args).toEqual([
-      "mike",
+      "demo",
       {
         kind: "hotspot",
         title: "Webhook retries",
@@ -359,7 +359,7 @@ describe("memory tools", () => {
       },
       SCOPED,
     ]);
-    expect((await callTool(client, "propose", { projectId: "mike", kind: "drift", title: "T", body: "B" })).isError).toBe(false);
+    expect((await callTool(client, "propose", { projectId: "demo", kind: "drift", title: "T", body: "B" })).isError).toBe(false);
   });
 
   it("cannot reach the option that stores text over a length limit", async () => {
@@ -367,7 +367,7 @@ describe("memory tools", () => {
     const { tools } = await client.listTools();
     expect(JSON.stringify(tools)).not.toContain("acceptOverLimit");
     const outcome = await callTool(client, "propose", {
-      projectId: "mike",
+      projectId: "demo",
       kind: "hotspot",
       title: "T",
       body: "B",
@@ -387,7 +387,7 @@ describe("memory tools", () => {
   it("rejects policy kinds and budget items on propose, without calling the core", async () => {
     const client = await connect(MANAGER_TOKEN);
     for (const kind of ["area", "tier", "budget"]) {
-      const outcome = await callTool(client, "propose", { projectId: "mike", kind, title: "T", body: "B" }).catch(
+      const outcome = await callTool(client, "propose", { projectId: "demo", kind, title: "T", body: "B" }).catch(
         (error: Error) => ({ isError: true, data: undefined, text: error.message }),
       );
       expect(outcome.isError).toBe(true);
@@ -397,16 +397,16 @@ describe("memory tools", () => {
 
   it("finds the area and tier for a path, most specific pattern first", async () => {
     const client = await connect(SCOPED_TOKEN);
-    const billing = await callTool(client, "get_area_tier", { projectId: "mike", path: "backend/src/Billing/Stripe/Webhook.ts" });
+    const billing = await callTool(client, "get_area_tier", { projectId: "demo", path: "backend/src/Billing/Stripe/Webhook.ts" });
     expect(billing.data.area.id).toBe("billing");
     expect(billing.data.tierInEffect).toBe(3);
     expect(billing.data.access).toBe("observe");
 
-    const backend = await callTool(client, "get_area_tier", { projectId: "mike", path: "./backend/src/Chat/Agent.ts" });
+    const backend = await callTool(client, "get_area_tier", { projectId: "demo", path: "./backend/src/Chat/Agent.ts" });
     expect(backend.data.area.id).toBe("backend");
     expect(backend.data.tierInEffect).toBe(2);
 
-    const none = await callTool(client, "get_area_tier", { projectId: "mike", path: "evals/run.py" });
+    const none = await callTool(client, "get_area_tier", { projectId: "demo", path: "evals/run.py" });
     expect(none.data.area).toBeNull();
     expect(none.data.tierInEffect).toBeNull();
   });
@@ -462,29 +462,29 @@ describe("changes after the first run", () => {
         action: "item.proposed",
       })),
     );
-    core.activity.push({ at: "2026-12-05T09:00:00.000Z", actor: owner, projectId: "mike", action: "job.started" });
-    const client = await limitedTo("mike");
+    core.activity.push({ at: "2026-12-05T09:00:00.000Z", actor: owner, projectId: "demo", action: "job.started" });
+    const client = await limitedTo("demo");
 
     const two = await callTool(client, "list_activity", { limit: 2 });
-    expect(two.data.activity.map((a: { projectId: string }) => a.projectId)).toEqual(["mike", "mike"]);
+    expect(two.data.activity.map((a: { projectId: string }) => a.projectId)).toEqual(["demo", "demo"]);
     // Newest first.
     expect(two.data.activity.map((a: { action: string }) => a.action)).toEqual(["project.created", "job.started"]);
 
     expect((await callTool(client, "list_activity", { limit: 1 })).data.activity).toHaveLength(1);
     const all = await callTool(client, "list_activity");
     expect(all.data.activity).toHaveLength(2);
-    expect(all.data.activity.every((a: { projectId?: string }) => a.projectId === "mike")).toBe(true);
+    expect(all.data.activity.every((a: { projectId?: string }) => a.projectId === "demo")).toBe(true);
   });
 
   it("merges activity across a limited agent's projects, newest first, within the limit", async () => {
     core.activity.length = 0;
     core.activity.push(
-      { at: "2026-12-05T10:00:03.000Z", actor: owner, projectId: "mike", action: "c" },
+      { at: "2026-12-05T10:00:03.000Z", actor: owner, projectId: "demo", action: "c" },
       { at: "2026-12-05T10:00:02.000Z", actor: owner, projectId: "shipyard", action: "b" },
-      { at: "2026-12-05T10:00:01.000Z", actor: owner, projectId: "mike", action: "a" },
+      { at: "2026-12-05T10:00:01.000Z", actor: owner, projectId: "demo", action: "a" },
       { at: "2026-12-05T10:00:04.000Z", actor: owner, action: "yard-wide" },
     );
-    const client = await limitedTo("mike", "shipyard");
+    const client = await limitedTo("demo", "shipyard");
     const listed = await callTool(client, "list_activity", { limit: 2 });
     expect(listed.data.activity.map((a: { action: string }) => a.action)).toEqual(["c", "b"]);
     expect((await callTool(client, "list_activity")).data.activity.map((a: { action: string }) => a.action)).toEqual(["c", "b", "a"]);
@@ -493,14 +493,14 @@ describe("changes after the first run", () => {
   it("resolves dot segments before looking up a path's tier", async () => {
     const client = await connect(SCOPED_TOKEN);
     const sneaky = await callTool(client, "get_area_tier", {
-      projectId: "mike",
+      projectId: "demo",
       path: "admin-interface/src/../../backend/src/Billing/Charge.ts",
     });
     expect(sneaky.data.area.id).toBe("billing");
     expect(sneaky.data.tierInEffect).toBe(3);
 
     for (const path of ["../outside/file.ts", "backend/../../etc/passwd", "backend/..", ".", ".."]) {
-      const outcome = await callTool(client, "get_area_tier", { projectId: "mike", path });
+      const outcome = await callTool(client, "get_area_tier", { projectId: "demo", path });
       expect(outcome.isError).toBe(false);
       expect(outcome.data.area).toBeNull();
       expect(outcome.data.tierInEffect).toBeNull();
@@ -543,18 +543,18 @@ describe("changes after the first run", () => {
 describe("policy pass, work items and Shape", () => {
   it("lists and gets work items", async () => {
     const client = await connect(MANAGER_TOKEN);
-    const all = await callTool(client, "list_work_items", { projectId: "mike" });
+    const all = await callTool(client, "list_work_items", { projectId: "demo" });
     expect(all.data.items.map((w: { id: string }) => w.id)).toEqual(["w-issue", "w-review", "w-done"]);
-    const fresh = await callTool(client, "list_work_items", { projectId: "mike", status: "new" });
+    const fresh = await callTool(client, "list_work_items", { projectId: "demo", status: "new" });
     expect(fresh.data.items.map((w: { id: string }) => w.id)).toEqual(["w-issue"]);
-    expect(lastCall("listWorkItems")!.args).toEqual(["mike", { status: "new" }]);
+    expect(lastCall("listWorkItems")!.args).toEqual(["demo", { status: "new" }]);
 
-    const reviewing = await callTool(client, "get_work_item", { projectId: "mike", workItemId: "w-review" });
+    const reviewing = await callTool(client, "get_work_item", { projectId: "demo", workItemId: "w-review" });
     expect(reviewing.data.item.status).toBe("spec-review");
     expect(reviewing.data.specItem.id).toBe("q-spec");
     const ready = await callTool(client, "get_work_item", { projectId: "shipyard", workItemId: "w-ship" });
     expect(ready.data.spec.body).toBe("Build it.");
-    const missing = await callTool(client, "get_work_item", { projectId: "mike", workItemId: "w-nope" });
+    const missing = await callTool(client, "get_work_item", { projectId: "demo", workItemId: "w-nope" });
     expect(missing.isError).toBe(true);
     expect(missing.data.error.code).toBe("not_found");
   });
@@ -562,14 +562,14 @@ describe("policy pass, work items and Shape", () => {
   it("creates a work item as the agent, with a manual source", async () => {
     const client = await connect(MANAGER_TOKEN);
     const made = await callTool(client, "create_work_item", {
-      projectId: "mike",
+      projectId: "demo",
       title: "Export to CSV",
       intent: "People ask for it.",
     });
     expect(made.isError).toBe(false);
     expect(made.data.item.source).toEqual({ type: "manual" });
     expect(lastCall("createWorkItem")!.args).toEqual([
-      "mike",
+      "demo",
       { title: "Export to CSV", intent: "People ask for it." },
       MANAGER,
     ]);
@@ -577,46 +577,46 @@ describe("policy pass, work items and Shape", () => {
 
   it("checks for new issues by starting an intake job with no budget", async () => {
     const client = await connect(MANAGER_TOKEN);
-    const started = await callTool(client, "check_issues", { projectId: "mike" });
+    const started = await callTool(client, "check_issues", { projectId: "demo" });
     expect(started.isError).toBe(false);
     expect(started.data.job).toMatchObject({ type: "intake", budgetUsd: 0 });
-    expect(lastCall("startJob")!.args).toEqual([{ projectId: "mike", type: "intake" }, MANAGER]);
+    expect(lastCall("startJob")!.args).toEqual([{ projectId: "demo", type: "intake" }, MANAGER]);
   });
 
   it("shapes a work item by starting a shape job with its id and a budget", async () => {
     const client = await connect(MANAGER_TOKEN);
-    const started = await callTool(client, "shape_work_item", { projectId: "mike", workItemId: "w-issue", budgetUsd: 2 });
+    const started = await callTool(client, "shape_work_item", { projectId: "demo", workItemId: "w-issue", budgetUsd: 2 });
     expect(started.isError).toBe(false);
     expect(lastCall("startJob")!.args).toEqual([
-      { projectId: "mike", type: "shape", budgetUsd: 2, params: { workItemId: "w-issue" } },
+      { projectId: "demo", type: "shape", budgetUsd: 2, params: { workItemId: "w-issue" } },
       MANAGER,
     ]);
     core.jobs.length = 0;
-    const notNew = await callTool(client, "shape_work_item", { projectId: "mike", workItemId: "w-done", budgetUsd: 2 });
+    const notNew = await callTool(client, "shape_work_item", { projectId: "demo", workItemId: "w-done", budgetUsd: 2 });
     expect(notNew.isError).toBe(true);
     expect(notNew.data.error.code).toBe("conflict");
   });
 
   it("accepts the new job types and params on start_job", async () => {
     const client = await connect(MANAGER_TOKEN);
-    const intake = await callTool(client, "start_job", { projectId: "mike", type: "intake" });
+    const intake = await callTool(client, "start_job", { projectId: "demo", type: "intake" });
     expect(intake.isError).toBe(false);
     core.jobs.length = 0;
     const shape = await callTool(client, "start_job", {
-      projectId: "mike",
+      projectId: "demo",
       type: "shape",
       budgetUsd: 1.5,
       params: { workItemId: "w-issue" },
     });
     expect(shape.isError).toBe(false);
     expect(lastCall("startJob")!.args[0]).toEqual({
-      projectId: "mike",
+      projectId: "demo",
       type: "shape",
       budgetUsd: 1.5,
       params: { workItemId: "w-issue" },
     });
     core.jobs.length = 0;
-    const noBudget = await callTool(client, "start_job", { projectId: "mike", type: "relearn-policy" });
+    const noBudget = await callTool(client, "start_job", { projectId: "demo", type: "relearn-policy" });
     expect(noBudget.isError).toBe(true);
     expect(noBudget.data.error.code).toBe("invalid");
   });
@@ -636,12 +636,12 @@ describe("policy pass, work items and Shape", () => {
     const client = await connect(limited);
     const before = core.calls.length;
     const attempts: [string, Record<string, unknown>][] = [
-      ["list_work_items", { projectId: "mike" }],
-      ["get_work_item", { projectId: "mike", workItemId: "w-issue" }],
-      ["create_work_item", { projectId: "mike", title: "T", intent: "I" }],
-      ["check_issues", { projectId: "mike" }],
-      ["shape_work_item", { projectId: "mike", workItemId: "w-issue", budgetUsd: 1 }],
-      ["start_job", { projectId: "mike", type: "intake" }],
+      ["list_work_items", { projectId: "demo" }],
+      ["get_work_item", { projectId: "demo", workItemId: "w-issue" }],
+      ["create_work_item", { projectId: "demo", title: "T", intent: "I" }],
+      ["check_issues", { projectId: "demo" }],
+      ["shape_work_item", { projectId: "demo", workItemId: "w-issue", budgetUsd: 1 }],
+      ["start_job", { projectId: "demo", type: "intake" }],
     ];
     for (const [name, args] of attempts) {
       const result = await callTool(client, name, args);
@@ -668,7 +668,7 @@ describe("policy pass, work items and Shape", () => {
     // update_checkout fast-forwards the checkout; it changes no project setting.
     expect(names.filter((n) => /update|edit|drop|delete|remove/.test(n))).toEqual(["update_checkout"]);
     for (const name of ["update_project", "drop_work_item"]) {
-      const result = await callTool(client, name, { projectId: "mike", workItemId: "w-issue", reason: "r", name: "X" }).catch(
+      const result = await callTool(client, name, { projectId: "demo", workItemId: "w-issue", reason: "r", name: "X" }).catch(
         (error: Error) => ({ isError: true, text: error.message }),
       );
       expect(result.isError, name).toBe(true);
@@ -679,13 +679,13 @@ describe("policy pass, work items and Shape", () => {
 
   it("refuses a spec through propose and leaves deciding one to the core's rule", async () => {
     const client = await connect(MANAGER_TOKEN);
-    const proposed = await callTool(client, "propose", { projectId: "mike", kind: "spec", title: "T", body: "B" }).catch(
+    const proposed = await callTool(client, "propose", { projectId: "demo", kind: "spec", title: "T", body: "B" }).catch(
       (error: Error) => ({ isError: true, text: error.message }),
     );
     expect(proposed.isError).toBe(true);
     expect(lastCall("propose")).toBeUndefined();
 
-    const decided = await callTool(client, "decide_queue_item", { projectId: "mike", itemId: "q-spec", decision: "accept" });
+    const decided = await callTool(client, "decide_queue_item", { projectId: "demo", itemId: "q-spec", decision: "accept" });
     expect(decided.isError).toBe(true);
     expect(decided.data.error.code).toBe("forbidden");
     expect(core.items.find((i) => i.id === "q-spec")!.status).toBe("pending");
@@ -737,8 +737,8 @@ describe("build under tiers", () => {
     expect(observe.data.error.code).toBe("forbidden");
     expect(observe.data.error.message).toMatch(/observe/);
 
-    core.projects.get("mike")!.mode.access = "act";
-    const notReady = await callTool(client, "build_work_item", { projectId: "mike", workItemId: "w-issue", budgetUsd: 4 });
+    core.projects.get("demo")!.mode.access = "act";
+    const notReady = await callTool(client, "build_work_item", { projectId: "demo", workItemId: "w-issue", budgetUsd: 4 });
     expect(notReady.data.error.code).toBe("conflict");
 
     const before = core.calls.length;
@@ -857,16 +857,16 @@ describe("build under tiers", () => {
 
   it("keeps the build tools inside a limited manager's projects, without touching the core", async () => {
     seedChange(core);
-    core.projects.get("mike")!.mode.access = "act";
-    core.items.push({ ...core.items.find((i) => i.id === "q-change")!, projectId: "mike", id: "q-mike-change" });
-    core.diffs.set("mike/q-mike-change", "secret diff");
+    core.projects.get("demo")!.mode.access = "act";
+    core.items.push({ ...core.items.find((i) => i.id === "q-change")!, projectId: "demo", id: "q-demo-change" });
+    core.diffs.set("demo/q-demo-change", "secret diff");
     withLimitedManager();
     const client = await connect(limitedToken);
     const before = core.calls.length;
     const attempts: [string, Record<string, unknown>][] = [
-      ["build_work_item", { projectId: "mike", workItemId: "w-issue", budgetUsd: 1 }],
-      ["get_change_diff", { projectId: "mike", itemId: "q-mike-change" }],
-      ["start_job", { projectId: "mike", type: "build", budgetUsd: 1, params: { workItemId: "w-issue" } }],
+      ["build_work_item", { projectId: "demo", workItemId: "w-issue", budgetUsd: 1 }],
+      ["get_change_diff", { projectId: "demo", itemId: "q-demo-change" }],
+      ["start_job", { projectId: "demo", type: "build", budgetUsd: 1, params: { workItemId: "w-issue" } }],
       ["get_change_diff", { projectId: "nope", itemId: "q-change" }],
     ];
     for (const [name, args] of attempts) {
@@ -888,8 +888,8 @@ describe("build under tiers", () => {
     expect(names).not.toContain("get_change_diff");
     const before = core.calls.length;
     for (const [name, args] of [
-      ["build_work_item", { projectId: "mike", workItemId: "w-issue", budgetUsd: 1 }],
-      ["get_change_diff", { projectId: "mike", itemId: "q-change" }],
+      ["build_work_item", { projectId: "demo", workItemId: "w-issue", budgetUsd: 1 }],
+      ["get_change_diff", { projectId: "demo", itemId: "q-change" }],
     ] as [string, Record<string, unknown>][]) {
       const result = await callTool(client, name, args).catch((error: Error) => ({ isError: true, text: error.message }));
       expect(result.isError, name).toBe(true);
@@ -922,10 +922,10 @@ describe("build under tiers", () => {
 
   it("still finds a path's area and tier through the core's path rules", async () => {
     const client = await connect(MANAGER_TOKEN);
-    const found = await callTool(client, "get_area_tier", { projectId: "mike", path: "backend/src/Billing/Invoice.ts" });
+    const found = await callTool(client, "get_area_tier", { projectId: "demo", path: "backend/src/Billing/Invoice.ts" });
     expect(found.data.area.id).toBe("billing");
     expect(found.data.tierInEffect).toBe(3);
-    const none = await callTool(client, "get_area_tier", { projectId: "mike", path: "README.md" });
+    const none = await callTool(client, "get_area_tier", { projectId: "demo", path: "README.md" });
     expect(none.data.area).toBeNull();
     expect(none.data.tierInEffect).toBeNull();
   });
@@ -933,10 +933,10 @@ describe("build under tiers", () => {
 
 describe("the review pipeline", () => {
   const limitedToken = "agent-limited-fedcba9876543210";
-  const withMikeOnlyManager = () => {
+  const withDemoOnlyManager = () => {
     app = createApp({
       core,
-      tokens: { ...TOKENS, agents: [...TOKENS.agents, { id: "mike-manager", token: limitedToken, manage: true, projects: ["mike"] }] },
+      tokens: { ...TOKENS, agents: [...TOKENS.agents, { id: "demo-manager", token: limitedToken, manage: true, projects: ["demo"] }] },
     });
   };
 
@@ -1045,7 +1045,7 @@ describe("the review pipeline", () => {
 
   it("keeps hidden projects hidden on the pipeline tools, without calling the core", async () => {
     seedPipeline(core, "review");
-    withMikeOnlyManager();
+    withDemoOnlyManager();
     const client = await connect(limitedToken);
     const before = core.calls.length;
     for (const [name, args] of [
@@ -1065,7 +1065,7 @@ describe("the review pipeline", () => {
     seedPipeline(core, "review");
     const client = await connect(SCOPED_TOKEN);
     const before = core.calls.length;
-    const result = await callTool(client, "run_change_task", { projectId: "mike", workItemId: "w-loop", task: "review", budgetUsd: 2 }).catch(
+    const result = await callTool(client, "run_change_task", { projectId: "demo", workItemId: "w-loop", task: "review", budgetUsd: 2 }).catch(
       (error: Error) => ({ isError: true, text: error.message }),
     );
     expect(result.isError).toBe(true);
@@ -1078,13 +1078,13 @@ describe("the project's chat", () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "shipyard-mcp-chat-"));
     const real = await createCore({ yardPath: path.join(dir, "yard"), worker: createFakeWorker(), handlers: [chatHandler] });
     try {
-      await real.createProject({ id: "mike", name: "Mike", owner: { name: "Owner" }, entry: "relearn", repo: { path: dir } }, { kind: "human", id: "owner", via: "web" });
+      await real.createProject({ id: "demo", name: "Demo", owner: { name: "Owner" }, entry: "relearn", repo: { path: dir } }, { kind: "human", id: "owner", via: "web" });
       app = createApp({ core: real, tokens: TOKENS });
       const client = await connect(MANAGER_TOKEN);
-      const refused = await callTool(client, "start_job", { projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "Hi" } });
+      const refused = await callTool(client, "start_job", { projectId: "demo", type: "chat", budgetUsd: 1, params: { message: "Hi" } });
       expect(refused.isError).toBe(true);
       expect(refused.data.error.code).toBe("forbidden");
-      expect(await real.listJobs({ projectId: "mike" })).toEqual([]);
+      expect(await real.listJobs({ projectId: "demo" })).toEqual([]);
     } finally {
       await shutdownCore(real);
       await rm(dir, { recursive: true, force: true });
