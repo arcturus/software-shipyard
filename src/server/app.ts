@@ -38,6 +38,7 @@ import {
 } from "./schemas.js";
 import { computeMetrics, loadMetricsRecords } from "./metrics.js";
 import { countOpenWork, waitingStarts, workItemView } from "./views.js";
+import type { SetupService } from "./setup.js";
 import { bearerToken, findAgent, isOwnerToken, type Tokens } from "./tokens.js";
 
 /**
@@ -51,6 +52,8 @@ export interface AppOptions {
   tokens: Tokens;
   /** Folder of the built web app. Served at / when it exists. */
   webDist?: string;
+  /** The setup check. Without it the setup routes answer 404. */
+  setup?: SetupService;
 }
 
 const OWNER: Actor = { kind: "human", id: "owner", via: "web" };
@@ -146,6 +149,8 @@ const activityQuerySchema = z.object({
     .optional(),
   offset: z.coerce.number().int().min(0).optional(),
 });
+
+const setupCheckSchema = z.object({ projectId: z.string().min(1).optional() });
 
 const metricsQuerySchema = z.object({
   days: z
@@ -624,6 +629,23 @@ export function createApp(options: AppOptions): Hono {
 
   /** The Claude skills installed on the shipyard's machine, which the owner can enable. */
   api.get("/shipyard/skills", async (c) => c.json({ skills: await core.listInstalledSkills(OWNER) }));
+
+  // ---------------------------------------------------------------- setup
+  // Owner only, like the rest of /api. The results live in the server's memory, never in the yard.
+
+  const setup = (): SetupService => {
+    if (!options.setup) throw new ShipyardError("not_found", "The setup check is not available in this server.");
+    return options.setup;
+  };
+
+  api.get("/setup", (c) => c.json({ setup: setup().latest() }));
+
+  // With a projectId, only that project's read and push checks run; without, every check does.
+  api.post("/setup/check", async (c) => {
+    const { projectId } = parse(setupCheckSchema, await jsonBody(c));
+    const service = setup();
+    return c.json({ setup: projectId ? await service.checkProject(await core.getProject(projectId)) : await service.check(true) });
+  });
 
   api.all("*", (c) => errorResponse(c, "not_found", `No such API route: ${c.req.method} ${c.req.path}`));
 

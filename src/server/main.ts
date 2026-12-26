@@ -11,6 +11,7 @@ import { createGhIssueReader } from "../jobs/issue-reader.js";
 import { createClaudeWorker } from "../worker/claude.js";
 import { createFakeWorker } from "../worker/fake.js";
 import { createApp } from "./app.js";
+import { createSetupService, execSetupCommand, formatSetup } from "./setup.js";
 import { loadOrCreateTokens } from "./tokens.js";
 
 const HOST = process.env.SHIPYARD_HOST?.trim() || "127.0.0.1";
@@ -105,7 +106,14 @@ async function main(): Promise<void> {
   const webDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web/dist");
   const hasWeb = existsSync(path.join(webDist, "index.html"));
 
-  const app = createApp({ core, tokens, ...(hasWeb ? { webDist } : {}) });
+  const setup = createSetupService({
+    env: process.env,
+    workerName: config.workerName,
+    githubWrite: config.githubWrite,
+    exec: execSetupCommand,
+    listProjects: () => core.listProjects(),
+  });
+  const app = createApp({ core, tokens, setup, ...(hasWeb ? { webDist } : {}) });
 
   const server = serve({ fetch: app.fetch, port: config.port, hostname: HOST }, (info) => {
     const base = config.publicUrl ?? `http://${linkHost()}:${info.port}`;
@@ -139,6 +147,11 @@ async function main(): Promise<void> {
     }
     lines.push("");
     console.log(lines.join("\n"));
+    // In the background, after the start output: no check can keep the server from starting.
+    setup.check(false).then(
+      (report) => console.log(`${formatSetup(report.checks)}\n  The Setup page of the web app shows these too.\n`),
+      (error: unknown) => console.error(`The setup check failed: ${error instanceof Error ? error.message : String(error)}`),
+    );
   });
 
   const shutdown = () => {

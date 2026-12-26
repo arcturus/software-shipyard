@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { z } from "zod";
 import { ShipyardError, type ImageType, type IssueImages } from "../core/types.js";
+import { withGhLoginHint } from "../host/github.js";
 
 /** An open issue, as the intake job needs it. */
 export interface Issue {
@@ -120,7 +121,7 @@ export function createGhIssueSource(options: { bin?: string; exec?: GhExec } = {
       try {
         stdout = await exec(bin, args);
       } catch (error) {
-        throw new Error(`Could not read the open issues of ${repo}: ${error instanceof Error ? error.message : String(error)}`);
+        throw new Error(`Could not read the open issues of ${repo}: ${withGhLoginHint(error instanceof Error ? error.message : String(error))}`);
       }
       return parseIssues(stdout);
     },

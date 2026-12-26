@@ -396,3 +396,18 @@ describe("gh change host", () => {
     await conflict(odd.fetchBranch("acme/demo", "/c", "main"), /Unexpected answer from git/);
   });
 });
+
+describe("a signed-out gh", () => {
+  it("gives an error that names gh auth login and still holds the tool's own words", async () => {
+    const raw = "To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable.";
+    const { exec } = recorder(() => new Error(raw));
+    const error = await createGhChangeHost({ exec }).comment(pr, "B").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ShipyardError);
+    const text = (error as Error).message;
+    expect(text).toMatch(/^GitHub: could not comment on pull request #7 of acme\/demo\. gh is not signed in to GitHub: run `gh auth login`/);
+    expect(text).toContain(raw);
+    // Another failure is left as it was.
+    const other = await createGhChangeHost({ exec: recorder(() => new Error("HTTP 502")).exec }).comment(pr, "B").catch((e: unknown) => e);
+    expect((other as Error).message).toBe("GitHub: could not comment on pull request #7 of acme/demo. HTTP 502");
+  });
+});

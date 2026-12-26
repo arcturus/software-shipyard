@@ -5,6 +5,7 @@ import type { AutomationSettings, CodeArea, Policy, Project, Signal, Tier, Updat
 import { api } from "../api";
 import { ProjectGuidesSection } from "../components/guides";
 import { ProjectSecretsSection } from "../components/secrets";
+import { ProjectSetupSection } from "../components/setup";
 import { HostHelpers, SANDBOX_DOMAIN, parseDomains } from "../components/hosts";
 import { ErrorNote, Loading, Note, PageHeader, Tag } from "../components/ui";
 import {
@@ -336,6 +337,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
         title="Edit project"
         lead="Only the owner can change a project's definition, and only here. Agents cannot. Every change is recorded in the activity log."
       />
+      <ProjectSetupSection projectId={project.id} />
       <Tabs value={tab} onChange={(value) => setTab(value ?? "general")}>
         <Tabs.List mb="md">
           {EDIT_TABS.filter((t) => t.value !== "checkout" || hasCheckout).map((t) => (

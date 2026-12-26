@@ -292,6 +292,12 @@ describe("gh issue source", () => {
       },
     });
     await expect(failing.listOpenIssues("acme/app")).rejects.toThrow(/open issues of acme\/app.*HTTP 404/);
+    const signedOut = createGhIssueSource({
+      exec: async () => {
+        throw new Error("You are not logged into any GitHub hosts. To log in, run: gh auth login");
+      },
+    });
+    await expect(signedOut.listOpenIssues("acme/app")).rejects.toThrow(/acme\/app: gh is not signed in to GitHub: run `gh auth login`.*You are not logged into any GitHub hosts/);
 
     // A bad name never reaches gh.
     let reached = false;
