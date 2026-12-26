@@ -122,6 +122,11 @@ code {
   color: var(--muted);
   cursor: help;
 }
+.metric-help svg {
+  width: 1em;
+  height: 1em;
+  vertical-align: -0.125em;
+}
 
 /* The ring shows at once: it never animates. */
 :focus-visible {
