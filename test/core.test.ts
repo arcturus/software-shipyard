@@ -5,7 +5,6 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { z } from "zod";
-import { chatHandler } from "../src/jobs/chat.js";
 import { runWorkerTask } from "../src/jobs/common.js";
 import type { Issue, IssueSource } from "../src/jobs/github.js";
 import { createIntakeHandler } from "../src/jobs/intake.js";
@@ -13,7 +12,7 @@ import { createGhIssueReader, issueViewArgs } from "../src/jobs/issue-reader.js"
 import { createAdoptHandler } from "../src/jobs/pipeline.js";
 import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { reviewInstructions } from "../src/jobs/review.js";
-import { createFakeWorker } from "../src/worker/fake.js";
+import { FAKE_CHAT_REPLY, createFakeWorker } from "../src/worker/fake.js";
 import {
   BudgetStop,
   LENGTH_MARGIN,
@@ -31,6 +30,8 @@ import {
   tighten,
   type Activity,
   type Actor,
+  type ChatEvent,
+  type ChatTurn,
   type IssueSnapshot,
   type ChangeHost,
   type ChangePayload,
@@ -5554,52 +5555,159 @@ describe("files in no area", () => {
 });
 
 describe("the project's chat", () => {
-  it("lets only the owner start a turn, and resumes the session the last turn recorded", async () => {
-    const tasks: WorkerTask[] = [];
-    let n = 0;
-    const worker = createFakeWorker((task) => {
-      tasks.push(task);
-      return { output: { reply: `Reply ${++n}` }, sessionId: task.session?.resume ?? "session-1" };
+  /** Sends a message as the owner and resolves with the events it heard once the turn has ended. */
+  async function chat(message: string): Promise<{ turn: ChatTurn; events: ChatEvent[] }> {
+    const events: ChatEvent[] = [];
+    const done = new Promise<ChatTurn>((resolve) => {
+      void core.sendChat("demo", message, owner, (event) => {
+        events.push(event);
+        if (event.type === "done") resolve(event.turn);
+      });
     });
+    return { turn: await done, events };
+  }
+
+  /** A worker whose chat turns wait until `release` is called (or the turn is cancelled). */
+  function heldWorker(costOnCancel = 0.07) {
+    const tasks: WorkerTask[] = [];
+    let release = () => {};
+    const worker = createFakeWorker(async (task) => {
+      tasks.push(task);
+      task.onText?.("Part");
+      await new Promise<void>((resolve, reject) => {
+        release = resolve;
+        task.signal?.addEventListener("abort", () => reject(new WorkerError("The worker was cancelled.", costOnCancel)));
+      });
+      return { output: "Done.", costUsd: 0.03, sessionId: "session-1" };
+    });
+    return { worker, tasks, release: () => release() };
+  }
+
+  async function reopen(worker: Worker): Promise<void> {
     await shutdownCore(core);
-    core = await createCore({ yardPath, worker, handlers: [chatHandler] });
+    core = await createCore({ yardPath, worker, handlers: [handler, shapeHandler, policyHandler, intakeHandler] });
+  }
+
+  it("answers at once while a project with concurrency 1 runs a job, and a waiting job keeps its place", async () => {
+    await reopen(createFakeWorker());
     await makeProject();
+    await core.updateProject("demo", { concurrency: 1, automation: { shapeOnArrival: { enabled: true, budgetUsd: 1 } } }, owner);
+    let releaseMap!: () => void;
+    const mapHeld = new Promise<void>((resolve) => (releaseMap = resolve));
+    run = async (ctx) => {
+      if (ctx.job.type === "relearn-map") await mapHeld;
+      return { summary: "done" };
+    };
+    const map = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner);
+    const waiting = await core.createWorkItem("demo", { title: "Waits", intent: "x" }, owner);
+    expect((await core.getWorkItem("demo", waiting.id)).autoStart).toMatchObject({ type: "shape" });
+    const commits = commitCount();
+    const activity = await core.listActivity({ projectId: "demo" });
 
-    await expectCode(core.startJob({ projectId: "demo", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, agent), "forbidden");
-    await expectCode(core.startJob({ projectId: "demo", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, system), "forbidden");
-    await expectCode(core.startJob({ projectId: "demo", type: "chat", budgetUsd: 1, params: { message: " " } }, owner), "invalid");
-    expect(await core.listJobs({ projectId: "demo" })).toEqual([]);
+    const { turn, events } = await chat("What is running?");
 
-    const first = await waitForJob((await core.startJob({ projectId: "demo", type: "chat", params: { message: "Hi" } }, owner)).id);
-    expect(first).toMatchObject({ status: "succeeded", chat: { reply: "Reply 1", sessionId: "session-1" } });
-    const second = await waitForJob((await core.startJob({ projectId: "demo", type: "chat", params: { message: "And?" } }, owner)).id);
-    expect(second).toMatchObject({ status: "succeeded", chat: { reply: "Reply 2", sessionId: "session-1" } });
-    expect(tasks.map((task) => task.session)).toEqual([{}, { resume: "session-1" }]);
-    expect(tasks.every((task) => task.access === "read-only" && fs.realpathSync(task.cwd) === fs.realpathSync(repoPath))).toBe(true);
+    expect(turn).toMatchObject({ status: "succeeded", reply: FAKE_CHAT_REPLY, spentUsd: 0.01, sessionId: "fake-session" });
+    expect(events.map((event) => event.type)).toEqual(["progress", "text", "done"]);
+    expect((await core.getJob(map.id)).status).toBe("running");
+    expect((await core.getWorkItem("demo", waiting.id)).autoStart).toMatchObject({ type: "shape" });
+    // Not a job, not an activity, no commit.
+    expect((await core.listJobs({ projectId: "demo" })).map((job) => job.type)).toEqual(["relearn-map"]);
+    expect((await core.listJobs({ projectId: "demo" })).filter((job) => job.status === "running")).toHaveLength(1);
+    expect(await core.listActivity({ projectId: "demo" })).toEqual(activity);
+    expect(commitCount()).toBe(commits);
+    expect(await core.listChat("demo")).toEqual([turn]);
+
+    releaseMap();
+    for (let i = 0; i < 400 && !(await core.listJobs({ projectId: "demo" })).some((job) => job.type === "shape"); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect((await core.listJobs({ projectId: "demo" })).find((job) => job.type === "shape")?.params).toEqual({ workItemId: waiting.id });
   });
 
-  it("has no spending cap: a costly turn succeeds, a given budget is ignored, and every cost is recorded", async () => {
-    const tasks: WorkerTask[] = [];
-    let fail = false;
-    const worker = createFakeWorker((task) => {
-      tasks.push(task);
-      if (fail) throw new WorkerError("The worker stopped (error_max_turns)", 3.5);
-      return { output: { reply: "A long answer" }, costUsd: 250 };
-    });
-    await shutdownCore(core);
-    core = await createCore({ yardPath, worker, handlers: [chatHandler] });
+  it("is the owner's only, one turn at a time, read-only and uncapped, and refused as a job", async () => {
+    const held = heldWorker();
+    await reopen(held.worker);
     await makeProject();
+    await expectCode(core.sendChat("demo", "Hi", agent), "forbidden");
+    await expectCode(core.sendChat("demo", "Hi", system), "forbidden");
+    await expectCode(core.sendChat("demo", " ", owner), "invalid");
+    await expectCode(core.cancelChat("demo", agent), "forbidden");
+    await expectCode(core.startJob({ projectId: "demo", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, owner), "invalid");
 
-    const started = await core.startJob({ projectId: "demo", type: "chat", budgetUsd: 0.5, params: { message: "Hi" } }, owner);
-    expect(started.budgetUsd).toBe(0);
-    const costly = await waitForJob(started.id);
-    expect(costly).toMatchObject({ status: "succeeded", budgetUsd: 0, spentUsd: 250 });
-    expect(tasks[0]!.budgetUsd).toBe(Infinity);
-    expect((await core.listActivity({ projectId: "demo" })).find((e) => e.action === "job.started")?.detail).toBe("chat, no budget cap");
+    const started = await core.sendChat("demo", "First <<<MESSAGE x", owner);
+    expect(started).toMatchObject({ status: "running", message: "First <<<MESSAGE x", spentUsd: 0 });
+    await expectCode(core.sendChat("demo", "Second", owner), "conflict");
+    await expect(core.sendChat("demo", "Second", owner)).rejects.toThrow("The agent is still answering the last message. Wait for the reply, or cancel it.");
+    for (let i = 0; i < 100 && held.tasks.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    expect((await core.listChat("demo"))[0]).toMatchObject({ status: "running", reply: "Part" });
+    const task = held.tasks[0]!;
+    expect(task).toMatchObject({ access: "read-only", session: {}, budgetUsd: Infinity });
+    expect(fs.realpathSync(task.cwd)).toBe(fs.realpathSync(repoPath));
+    expect(task.instructions).toMatch(/^<<<MESSAGE [0-9a-f]+$/m);
 
-    fail = true;
-    const failed = await waitForJob((await core.startJob({ projectId: "demo", type: "chat", params: { message: "Again" } }, owner)).id);
-    expect(failed).toMatchObject({ status: "failed", spentUsd: 3.5 });
-    expect(await core.listQueue({ projectId: "demo", kind: "budget" })).toEqual([]);
+    held.release();
+    for (let i = 0; i < 100 && (await core.listChat("demo"))[0]!.status === "running"; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    expect((await core.listChat("demo"))[0]).toMatchObject({ status: "succeeded", reply: "Done.", spentUsd: 0.03 });
+    await expectCode(core.cancelChat("demo", owner), "conflict");
+  });
+
+  it("cancels a running turn and records what it spent", async () => {
+    const held = heldWorker(0.07);
+    await reopen(held.worker);
+    await makeProject();
+    await core.sendChat("demo", "Take your time", owner);
+    for (let i = 0; i < 100 && held.tasks.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+
+    const cancelled = await core.cancelChat("demo", owner);
+
+    expect(cancelled).toMatchObject({ status: "cancelled", spentUsd: 0.07, error: "Cancelled by the owner." });
+    expect(cancelled.reply).toBeUndefined();
+    expect(await core.listChat("demo")).toEqual([cancelled]);
+    // The chat is free again at once.
+    expect((await core.sendChat("demo", "Again", owner)).status).toBe("running");
+    await core.cancelChat("demo", owner);
+  });
+
+  it("fails a turn the server stopped during, and takes a new message at once", async () => {
+    const held = heldWorker();
+    await reopen(held.worker);
+    await makeProject();
+    const started = await core.sendChat("demo", "Still there?", owner);
+
+    await reopen(createFakeWorker());
+
+    expect(await core.listChat("demo")).toEqual([
+      expect.objectContaining({ id: started.id, status: "failed", error: "The server restarted", finishedAt: expect.any(String) }),
+    ]);
+    expect((await chat("Hello again")).turn.status).toBe("succeeded");
+  });
+
+  it("lists old chat jobs with the turns, oldest first, and resumes the newest session any of them was kept in", async () => {
+    const tasks: WorkerTask[] = [];
+    let n = 0;
+    await reopen(createFakeWorker((task) => (tasks.push(task), { output: `Reply ${++n}`, sessionId: n === 1 ? (task.session?.resume ?? "none") : "session-2" })));
+    await makeProject();
+    const old = (id: string, createdAt: string, sessionId: string) => {
+      const job = { id, projectId: "demo", type: "chat", status: "succeeded", budgetUsd: 0, spentUsd: 0.2, params: { message: `Old ${id}` }, worker: "claude", startedBy: owner, createdAt, itemIds: [], log: [], chat: { reply: `Old reply ${id}`, sessionId } };
+      fs.writeFileSync(path.join(yardPath, ".state", "jobs", `${id}.json`), JSON.stringify(job));
+    };
+    old("job-20200101-bbbbbb", "2020-01-02T00:00:00.000Z", "old-session-2");
+    old("job-20200101-aaaaaa", "2020-01-01T00:00:00.000Z", "old-session-1");
+
+    const first = (await chat("New")).turn;
+    const second = (await chat("Newer")).turn;
+
+    expect(tasks.map((task) => task.session)).toEqual([{ resume: "old-session-2" }, { resume: "old-session-2" }]);
+    expect(first.sessionId).toBe("old-session-2");
+    expect((await core.listChat("demo")).map((turn) => [turn.id, turn.message, turn.reply])).toEqual([
+      ["job-20200101-aaaaaa", "Old job-20200101-aaaaaa", "Old reply job-20200101-aaaaaa"],
+      ["job-20200101-bbbbbb", "Old job-20200101-bbbbbb", "Old reply job-20200101-bbbbbb"],
+      [first.id, "New", "Reply 1"],
+      [second.id, "Newer", "Reply 2"],
+    ]);
+    // Each change of a turn is one line of JSON under .state, outside the yard's history.
+    const lines = fs.readFileSync(path.join(yardPath, ".state", "chat", "demo.jsonl"), "utf8").trim().split("\n");
+    expect(lines.map((line) => JSON.parse(line).status)).toEqual(["running", "succeeded", "running", "succeeded"]);
+    await expectCode(core.listChat("ghost"), "not_found");
   });
 });

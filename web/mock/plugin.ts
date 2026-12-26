@@ -19,6 +19,8 @@ import type {
   BudgetPayload,
   ChangePayload,
   ChangedFile,
+  ChatEvent,
+  ChatTurn,
   CreateProjectInput,
   DecideInput,
   ErrorCode,
@@ -144,7 +146,8 @@ function createApi(state: MockState) {
       ? { allowed: false, reason: `this item is already ${i.status}.` }
       : { allowed: true, reason: i.tier === 3 ? "Tier 3: the owner decides in the web app." : "Tier 2: the owner may decide." };
 
-  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape", "build", "open-pr", "review", "revise", "merge", "learn", "chat"];
+  // Not chat: its turns are not jobs any more (see `chatTurns`).
+  const JOB_TYPES: JobType[] = ["relearn-map", "relearn-policy", "intake", "shape", "build", "open-pr", "review", "revise", "merge", "learn"];
   /** The tasks of a built change. Each runs only when it is the change's `next`. */
   const CHAIN: JobType[] = ["open-pr", "review", "revise", "merge"];
   const FREE: JobType[] = ["intake", "open-pr", "merge"];
@@ -170,7 +173,7 @@ function createApi(state: MockState) {
     const p = project(projectId);
     if (!JOB_TYPES.includes(type)) throw new HttpError(400, "invalid", "Unknown job type.");
     const free = FREE.includes(type);
-    const capped = !free && type !== "chat"; // a chat turn has no budget
+    const capped = !free;
     if (capped && !(typeof budgetUsd === "number" && budgetUsd > 0)) throw new HttpError(400, "invalid", "The budget must be above zero.");
     if (!free && !p.repo.path) throw new HttpError(400, "invalid", "This project has no local checkout path.");
     if (state.jobs.some((j) => j.projectId === projectId && (j.status === "queued" || j.status === "running"))) {
@@ -233,7 +236,6 @@ function createApi(state: MockState) {
     else if (type === "revise") simulateRevise(created);
     else if (type === "merge") simulateMerge(created);
     else if (type === "relearn-policy") simulatePolicy(created);
-    else if (type === "chat") simulateChat(created);
     else simulateJob(created);
     return created;
   }
@@ -252,14 +254,37 @@ function createApi(state: MockState) {
     }, delay);
   }
 
-  /** A chat turn: a canned reply, and the session the next turn would resume. */
-  function simulateChat(j: Job) {
-    later(j, 300, () => ((j.status = "running"), (j.startedAt = now())));
-    later(j, 1500, () => {
-      j.spentUsd = 0.04;
-      j.chat = { reply: `Mock reply to: "${String(j.params?.message ?? "")}". No model read it.`, sessionId: "mock-session" };
-      finish(j, "Replied in the project's chat.");
-    });
+  /** The chat's turns, which are not jobs. The history also lists the chat jobs from before turns. */
+  const chatTurns: ChatTurn[] = [];
+  /**
+   * A turn: it reads two files, writes a canned reply a few words at a time, then ends. It goes on
+   * when the page is closed; only cancel stops it.
+   */
+  function simulateChat(turn: ChatTurn): MockStream {
+    const listeners = new Set<(event: ChatEvent) => void>();
+    const emit = (event: ChatEvent) => listeners.forEach((listener) => listener(event));
+    const words = `Mock reply to: "${turn.message}". The reader keeps its settings in \`app/reader/settings.ts\`. No model read your message.`.split(" ");
+    const steps: (() => void)[] = [
+      () => emit({ type: "progress", message: "Reading README.md" }),
+      () => emit({ type: "progress", message: "Reading app/reader/settings.ts" }),
+      ...words.map((word, i) => () => {
+        const text = i === 0 ? word : ` ${word}`;
+        turn.reply = (turn.reply ?? "") + text;
+        emit({ type: "text", text });
+      }),
+      () => {
+        Object.assign(turn, { status: "succeeded", spentUsd: 0.04, finishedAt: now(), sessionId: "mock-session" });
+        emit({ type: "done", turn: { ...turn } });
+      },
+    ];
+    let index = 0;
+    const tick = () => {
+      if (turn.status !== "running") return emit({ type: "done", turn: { ...turn } });
+      steps[index++]!();
+      if (index < steps.length) setTimeout(tick, index < 3 ? 900 : 120);
+    };
+    setTimeout(tick, 300);
+    return new MockStream((listener) => listeners.add(listener));
   }
 
   function simulateIntake(j: Job) {
@@ -1472,26 +1497,41 @@ function createApi(state: MockState) {
       return [200, { jobs: state.jobs.filter((j) => !projectId || j.projectId === projectId) }];
     }
 
+    if (a === "projects" && b && c === "chat" && d === "cancel" && method === "POST") {
+      project(b);
+      const turn = chatTurns.find((t) => t.projectId === b && t.status === "running");
+      if (!turn) throw new HttpError(409, "conflict", "No chat turn is running in this project.");
+      Object.assign(turn, { status: "cancelled", error: "Cancelled by the owner.", spentUsd: 0.01, finishedAt: now() });
+      delete turn.reply;
+      return [200, { turn }];
+    }
+
     if (a === "projects" && b && c === "chat" && !d) {
       project(b);
       if (method === "POST") {
         const input = (body ?? {}) as { message?: unknown; budgetUsd?: unknown };
         if (typeof input.message !== "string" || !input.message.trim()) throw new HttpError(400, "invalid", "Write a message.");
         if (input.budgetUsd !== undefined) throw new HttpError(400, "invalid", "A chat turn takes no budget.");
-        return [202, { job: startJob(b, "chat", undefined, { message: input.message.trim() }) }];
+        if (chatTurns.some((t) => t.projectId === b && t.status === "running")) {
+          throw new HttpError(409, "conflict", "The agent is still answering the last message. Wait for the reply, or cancel it.");
+        }
+        const turn: ChatTurn = { id: `chat-mock-${rand()}`, projectId: b, message: input.message.trim(), status: "running", spentUsd: 0, createdAt: now() };
+        chatTurns.push(turn);
+        return [200, simulateChat(turn)];
       }
-      const turns = state.jobs
+      const fromJobs: ChatTurn[] = state.jobs
         .filter((j) => j.projectId === b && j.type === "chat")
-        .sort((x, y) => x.createdAt.localeCompare(y.createdAt))
         .map((j) => ({
-          jobId: j.id,
+          id: j.id,
+          projectId: j.projectId,
           message: String(j.params?.message ?? ""),
-          ...(j.chat ? { reply: j.chat.reply } : {}),
+          ...(j.chat ? { reply: j.chat.reply, sessionId: j.chat.sessionId } : {}),
           status: j.status,
           spentUsd: j.spentUsd,
           ...(j.error ? { error: j.error } : {}),
           createdAt: j.createdAt,
         }));
+      const turns = [...fromJobs, ...chatTurns.filter((t) => t.projectId === b)].sort((x, y) => x.createdAt.localeCompare(y.createdAt));
       return [200, { turns }];
     }
 
@@ -1576,6 +1616,11 @@ function readBody(req: IncomingMessage): Promise<unknown> {
   });
 }
 
+/** The answer to a chat message: a turn's events, which the handler writes as server-sent events. */
+class MockStream {
+  constructor(public readonly listen: (listener: (event: ChatEvent) => void) => void) {}
+}
+
 /** A 1x1 grey PNG, served for every screenshot the mock lists. */
 const MOCK_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mN4+PDhfwAJBQPYyTrCVwAAAABJRU5ErkJggg==";
 
@@ -1604,6 +1649,17 @@ export function mockApi(): Plugin {
         }
         const body = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE" ? await readBody(req) : undefined;
         const [status, result] = route(req.method ?? "GET", new URL(req.url!, "http://mock"), body);
+        if (result instanceof MockStream) {
+          // A chat turn: server-sent events until it is done. Closing the page only stops the writing.
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "text/event-stream");
+          res.setHeader("Cache-Control", "no-cache");
+          return result.listen((event) => {
+            if (res.destroyed || res.writableEnded) return;
+            res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+            if (event.type === "done") res.end();
+          });
+        }
         send(status, result);
       } catch (e) {
         if (e instanceof HttpError) send(e.status, { error: { code: e.code, message: e.message } });

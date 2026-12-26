@@ -28,6 +28,9 @@ export const FAKE_RELEARN_MAP_OUTPUT = {
   ],
 };
 
+/** The fake worker's reply to every chat turn (a task with `session`). */
+export const FAKE_CHAT_REPLY = "Fake worker: no model read your message or the code.";
+
 /** The area ids the policy pass asked about, read from its instructions ("### Area `id`: Name"). */
 function areasAskedAbout(instructions: string): string[] {
   return [...instructions.matchAll(/^### Area `([^`]+)`/gm)].map((match) => match[1]!);
@@ -224,7 +227,6 @@ export function fakeOutputFor(task: WorkerTask): unknown {
   if ("assessments" in properties) return fakeRelearnPolicyOutput(task.instructions);
   if ("proposals" in properties) return fakeLearnOutput(task.instructions);
   if ("acceptanceCriteria" in properties) return fakeShapeOutput(task.instructions);
-  if ("reply" in properties) return { reply: "Fake worker: no model read your message or the code." };
   if ("findings" in properties && "criteria" in properties) {
     const review = fakeReview(task.instructions);
     // Echo the guides, so tests can see which reached the reviewer.
@@ -306,8 +308,9 @@ export function createFakeWorker(
         send(task, { type: "result", subtype: "error_max_budget_usd", is_error: true, total_cost_usd: costUsd });
         return { costUsd, stoppedForBudget: true, ...(partial.skillsLoaded ? { skillsLoaded: partial.skillsLoaded } : {}) };
       }
-      // The canned output is made only when needed: for a build it writes a file.
-      const output = "output" in partial ? partial.output : fakeOutputFor(task);
+      // The canned output is made only when needed: for a build it writes a file. A chat turn replies in text.
+      const output = "output" in partial ? partial.output : task.session ? FAKE_CHAT_REPLY : fakeOutputFor(task);
+      if (task.session && typeof output === "string") task.onText?.(output);
       // A chat turn keeps the session it resumed, or starts one.
       const session = task.session ? { sessionId: task.session.resume ?? "fake-session" } : {};
       const result: WorkerResult = { costUsd: 0.01, stoppedForBudget: false, ...session, ...partial, output };

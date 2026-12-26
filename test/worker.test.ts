@@ -1724,17 +1724,23 @@ describe("a chat turn's session", () => {
     const next = claudeOptions(task({ cwd: root, session: { resume: "session-1" } }), root, new AbortController());
     expect(next).toMatchObject({ persistSession: true, resume: "session-1", tools: ["Read", "Grep", "Glob"] });
     expect(next.disallowedTools).toEqual(expect.arrayContaining(["Bash", "Write", "Edit"]));
+    // A chat turn streams its reply as text; every other task returns structured output.
+    expect(next.includePartialMessages).toBe(true);
+    expect(next.outputFormat).toBeUndefined();
+    expect(next.canUseTool).toBeTypeOf("function");
+    expect(plain.includePartialMessages).toBeUndefined();
+    expect(plain.outputFormat).toMatchObject({ type: "json_schema" });
 
     // A write task never keeps a session, whatever it is given.
     expect(claudeOptions(task({ cwd: root, access: "write" }), root, new AbortController()).persistSession).toBe(false);
   });
 
-  it("returns the session id of the run for a chat turn only", async () => {
-    const success = { type: "result", subtype: "success", total_cost_usd: 0.1, structured_output: { reply: "Hi" }, session_id: "session-2" };
+  it("returns the reply text and the session id of the run for a chat turn only", async () => {
+    const success = { type: "result", subtype: "success", total_cost_usd: 0.1, result: "Hi", structured_output: { reply: "Hi" }, session_id: "session-2" };
     sdk.messages = [success];
     try {
       expect(await createClaudeWorker().run(task({ cwd: root, session: { resume: "session-1" } }))).toEqual({
-        output: { reply: "Hi" },
+        output: "Hi",
         costUsd: 0.1,
         stoppedForBudget: false,
         sessionId: "session-2",
@@ -1742,6 +1748,33 @@ describe("a chat turn's session", () => {
       expect((await createClaudeWorker().run(task({ cwd: root }))).sessionId).toBeUndefined();
       sdk.messages = [{ type: "result", subtype: "error_max_budget_usd", total_cost_usd: 1, session_id: "session-2" }];
       expect(await createClaudeWorker().run(task({ cwd: root, session: {} }))).toEqual({ costUsd: 1, stoppedForBudget: true, sessionId: "session-2" });
+    } finally {
+      sdk.messages = undefined;
+    }
+  });
+
+  it("streams the main agent's reply text to onText, with a blank line between messages, and reports the files it reads", async () => {
+    const stream = (event: object, parent: string | null = null) => ({ type: "stream_event", event, parent_tool_use_id: parent });
+    const text = (value: string) => stream({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: value } });
+    const start = stream({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+    sdk.messages = [
+      start,
+      text("Let me "),
+      text("look."),
+      { type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_path: path.join(root, "README.md") } }] } },
+      // A subagent's text is not the reply.
+      stream({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hidden" } }, "t1"),
+      start,
+      text("It is a web app."),
+      { type: "result", subtype: "success", total_cost_usd: 0.2, result: "It is a web app.", session_id: "s" },
+    ];
+    const pieces: string[] = [];
+    const progress: string[] = [];
+    try {
+      const result = await createClaudeWorker().run(task({ cwd: root, session: {}, onText: (piece) => pieces.push(piece), onProgress: (line) => progress.push(line) }));
+      expect(result.output).toBe("It is a web app.");
+      expect(pieces.join("")).toBe("Let me look.\n\nIt is a web app.");
+      expect(progress).toEqual(["Reading README.md"]);
     } finally {
       sdk.messages = undefined;
     }

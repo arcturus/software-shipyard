@@ -1495,9 +1495,8 @@ export interface IssueReread {
  *   `mergeCommit` and something the owner said: an answered or discarded open question or a
  *   replaced assumption of its accepted spec, or a note on a rejected spec or change of it.
  *   Every proposal goes through the review queue; the job never writes memory itself.
- * chat: one turn of the owner's chat with an agent in the project's checkout; params: { message }
- *   (worker, read-only, needs a checkout). Each turn resumes the Claude Code session the project's
- *   last chat turn recorded (`Job.chat.sessionId`). Only the owner can start it, in the web app.
+ * chat: no longer started. Turns of the project's chat were chat jobs before they became
+ *   `ChatTurn`s; the type stays so those records can still be read, and no handler runs it.
  */
 export const JOB_TYPES = [
   "relearn-map",
@@ -1549,7 +1548,7 @@ export interface Job {
   guides?: { id: string; commit: string }[];
   /** The skills the job's agents were given, as staged when it ran. Absent when it got none. */
   skills?: StagedSkillRecord[];
-  /** A chat job that succeeded: the agent's reply, and the Claude Code session the next turn resumes. */
+  /** A past chat job that succeeded: the agent's reply, and the Claude Code session it was kept in. */
   chat?: ChatResult;
 }
 
@@ -1557,6 +1556,31 @@ export interface ChatResult {
   reply: string;
   sessionId?: string;
 }
+
+/**
+ * One turn of a project's chat: the owner's message and the agent's reply. Not a job: it takes no
+ * job slot, writes no activity and no yard commit, and has no spending cap. Each change of a turn
+ * is one line of `.state/chat/<projectId>.jsonl`; the last line with its id is the turn.
+ * `listChat` also lists the chat jobs from before turns, with the job's id and status.
+ */
+export interface ChatTurn {
+  id: string;
+  projectId: string;
+  message: string;
+  /** The reply once the turn succeeded. While it runs, `listChat` gives the text written so far. */
+  reply?: string;
+  /** A stored turn is running, succeeded, failed or cancelled; a listed chat job keeps its job status. */
+  status: JobStatus;
+  spentUsd: number;
+  error?: string;
+  createdAt: string;
+  finishedAt?: string;
+  /** The Claude Code session the turn was kept in; the next turn resumes the newest one. */
+  sessionId?: string;
+}
+
+/** What a running turn reports: a step of the agent (which file it reads), more reply text, and the end. */
+export type ChatEvent = { type: "progress"; message: string } | { type: "text"; text: string } | { type: "done"; turn: ChatTurn };
 
 /** How many transcripts each project keeps: those of its newest jobs that have one. */
 export const TRANSCRIPT_KEEP = 50;
@@ -1584,7 +1608,7 @@ export type JobTranscript =
 export interface StartJobInput {
   projectId: string;
   type: JobType;
-  /** Must be > 0 for jobs that use a worker, except chat, which has no cap. Ignored (0) for the rest. */
+  /** Must be > 0 for jobs that use a worker. Ignored (0) for the rest. */
   budgetUsd?: number;
   params?: Record<string, unknown>;
 }
@@ -1821,15 +1845,18 @@ export interface WorkerTask {
    */
   skills?: StagedSkills;
   /**
-   * chat only: the run is kept in Claude Code's session store, and with `resume` it continues that
-   * session, whose earlier turns the agent sees. Every other task keeps no session.
+   * A chat turn only: the run is kept in Claude Code's session store, and with `resume` it continues
+   * that session, whose earlier turns the agent sees. Its output is the reply text, not structured
+   * output, and it streams the reply to `onText`. Every other task keeps no session.
    */
   session?: { resume?: string };
-  /** JSON Schema the final output must match. */
+  /** JSON Schema the final output must match. Ignored for a task with `session`, whose output is text. */
   outputSchema: Record<string, unknown>;
   budgetUsd: number;
   maxTurns?: number;
   onProgress?: (message: string) => void;
+  /** A task with `session` only: called with each piece of reply text as the agent writes it. */
+  onText?: (text: string) => void;
   /**
    * Called with every message of the run as it arrives (assistant text, tool calls, tool results,
    * the result), for the job's transcript. A throw from it is caught by the worker and ignored.
@@ -2042,8 +2069,6 @@ export interface JobContext {
    * job's log, transcript and submitted change with `[secret NAME]`. Absent when there are none.
    */
   secrets?: { name: string; value: string }[];
-  /** chat only: the session the project's last chat turn recorded (`Job.chat.sessionId`). Absent for the first turn. */
-  chatSessionId?: string;
 }
 
 export interface Workspace {
@@ -2108,7 +2133,7 @@ export interface JobHandler {
    * Returns a one-paragraph summary. Set `quiet` when the run found nothing worth showing by
    * default; the job is still logged. Throw `BudgetStop` to end as stopped-budget.
    */
-  run(ctx: JobContext): Promise<{ summary: string; quiet?: boolean; chat?: ChatResult }>;
+  run(ctx: JobContext): Promise<{ summary: string; quiet?: boolean }>;
 }
 
 export class BudgetStop extends Error {
@@ -2308,6 +2333,17 @@ export interface ShipyardCore {
    * and is capped at `MAX_TRANSCRIPT_PAGE`. Owner only: not exposed through MCP.
    */
   getJobTranscript(jobId: string, options?: { offset?: number; limit?: number }): Promise<JobTranscript>;
+
+  /**
+   * Owner in the web app only. Starts one turn of the project's chat at once, whatever jobs the
+   * project runs or has waiting, and returns it running; `onEvent` hears its progress, text and end.
+   * Refused with `conflict` while a turn of the project runs. Not exposed through MCP.
+   */
+  sendChat(projectId: string, message: string, actor: Actor, onEvent?: (event: ChatEvent) => void): Promise<ChatTurn>;
+  /** The project's chat, oldest first: past chat jobs and turns. A running turn has its text so far as `reply`. */
+  listChat(projectId: string): Promise<ChatTurn[]>;
+  /** Owner in the web app only. Stops the running turn and returns it, cancelled, once it has ended. */
+  cancelChat(projectId: string, actor: Actor): Promise<ChatTurn>;
 
   listActivity(filter?: ActivityFilter): Promise<Activity[]>;
 

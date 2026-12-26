@@ -1443,3 +1443,12 @@ details summary:hover {
   flex-direction: column;
   gap: 0.5rem;
 }
+.chat-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+.chat-progress {
+  margin: 0.25rem 0 0;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}

@@ -118,8 +118,6 @@ export async function runWorkerTask<T>(
     fetch?: WorkerFetch;
     /** The skills staged for the job's role (`JobContext.stageSkills`). Only shape, build, revise and review pass them. */
     skills?: StagedSkills;
-    /** read-only only: keep the run in Claude Code's session store, resuming `resume`. Only the chat job passes it. */
-    session?: { resume?: string };
   },
 ): Promise<{ output: T; result: WorkerResult }> {
   if (ctx.remainingBudgetUsd() <= 0) throw new BudgetStop();
@@ -137,7 +135,6 @@ export async function runWorkerTask<T>(
       ...(options.readRoots?.length && options.access !== "write" ? { readRoots: options.readRoots } : {}),
       ...(options.fetch && options.access !== "write" ? { fetch: options.fetch } : {}),
       ...(options.skills ? { skills: options.skills } : {}),
-      ...(options.session && options.access !== "write" ? { session: options.session } : {}),
       outputSchema: options.jsonSchema,
       budgetUsd: ctx.remainingBudgetUsd(),
       maxTurns: options.maxTurns,

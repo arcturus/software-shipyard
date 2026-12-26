@@ -6,6 +6,7 @@ import {
   specQuestions,
   type Activity,
   type Actor,
+  type ChatTurn,
   type CreateProjectInput,
   type CreateWorkItemInput,
   type DecideInput,
@@ -61,6 +62,8 @@ export interface StubCore extends ShipyardCore {
   /** The yard's guides, and its `guide` items. */
   guides: Guide[];
   guideItems: QueueItem[];
+  /** Chat turns, oldest first. A turn sent through `sendChat` reads a file, writes its reply in two pieces and ends. */
+  chat: ChatTurn[];
 }
 
 const SYSTEM: Actor = { kind: "system", id: "seed", via: "job" };
@@ -159,6 +162,7 @@ export function createStubCore(): StubCore {
   const transcripts = new Map<string, TranscriptLine[]>();
   const guides: Guide[] = [];
   const guideItems: QueueItem[] = [];
+  const chat: ChatTurn[] = [];
 
   const record = (method: string, ...args: unknown[]) => calls.push({ method, args });
   const needGuide = (id: string): Guide => {
@@ -220,6 +224,7 @@ export function createStubCore(): StubCore {
     transcripts,
     guides,
     guideItems,
+    chat,
 
     async listProjects() {
       record("listProjects");
@@ -661,8 +666,8 @@ export function createStubCore(): StubCore {
         throw new ShipyardError("conflict", "A job is already running for this project.");
       }
       const usesWorker = input.type !== "intake" && input.type !== "open-pr" && input.type !== "merge" && input.type !== "adopt";
-      // Like the core: a chat turn has no budget, and is stored with 0.
-      const capped = usesWorker && input.type !== "chat";
+      if (input.type === "chat") throw new ShipyardError("invalid", 'No handler for job type "chat".');
+      const capped = usesWorker;
       if (capped && !(input.budgetUsd !== undefined && input.budgetUsd > 0)) {
         throw new ShipyardError("invalid", "This job needs a budget above zero.");
       }
@@ -721,6 +726,38 @@ export function createStubCore(): StubCore {
       if (!job) throw new ShipyardError("not_found", `Job "${jobId}" not found.`);
       job.status = "cancelled";
       return job;
+    },
+    async sendChat(projectId, message, actor, onEvent) {
+      record("sendChat", projectId, message, actor);
+      ownerOnly(actor);
+      needProject(projectId);
+      if (chat.some((t) => t.projectId === projectId && t.status === "running")) {
+        throw new ShipyardError("conflict", "The agent is still answering the last message. Wait for the reply, or cancel it.");
+      }
+      const turn: ChatTurn = { id: `chat-${chat.length + 1}`, projectId, message, status: "running", spentUsd: 0, createdAt: NOW };
+      chat.push(turn);
+      setTimeout(() => {
+        onEvent?.({ type: "progress", message: "Reading README.md" });
+        onEvent?.({ type: "text", text: "Hello " });
+        onEvent?.({ type: "text", text: "there." });
+        Object.assign(turn, { status: "succeeded", reply: "Hello there.", spentUsd: 0.02, finishedAt: NOW });
+        onEvent?.({ type: "done", turn: { ...turn } });
+      }, 0);
+      return { ...turn };
+    },
+    async listChat(projectId) {
+      record("listChat", projectId);
+      needProject(projectId);
+      return chat.filter((t) => t.projectId === projectId);
+    },
+    async cancelChat(projectId, actor) {
+      record("cancelChat", projectId, actor);
+      ownerOnly(actor);
+      needProject(projectId);
+      const turn = chat.find((t) => t.projectId === projectId && t.status === "running");
+      if (!turn) throw new ShipyardError("conflict", "No chat turn is running in this project.");
+      Object.assign(turn, { status: "cancelled", error: "Cancelled by the owner.", finishedAt: NOW });
+      return turn;
     },
     async getJobTranscript(jobId, options) {
       record("getJobTranscript", jobId, options);

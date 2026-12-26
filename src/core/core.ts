@@ -10,12 +10,14 @@ import path from "node:path";
 import { classifyPaths, matchArea } from "./paths.js";
 import { SKILL_NAME, copySkill, findSkills, hashSkill, skillBody } from "./skills.js";
 import { Yard, trimEnd } from "./store.js";
+import { chatInstructions } from "../jobs/chat.js";
 import { sniffImage } from "../jobs/github.js";
 import {
   PROOF_LIMITS,
   AUTOMATION_SETTINGS,
   BUDGETLESS_AUTOMATION_SETTINGS,
   BudgetStop,
+  WorkerError,
   CHANGE_TASKS,
   DEFAULT_KNOWLEDGE_AREAS,
   DEFAULT_TRANSCRIPT_PAGE,
@@ -78,7 +80,8 @@ import {
   type ChangedFile,
   type CheckResult,
   type CheckoutUpdate,
-  type ChatResult,
+  type ChatEvent,
+  type ChatTurn,
   type CodeArea,
   type CreateProjectInput,
   type CreateWorkItemInput,
@@ -310,6 +313,8 @@ export class Core implements ShipyardCore {
   private readonly handlers: Map<string, JobHandler>;
   private readonly now: () => Date;
   private readonly active = new Map<string, { job: Job; controller: AbortController }>();
+  /** The running chat turn of each project, by project id: one at a time, as each continues the same session. */
+  private readonly chats = new Map<string, { turn: ChatTurn; controller: AbortController; ended: Promise<ChatTurn> }>();
   private readonly changeHost: ChangeHost | undefined;
   private readonly publicUrl: string | undefined;
   private readonly guideSource: GuideSource | undefined;
@@ -402,6 +407,13 @@ export class Core implements ShipyardCore {
         }
         await this.yard.commit(`job.failed ${interrupted.length} interrupted by restart`);
       });
+    }
+    // A turn that was running has no process left to finish it.
+    for (const file of this.yard.list(".state", "chat")) {
+      if (!file.endsWith(".jsonl")) continue;
+      for (const turn of this.storedTurns(file.slice(0, -6))) {
+        if (turn.status === "running") this.saveTurn({ ...turn, status: "failed", error: "The server restarted", finishedAt: this.iso() });
+      }
     }
     this.startScheduleTimer();
   }
@@ -4614,13 +4626,144 @@ export class Core implements ShipyardCore {
     await this.commentOnPr(change, `**Not adopted.** ${failure}${restored}`);
   }
 
+  // ------------------------------------------------------------------- chat
+
+  async sendChat(projectId: string, message: string, actor: Actor, onEvent?: (event: ChatEvent) => void): Promise<ChatTurn> {
+    ownerOnly(actor, "chat with a project's agent");
+    const project = this.loadProject(projectId);
+    if (!isText(message)) throw new ShipyardError("invalid", "Write a message.");
+    const cwd = project.repo.path;
+    if (!cwd || !path.isAbsolute(cwd) || !fs.existsSync(cwd)) {
+      throw new ShipyardError("invalid", "The chat reads the project's checkout, and repo.path is not an existing local checkout.");
+    }
+    const busy = () => {
+      if (this.chats.has(project.id)) throw new ShipyardError("conflict", "The agent is still answering the last message. Wait for the reply, or cancel it.");
+    };
+    busy();
+    // Continues the newest session any earlier turn or chat job was kept in.
+    const resume = (await this.listChat(project.id)).findLast((turn) => turn.sessionId)?.sessionId;
+    busy(); // again: another message may have started a turn while the history was read
+    const taken = new Set(this.storedTurns(project.id).map((turn) => turn.id));
+    const turn: ChatTurn = { id: this.newId("chat", (id) => taken.has(id)), projectId: project.id, message: message.trim(), status: "running", spentUsd: 0, createdAt: this.iso() };
+    this.saveTurn(turn);
+    const controller = new AbortController();
+    const emit = (event: ChatEvent) => {
+      try {
+        onEvent?.(event);
+      } catch {
+        // A listener that went away (a closed page) never stops the turn.
+      }
+    };
+    const ended = this.runChatTurn(turn, cwd, resume, controller.signal, emit);
+    this.chats.set(project.id, { turn, controller, ended });
+    return { ...turn };
+  }
+
+  async listChat(projectId: string): Promise<ChatTurn[]> {
+    const project = this.loadProject(projectId);
+    const fromJobs: ChatTurn[] = (await this.listJobs({ projectId: project.id }))
+      .filter((job) => job.type === "chat")
+      .map((job) =>
+        clean({
+          id: job.id,
+          projectId: job.projectId,
+          message: typeof job.params?.["message"] === "string" ? job.params["message"] : "",
+          reply: job.chat?.reply,
+          status: job.status,
+          spentUsd: job.spentUsd,
+          error: job.error,
+          createdAt: job.createdAt,
+          finishedAt: job.finishedAt,
+          sessionId: job.chat?.sessionId,
+        }),
+      );
+    const running = this.chats.get(project.id)?.turn;
+    const turns = this.storedTurns(project.id).map((turn) => (turn.id === running?.id ? { ...running } : turn));
+    return [...fromJobs, ...turns].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  }
+
+  async cancelChat(projectId: string, actor: Actor): Promise<ChatTurn> {
+    ownerOnly(actor, "cancel a chat turn");
+    const project = this.loadProject(projectId);
+    const running = this.chats.get(project.id);
+    if (!running) throw new ShipyardError("conflict", "No chat turn is running in this project.");
+    running.controller.abort();
+    return running.ended;
+  }
+
+  /** Runs one turn to its end and stores how it ended. Never rejects. */
+  private async runChatTurn(turn: ChatTurn, cwd: string, resume: string | undefined, signal: AbortSignal, emit: (event: ChatEvent) => void): Promise<ChatTurn> {
+    let text = "";
+    try {
+      const result = await this.worker.run({
+        instructions: chatInstructions(turn.message),
+        cwd,
+        access: "read-only",
+        session: resume ? { resume } : {},
+        outputSchema: {},
+        // No spending cap: only the turn limit and the owner's cancel stop a turn. Its cost is recorded.
+        budgetUsd: Infinity,
+        maxTurns: 50,
+        onProgress: (message) => emit({ type: "progress", message }),
+        onText: (piece) => {
+          text += piece;
+          turn.reply = text;
+          emit({ type: "text", text: piece });
+        },
+        signal,
+      });
+      turn.spentUsd = result.costUsd;
+      if (result.sessionId) turn.sessionId = result.sessionId;
+      if (typeof result.output === "string" && result.output.trim() !== "") {
+        turn.reply = result.output;
+        turn.status = "succeeded";
+      } else {
+        delete turn.reply;
+        turn.status = "failed";
+        turn.error = "The agent finished without a reply.";
+      }
+    } catch (error) {
+      delete turn.reply;
+      if (error instanceof WorkerError) turn.spentUsd = error.costUsd;
+      turn.status = signal.aborted ? "cancelled" : "failed";
+      turn.error = signal.aborted ? "Cancelled by the owner." : errorText(error);
+    }
+    turn.finishedAt = this.iso();
+    try {
+      this.saveTurn(turn);
+    } catch (error) {
+      console.warn(`shipyard: could not save chat turn ${turn.id}: ${errorText(error)}`);
+    }
+    this.chats.delete(turn.projectId);
+    const ended = { ...turn };
+    emit({ type: "done", turn: ended });
+    return ended;
+  }
+
+  /** The project's stored turns, oldest line first: the last line of each id is that turn. A damaged line is skipped. */
+  private storedTurns(projectId: string): ChatTurn[] {
+    const byId = new Map<string, ChatTurn>();
+    for (const line of this.yard.readLines(".state", "chat", `${projectId}.jsonl`)) {
+      try {
+        const turn = JSON.parse(line) as ChatTurn;
+        if (turn && typeof turn.id === "string") byId.set(turn.id, turn);
+      } catch {
+        continue;
+      }
+    }
+    return [...byId.values()];
+  }
+
+  /** Appends the turn as it is now. Under `.state/`, so no turn reaches the yard's history. */
+  private saveTurn(turn: ChatTurn): void {
+    this.yard.appendLine(JSON.stringify(clean({ ...turn })), ".state", "chat", `${turn.projectId}.jsonl`);
+  }
+
   // ------------------------------------------------------------------- jobs
 
   async startJob(input: StartJobInput, actor: Actor): Promise<Job> {
     // Adopting commits no shipyard agent wrote is the owner's call: no agent starts it, through MCP or otherwise.
     if (input && typeof input === "object" && input.type === "adopt") ownerOnly(actor, "start the adopt task");
-    // The chat is the owner's companion: no agent starts a turn of it, through MCP or otherwise.
-    if (input && typeof input === "object" && input.type === "chat") ownerOnly(actor, "chat with a project's agent");
     const { project, handler, input: checked } = this.checkJobInput(input);
     const job = await this.yard.exclusive(() => this.createJob(project, checked, actor));
     const snapshot = structuredClone(job);
@@ -4645,8 +4788,8 @@ export class Core implements ShipyardCore {
     if (input.params !== undefined && (input.params === null || typeof input.params !== "object" || Array.isArray(input.params))) {
       throw new ShipyardError("invalid", "The job's params must be an object.");
     }
-    let budgetUsd = 0; // a job that uses no worker costs nothing; a chat turn has no cap (see runJob)
-    if (handler.usesWorker !== false && input.type !== "chat") {
+    let budgetUsd = 0; // a job that uses no worker costs nothing
+    if (handler.usesWorker !== false) {
       if (typeof input.budgetUsd !== "number" || !Number.isFinite(input.budgetUsd) || input.budgetUsd <= 0) {
         throw new ShipyardError("invalid", "The budget must be a number of US dollars greater than 0.");
       }
@@ -4671,9 +4814,6 @@ export class Core implements ShipyardCore {
       if (work.status !== (options.shapeFrom ?? "new")) {
         throw new ShipyardError("conflict", `Work item ${workItemId} is ${work.status}; only a new work item can be shaped.`);
       }
-    }
-    if (input.type === "chat" && !isText(input.params?.message)) {
-      throw new ShipyardError("invalid", "A chat job needs params.message, the owner's message.");
     }
     if (input.type === "build") {
       const workItemId = input.params?.workItemId;
@@ -4982,11 +5122,7 @@ export class Core implements ShipyardCore {
         subject: created.id,
         ref: { type: "job", id: created.id },
         detail:
-          (created.budgetUsd > 0
-            ? `${created.type}, budget $${created.budgetUsd}`
-            : created.type === "chat"
-              ? `${created.type}, no budget cap`
-              : `${created.type}, no cost`) +
+          (created.budgetUsd > 0 ? `${created.type}, budget $${created.budgetUsd}` : `${created.type}, no cost`) +
           (options.detail ? `, ${options.detail}` : ""),
       });
       await this.yard.commit(`job.started ${project.id}/${created.id} by ${describe(actor)}`);
@@ -5761,8 +5897,7 @@ export class Core implements ShipyardCore {
         policy: this.loadPolicy(project.id),
         worker: this.worker,
         actor,
-        // A chat turn has no spending cap: only its turn limit and the owner's cancel stop it.
-        remainingBudgetUsd: () => (job.type === "chat" ? Infinity : Math.max(0, job.budgetUsd - job.spentUsd)),
+        remainingBudgetUsd: () => Math.max(0, job.budgetUsd - job.spentUsd),
         // Spend is recorded whatever the job's status, so a cancelled or failing run still shows its cost.
         addSpend: (usd: number) => {
           if (Number.isFinite(usd) && usd > 0) {
@@ -5900,16 +6035,11 @@ export class Core implements ShipyardCore {
         signal: controller.signal,
         ...(guides.length > 0 ? { guides } : {}),
       };
-      if (job.type === "chat") {
-        // The newest turn that recorded a session; a project's chat turns run one at a time.
-        const sessionId = (await this.listJobs({ projectId: project.id })).find((other) => other.type === "chat" && other.chat?.sessionId)?.chat?.sessionId;
-        if (sessionId) ctx.chatSessionId = sessionId;
-      }
 
-      let outcome: { status: JobStatus; summary?: string; error?: string; quiet?: boolean; chat?: ChatResult };
+      let outcome: { status: JobStatus; summary?: string; error?: string; quiet?: boolean };
       try {
-        const { summary, quiet, chat } = await handler.run(ctx);
-        outcome = { status: "succeeded", summary, ...(quiet === true ? { quiet: true } : {}), ...(chat ? { chat } : {}) };
+        const { summary, quiet } = await handler.run(ctx);
+        outcome = { status: "succeeded", summary, ...(quiet === true ? { quiet: true } : {}) };
       } catch (error) {
         outcome = { status: isBudgetStop(error) ? "stopped-budget" : "failed", error: errorText(error) };
       }
@@ -6013,7 +6143,7 @@ export class Core implements ShipyardCore {
     }
   }
 
-  private async finishJob(job: Job, status: JobStatus, result: { summary?: string; error?: string; quiet?: boolean; chat?: ChatResult }): Promise<void> {
+  private async finishJob(job: Job, status: JobStatus, result: { summary?: string; error?: string; quiet?: boolean }): Promise<void> {
     await this.yard.exclusive(async () => {
       if (TERMINAL.includes(job.status)) return; // cancelled while it ran
       // Log and commit first, so a caller that sees the final status also sees the record.
@@ -6032,7 +6162,6 @@ export class Core implements ShipyardCore {
       job.finishedAt = this.iso();
       if (result.summary !== undefined) job.summary = result.summary;
       if (result.error !== undefined) job.error = result.error;
-      if (result.chat !== undefined) job.chat = result.chat;
       this.saveJob(job);
     });
   }

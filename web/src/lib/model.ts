@@ -2,6 +2,7 @@ import type {
   Actor,
   ChangePayload,
   ChangeTask,
+  ChatTurn,
   GuideRole,
   Job,
   JobStatus,
@@ -458,11 +459,14 @@ export const TIER_REASON_LABELS: Record<ReasonRowCode, string> = {
 };
 
 /**
- * What a project's jobs have cost so far, whatever their status. Rounded to 1e-6 as the core rounds
- * spend. Only jobs are added up: a change's spentUsd is already the sum of its jobs.
+ * What a project's jobs and chat turns have cost so far, whatever their status. Rounded to 1e-6 as
+ * the core rounds spend. Only jobs and turns are added up: a change's spentUsd is already the sum of
+ * its jobs, and a turn from before turns were kept is a chat job, counted once.
  */
-export function totalSpentUsd(jobs: readonly Job[]): number {
-  return Math.round(jobs.reduce((sum, job) => sum + job.spentUsd, 0) * 1e6) / 1e6;
+export function totalSpentUsd(jobs: readonly Job[], chat: readonly ChatTurn[] = []): number {
+  const jobIds = new Set(jobs.map((job) => job.id));
+  const costs = [...jobs, ...chat.filter((turn) => !jobIds.has(turn.id))].map((one) => one.spentUsd);
+  return Math.round(costs.reduce((sum, usd) => sum + usd, 0) * 1e6) / 1e6;
 }
 
 /**

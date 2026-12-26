@@ -50,6 +50,7 @@ The yard is a git repository. The core creates it (and runs `git init`) if it do
     secrets.json                 # project secrets' values, mode 0600 (see "Project secrets")
     jobs/<jobId>.json            # Job
     jobs/<jobId>.transcript.jsonl # the job's agent transcript, one TranscriptLine per line (see "Job transcripts")
+    chat/<projectId>.jsonl       # the project's chat turns, one ChatTurn per change (see "The project's chat")
   activity.jsonl                 # one Activity per line, append-only
   shipyard.yaml                  # ShipyardSettings, optional (see "The shipyard's hosts" and "Skills")
   projects/<projectId>/
@@ -1115,24 +1116,35 @@ The owner chooses, once for the whole shipyard, which Claude skills installed on
 
 ## The project's chat
 
-Each project has a chat with an agent, for the owner to brainstorm. A turn is a `chat` job; Claude Code's own session store holds the conversation, and the job records are the history the shipyard shows. Nothing new is stored in the yard. This overrides anything above that disagrees. Types: `JOB_TYPES` (`chat`), `Job.chat`, `ChatResult`, `WorkerTask.session`, `WorkerResult.sessionId`, `JobContext.chatSessionId`, `JobHandler.run`'s `chat`.
+Each project has a chat with an agent, for the owner to brainstorm. A turn is not a job: it starts at once, whatever jobs the project runs or has waiting, takes no job slot (`Project.concurrency`), and no rule about a project's jobs refuses it or is moved by it. Claude Code's own session store holds the conversation. This overrides anything above that disagrees. Types: `ChatTurn`, `ChatEvent`, `ShipyardCore.sendChat`, `listChat` and `cancelChat`, `WorkerTask.session` and `onText`, `WorkerResult.sessionId`, and, for past records, `JOB_TYPES` (`chat`), `Job.chat` and `ChatResult`.
 
 ### Core
 
-- `startJob` refuses (`forbidden`) a `chat` job to anyone but the owner in the web app, so no agent starts one, through MCP `start_job` or otherwise. `params.message` must be a non-empty string (`invalid`), and the project's one-job-per-type rule means one turn at a time.
-- A chat turn has no spending cap. `startJob` ignores `budgetUsd` for a `chat` job and stores `0`; while it runs, `JobContext.remainingBudgetUsd()` is `Infinity`, so it never ends as `stopped-budget` nor adds a budget item. Only its turn limit and the owner's cancel stop it. `addSpend` still records every cost in `spentUsd`, also when the run fails. The `job.started` detail reads "chat, no budget cap". Past chat jobs keep the `budgetUsd` they were stored with; it is ignored.
-- When a chat job runs, `JobContext.chatSessionId` is the `chat.sessionId` of the project's newest chat job that recorded one, and absent for the first turn. A succeeded handler's `chat: { reply, sessionId? }` is stored on the job as `Job.chat`.
+- **`sendChat(projectId, message, actor, onEvent?)`** is for the owner in the web app only (`forbidden` otherwise), so no agent sends a message, through MCP or otherwise. The message must not be blank (`invalid`), and the project needs an existing checkout at `repo.path` (`invalid`). It never calls the job scheduling, `startPending` or the job rules.
+- One turn runs at a time per project, because each continues the same session. The core keeps the running turn of each project in memory; a second `sendChat` while one runs is refused with `conflict` "The agent is still answering the last message. Wait for the reply, or cancel it.", which the panel shows.
+- It returns the turn as `running` and runs it in the background. `onEvent` hears `{ type: "progress", message }` for each step of the agent (which file it reads, as the worker's `onProgress` describes it), `{ type: "text", text }` for each piece of the reply as it is written, and once `{ type: "done", turn }` when it has ended. A listener that throws or went away never stops the turn.
+- A turn has no spending cap and is exempt from "Every job has a spending cap", as chat jobs were: only its turn limit (50) and the owner's cancel stop it. Its cost is recorded in `spentUsd` however it ends, and counts in the project's total spend.
+- **`cancelChat(projectId, actor)`**, owner only, aborts the running turn and returns it once it has ended, `cancelled`, with error "Cancelled by the owner." and the `spentUsd` the worker reported. With no turn running it is a `conflict`.
+- **`listChat(projectId)`** returns the project's chat, oldest first (by `createdAt`, then id): the `chat` jobs from before turns, as `ChatTurn`s with the job's id, status, cost, `chat.reply` and `chat.sessionId`, and the stored turns. A running turn has the text written so far as `reply`.
+- Each turn resumes the newest `sessionId` of `listChat`, whether a turn or an old chat job recorded it, so the conversation continues across this change; the first turn ever starts a session.
+- Each change of a turn (started, then ended) is one JSON line appended to `.state/chat/<projectId>.jsonl`; the last line with an id is the turn. `{ id, projectId, message, reply?, status, spentUsd, error?, createdAt, finishedAt?, sessionId? }`; `reply` only for a succeeded turn. A damaged line is skipped. A turn writes no activity, no `job.*` record and no yard commit, so it is not in `listJobs`, `listActivity` or a count of running jobs.
+- `init()` appends a `failed` line with error "The server restarted" for every stored turn still `running`; the chat takes a new message at once.
+- `chat` stays in `JOB_TYPES` so past records read, but no handler is registered for it, so `startJob` refuses it (`invalid`) everywhere, including MCP `start_job` and `POST /api/projects/:id/jobs`. Past chat jobs are neither converted nor deleted.
 
-### Job and worker
+### Worker
 
-- The `chat` handler (`src/jobs/chat.ts`) sends only the owner's message, fenced with `wrapUntrusted`, as a read-only task in the project's checkout with the output schema `{ reply }` and `session: { resume: chatSessionId }` (or `{}` for the first turn). It sends no history: the resumed session holds it.
-- The claude worker sets `persistSession: true` only for a task with `session`, and `resume` when it names a session; every other task keeps `persistSession: false`, so it never becomes a session a chat resumes. It never uses `continue`, so a chat turn never picks up a session started from a terminal in the same folder. A chat task gets a companion system prompt but the same read-only tools and gate. The worker sets `maxBudgetUsd` only for a finite `budgetUsd`, so a chat task (`Infinity`) runs with no SDK budget. `WorkerResult.sessionId` is the result message's `session_id`, for a task with `session` only.
+- `chatInstructions(message)` (`src/jobs/chat.ts`) sends only the owner's message, fenced with `wrapUntrusted`, as a read-only task in the project's checkout with `session: { resume }` (or `{}` for the first turn), `budgetUsd: Infinity` and no history: the resumed session holds it.
+- The claude worker sets `persistSession: true` only for a task with `session`, and `resume` when it names a session; every other task keeps `persistSession: false`. It never uses `continue`, so a turn never picks up a session started from a terminal in the same folder. A session task gets a companion system prompt and the same read-only tools and gate, no `outputFormat` and `includePartialMessages: true`: the main agent's text deltas go to `onText` (a blank line between two messages; a subagent's text is not sent), and the output is the result message's text. The worker sets `maxBudgetUsd` only for a finite `budgetUsd`. `WorkerResult.sessionId` is the result message's `session_id`, for a task with `session` only.
+- The fake worker replies to a session task with `FAKE_CHAT_REPLY`, sent whole to `onText`.
 
 ### HTTP API and web
 
-- `POST /api/projects/:id/chat { message }` starts the job with no budget (202, `{ job }`); a missing or blank message, or any other field such as `budgetUsd`, is a 400.
-- `GET /api/projects/:id/chat` returns `{ turns: { jobId, message, reply?, status, spentUsd, error?, createdAt }[] }`, that project's chat jobs, oldest first.
-- On the project page a "Chat" button fixed at the bottom right opens and closes a panel with the history, each turn's cost, a line "This chat has used $X" summing the turns, and a send box. There is no budget field. It polls while a turn runs.
+- `POST /api/projects/:id/chat { message }` answers a refusal as the usual JSON error (409 for a turn already running) before any stream. Otherwise it streams server-sent events with Hono's `streamSSE`: `event: progress`, `text` and `done`, each with the `ChatEvent` as JSON in `data`, and ends after `done`. Closing the stream never stops the turn. A missing or blank message, or any other field such as `budgetUsd`, is a 400.
+- `POST /api/projects/:id/chat/cancel` returns `{ turn }`, cancelled.
+- `GET /api/projects/:id/chat` returns `{ turns: ChatTurn[] }` from `listChat`.
+- An agent's token is refused (401) on all three, as on every `/api` route.
+- On the project page a "Chat" button fixed at the bottom right opens and closes a panel with the history, each turn's cost, a line "This chat has used $X" summing the turns, and a send box with no budget field. It reads the stream of the turn it sent: what the agent is doing, then the reply growing. While a turn runs it offers Cancel. It does not poll: a turn running when the panel opened shows its text so far and a "Show the latest" button. Closing the panel or the page leaves the turn running.
+- The project's "spent so far" adds the turns that are not jobs to the jobs' spend (`totalSpentUsd(jobs, chat)`).
 - Turns typed in a terminal into the same session are not shown. Every turn re-reads the whole session, so turns cost more as the chat grows.
 
 ## Checks on GitHub before a merge
