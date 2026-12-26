@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { serve } from "@hono/node-server";
 import { createCore, shutdownCore } from "../core/index.js";
 import { createGhChangeHost, createGhGuideSource } from "../host/github.js";
@@ -24,33 +24,48 @@ function linkHost(): string {
   return "127.0.0.1";
 }
 
-function expandHome(p: string): string {
-  if (p === "~") return os.homedir();
-  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+function expandHome(p: string, home: string): string {
+  if (p === "~") return home;
+  if (p.startsWith("~/")) return path.join(home, p.slice(2));
   return p;
 }
 
-function readConfig() {
-  const yardPath = path.resolve(expandHome(process.env.SHIPYARD_YARD?.trim() || "~/playground/shipyard-yard"));
-  const checkoutsRoot = path.resolve(expandHome(process.env.SHIPYARD_CHECKOUTS?.trim() || "~/playground/shipyard-checkouts"));
+/** Defaults and the folders they replaced: an unset variable must not silently start an empty yard. */
+const FOLDERS = [
+  { name: "SHIPYARD_YARD", fallback: "~/.shipyard/yard", legacy: "~/playground/shipyard-yard", what: "A yard" },
+  { name: "SHIPYARD_CHECKOUTS", fallback: "~/.shipyard/checkouts", legacy: "~/playground/shipyard-checkouts", what: "A checkouts folder" },
+] as const;
+
+export function readConfig(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()) {
+  const problems: string[] = [];
+  const [yardPath, checkoutsRoot] = FOLDERS.map(({ name, fallback, legacy, what }) => {
+    const given = env[name]?.trim();
+    if (given) return path.resolve(expandHome(given, home));
+    const folder = path.resolve(expandHome(fallback, home));
+    if (!existsSync(folder) && existsSync(expandHome(legacy, home))) {
+      problems.push(`${what} exists at ${legacy}, which is no longer the default. Set ${name} to keep using it.`);
+    }
+    return folder;
+  }) as [string, string];
+  if (problems.length > 0) throw new Error(problems.join("\n"));
   // The yard commits everything in it (`git add -A`): a product's code must never land there.
   if (checkoutsRoot === yardPath || checkoutsRoot.startsWith(yardPath + path.sep)) {
     throw new Error(`SHIPYARD_CHECKOUTS must be outside the yard (${yardPath}), got "${checkoutsRoot}".`);
   }
 
-  const rawPort = process.env.SHIPYARD_PORT?.trim() || "4780";
+  const rawPort = env.SHIPYARD_PORT?.trim() || "4780";
   const port = Number(rawPort);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`SHIPYARD_PORT must be a port number, got "${rawPort}".`);
   }
 
-  const workerName = process.env.SHIPYARD_WORKER?.trim() || "claude";
+  const workerName = env.SHIPYARD_WORKER?.trim() || "claude";
   if (workerName !== "claude" && workerName !== "fake") {
     throw new Error(`SHIPYARD_WORKER must be "claude" or "fake", got "${workerName}".`);
   }
 
   // Pull requests: the only thing the shipyard writes outside this machine. On unless switched off.
-  const rawGithubWrite = process.env.SHIPYARD_GITHUB_WRITE?.trim().toLowerCase() || "on";
+  const rawGithubWrite = env.SHIPYARD_GITHUB_WRITE?.trim().toLowerCase() || "on";
   if (rawGithubWrite !== "on" && rawGithubWrite !== "off") {
     throw new Error(`SHIPYARD_GITHUB_WRITE must be "on" or "off", got "${rawGithubWrite}".`);
   }
@@ -124,7 +139,10 @@ async function main(): Promise<void> {
   process.on("SIGTERM", shutdown);
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+// Only when run as the entry point, so tests can import readConfig without starting a server.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  });
+}

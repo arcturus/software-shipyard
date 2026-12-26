@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createCore, shutdownCore } from "../src/core/index.js";
 import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { createApp } from "../src/server/app.js";
+import { readConfig } from "../src/server/main.js";
 import { createFakeWorker } from "../src/worker/fake.js";
 import { loadOrCreateTokens, tokensPath } from "../src/server/tokens.js";
 import { NOW, MANAGER_TOKEN, OWNER_TOKEN, TOKENS, seedChange, seedGuide, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
@@ -66,7 +67,7 @@ describe("auth on /api", () => {
 describe("projects", () => {
   it("lists projects", async () => {
     const body = await (await call("GET", "/api/projects")).json();
-    expect(body.projects.map((p: { id: string }) => p.id)).toEqual(["mike", "shipyard"]);
+    expect(body.projects.map((p: { id: string }) => p.id)).toEqual(["demo", "shipyard"]);
   });
 
   it("creates a project as the owner", async () => {
@@ -94,14 +95,14 @@ describe("projects", () => {
   it("maps the core's invalid and conflict errors", async () => {
     const bad = await call("POST", "/api/projects", { id: "Bad Id", name: "X", owner: { name: "Me" }, entry: "shape" });
     expect(bad.status).toBe(400);
-    const dup = await call("POST", "/api/projects", { id: "mike", name: "X", owner: { name: "Me" }, entry: "relearn" });
+    const dup = await call("POST", "/api/projects", { id: "demo", name: "X", owner: { name: "Me" }, entry: "relearn" });
     expect(dup.status).toBe(409);
     expect((await dup.json()).error.code).toBe("conflict");
   });
 
   it("returns a project with its policy and counts", async () => {
-    const body = await (await call("GET", "/api/projects/mike")).json();
-    expect(body.project.id).toBe("mike");
+    const body = await (await call("GET", "/api/projects/demo")).json();
+    expect(body.project.id).toBe("demo");
     expect(body.policy.codeAreas).toHaveLength(3);
     expect(body.counts).toEqual({ pending: 3, memory: 2, work: 2 });
     expect(body.waiting).toEqual([]); // no automatic start waits for a free slot
@@ -118,9 +119,9 @@ describe("queue", () => {
   it("lists across projects and passes filters to the core", async () => {
     const all = await (await call("GET", "/api/queue")).json();
     expect(all.items).toHaveLength(4);
-    const filtered = await (await call("GET", "/api/queue?status=pending&projectId=mike&kind=area")).json();
+    const filtered = await (await call("GET", "/api/queue?status=pending&projectId=demo&kind=area")).json();
     expect(filtered.items.map((i: { id: string }) => i.id)).toEqual(["q-area"]);
-    expect(lastCall("listQueue")!.args[0]).toEqual({ status: "pending", projectId: "mike", kind: "area" });
+    expect(lastCall("listQueue")!.args[0]).toEqual({ status: "pending", projectId: "demo", kind: "area" });
   });
 
   it("treats empty query values as absent and rejects unknown ones", async () => {
@@ -131,11 +132,11 @@ describe("queue", () => {
   });
 
   it("returns one item with the owner's permission", async () => {
-    const body = await (await call("GET", "/api/projects/mike/queue/q-area")).json();
+    const body = await (await call("GET", "/api/projects/demo/queue/q-area")).json();
     expect(body.item.id).toBe("q-area");
     expect(body.permission.allowed).toBe(true);
     expect(lastCall("canDecide")!.args[2]).toEqual(OWNER);
-    expect((await call("GET", "/api/projects/mike/queue/nope")).status).toBe(404);
+    expect((await call("GET", "/api/projects/demo/queue/nope")).status).toBe(404);
   });
 
   it("reads the branch state of a pending change before returning it, and returns it with the item", async () => {
@@ -155,14 +156,14 @@ describe("queue", () => {
   });
 
   it("returns no branch state for an item that is not a pending change", async () => {
-    const body = await (await call("GET", "/api/projects/mike/queue/q-area")).json();
+    const body = await (await call("GET", "/api/projects/demo/queue/q-area")).json();
     expect(body.item.id).toBe("q-area");
     expect(body.branchState).toBeUndefined();
-    expect(lastCall("readBranchState")!.args).toEqual(["mike", "q-area"]);
+    expect(lastCall("readBranchState")!.args).toEqual(["demo", "q-area"]);
   });
 
   it("decides an item as the owner, passing edits through", async () => {
-    const res = await call("POST", "/api/projects/mike/queue/q-map/decision", {
+    const res = await call("POST", "/api/projects/demo/queue/q-map/decision", {
       decision: "accept",
       note: "Looks right",
       editedBody: "Better body",
@@ -177,18 +178,18 @@ describe("queue", () => {
   });
 
   it("passes the owner's confirmation of checks failing on GitHub through, and refuses one that is not true or false", async () => {
-    const res = await call("POST", "/api/projects/mike/queue/q-map/decision", { decision: "accept", confirmChecks: true });
+    const res = await call("POST", "/api/projects/demo/queue/q-map/decision", { decision: "accept", confirmChecks: true });
     expect(res.status).toBe(200);
     expect(lastCall("decideQueueItem")!.args[2]).toEqual({ decision: "accept", confirmChecks: true });
-    const bad = await call("POST", "/api/projects/mike/queue/q-area/decision", { decision: "accept", confirmChecks: "yes" });
+    const bad = await call("POST", "/api/projects/demo/queue/q-area/decision", { decision: "accept", confirmChecks: "yes" });
     expect(bad.status).toBe(400);
   });
 
   it("returns 409 when the item was already decided and 400 for a bad decision", async () => {
-    await call("POST", "/api/projects/mike/queue/q-map/decision", { decision: "reject" });
-    const again = await call("POST", "/api/projects/mike/queue/q-map/decision", { decision: "accept" });
+    await call("POST", "/api/projects/demo/queue/q-map/decision", { decision: "reject" });
+    const again = await call("POST", "/api/projects/demo/queue/q-map/decision", { decision: "accept" });
     expect(again.status).toBe(409);
-    const bad = await call("POST", "/api/projects/mike/queue/q-area/decision", { decision: "maybe" });
+    const bad = await call("POST", "/api/projects/demo/queue/q-area/decision", { decision: "maybe" });
     expect(bad.status).toBe(400);
   });
 
@@ -197,14 +198,14 @@ describe("queue", () => {
       const { ShipyardError } = await import("../src/core/types.js");
       throw new ShipyardError("forbidden", "Not allowed by the policy.");
     };
-    const res = await call("POST", "/api/projects/mike/queue/q-area/decision", { decision: "accept" });
+    const res = await call("POST", "/api/projects/demo/queue/q-area/decision", { decision: "accept" });
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: { code: "forbidden", message: "Not allowed by the policy." } });
   });
 });
 
 describe("a spec's open questions", () => {
-  const url = "/api/projects/mike/queue/q-spec";
+  const url = "/api/projects/demo/queue/q-spec";
   beforeEach(() => {
     const spec = core.items.find((item) => item.id === "q-spec")!;
     spec.payload = { ...(spec.payload as object), openQuestions: ["Which format?", "Who pays?"] };
@@ -214,7 +215,7 @@ describe("a spec's open questions", () => {
     const res = await call("POST", `${url}/questions/0`, { state: "answered", answer: "CSV" });
     expect(res.status).toBe(200);
     expect((await res.json()).item.questions[0]).toMatchObject({ text: "Which format?", state: "answered", answer: "CSV", settledBy: OWNER });
-    expect(lastCall("settleSpecQuestion")!.args).toEqual(["mike", "q-spec", 0, { state: "answered", answer: "CSV" }, OWNER]);
+    expect(lastCall("settleSpecQuestion")!.args).toEqual(["demo", "q-spec", 0, { state: "answered", answer: "CSV" }, OWNER]);
 
     const discarded = await call("POST", `${url}/questions/1`, { state: "discarded" });
     expect((await discarded.json()).item.questions[1]).toMatchObject({ state: "discarded" });
@@ -249,7 +250,7 @@ describe("a spec's open questions", () => {
     const body = await res.json();
     expect(body.item.status).toBe("replaced");
     expect(body.job).toMatchObject({ type: "shape", budgetUsd: 2, params: { workItemId: "w-review", redraftOf: "q-spec" } });
-    expect(lastCall("redraftSpec")!.args).toEqual(["mike", "q-spec", { budgetUsd: 2 }, OWNER]);
+    expect(lastCall("redraftSpec")!.args).toEqual(["demo", "q-spec", { budgetUsd: 2 }, OWNER]);
     expect((await call("GET", "/api/queue?status=replaced")).status).toBe(200);
     expect(lastCall("listQueue")!.args[0]).toEqual({ status: "replaced" });
   });
@@ -333,7 +334,7 @@ describe("I resolved it by hand", () => {
 });
 
 describe("a spec's assumptions", () => {
-  const url = "/api/projects/mike/queue/q-spec";
+  const url = "/api/projects/demo/queue/q-spec";
   beforeEach(() => {
     const spec = core.items.find((item) => item.id === "q-spec")!;
     spec.payload = {
@@ -352,7 +353,7 @@ describe("a spec's assumptions", () => {
       answer: "Blue",
       settledBy: OWNER,
     });
-    expect(lastCall("settleSpecAssumption")!.args).toEqual(["mike", "q-spec", 0, { state: "replaced", answer: "Blue" }, OWNER]);
+    expect(lastCall("settleSpecAssumption")!.args).toEqual(["demo", "q-spec", 0, { state: "replaced", answer: "Blue" }, OWNER]);
 
     const kept = await call("POST", `${url}/assumptions/0`, { state: "kept" });
     expect(kept.status).toBe(200);
@@ -376,59 +377,59 @@ describe("a spec's assumptions", () => {
 
 describe("memory", () => {
   it("lists with filters", async () => {
-    const all = await (await call("GET", "/api/projects/mike/memory")).json();
+    const all = await (await call("GET", "/api/projects/demo/memory")).json();
     expect(all.entries).toHaveLength(2);
-    const decisions = await (await call("GET", "/api/projects/mike/memory?kind=decision&areaId=billing")).json();
+    const decisions = await (await call("GET", "/api/projects/demo/memory?kind=decision&areaId=billing")).json();
     expect(decisions.entries.map((e: { id: string }) => e.id)).toEqual(["why-stripe"]);
   });
 
   it("searches with q and still applies the other filters", async () => {
-    const found = await (await call("GET", "/api/projects/mike/memory?q=STRIPE")).json();
+    const found = await (await call("GET", "/api/projects/demo/memory?q=STRIPE")).json();
     expect(found.entries.map((e: { id: string }) => e.id)).toEqual(["why-stripe"]);
-    expect(lastCall("searchMemory")!.args).toEqual(["mike", "STRIPE"]);
-    const none = await (await call("GET", "/api/projects/mike/memory?q=stripe&kind=system-map")).json();
+    expect(lastCall("searchMemory")!.args).toEqual(["demo", "STRIPE"]);
+    const none = await (await call("GET", "/api/projects/demo/memory?q=stripe&kind=system-map")).json();
     expect(none.entries).toEqual([]);
   });
 
   it("reads one entry, and rejects an unknown kind", async () => {
-    const body = await (await call("GET", "/api/projects/mike/memory/decision/why-stripe")).json();
+    const body = await (await call("GET", "/api/projects/demo/memory/decision/why-stripe")).json();
     expect(body.entry.title).toBe("Entry why-stripe");
-    expect((await call("GET", "/api/projects/mike/memory/decision/ghost")).status).toBe(404);
-    expect((await call("GET", "/api/projects/mike/memory/gossip/x")).status).toBe(400);
-    expect((await call("GET", "/api/projects/mike/memory?kind=gossip")).status).toBe(400);
+    expect((await call("GET", "/api/projects/demo/memory/decision/ghost")).status).toBe(404);
+    expect((await call("GET", "/api/projects/demo/memory/gossip/x")).status).toBe(400);
+    expect((await call("GET", "/api/projects/demo/memory?kind=gossip")).status).toBe(400);
   });
 });
 
 describe("jobs", () => {
   it("lists jobs, optionally by project", async () => {
     expect((await (await call("GET", "/api/jobs")).json()).jobs).toHaveLength(2);
-    const one = await (await call("GET", "/api/jobs?projectId=mike")).json();
-    expect(one.jobs.map((j: { id: string }) => j.id)).toEqual(["job-mike"]);
+    const one = await (await call("GET", "/api/jobs?projectId=demo")).json();
+    expect(one.jobs.map((j: { id: string }) => j.id)).toEqual(["job-demo"]);
   });
 
   it("starts a job with 202 and the owner as actor", async () => {
-    const res = await call("POST", "/api/projects/mike/jobs", { type: "relearn-map", budgetUsd: 3 });
+    const res = await call("POST", "/api/projects/demo/jobs", { type: "relearn-map", budgetUsd: 3 });
     expect(res.status).toBe(202);
     expect((await res.json()).job.budgetUsd).toBe(3);
     const args = lastCall("startJob")!.args;
-    expect(args[0]).toEqual({ projectId: "mike", type: "relearn-map", budgetUsd: 3 });
+    expect(args[0]).toEqual({ projectId: "demo", type: "relearn-map", budgetUsd: 3 });
     expect(args[1]).toEqual(OWNER);
   });
 
   it("validates the job input and maps a conflict", async () => {
-    expect((await call("POST", "/api/projects/mike/jobs", { type: "relearn-map", budgetUsd: 0 })).status).toBe(400);
-    expect((await call("POST", "/api/projects/mike/jobs", { type: "nope", budgetUsd: 1 })).status).toBe(400);
-    await call("POST", "/api/projects/mike/jobs", { type: "relearn-map", budgetUsd: 1 });
-    expect((await call("POST", "/api/projects/mike/jobs", { type: "relearn-map", budgetUsd: 1 })).status).toBe(409);
+    expect((await call("POST", "/api/projects/demo/jobs", { type: "relearn-map", budgetUsd: 0 })).status).toBe(400);
+    expect((await call("POST", "/api/projects/demo/jobs", { type: "nope", budgetUsd: 1 })).status).toBe(400);
+    await call("POST", "/api/projects/demo/jobs", { type: "relearn-map", budgetUsd: 1 });
+    expect((await call("POST", "/api/projects/demo/jobs", { type: "relearn-map", budgetUsd: 1 })).status).toBe(409);
   });
 
   it("serves a job's transcript to the owner only, by page", async () => {
-    core.transcripts.set("job-mike", [
+    core.transcripts.set("job-demo", [
       { at: NOW, kind: "task", task: "a map" },
       { at: NOW, kind: "message", message: { type: "assistant" } },
       { at: NOW, kind: "message", message: { type: "result" } },
     ]);
-    const url = "/api/jobs/job-mike/transcript";
+    const url = "/api/jobs/job-demo/transcript";
     expect((await call("GET", url, undefined, MANAGER_TOKEN)).status).toBe(401);
     expect((await call("GET", url, undefined, null)).status).toBe(401);
     expect(core.calls.filter((c) => c.method === "getJobTranscript")).toHaveLength(0);
@@ -441,7 +442,7 @@ describe("jobs", () => {
       offset: 1,
       messages: [{ at: NOW, kind: "message", message: { type: "assistant" } }],
     });
-    expect(lastCall("getJobTranscript")!.args).toEqual(["job-mike", { offset: 1, limit: 1 }]);
+    expect(lastCall("getJobTranscript")!.args).toEqual(["job-demo", { offset: 1, limit: 1 }]);
 
     expect((await call("GET", `${url}?limit=0`)).status).toBe(400);
     expect((await call("GET", `${url}?limit=100000`)).status).toBe(400);
@@ -458,9 +459,9 @@ describe("jobs", () => {
   });
 
   it("gets and cancels a job", async () => {
-    expect((await (await call("GET", "/api/jobs/job-mike")).json()).job.id).toBe("job-mike");
+    expect((await (await call("GET", "/api/jobs/job-demo")).json()).job.id).toBe("job-demo");
     expect((await call("GET", "/api/jobs/ghost")).status).toBe(404);
-    const res = await call("POST", "/api/jobs/job-mike/cancel");
+    const res = await call("POST", "/api/jobs/job-demo/cancel");
     expect((await res.json()).job.status).toBe("cancelled");
     expect(lastCall("cancelJob")!.args[1]).toEqual(OWNER);
   });
@@ -468,29 +469,29 @@ describe("jobs", () => {
 
 describe("a project's chat", () => {
   it("starts a chat job with only the message and no budget, as the owner", async () => {
-    const res = await call("POST", "/api/projects/mike/chat", { message: "What should we build next?" });
+    const res = await call("POST", "/api/projects/demo/chat", { message: "What should we build next?" });
     expect(res.status).toBe(202);
-    expect((await res.json()).job).toMatchObject({ type: "chat", projectId: "mike" });
-    expect(lastCall("startJob")!.args).toEqual([{ projectId: "mike", type: "chat", params: { message: "What should we build next?" } }, OWNER]);
+    expect((await res.json()).job).toMatchObject({ type: "chat", projectId: "demo" });
+    expect(lastCall("startJob")!.args).toEqual([{ projectId: "demo", type: "chat", params: { message: "What should we build next?" } }, OWNER]);
   });
 
   it("refuses a missing message and a budget field", async () => {
     const before = core.calls.filter((c) => c.method === "startJob").length;
     for (const body of [{}, { message: "  " }, { message: "Hi", budgetUsd: 1 }]) {
-      expect((await call("POST", "/api/projects/mike/chat", body)).status).toBe(400);
+      expect((await call("POST", "/api/projects/demo/chat", body)).status).toBe(400);
     }
     expect(core.calls.filter((c) => c.method === "startJob")).toHaveLength(before);
-    expect((await call("POST", "/api/projects/mike/chat", { message: "Hi" }, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("POST", "/api/projects/demo/chat", { message: "Hi" }, MANAGER_TOKEN)).status).toBe(401);
   });
 
   it("lists the project's chat turns oldest first, and no other project's", async () => {
     const turn = (projectId: string, id: string, createdAt: string, message: string, extra: object = {}) =>
       core.jobs.push({ ...core.jobs[0]!, id, projectId, type: "chat", status: "succeeded", createdAt, params: { message }, ...extra });
-    turn("mike", "chat-2", "2026-12-05T10:02:00.000Z", "Second", { status: "running", spentUsd: 0 });
-    turn("mike", "chat-1", "2026-12-05T10:01:00.000Z", "First", { chat: { reply: "An answer", sessionId: "s-1" }, spentUsd: 0.12 });
+    turn("demo", "chat-2", "2026-12-05T10:02:00.000Z", "Second", { status: "running", spentUsd: 0 });
+    turn("demo", "chat-1", "2026-12-05T10:01:00.000Z", "First", { chat: { reply: "An answer", sessionId: "s-1" }, spentUsd: 0.12 });
     turn("ship", "chat-other", "2026-12-05T10:00:00.000Z", "Not mine", { chat: { reply: "No" } });
 
-    const res = await call("GET", "/api/projects/mike/chat");
+    const res = await call("GET", "/api/projects/demo/chat");
     expect(res.status).toBe(200);
     expect((await res.json()).turns).toEqual([
       { jobId: "chat-1", message: "First", reply: "An answer", status: "succeeded", spentUsd: 0.12, createdAt: "2026-12-05T10:01:00.000Z" },
@@ -502,9 +503,9 @@ describe("a project's chat", () => {
 
 describe("activity", () => {
   it("lists with projectId and limit", async () => {
-    const body = await (await call("GET", "/api/activity?projectId=mike&limit=5")).json();
+    const body = await (await call("GET", "/api/activity?projectId=demo&limit=5")).json();
     expect(body.activity).toHaveLength(1);
-    expect(lastCall("listActivity")!.args[0]).toEqual({ projectId: "mike", limit: 5 });
+    expect(lastCall("listActivity")!.args[0]).toEqual({ projectId: "demo", limit: 5 });
     expect((await call("GET", "/api/activity?limit=lots")).status).toBe(400);
   });
 
@@ -570,7 +571,7 @@ describe("web app and tokens on disk", () => {
     const js = await web.request("/assets/app.js");
     expect(js.headers.get("content-type")).toMatch(/javascript/);
 
-    const route = await web.request("/projects/mike/queue");
+    const route = await web.request("/projects/demo/queue");
     expect(route.status).toBe(200);
     expect(await route.text()).toContain("Shipyard");
 
@@ -603,12 +604,12 @@ describe("web app and tokens on disk", () => {
       const web = createApp({ core: real, tokens: TOKENS });
       const get = (url: string, token: string | null = OWNER_TOKEN) =>
         web.request(url, token ? { headers: { authorization: `Bearer ${token}` } } : {});
-      await real.createProject({ id: "mike", name: "Mike", owner: { name: "Owner" }, entry: "relearn", repo: { path: repoPath } }, OWNER as never);
+      await real.createProject({ id: "demo", name: "Demo", owner: { name: "Owner" }, entry: "relearn", repo: { path: repoPath } }, OWNER as never);
 
       const jobsDir = path.join(yardPath, ".state", "jobs");
       const records = Array.from({ length: 51 }, (_, i) => ({
         id: `job-20260101-old${String(i).padStart(3, "0")}`,
-        projectId: "mike",
+        projectId: "demo",
         type: "relearn-map",
         status: "succeeded",
         budgetUsd: 1,
@@ -626,7 +627,7 @@ describe("web app and tokens on disk", () => {
         await writeFile(path.join(jobsDir, `${record.id}.transcript.jsonl`), `${JSON.stringify({ at: NOW, kind: "task", task: "old" })}\n`);
       }
 
-      const started = await real.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, OWNER as never);
+      const started = await real.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, OWNER as never);
       const oldest = path.join(jobsDir, `${records[0]!.id}.transcript.jsonl`);
       for (let i = 0; i < 400; i++) {
         const job = await real.getJob(started.id);
@@ -669,7 +670,7 @@ describe("changes after the first run", () => {
   it("returns pending and memory counts with the project list", async () => {
     const body = await (await call("GET", "/api/projects")).json();
     expect(body.counts).toEqual({
-      mike: { pending: 3, memory: 2, work: 2 },
+      demo: { pending: 3, memory: 2, work: 2 },
       shipyard: { pending: 1, memory: 1, work: 1 },
     });
   });
@@ -685,8 +686,8 @@ describe("changes after the first run", () => {
 
   it("returns a job with a summary of the items it proposed, in the job's order", async () => {
     core.jobs[0]!.itemIds = ["q-area", "q-gone", "q-map"];
-    const body = await (await call("GET", "/api/jobs/job-mike")).json();
-    expect(body.job.id).toBe("job-mike");
+    const body = await (await call("GET", "/api/jobs/job-demo")).json();
+    expect(body.job.id).toBe("job-demo");
     expect(body.items).toEqual([
       { id: "q-area", title: "area q-area", kind: "area", status: "pending" },
       { id: "q-map", title: "system-map q-map", kind: "system-map", status: "pending" },
@@ -695,26 +696,26 @@ describe("changes after the first run", () => {
   });
 
   it("updates a memory entry as the owner", async () => {
-    const res = await call("PATCH", "/api/projects/mike/memory/decision/why-stripe", { title: "Why Stripe", body: "New body" });
+    const res = await call("PATCH", "/api/projects/demo/memory/decision/why-stripe", { title: "Why Stripe", body: "New body" });
     expect(res.status).toBe(200);
     const { entry } = await res.json();
     expect(entry.title).toBe("Why Stripe");
     expect(entry.acceptance).toMatchObject({ mode: "human-web", edited: true });
     const args = lastCall("updateMemoryEntry")!.args;
-    expect(args.slice(0, 4)).toEqual(["mike", "decision", "why-stripe", { title: "Why Stripe", body: "New body" }]);
+    expect(args.slice(0, 4)).toEqual(["demo", "decision", "why-stripe", { title: "Why Stripe", body: "New body" }]);
     expect(args[4]).toEqual(OWNER);
   });
 
   it("validates a memory update and maps not found", async () => {
-    expect((await call("PATCH", "/api/projects/mike/memory/decision/why-stripe", {})).status).toBe(400);
-    expect((await call("PATCH", "/api/projects/mike/memory/decision/why-stripe", { title: " " })).status).toBe(400);
-    expect((await call("PATCH", "/api/projects/mike/memory/nonsense/why-stripe", { body: "x" })).status).toBe(400);
+    expect((await call("PATCH", "/api/projects/demo/memory/decision/why-stripe", {})).status).toBe(400);
+    expect((await call("PATCH", "/api/projects/demo/memory/decision/why-stripe", { title: " " })).status).toBe(400);
+    expect((await call("PATCH", "/api/projects/demo/memory/nonsense/why-stripe", { body: "x" })).status).toBe(400);
     expect(lastCall("updateMemoryEntry")).toBeUndefined();
-    expect((await call("PATCH", "/api/projects/mike/memory/decision/ghost", { body: "x" })).status).toBe(404);
+    expect((await call("PATCH", "/api/projects/demo/memory/decision/ghost", { body: "x" })).status).toBe(404);
   });
 
   it("retires a memory entry with a reason and answers 204", async () => {
-    const url = "/api/projects/mike/memory/decision/why-stripe";
+    const url = "/api/projects/demo/memory/decision/why-stripe";
     expect((await call("DELETE", url)).status).toBe(400);
     expect((await call("DELETE", url, { reason: "  " })).status).toBe(400);
     expect(lastCall("retireMemoryEntry")).toBeUndefined();
@@ -723,14 +724,14 @@ describe("changes after the first run", () => {
     expect(res.status).toBe(204);
     expect(await res.text()).toBe("");
     const args = lastCall("retireMemoryEntry")!.args;
-    expect(args).toEqual(["mike", "decision", "why-stripe", { reason: "It was wrong." }, OWNER]);
+    expect(args).toEqual(["demo", "decision", "why-stripe", { reason: "It was wrong." }, OWNER]);
     expect(core.memory.some((e) => e.id === "why-stripe")).toBe(false);
     expect((await call("DELETE", url, { reason: "Again." })).status).toBe(404);
-    expect((await call("DELETE", "/api/projects/mike/memory/nonsense/x", { reason: "r" })).status).toBe(400);
+    expect((await call("DELETE", "/api/projects/demo/memory/nonsense/x", { reason: "r" })).status).toBe(400);
   });
 
   it("never lets an agent token update or retire memory", async () => {
-    const url = "/api/projects/mike/memory/decision/why-stripe";
+    const url = "/api/projects/demo/memory/decision/why-stripe";
     expect((await call("PATCH", url, { body: "x" }, MANAGER_TOKEN)).status).toBe(401);
     expect((await call("DELETE", url, { reason: "r" }, MANAGER_TOKEN)).status).toBe(401);
     expect(core.calls).toHaveLength(0);
@@ -768,12 +769,12 @@ describe("policy pass, work items and Shape", () => {
       { repo: { path: "relative/path" } },
       { signals: [{ kind: "github", ref: "not-a-repo" }] },
       { signals: [{ kind: "github", ref: "owner/repo/extra" }] },
-      { signals: [{ kind: "jira", ref: "MIKE", excludeLabels: ["x"] }] },
+      { signals: [{ kind: "jira", ref: "DEMO", excludeLabels: ["x"] }] },
       { signals: [{ kind: "github", ref: "a/b", excludeLabels: [""] }] },
       { mode: { access: "everything" } },
     ];
     for (const body of bad) {
-      const res = await call("PATCH", "/api/projects/mike", body);
+      const res = await call("PATCH", "/api/projects/demo", body);
       expect(res.status, JSON.stringify(body)).toBe(400);
     }
     expect(lastCall("updateProject")).toBeUndefined();
@@ -790,32 +791,32 @@ describe("policy pass, work items and Shape", () => {
   });
 
   it("lists work items, with an optional status", async () => {
-    const all = await (await call("GET", "/api/projects/mike/work")).json();
+    const all = await (await call("GET", "/api/projects/demo/work")).json();
     expect(all.items.map((w: { id: string }) => w.id)).toEqual(["w-issue", "w-review", "w-done"]);
-    expect(lastCall("listWorkItems")!.args).toEqual(["mike", {}]);
-    const fresh = await (await call("GET", "/api/projects/mike/work?status=new")).json();
+    expect(lastCall("listWorkItems")!.args).toEqual(["demo", {}]);
+    const fresh = await (await call("GET", "/api/projects/demo/work?status=new")).json();
     expect(fresh.items.map((w: { id: string }) => w.id)).toEqual(["w-issue"]);
-    expect(lastCall("listWorkItems")!.args).toEqual(["mike", { status: "new" }]);
-    expect((await call("GET", "/api/projects/mike/work?status=")).status).toBe(200);
-    expect((await call("GET", "/api/projects/mike/work?status=sleeping")).status).toBe(400);
+    expect(lastCall("listWorkItems")!.args).toEqual(["demo", { status: "new" }]);
+    expect((await call("GET", "/api/projects/demo/work?status=")).status).toBe(200);
+    expect((await call("GET", "/api/projects/demo/work?status=sleeping")).status).toBe(400);
     expect((await call("GET", "/api/projects/nope/work")).status).toBe(404);
   });
 
   it("creates a work item by hand as the owner, always with a manual source", async () => {
-    const res = await call("POST", "/api/projects/mike/work", { title: " Export to CSV ", intent: "People ask for it." });
+    const res = await call("POST", "/api/projects/demo/work", { title: " Export to CSV ", intent: "People ask for it." });
     expect(res.status).toBe(201);
     const { item } = await res.json();
     expect(item.status).toBe("new");
     expect(item.source).toEqual({ type: "manual" });
     expect(lastCall("createWorkItem")!.args).toEqual([
-      "mike",
+      "demo",
       { title: "Export to CSV", intent: "People ask for it." },
       OWNER,
     ]);
 
-    expect((await call("POST", "/api/projects/mike/work", { title: "No intent" })).status).toBe(400);
-    expect((await call("POST", "/api/projects/mike/work", { title: " ", intent: "x" })).status).toBe(400);
-    const forged = await call("POST", "/api/projects/mike/work", {
+    expect((await call("POST", "/api/projects/demo/work", { title: "No intent" })).status).toBe(400);
+    expect((await call("POST", "/api/projects/demo/work", { title: " ", intent: "x" })).status).toBe(400);
+    const forged = await call("POST", "/api/projects/demo/work", {
       title: "T",
       intent: "I",
       source: { type: "github-issue", repo: "a/b", number: 1, url: "u", labels: [] },
@@ -824,30 +825,30 @@ describe("policy pass, work items and Shape", () => {
   });
 
   it("returns a work item with its accepted spec or its spec under review", async () => {
-    const plain = await (await call("GET", "/api/projects/mike/work/w-issue")).json();
+    const plain = await (await call("GET", "/api/projects/demo/work/w-issue")).json();
     expect(plain.item.source.number).toBe(12);
     expect(plain.spec).toBeUndefined();
     expect(plain.specItem).toBeUndefined();
 
-    const reviewing = await (await call("GET", "/api/projects/mike/work/w-review")).json();
+    const reviewing = await (await call("GET", "/api/projects/demo/work/w-review")).json();
     expect(reviewing.specItem.id).toBe("q-spec");
     expect(reviewing.specItem.payload.workItemId).toBe("w-review");
 
     const ready = await (await call("GET", "/api/projects/shipyard/work/w-ship")).json();
     expect(ready.spec.acceptanceCriteria).toEqual(["It works."]);
 
-    expect((await call("GET", "/api/projects/mike/work/w-nope")).status).toBe(404);
+    expect((await call("GET", "/api/projects/demo/work/w-nope")).status).toBe(404);
   });
 
   it("still returns a work item whose spec review item has gone", async () => {
     core.work.find((w) => w.id === "w-review")!.specItemId = "q-missing";
-    const res = await call("GET", "/api/projects/mike/work/w-review");
+    const res = await call("GET", "/api/projects/demo/work/w-review");
     expect(res.status).toBe(200);
     expect((await res.json()).specItem).toBeUndefined();
   });
 
   it("drops a work item with a reason, as the owner", async () => {
-    const url = "/api/projects/mike/work/w-issue/drop";
+    const url = "/api/projects/demo/work/w-issue/drop";
     expect((await call("POST", url)).status).toBe(400);
     expect((await call("POST", url, { reason: "  " })).status).toBe(400);
     expect(lastCall("dropWorkItem")).toBeUndefined();
@@ -855,8 +856,8 @@ describe("policy pass, work items and Shape", () => {
     const res = await call("POST", url, { reason: "Duplicate of #9." });
     expect(res.status).toBe(200);
     expect((await res.json()).item.status).toBe("dropped");
-    expect(lastCall("dropWorkItem")!.args).toEqual(["mike", "w-issue", { reason: "Duplicate of #9." }, OWNER]);
-    expect((await call("POST", "/api/projects/mike/work/w-done/drop", { reason: "r" })).status).toBe(409);
+    expect(lastCall("dropWorkItem")!.args).toEqual(["demo", "w-issue", { reason: "Duplicate of #9." }, OWNER]);
+    expect((await call("POST", "/api/projects/demo/work/w-done/drop", { reason: "r" })).status).toBe(409);
   });
 
   it("reshapes a ready work item with instructions and a budget, as the owner", async () => {
@@ -874,49 +875,49 @@ describe("policy pass, work items and Shape", () => {
     expect(body.job).toMatchObject({ type: "shape", params: { workItemId: "w-ship", reshape: "Use CSV." } });
     expect(body.item.status).toBe("new");
     expect(lastCall("reshapeWorkItem")!.args).toEqual(["shipyard", "w-ship", { instructions: "Use CSV.", budgetUsd: 2 }, OWNER]);
-    expect((await call("POST", "/api/projects/mike/work/w-done/reshape", { instructions: "r", budgetUsd: 1 })).status).toBe(409);
+    expect((await call("POST", "/api/projects/demo/work/w-done/reshape", { instructions: "r", budgetUsd: 1 })).status).toBe(409);
   });
 
   it("reads a work item's issue again, as the owner", async () => {
-    const res = await call("POST", "/api/projects/mike/work/w-issue/reread");
+    const res = await call("POST", "/api/projects/demo/work/w-issue/reread");
     expect(res.status).toBe(200);
     expect((await res.json()).changed).toBe(false);
-    expect(lastCall("rereadIssue")!.args).toEqual(["mike", "w-issue", OWNER]);
-    expect((await call("POST", "/api/projects/mike/work/w-done/reread")).status).toBe(400);
+    expect(lastCall("rereadIssue")!.args).toEqual(["demo", "w-issue", OWNER]);
+    expect((await call("POST", "/api/projects/demo/work/w-done/reread")).status).toBe(400);
   });
 
   it("serves a work item's stored image with its checked type, and nothing it does not list", async () => {
     core.work.find((w) => w.id === "w-issue")!.images = [{ file: "abc.png", link: "https://github.com/user-attachments/assets/x", type: "image/png" }];
-    const res = await call("GET", "/api/projects/mike/work/w-issue/images/abc.png");
+    const res = await call("GET", "/api/projects/demo/work/w-issue/images/abc.png");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("image/png");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     expect(new Uint8Array(await res.arrayBuffer()).slice(0, 4)).toEqual(new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
-    expect(lastCall("getWorkImage")!.args).toEqual(["mike", "w-issue", "abc.png"]);
-    expect((await call("GET", "/api/projects/mike/work/w-issue/images/item.md")).status).toBe(404);
+    expect(lastCall("getWorkImage")!.args).toEqual(["demo", "w-issue", "abc.png"]);
+    expect((await call("GET", "/api/projects/demo/work/w-issue/images/item.md")).status).toBe(404);
   });
 
   it("serves a kept screenshot only to the owner, with its stored type and nosniff", async () => {
-    const url = "/api/projects/mike/work/w-issue/proof/job-proof/01.webp";
+    const url = "/api/projects/demo/work/w-issue/proof/job-proof/01.webp";
     expect((await call("GET", url, undefined, null)).status).toBe(401);
     expect((await call("GET", url, undefined, MANAGER_TOKEN)).status).toBe(401);
     const res = await call("GET", url);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("image/webp");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(lastCall("getProofImage")!.args).toEqual(["mike", "w-issue", "job-proof", "01.webp"]);
-    expect((await call("GET", "/api/projects/mike/work/w-issue/proof/job-proof/item.md")).status).toBe(404);
+    expect(lastCall("getProofImage")!.args).toEqual(["demo", "w-issue", "job-proof", "01.webp"]);
+    expect((await call("GET", "/api/projects/demo/work/w-issue/proof/job-proof/item.md")).status).toBe(404);
   });
 
   it("starts an intake job with no budget", async () => {
-    const res = await call("POST", "/api/projects/mike/jobs", { type: "intake" });
+    const res = await call("POST", "/api/projects/demo/jobs", { type: "intake" });
     expect(res.status).toBe(202);
     expect((await res.json()).job).toMatchObject({ type: "intake", budgetUsd: 0 });
-    expect(lastCall("startJob")!.args).toEqual([{ projectId: "mike", type: "intake" }, OWNER]);
+    expect(lastCall("startJob")!.args).toEqual([{ projectId: "demo", type: "intake" }, OWNER]);
   });
 
   it("passes params through when starting a shape job, and leaves the rules to the core", async () => {
-    const res = await call("POST", "/api/projects/mike/jobs", {
+    const res = await call("POST", "/api/projects/demo/jobs", {
       type: "shape",
       budgetUsd: 2,
       params: { workItemId: "w-issue" },
@@ -924,27 +925,27 @@ describe("policy pass, work items and Shape", () => {
     expect(res.status).toBe(202);
     expect((await res.json()).job.params).toEqual({ workItemId: "w-issue" });
     expect(lastCall("startJob")!.args[0]).toEqual({
-      projectId: "mike",
+      projectId: "demo",
       type: "shape",
       budgetUsd: 2,
       params: { workItemId: "w-issue" },
     });
 
     core.jobs.length = 0;
-    expect((await call("POST", "/api/projects/mike/jobs", { type: "shape", budgetUsd: 2 })).status).toBe(400);
-    expect((await call("POST", "/api/projects/mike/jobs", { type: "shape", params: { workItemId: "w-issue" } })).status).toBe(400);
+    expect((await call("POST", "/api/projects/demo/jobs", { type: "shape", budgetUsd: 2 })).status).toBe(400);
+    expect((await call("POST", "/api/projects/demo/jobs", { type: "shape", params: { workItemId: "w-issue" } })).status).toBe(400);
     expect(
-      (await call("POST", "/api/projects/mike/jobs", { type: "shape", budgetUsd: 2, params: { workItemId: "w-done" } })).status,
+      (await call("POST", "/api/projects/demo/jobs", { type: "shape", budgetUsd: 2, params: { workItemId: "w-done" } })).status,
     ).toBe(409);
-    expect((await call("POST", "/api/projects/mike/jobs", { type: "relearn-policy", budgetUsd: 1 })).status).toBe(202);
+    expect((await call("POST", "/api/projects/demo/jobs", { type: "relearn-policy", budgetUsd: 1 })).status).toBe(202);
     expect((await call("POST", "/api/projects/shipyard/jobs", { type: "relearn-policy", budgetUsd: -1 })).status).toBe(400);
     expect((await call("POST", "/api/projects/shipyard/jobs", { type: "intake", params: "nope" })).status).toBe(400);
   });
 
   it("never lets an agent token update a project or touch work items", async () => {
-    expect((await call("PATCH", "/api/projects/mike", { name: "X" }, MANAGER_TOKEN)).status).toBe(401);
-    expect((await call("POST", "/api/projects/mike/work", { title: "T", intent: "I" }, MANAGER_TOKEN)).status).toBe(401);
-    expect((await call("POST", "/api/projects/mike/work/w-issue/drop", { reason: "r" }, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("PATCH", "/api/projects/demo", { name: "X" }, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("POST", "/api/projects/demo/work", { title: "T", intent: "I" }, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("POST", "/api/projects/demo/work/w-issue/drop", { reason: "r" }, MANAGER_TOKEN)).status).toBe(401);
     expect(core.calls).toHaveLength(0);
   });
 });
@@ -1117,8 +1118,8 @@ describe("build under tiers", () => {
     expect((await started.json()).job.type).toBe("build");
     expect(lastCall("startJob")!.args).toEqual([{ projectId: "shipyard", ...body }, OWNER]);
 
-    core.projects.get("mike")!.mode.access = "act";
-    const notReady = await call("POST", "/api/projects/mike/jobs", { type: "build", budgetUsd: 3, params: { workItemId: "w-issue" } });
+    core.projects.get("demo")!.mode.access = "act";
+    const notReady = await call("POST", "/api/projects/demo/jobs", { type: "build", budgetUsd: 3, params: { workItemId: "w-issue" } });
     expect(notReady.status).toBe(409);
   });
 
@@ -1135,7 +1136,7 @@ describe("build under tiers", () => {
     expect(gone.status).toBe(200);
     expect((await gone.json()).changeItem).toBeUndefined();
 
-    expect((await (await call("GET", "/api/projects/mike/work/w-issue")).json()).changeItem).toBeUndefined();
+    expect((await (await call("GET", "/api/projects/demo/work/w-issue")).json()).changeItem).toBeUndefined();
   });
 
   it("decides a change as the owner and passes a conflict from the merge through in full", async () => {
@@ -1294,21 +1295,21 @@ describe("the review pipeline", () => {
 
 describe("setting a code area's tier", () => {
   it("sets the tier as the owner and returns the policy", async () => {
-    const res = await call("POST", "/api/projects/mike/areas/backend/tier", { to: 1, note: "Well tested." });
+    const res = await call("POST", "/api/projects/demo/areas/backend/tier", { to: 1, note: "Well tested." });
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.policy.codeAreas.find((a: { id: string }) => a.id === "backend").tierInEffect).toBe(1);
-    expect(lastCall("setAreaTier")!.args).toEqual(["mike", "backend", 1, "Well tested.", OWNER]);
+    expect(lastCall("setAreaTier")!.args).toEqual(["demo", "backend", 1, "Well tested.", OWNER]);
   });
 
   it("passes no note when none is given", async () => {
-    expect((await call("POST", "/api/projects/mike/areas/billing/tier", { to: 2 })).status).toBe(200);
-    expect(lastCall("setAreaTier")!.args).toEqual(["mike", "billing", 2, undefined, OWNER]);
+    expect((await call("POST", "/api/projects/demo/areas/billing/tier", { to: 2 })).status).toBe(200);
+    expect(lastCall("setAreaTier")!.args).toEqual(["demo", "billing", 2, undefined, OWNER]);
   });
 
   it("refuses an agent token without calling the core", async () => {
     for (const token of [MANAGER_TOKEN, null]) {
-      const res = await call("POST", "/api/projects/mike/areas/backend/tier", { to: 1 }, token);
+      const res = await call("POST", "/api/projects/demo/areas/backend/tier", { to: 1 }, token);
       expect(res.status).toBe(401);
     }
     expect(lastCall("setAreaTier")).toBeUndefined();
@@ -1316,12 +1317,12 @@ describe("setting a code area's tier", () => {
 
   it("returns 400 for a tier outside 0 to 3 or an unknown area", async () => {
     for (const to of [-1, 4, 1.5, "2"]) {
-      const res = await call("POST", "/api/projects/mike/areas/backend/tier", { to });
+      const res = await call("POST", "/api/projects/demo/areas/backend/tier", { to });
       expect(res.status, String(to)).toBe(400);
       expect((await res.json()).error.code).toBe("invalid");
     }
     expect(lastCall("setAreaTier")).toBeUndefined();
-    const unknown = await call("POST", "/api/projects/mike/areas/ghost/tier", { to: 2 });
+    const unknown = await call("POST", "/api/projects/demo/areas/ghost/tier", { to: 2 });
     expect(unknown.status).toBe(400);
     expect((await unknown.json()).error.code).toBe("invalid");
   });
@@ -1335,23 +1336,23 @@ describe("files in no area", () => {
   });
 
   it("returns an empty list with a reason for a project without a checkout", async () => {
-    const res = await call("GET", "/api/projects/mike/unmapped-files");
+    const res = await call("GET", "/api/projects/demo/unmapped-files");
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body).toMatchObject({ files: [], total: 0 });
     expect(body.reason).toContain("checkout");
-    expect(lastCall("unmappedFiles")!.args).toEqual(["mike"]);
+    expect(lastCall("unmappedFiles")!.args).toEqual(["demo"]);
   });
 
   it("returns the files and the total for a project with a checkout", async () => {
-    core.projects.get("mike")!.repo = { path: "/tmp/mike" };
-    const body = await (await call("GET", "/api/projects/mike/unmapped-files")).json();
+    core.projects.get("demo")!.repo = { path: "/tmp/demo" };
+    const body = await (await call("GET", "/api/projects/demo/unmapped-files")).json();
     expect(body).toEqual({ files: [{ path: "src/schemas.ts", suggestedAreaId: "backend" }, { path: "notes.txt" }], total: 2 });
   });
 
   it("refuses an agent token without calling the core", async () => {
     for (const token of [MANAGER_TOKEN, null]) {
-      const res = await call("GET", "/api/projects/mike/unmapped-files", undefined, token);
+      const res = await call("GET", "/api/projects/demo/unmapped-files", undefined, token);
       expect(res.status).toBe(401);
     }
     expect(lastCall("unmappedFiles")).toBeUndefined();
@@ -1360,16 +1361,16 @@ describe("files in no area", () => {
 
 describe("setting a code area's paths", () => {
   it("sets the paths as the owner and returns the policy", async () => {
-    const res = await call("POST", "/api/projects/mike/areas/backend/paths", { paths: ["src/**", " lib/x.ts "] });
+    const res = await call("POST", "/api/projects/demo/areas/backend/paths", { paths: ["src/**", " lib/x.ts "] });
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.policy.codeAreas.find((a: { id: string }) => a.id === "backend").paths).toEqual(["src/**", "lib/x.ts"]);
-    expect(lastCall("setAreaPaths")!.args).toEqual(["mike", "backend", ["src/**", "lib/x.ts"], OWNER]);
+    expect(lastCall("setAreaPaths")!.args).toEqual(["demo", "backend", ["src/**", "lib/x.ts"], OWNER]);
   });
 
   it("refuses an agent token without calling the core", async () => {
     for (const token of [MANAGER_TOKEN, null]) {
-      const res = await call("POST", "/api/projects/mike/areas/backend/paths", { paths: ["src/**"] }, token);
+      const res = await call("POST", "/api/projects/demo/areas/backend/paths", { paths: ["src/**"] }, token);
       expect(res.status).toBe(401);
     }
     expect(lastCall("setAreaPaths")).toBeUndefined();
@@ -1377,11 +1378,11 @@ describe("setting a code area's paths", () => {
 
   it("returns 400 for no paths, an empty path or a path outside the repository", async () => {
     for (const paths of [[], [""], ["  "], "src/**"]) {
-      const res = await call("POST", "/api/projects/mike/areas/backend/paths", { paths });
+      const res = await call("POST", "/api/projects/demo/areas/backend/paths", { paths });
       expect(res.status, JSON.stringify(paths)).toBe(400);
     }
     expect(lastCall("setAreaPaths")).toBeUndefined();
-    const escaping = await call("POST", "/api/projects/mike/areas/backend/paths", { paths: ["../outside"] });
+    const escaping = await call("POST", "/api/projects/demo/areas/backend/paths", { paths: ["../outside"] });
     expect(escaping.status).toBe(400);
     expect((await escaping.json()).error.code).toBe("invalid");
   });
@@ -1389,22 +1390,22 @@ describe("setting a code area's paths", () => {
 
 describe("updating a checkout", () => {
   it("passes discardLocal as the owner and returns what happened", async () => {
-    const res = await call("POST", "/api/projects/mike/checkout", { discardLocal: true });
+    const res = await call("POST", "/api/projects/demo/checkout", { discardLocal: true });
     expect(res.status).toBe(200);
     expect((await res.json()).checkout).toMatchObject({ branch: "main", reset: true });
-    expect(lastCall("updateCheckout")!.args).toEqual(["mike", { discardLocal: true }, OWNER]);
-    expect((await call("POST", "/api/projects/mike/checkout")).status).toBe(200);
-    expect(lastCall("updateCheckout")!.args).toEqual(["mike", { discardLocal: undefined }, OWNER]);
+    expect(lastCall("updateCheckout")!.args).toEqual(["demo", { discardLocal: true }, OWNER]);
+    expect((await call("POST", "/api/projects/demo/checkout")).status).toBe(200);
+    expect(lastCall("updateCheckout")!.args).toEqual(["demo", { discardLocal: undefined }, OWNER]);
   });
 
   it("returns 400 for a discardLocal that is not a boolean, 409 while a job runs and 401 for an agent token", async () => {
-    expect((await call("POST", "/api/projects/mike/checkout", { discardLocal: "yes" })).status).toBe(400);
+    expect((await call("POST", "/api/projects/demo/checkout", { discardLocal: "yes" })).status).toBe(400);
     core.jobs.push({ ...core.jobs[0]!, id: "job-busy", status: "queued" });
-    const busy = await call("POST", "/api/projects/mike/checkout", {});
+    const busy = await call("POST", "/api/projects/demo/checkout", {});
     expect(busy.status).toBe(409);
     expect((await busy.json()).error.code).toBe("conflict");
     const calls = core.calls.length;
-    expect((await call("POST", "/api/projects/mike/checkout", {}, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("POST", "/api/projects/demo/checkout", {}, MANAGER_TOKEN)).status).toBe(401);
     expect(core.calls.length).toBe(calls);
   });
 });
@@ -1467,14 +1468,14 @@ describe("guides", () => {
     expect((await checked.json()).message).toMatch(/Nothing changed/);
     expect(lastCall("checkGuideUpdate")!.args).toEqual(["ponytail", OWNER]);
 
-    const set = await call("PUT", "/api/projects/mike/guides", { build: ["ponytail"] });
+    const set = await call("PUT", "/api/projects/demo/guides", { build: ["ponytail"] });
     expect(set.status).toBe(200);
     expect((await set.json()).project.guides).toEqual({ build: ["ponytail"] });
-    expect(lastCall("setProjectGuides")!.args).toEqual(["mike", { build: ["ponytail"] }, OWNER]);
+    expect(lastCall("setProjectGuides")!.args).toEqual(["demo", { build: ["ponytail"] }, OWNER]);
 
     expect((await call("DELETE", "/api/guides/ponytail")).status).toBe(204);
     expect(lastCall("removeGuide")!.args).toEqual(["ponytail", OWNER]);
-    expect(core.projects.get("mike")!.guides?.build).toEqual([]);
+    expect(core.projects.get("demo")!.guides?.build).toEqual([]);
     expect(core.projects.get("shipyard")!.guides?.build).toEqual([]);
   });
 
@@ -1535,18 +1536,18 @@ describe("project secrets", () => {
           ...(body ? { body: JSON.stringify(body) } : {}),
         });
       await mkdir(path.join(dir, "repo"));
-      await real.createProject({ id: "mike", name: "Mike", owner: { name: "Owner" }, entry: "relearn", repo: { path: path.join(dir, "repo") } }, OWNER as never);
+      await real.createProject({ id: "demo", name: "Demo", owner: { name: "Owner" }, entry: "relearn", repo: { path: path.join(dir, "repo") } }, OWNER as never);
 
-      const refused = await send("PUT", "/api/projects/mike/secrets/API_TEST_KEY", { value: "s3cr3t-value-123" });
+      const refused = await send("PUT", "/api/projects/demo/secrets/API_TEST_KEY", { value: "s3cr3t-value-123" });
       expect(refused.status).toBe(409);
       expect((await refused.json()).error.message).toMatch(/sandbox/);
-      await real.updateProject("mike", { sandbox: { enabled: true, allowedDomains: [] } }, OWNER as never);
-      expect((await send("PUT", "/api/projects/mike/secrets/API_TEST_KEY", { value: "s3cr3t-value-123" })).status).toBe(200);
-      const short = await send("PUT", "/api/projects/mike/secrets/OTHER", { value: "short" });
+      await real.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [] } }, OWNER as never);
+      expect((await send("PUT", "/api/projects/demo/secrets/API_TEST_KEY", { value: "s3cr3t-value-123" })).status).toBe(200);
+      const short = await send("PUT", "/api/projects/demo/secrets/OTHER", { value: "short" });
       expect(short.status).toBe(400);
 
       const texts: string[] = [];
-      for (const url of ["/api/projects/mike/secrets", "/api/projects/mike", "/api/projects", "/api/jobs", "/api/activity?projectId=mike"]) {
+      for (const url of ["/api/projects/demo/secrets", "/api/projects/demo", "/api/projects", "/api/jobs", "/api/activity?projectId=demo"]) {
         const res = await send("GET", url);
         expect(res.status).toBe(200);
         texts.push(await res.text());
@@ -1664,5 +1665,60 @@ describe("flow metrics", () => {
       expect((await res.json()).error.code).toBe("unauthorized");
     }
     expect(core.calls).toHaveLength(0);
+  });
+});
+
+describe("readConfig folders", () => {
+  let home: string;
+  beforeEach(async () => {
+    home = await mkdtemp(path.join(os.tmpdir(), "shipyard-home-"));
+  });
+  afterEach(async () => {
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const YARD_MESSAGE = "A yard exists at ~/playground/shipyard-yard, which is no longer the default. Set SHIPYARD_YARD to keep using it.";
+  const CHECKOUTS_MESSAGE =
+    "A checkouts folder exists at ~/playground/shipyard-checkouts, which is no longer the default. Set SHIPYARD_CHECKOUTS to keep using it.";
+
+  it("defaults to ~/.shipyard/yard and ~/.shipyard/checkouts, creating nothing", async () => {
+    const config = readConfig({}, home);
+    expect(config.yardPath).toBe(path.join(home, ".shipyard/yard"));
+    expect(config.checkoutsRoot).toBe(path.join(home, ".shipyard/checkouts"));
+    expect(await readdir(home)).toEqual([]);
+  });
+
+  it("refuses to start when only the legacy yard exists", async () => {
+    await mkdir(path.join(home, "playground/shipyard-yard"), { recursive: true });
+    expect(() => readConfig({}, home)).toThrow(new Error(YARD_MESSAGE));
+  });
+
+  it("refuses to start when only the legacy checkouts folder exists", async () => {
+    await mkdir(path.join(home, "playground/shipyard-checkouts"), { recursive: true });
+    expect(() => readConfig({}, home)).toThrow(new Error(CHECKOUTS_MESSAGE));
+  });
+
+  it("reports both legacy folders at once", async () => {
+    await mkdir(path.join(home, "playground/shipyard-yard"), { recursive: true });
+    await mkdir(path.join(home, "playground/shipyard-checkouts"), { recursive: true });
+    expect(() => readConfig({}, home)).toThrow(new Error(`${YARD_MESSAGE}\n${CHECKOUTS_MESSAGE}`));
+  });
+
+  it("starts with the new default once it exists, even beside a legacy folder", async () => {
+    await mkdir(path.join(home, "playground/shipyard-yard"), { recursive: true });
+    await mkdir(path.join(home, ".shipyard/yard"), { recursive: true });
+    expect(readConfig({}, home).yardPath).toBe(path.join(home, ".shipyard/yard"));
+  });
+
+  it("uses the variables when set, whatever folders exist", async () => {
+    await mkdir(path.join(home, "playground/shipyard-yard"), { recursive: true });
+    await mkdir(path.join(home, "playground/shipyard-checkouts"), { recursive: true });
+    const config = readConfig({ SHIPYARD_YARD: "~/playground/shipyard-yard", SHIPYARD_CHECKOUTS: "/srv/clones" }, home);
+    expect(config.yardPath).toBe(path.join(home, "playground/shipyard-yard"));
+    expect(config.checkoutsRoot).toBe("/srv/clones");
+  });
+
+  it("still refuses a checkouts folder inside the yard", () => {
+    expect(() => readConfig({ SHIPYARD_YARD: "/srv/yard", SHIPYARD_CHECKOUTS: "/srv/yard/clones" }, home)).toThrow(/outside the yard/);
   });
 });

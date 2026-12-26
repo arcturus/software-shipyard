@@ -135,8 +135,8 @@ Environment variables, read when the server starts:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SHIPYARD_YARD` | `~/playground/shipyard-yard` | Where the private yard lives |
-| `SHIPYARD_CHECKOUTS` | `~/playground/shipyard-checkouts` | Where projects are cloned, as `<folder>/<id>`. Must be outside the yard |
+| `SHIPYARD_YARD` | `~/.shipyard/yard` | Where the private yard lives. When unset, the server refuses to start if this default is missing but the folder earlier versions used exists, and names the variable to set |
+| `SHIPYARD_CHECKOUTS` | `~/.shipyard/checkouts` | Where projects are cloned, as `<folder>/<id>`. Must be outside the yard. Same refusal as `SHIPYARD_YARD` |
 | `SHIPYARD_PORT` | `4780` | Port |
 | `SHIPYARD_HOST` | `127.0.0.1` | Address to listen on |
 | `SHIPYARD_YARD_PUSH` | on | Pushes the yard to its `origin` remote after each commit, as a backup. `off` disables it |

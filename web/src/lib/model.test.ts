@@ -46,7 +46,7 @@ describe("totalSpentUsd", () => {
 });
 
 describe("canRereadIssue", () => {
-  const issue = { type: "github-issue" as const, repo: "acme/mike", number: 7, url: "u", labels: [] };
+  const issue = { type: "github-issue" as const, repo: "acme/demo", number: 7, url: "u", labels: [] };
   it("offers the reread for a GitHub issue work item, not a manual one, and not once it is done or dropped", () => {
     expect(canRereadIssue({ source: issue, status: "new" })).toBe(true);
     expect(canRereadIssue({ source: issue, status: "ready" })).toBe(true);
