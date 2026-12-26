@@ -1,0 +1,20 @@
+services:
+  shipyard:
+    build: .
+    ports:
+      # Loopback only: the shipyard speaks plain HTTP and the tokens are its only protection.
+      - "127.0.0.1:4780:4780"
+    environment:
+      SHIPYARD_WORKER: ${SHIPYARD_WORKER:-fake}
+      # Claude: an API key, or the read-only ~/.claude mount below.
+      # ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      # GitHub: a token, or the ~/.config/gh mount below.
+      # GH_TOKEN: ${GH_TOKEN}
+    volumes:
+      # The yard, its tokens and the checkouts. Without this volume they are lost with the container.
+      - shipyard-data:/data
+      # - ~/.claude:/home/shipyard/.claude:ro
+      # - ~/.config/gh:/home/shipyard/.config/gh
+
+volumes:
+  shipyard-data:
