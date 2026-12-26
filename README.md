@@ -117,6 +117,8 @@ On start the server prints:
 - the web app's address, which carries your owner token;
 - the MCP endpoint, with the command to add it to Claude Code.
 
+Then it runs the setup check in the background and prints one line per check: Node, `git`, `gh` and its login, whether `gh` can upload pictures, the Claude login of the Claude Code the worker runs, the sandbox tools, a browser for screenshots and the built web app. Under each check that is not ok it says what to run, such as `gh auth login`. The **Setup** page of the web app shows the same list, with a **Check again** button and each project's GitHub read and push access, and every page shows a banner while a required check is missing. No check can stop the server from starting, and none prints or keeps an email address, a token or a key.
+
 > [!TIP]
 > Set `SHIPYARD_WORKER=fake` to try the whole flow without spending anything on agents.
 

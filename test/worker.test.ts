@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { DELETE_TOOL, FETCH_TOOL, claudeOptions, createClaudeWorker, describeToolUse, readOnlyGate, writeGate } from "../src/worker/claude.js";
+import { DELETE_TOOL, FETCH_TOOL, claudeOptions, createClaudeWorker, describeToolUse, readOnlyGate, withClaudeLoginHint, writeGate } from "../src/worker/claude.js";
 import { createFakeWorker, FAKE_RELEARN_MAP_OUTPUT, fakeBuildText, fakeShapeOutput } from "../src/worker/fake.js";
 import { checkReadPath, deleteFile } from "../src/worker/paths.js";
 import {
@@ -49,6 +49,14 @@ const task = (overrides: Partial<WorkerTask> = {}): WorkerTask => ({
   outputSchema: { type: "object" },
   budgetUsd: 1,
   ...overrides,
+});
+
+describe("a Claude login failure", () => {
+  it("names the command to sign in and keeps the SDK's own words; other errors are left as they were", () => {
+    const raw = "Not logged in · Please run /login";
+    expect(withClaudeLoginHint(raw)).toMatch(/^Claude Code is not signed in: run `claude auth login`.*Not logged in · Please run \/login$/);
+    expect(withClaudeLoginHint("Rate limited")).toBe("Rate limited");
+  });
 });
 
 describe("fake worker", () => {

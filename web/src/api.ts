@@ -40,6 +40,7 @@ import type {
   WorkStatus,
 } from "../../src/core/types";
 import type { MetricsDays, ProjectMetrics } from "../../src/server/metrics";
+import type { SetupReport } from "../../src/server/setup";
 
 const TOKEN_KEY = "shipyard.ownerToken";
 export const UNAUTHORIZED_EVENT = "shipyard:unauthorized";
@@ -424,6 +425,11 @@ export const api = {
     request<{ item?: QueueItem; message: string }>("POST", `/api/guides/${enc(guideId)}/check`),
   /** Removes the guide from the yard and from every project that used it. */
   removeGuide: (guideId: string) => request<void>("DELETE", `/api/guides/${enc(guideId)}`),
+  /** The latest results of the setup check, kept in the server's memory. */
+  getSetup: () => request<{ setup: SetupReport }>("GET", "/api/setup").then((r) => r.setup),
+  /** Runs the setup check again: every check, or with a project only that project's read and push checks. */
+  checkSetup: (projectId?: string) =>
+    request<{ setup: SetupReport }>("POST", "/api/setup/check", projectId ? { projectId } : {}).then((r) => r.setup),
   /** The shipyard's own settings: the hosts every project's agents get. */
   getShipyardSettings: () => request<{ settings: ShipyardSettings }>("GET", "/api/shipyard/settings").then((r) => r.settings),
   /** Replaces the shipyard's hosts. Owner only; the core checks each host. */

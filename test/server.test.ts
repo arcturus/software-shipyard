@@ -1,14 +1,15 @@
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCore, shutdownCore } from "../src/core/index.js";
 import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { createApp } from "../src/server/app.js";
 import { readConfig } from "../src/server/main.js";
+import { createSetupService, runProjectChecks, runSetupChecks, type SetupCheck, type SetupExec } from "../src/server/setup.js";
 import { createFakeWorker } from "../src/worker/fake.js";
 import { loadOrCreateTokens, tokensPath } from "../src/server/tokens.js";
-import { NOW, MANAGER_TOKEN, OWNER_TOKEN, TOKENS, seedChange, seedGuide, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
+import { makeProject, NOW, MANAGER_TOKEN, OWNER_TOKEN, TOKENS, seedChange, seedGuide, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
 
 const OWNER = { kind: "human", id: "owner", via: "web" };
 
@@ -1768,5 +1769,106 @@ describe("readConfig public URL", () => {
     expect(() => readConfig({ SHIPYARD_PUBLIC_URL: value }, home)).toThrow(
       new Error(`SHIPYARD_PUBLIC_URL must be an http(s) URL, got "${value}".`),
     );
+  });
+});
+
+describe("setup check", () => {
+  const EMAIL = "someone@example.com";
+  const GH_TOKEN = "gho_abcdefghijklmnopqrstuvwxyz0123456789";
+  /** Answers like a machine where everything is signed in, with an email and a token in the tools' own output. */
+  const signedIn: SetupExec = async (file, args) => {
+    if (file === "gh" && args[0] === "auth") return { code: 0, stdout: "", stderr: `Logged in to github.com account ${EMAIL}\n  Token: ${GH_TOKEN}` };
+    if (file === "gh" && args[0] === "pr") return { code: 0, stdout: "  -F, --body-file file\n      --attach file", stderr: "" };
+    if (file === "gh" && args[0] === "repo") return { code: 0, stdout: JSON.stringify({ viewerPermission: "READ" }), stderr: "" };
+    if (file === "claude") return { code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: "claude.ai", email: EMAIL, orgName: "Acme" }), stderr: "" };
+    return { code: 0, stdout: `${file} version 1`, stderr: "" };
+  };
+  const base = { env: { PATH: "" }, workerName: "claude", githubWrite: true, projects: [], exec: signedIn, claudePath: "claude" };
+  const byName = (checks: SetupCheck[], name: string) => checks.find((check) => check.name === name)!;
+
+  it("reports both gh checks as missing with the reason when gh is not installed, and never throws", async () => {
+    const noGh: SetupExec = async (file, args) => {
+      if (file === "gh") throw new Error("gh could not be run (ENOENT)");
+      return signedIn(file, args);
+    };
+    const checks = await runSetupChecks({ ...base, exec: noGh });
+    for (const name of ["gh installed", "gh signed in"]) {
+      expect(byName(checks, name)).toMatchObject({ state: "missing", required: true, found: expect.stringContaining("ENOENT") });
+      expect(byName(checks, name).todo).toContain("gh auth login");
+    }
+    // Every command failing still gives a report, so the server's background check cannot stop it.
+    const broken = createSetupService({ ...base, exec: async () => Promise.reject(new Error("nothing runs")), listProjects: async () => [] });
+    const report = await broken.check(false);
+    expect(report.checkedAt).toBeDefined();
+    expect(byName(report.checks, "git installed").state).toBe("missing");
+  });
+
+  it("skips the Claude check for the fake worker, saying it needs no login and spends nothing", async () => {
+    const claude = byName(await runSetupChecks({ ...base, workerName: "fake" }), "Claude signed in");
+    expect(claude).toMatchObject({ state: "skipped", required: false });
+    expect(claude.found).toMatch(/fake worker.*needs no login and spends nothing/);
+  });
+
+  it("does not require gh when GitHub writing is off and no project uses GitHub", async () => {
+    const off = await runSetupChecks({ ...base, githubWrite: false, projects: [makeProject("demo")] });
+    expect(byName(off, "gh installed").required).toBe(false);
+    expect(byName(off, "gh signed in").required).toBe(false);
+    const signal = { ...makeProject("demo"), signals: [{ kind: "github" as const, ref: "acme/demo" }] };
+    expect(byName(await runSetupChecks({ ...base, githubWrite: false, projects: [signal] }), "gh signed in").required).toBe(true);
+  });
+
+  it("reports a check whose command never returns as missing after 10 seconds", async () => {
+    vi.useFakeTimers();
+    try {
+      const hanging: SetupExec = (file, args) => (file === "git" ? new Promise(() => {}) : signedIn(file, args));
+      const pending = runSetupChecks({ ...base, exec: hanging });
+      await vi.advanceTimersByTimeAsync(10_000);
+      const git = byName(await pending, "git installed");
+      expect(git).toMatchObject({ state: "missing", required: true });
+      expect(git.found).toMatch(/timed out.*10 seconds/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports a missing push check for a project in act mode whose login cannot push", async () => {
+    const project = { ...makeProject("demo"), repo: { remote: "https://github.com/acme/demo.git" }, mode: { storage: "overlay" as const, access: "act" as const } };
+    const [read, push] = await runProjectChecks(project, signedIn);
+    expect(read).toMatchObject({ name: "Read acme/demo", state: "ok" });
+    expect(push).toMatchObject({ name: "Push to acme/demo", state: "missing", required: true });
+    // In observe mode nothing is pushed; with write access the check passes.
+    expect((await runProjectChecks({ ...project, mode: { ...project.mode, access: "observe" } }, signedIn))[1]!.state).toBe("skipped");
+    const writer: SetupExec = async (file, args) => (args[0] === "repo" ? { code: 0, stdout: JSON.stringify({ viewerPermission: "WRITE" }), stderr: "" } : signedIn(file, args));
+    expect((await runProjectChecks(project, writer))[1]!.state).toBe("ok");
+    expect(await runProjectChecks(makeProject("local"), signedIn)).toEqual([]);
+  });
+
+  it("serves the results to the owner only, with no email address or token in them", async () => {
+    core.projects.set("demo", { ...core.projects.get("demo")!, repo: { remote: "git@github.com:acme/demo.git" }, mode: { storage: "overlay", access: "act" } });
+    const setup = createSetupService({ ...base, listProjects: () => core.listProjects() });
+    app = createApp({ core, tokens: TOKENS, setup });
+
+    for (const [method, url] of [["GET", "/api/setup"], ["POST", "/api/setup/check"]] as const) {
+      expect((await call(method, url, undefined, MANAGER_TOKEN)).status).toBe(401);
+      expect((await call(method, url, undefined, null)).status).toBe(401);
+    }
+    expect((await (await call("GET", "/api/setup")).json()).setup).toEqual({ checks: [], projects: [] });
+
+    const all = await call("POST", "/api/setup/check");
+    expect(all.status).toBe(200);
+    const text = await all.text();
+    expect(text).not.toContain(EMAIL);
+    expect(text).not.toContain(GH_TOKEN);
+    expect(text).not.toMatch(/[\w.+-]+@[\w-]+\.[\w.]+/);
+    const body = JSON.parse(text);
+    expect(byName(body.setup.checks, "Claude signed in")).toMatchObject({ state: "ok", found: "Claude Code is signed in (method: claude.ai)." });
+    expect(body.setup.projects).toEqual([{ projectId: "demo", name: "DEMO", checks: expect.any(Array) }]);
+    expect(byName(body.setup.projects[0].checks, "Push to acme/demo").state).toBe("missing");
+
+    // One project only, kept with the latest results.
+    const one = await (await call("POST", "/api/setup/check", { projectId: "demo" })).json();
+    expect(one.setup.projects[0].projectId).toBe("demo");
+    expect((await call("POST", "/api/setup/check", { projectId: "nope" })).status).toBe(404);
+    expect(JSON.stringify(await (await call("GET", "/api/setup")).json())).not.toContain(EMAIL);
   });
 });
