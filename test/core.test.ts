@@ -124,8 +124,8 @@ async function expectCode(promise: Promise<unknown>, code: string): Promise<void
   expect((error as ShipyardError).code).toBe(code);
 }
 
-async function makeProject(id = "mike"): Promise<void> {
-  await core.createProject({ id, name: "Mike", owner: { name: "Francisco" }, entry: "relearn", repo: { path: repoPath } }, owner);
+async function makeProject(id = "demo"): Promise<void> {
+  await core.createProject({ id, name: "Demo", owner: { name: "Ada" }, entry: "relearn", repo: { path: repoPath } }, owner);
 }
 
 async function waitForJob(jobId: string): Promise<Job> {
@@ -159,24 +159,24 @@ describe("yard", () => {
 
 describe("projects", () => {
   it("creates a project with defaults and a starting policy", async () => {
-    const project = await core.createProject({ id: "mike", name: "Mike", owner: { name: "Francisco" }, entry: "relearn" }, owner);
+    const project = await core.createProject({ id: "demo", name: "Demo", owner: { name: "Ada" }, entry: "relearn" }, owner);
     expect(project.mode).toEqual({ storage: "overlay", access: "observe" });
     expect(project.createdBy).toEqual(owner);
-    expect(fs.existsSync(path.join(yardPath, "projects/mike/project.yaml"))).toBe(true);
+    expect(fs.existsSync(path.join(yardPath, "projects/demo/project.yaml"))).toBe(true);
 
-    const policy = await core.getPolicy("mike");
+    const policy = await core.getPolicy("demo");
     expect(policy.codeAreas).toEqual([]);
     expect(policy.knowledgeAreas.find((area) => area.kind === "decision")).toMatchObject({ tierInEffect: 3, cap: 2 });
     expect(policy.knowledgeAreas.find((area) => area.kind === "system-map")).toMatchObject({ tierInEffect: 2, cap: 1 });
 
     expect(await core.listProjects()).toHaveLength(1);
-    expect((await core.getProject("mike")).name).toBe("Mike");
+    expect((await core.getProject("demo")).name).toBe("Demo");
   });
 
   it("refuses duplicate and invalid ids, and missing owners", async () => {
     await makeProject();
-    await expectCode(core.createProject({ id: "mike", name: "Again", owner: { name: "F" }, entry: "shape" }, owner), "conflict");
-    for (const id of ["Mike", "a", "-bad", "has space", "../etc"]) {
+    await expectCode(core.createProject({ id: "demo", name: "Again", owner: { name: "F" }, entry: "shape" }, owner), "conflict");
+    for (const id of ["Demo", "a", "-bad", "has space", "../etc"]) {
       await expectCode(core.createProject({ id, name: "X", owner: { name: "F" }, entry: "shape" }, owner), "invalid");
     }
     await expectCode(core.createProject({ id: "other", name: "X", owner: { name: " " }, entry: "shape" }, owner), "invalid");
@@ -189,41 +189,41 @@ describe("proposing", () => {
 
   it("sets the tier from the kind", async () => {
     const tiers: Record<string, number> = {};
-    tiers["system-map"] = (await core.propose("mike", { kind: "system-map", title: "Backend", body: "b" }, system)).tier;
-    tiers.decision = (await core.propose("mike", { kind: "decision", title: "Use SSE", body: "b" }, system)).tier;
-    tiers.incident = (await core.propose("mike", { kind: "incident", title: "Outage", body: "b" }, system)).tier;
-    tiers.drift = (await core.propose("mike", { kind: "drift", title: "README says GPT-4", body: "b" }, system)).tier;
-    tiers.budget = (await core.propose("mike", { kind: "budget", title: "Budget", body: "b" }, system)).tier;
+    tiers["system-map"] = (await core.propose("demo", { kind: "system-map", title: "Backend", body: "b" }, system)).tier;
+    tiers.decision = (await core.propose("demo", { kind: "decision", title: "Use SSE", body: "b" }, system)).tier;
+    tiers.incident = (await core.propose("demo", { kind: "incident", title: "Outage", body: "b" }, system)).tier;
+    tiers.drift = (await core.propose("demo", { kind: "drift", title: "README says GPT-4", body: "b" }, system)).tier;
+    tiers.budget = (await core.propose("demo", { kind: "budget", title: "Budget", body: "b" }, system)).tier;
     tiers.area = (
-      await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["backend/src/Billing"], description: "Stripe" } }, system)
+      await core.propose("demo", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["backend/src/Billing"], description: "Stripe" } }, system)
     ).tier;
     expect(tiers).toEqual({ "system-map": 2, decision: 3, incident: 3, drift: 2, budget: 2, area: 3 });
   });
 
   it("stores a pending item with anchor, proposer and body, newest first in the queue", async () => {
-    const first = await core.propose("mike", { kind: "system-map", title: "First", body: "Body one\n\n" , evidence: ["README.md"], anchor: { commit: "abc123" } }, system);
-    const second = await core.propose("mike", { kind: "hotspot", title: "Second", body: "Body two" }, agent);
+    const first = await core.propose("demo", { kind: "system-map", title: "First", body: "Body one\n\n" , evidence: ["README.md"], anchor: { commit: "abc123" } }, system);
+    const second = await core.propose("demo", { kind: "hotspot", title: "Second", body: "Body two" }, agent);
     expect(first.status).toBe("pending");
     expect(first.anchor.commit).toBe("abc123");
     expect(first.anchor.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     expect(first.id).toMatch(/^q-\d{8}-[a-z0-9]{6}$/);
 
-    const read = await core.getQueueItem("mike", first.id);
+    const read = await core.getQueueItem("demo", first.id);
     expect(read).toEqual(first);
     expect(read.body).toBe("Body one");
 
     const all = await core.listQueue();
     expect(all.map((item) => item.id).sort()).toEqual([first.id, second.id].sort());
-    expect(await core.listQueue({ projectId: "mike", kind: "hotspot" })).toHaveLength(1);
+    expect(await core.listQueue({ projectId: "demo", kind: "hotspot" })).toHaveLength(1);
     expect(await core.listQueue({ status: "accepted" })).toHaveLength(0);
   });
 
   it("refuses bad input", async () => {
-    await expectCode(core.propose("mike", { kind: "nonsense" as never, title: "x", body: "b" }, system), "invalid");
-    await expectCode(core.propose("mike", { kind: "decision", title: " ", body: "b" }, system), "invalid");
-    await expectCode(core.propose("mike", { kind: "area", title: "No payload", body: "b" }, system), "invalid");
+    await expectCode(core.propose("demo", { kind: "nonsense" as never, title: "x", body: "b" }, system), "invalid");
+    await expectCode(core.propose("demo", { kind: "decision", title: " ", body: "b" }, system), "invalid");
+    await expectCode(core.propose("demo", { kind: "area", title: "No payload", body: "b" }, system), "invalid");
     await expectCode(core.propose("nope", { kind: "decision", title: "x", body: "b" }, system), "not_found");
-    await expectCode(core.getQueueItem("mike", "q-00000000-zzzzzz"), "not_found");
+    await expectCode(core.getQueueItem("demo", "q-00000000-zzzzzz"), "not_found");
   });
 });
 
@@ -231,45 +231,45 @@ describe("deciding", () => {
   beforeEach(() => makeProject());
 
   it("follows the permission matrix", async () => {
-    const tier2 = await core.propose("mike", { kind: "system-map", title: "Backend", body: "b" }, system);
-    const tier3 = await core.propose("mike", { kind: "decision", title: "Use SSE", body: "b" }, system);
-    const policyItem = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["backend"], description: "" } }, system);
+    const tier2 = await core.propose("demo", { kind: "system-map", title: "Backend", body: "b" }, system);
+    const tier3 = await core.propose("demo", { kind: "decision", title: "Use SSE", body: "b" }, system);
+    const policyItem = await core.propose("demo", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["backend"], description: "" } }, system);
 
-    expect((await core.canDecide("mike", tier2.id, owner)).allowed).toBe(true);
-    expect((await core.canDecide("mike", tier2.id, agent)).allowed).toBe(true);
-    expect((await core.canDecide("mike", tier2.id, system)).allowed).toBe(false);
+    expect((await core.canDecide("demo", tier2.id, owner)).allowed).toBe(true);
+    expect((await core.canDecide("demo", tier2.id, agent)).allowed).toBe(true);
+    expect((await core.canDecide("demo", tier2.id, system)).allowed).toBe(false);
 
-    expect((await core.canDecide("mike", tier3.id, owner)).allowed).toBe(true);
-    expect((await core.canDecide("mike", tier3.id, agent)).allowed).toBe(false);
-    expect((await core.canDecide("mike", tier3.id, system)).allowed).toBe(false);
+    expect((await core.canDecide("demo", tier3.id, owner)).allowed).toBe(true);
+    expect((await core.canDecide("demo", tier3.id, agent)).allowed).toBe(false);
+    expect((await core.canDecide("demo", tier3.id, system)).allowed).toBe(false);
 
-    expect((await core.canDecide("mike", policyItem.id, owner)).allowed).toBe(true);
-    expect((await core.canDecide("mike", policyItem.id, agent)).allowed).toBe(false);
-    expect((await core.canDecide("mike", policyItem.id, agent)).reason).toMatch(/web app/);
+    expect((await core.canDecide("demo", policyItem.id, owner)).allowed).toBe(true);
+    expect((await core.canDecide("demo", policyItem.id, agent)).allowed).toBe(false);
+    expect((await core.canDecide("demo", policyItem.id, agent)).reason).toMatch(/web app/);
 
-    await expectCode(core.decideQueueItem("mike", tier3.id, { decision: "accept" }, agent), "forbidden");
-    await expectCode(core.decideQueueItem("mike", policyItem.id, { decision: "reject" }, agent), "forbidden");
-    await expectCode(core.decideQueueItem("mike", tier2.id, { decision: "accept" }, system), "forbidden");
-    expect((await core.getQueueItem("mike", tier3.id)).status).toBe("pending");
+    await expectCode(core.decideQueueItem("demo", tier3.id, { decision: "accept" }, agent), "forbidden");
+    await expectCode(core.decideQueueItem("demo", policyItem.id, { decision: "reject" }, agent), "forbidden");
+    await expectCode(core.decideQueueItem("demo", tier2.id, { decision: "accept" }, system), "forbidden");
+    expect((await core.getQueueItem("demo", tier3.id)).status).toBe("pending");
   });
 
   it("accepting a memory kind writes a readable memory file with its acceptance mode", async () => {
     const item = await core.propose(
-      "mike",
+      "demo",
       { kind: "system-map", title: "Backend API", body: "The backend is an Express API.", areaId: "backend", evidence: ["backend/src/index.ts"], anchor: { commit: "abc123" } },
       system,
     );
-    const accepted = await core.decideQueueItem("mike", item.id, { decision: "accept", note: "ok" }, agent);
+    const accepted = await core.decideQueueItem("demo", item.id, { decision: "accept", note: "ok" }, agent);
     expect(accepted.status).toBe("accepted");
     expect(accepted.decision).toMatchObject({ by: agent, mode: "agent-on-instruction", edited: false, note: "ok" });
 
-    const file = path.join(yardPath, "projects/mike/memory/system-map/backend-api.md");
+    const file = path.join(yardPath, "projects/demo/memory/system-map/backend-api.md");
     const text = fs.readFileSync(file, "utf8");
     expect(text.startsWith("---\ntitle: Backend API\n")).toBe(true);
     expect(text).toContain("mode: agent-on-instruction");
     expect(text.endsWith("The backend is an Express API.\n")).toBe(true);
 
-    const entry = await core.getMemoryEntry("mike", "system-map", "backend-api");
+    const entry = await core.getMemoryEntry("demo", "system-map", "backend-api");
     expect(entry).toMatchObject({
       id: "backend-api",
       kind: "system-map",
@@ -280,46 +280,46 @@ describe("deciding", () => {
       acceptance: { mode: "agent-on-instruction", edited: false },
       source: { itemId: item.id, proposedBy: system },
     });
-    expect(await core.listMemory("mike", { kind: "system-map" })).toHaveLength(1);
-    expect(await core.listMemory("mike", { areaId: "other" })).toHaveLength(0);
-    expect(await core.searchMemory("mike", "EXPRESS api")).toHaveLength(1);
-    expect(await core.searchMemory("mike", "stripe")).toHaveLength(0);
-    await expectCode(core.getMemoryEntry("mike", "system-map", "missing"), "not_found");
+    expect(await core.listMemory("demo", { kind: "system-map" })).toHaveLength(1);
+    expect(await core.listMemory("demo", { areaId: "other" })).toHaveLength(0);
+    expect(await core.searchMemory("demo", "EXPRESS api")).toHaveLength(1);
+    expect(await core.searchMemory("demo", "stripe")).toHaveLength(0);
+    await expectCode(core.getMemoryEntry("demo", "system-map", "missing"), "not_found");
 
-    await expectCode(core.decideQueueItem("mike", item.id, { decision: "reject" }, owner), "conflict");
+    await expectCode(core.decideQueueItem("demo", item.id, { decision: "reject" }, owner), "conflict");
   });
 
   it("records owner edits and avoids id clashes", async () => {
-    const a = await core.propose("mike", { kind: "decision", title: "Use SSE", body: "first" }, system);
-    const b = await core.propose("mike", { kind: "decision", title: "Use SSE", body: "second" }, system);
-    await core.decideQueueItem("mike", a.id, { decision: "accept" }, owner);
-    const edited = await core.decideQueueItem("mike", b.id, { decision: "accept", editedBody: "second, corrected" }, owner);
+    const a = await core.propose("demo", { kind: "decision", title: "Use SSE", body: "first" }, system);
+    const b = await core.propose("demo", { kind: "decision", title: "Use SSE", body: "second" }, system);
+    await core.decideQueueItem("demo", a.id, { decision: "accept" }, owner);
+    const edited = await core.decideQueueItem("demo", b.id, { decision: "accept", editedBody: "second, corrected" }, owner);
     expect(edited.decision).toMatchObject({ mode: "human-web", edited: true });
-    const entry = await core.getMemoryEntry("mike", "decision", "use-sse-2");
+    const entry = await core.getMemoryEntry("demo", "decision", "use-sse-2");
     expect(entry.body).toBe("second, corrected");
     expect(entry.acceptance).toMatchObject({ mode: "human-web", edited: true, by: owner });
   });
 
   it("rejecting writes no memory", async () => {
-    const item = await core.propose("mike", { kind: "hotspot", title: "Flaky", body: "b" }, system);
-    const rejected = await core.decideQueueItem("mike", item.id, { decision: "reject", note: "not true" }, owner);
+    const item = await core.propose("demo", { kind: "hotspot", title: "Flaky", body: "b" }, system);
+    const rejected = await core.decideQueueItem("demo", item.id, { decision: "reject", note: "not true" }, owner);
     expect(rejected.status).toBe("rejected");
-    expect(await core.listMemory("mike")).toHaveLength(0);
+    expect(await core.listMemory("demo")).toHaveLength(0);
     expect(await core.listQueue({ status: "rejected" })).toHaveLength(1);
   });
 
   it("accepting an area updates the policy, and again replaces it but keeps its tier", async () => {
-    const item = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["backend/src/Billing"], description: "Stripe" } }, system);
-    await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
-    let policy = await core.getPolicy("mike");
+    const item = await core.propose("demo", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["backend/src/Billing"], description: "Stripe" } }, system);
+    await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+    let policy = await core.getPolicy("demo");
     expect(policy.codeAreas).toEqual([{ id: "billing", name: "Billing", paths: ["backend/src/Billing"], description: "Stripe", tierInEffect: 0 }]);
 
-    const tierItem = await core.propose("mike", { kind: "tier", title: "Billing to 3", body: "b", payload: { target: { type: "code", areaId: "billing" }, from: 0, to: 3 } }, system);
-    await core.decideQueueItem("mike", tierItem.id, { decision: "accept" }, owner);
+    const tierItem = await core.propose("demo", { kind: "tier", title: "Billing to 3", body: "b", payload: { target: { type: "code", areaId: "billing" }, from: 0, to: 3 } }, system);
+    await core.decideQueueItem("demo", tierItem.id, { decision: "accept" }, owner);
 
-    const again = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing and credits", paths: ["backend/src/Billing", "backend/src/Credits"], description: "Stripe and credits" } }, system);
-    await core.decideQueueItem("mike", again.id, { decision: "accept" }, owner);
-    policy = await core.getPolicy("mike");
+    const again = await core.propose("demo", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing and credits", paths: ["backend/src/Billing", "backend/src/Credits"], description: "Stripe and credits" } }, system);
+    await core.decideQueueItem("demo", again.id, { decision: "accept" }, owner);
+    policy = await core.getPolicy("demo");
     expect(policy.codeAreas).toHaveLength(1);
     expect(policy.codeAreas[0]).toMatchObject({ name: "Billing and credits", paths: ["backend/src/Billing", "backend/src/Credits"], tierInEffect: 3 });
   });
@@ -329,85 +329,85 @@ describe("tiers", () => {
   beforeEach(() => makeProject());
 
   it("loosens only through an accepted tier item, which only the owner can accept", async () => {
-    const item = await core.propose("mike", { kind: "tier", title: "System map to tier 1", body: "Accepted unchanged 20 times.", payload: { target: { type: "knowledge", kind: "system-map" }, from: 2, to: 1 } }, system);
+    const item = await core.propose("demo", { kind: "tier", title: "System map to tier 1", body: "Accepted unchanged 20 times.", payload: { target: { type: "knowledge", kind: "system-map" }, from: 2, to: 1 } }, system);
     expect(item.tier).toBe(3);
-    expect((await core.getPolicy("mike")).knowledgeAreas.find((area) => area.kind === "system-map")?.tierInEffect).toBe(2);
-    await expectCode(core.decideQueueItem("mike", item.id, { decision: "accept" }, agent), "forbidden");
-    await expectCode(tighten(core, "mike", { type: "knowledge", kind: "system-map" }, "try to loosen", system, 1), "invalid");
-    expect((await core.getPolicy("mike")).knowledgeAreas.find((area) => area.kind === "system-map")?.tierInEffect).toBe(2);
+    expect((await core.getPolicy("demo")).knowledgeAreas.find((area) => area.kind === "system-map")?.tierInEffect).toBe(2);
+    await expectCode(core.decideQueueItem("demo", item.id, { decision: "accept" }, agent), "forbidden");
+    await expectCode(tighten(core, "demo", { type: "knowledge", kind: "system-map" }, "try to loosen", system, 1), "invalid");
+    expect((await core.getPolicy("demo")).knowledgeAreas.find((area) => area.kind === "system-map")?.tierInEffect).toBe(2);
 
-    await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
-    expect((await core.getPolicy("mike")).knowledgeAreas.find((area) => area.kind === "system-map")?.tierInEffect).toBe(1);
+    await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+    expect((await core.getPolicy("demo")).knowledgeAreas.find((area) => area.kind === "system-map")?.tierInEffect).toBe(1);
   });
 
   it("never moves a knowledge tier past its cap", async () => {
     await expectCode(
-      core.propose("mike", { kind: "tier", title: "Decisions to tier 1", body: "b", payload: { target: { type: "knowledge", kind: "decision" }, from: 3, to: 1 } }, system),
+      core.propose("demo", { kind: "tier", title: "Decisions to tier 1", body: "b", payload: { target: { type: "knowledge", kind: "decision" }, from: 3, to: 1 } }, system),
       "invalid",
     );
-    const ok = await core.propose("mike", { kind: "tier", title: "Decisions to tier 2", body: "b", payload: { target: { type: "knowledge", kind: "decision" }, from: 3, to: 2 } }, system);
+    const ok = await core.propose("demo", { kind: "tier", title: "Decisions to tier 2", body: "b", payload: { target: { type: "knowledge", kind: "decision" }, from: 3, to: 2 } }, system);
     // Editing the payload at accept time cannot get past the cap either, and the item stays pending.
     await expectCode(
-      core.decideQueueItem("mike", ok.id, { decision: "accept", editedPayload: { target: { type: "knowledge", kind: "decision" }, from: 3, to: 1 } }, owner),
+      core.decideQueueItem("demo", ok.id, { decision: "accept", editedPayload: { target: { type: "knowledge", kind: "decision" }, from: 3, to: 1 } }, owner),
       "invalid",
     );
-    expect((await core.getQueueItem("mike", ok.id)).status).toBe("pending");
-    expect((await core.getPolicy("mike")).knowledgeAreas.find((area) => area.kind === "decision")?.tierInEffect).toBe(3);
+    expect((await core.getQueueItem("demo", ok.id)).status).toBe("pending");
+    expect((await core.getPolicy("demo")).knowledgeAreas.find((area) => area.kind === "decision")?.tierInEffect).toBe(3);
 
-    await core.decideQueueItem("mike", ok.id, { decision: "accept" }, owner);
-    expect((await core.getPolicy("mike")).knowledgeAreas.find((area) => area.kind === "decision")?.tierInEffect).toBe(2);
+    await core.decideQueueItem("demo", ok.id, { decision: "accept" }, owner);
+    expect((await core.getPolicy("demo")).knowledgeAreas.find((area) => area.kind === "decision")?.tierInEffect).toBe(2);
   });
 
   it("tier 1 items are accepted automatically and marked auto; tighten applies at once", async () => {
-    const loosen = await core.propose("mike", { kind: "tier", title: "System map to tier 1", body: "b", payload: { target: { type: "knowledge", kind: "system-map" }, from: 2, to: 1 } }, system);
-    await core.decideQueueItem("mike", loosen.id, { decision: "accept" }, owner);
+    const loosen = await core.propose("demo", { kind: "tier", title: "System map to tier 1", body: "b", payload: { target: { type: "knowledge", kind: "system-map" }, from: 2, to: 1 } }, system);
+    await core.decideQueueItem("demo", loosen.id, { decision: "accept" }, owner);
 
-    const auto = await core.propose("mike", { kind: "system-map", title: "Gateway", body: "Janus is the gateway." }, system);
+    const auto = await core.propose("demo", { kind: "system-map", title: "Gateway", body: "Janus is the gateway." }, system);
     expect(auto).toMatchObject({ status: "accepted", tier: 1, decision: { mode: "auto", by: { kind: "system" } } });
-    const entry = await core.getMemoryEntry("mike", "system-map", "gateway");
+    const entry = await core.getMemoryEntry("demo", "system-map", "gateway");
     expect(entry.acceptance.mode).toBe("auto");
-    expect(fs.readFileSync(path.join(yardPath, "projects/mike/memory/system-map/gateway.md"), "utf8")).toContain("mode: auto");
+    expect(fs.readFileSync(path.join(yardPath, "projects/demo/memory/system-map/gateway.md"), "utf8")).toContain("mode: auto");
 
     const before = activityCount();
-    const policy = await tighten(core, "mike", { type: "knowledge", kind: "system-map" }, "An auto-accepted entry was wrong.", system);
+    const policy = await tighten(core, "demo", { type: "knowledge", kind: "system-map" }, "An auto-accepted entry was wrong.", system);
     expect(policy.knowledgeAreas.find((area) => area.kind === "system-map")?.tierInEffect).toBe(2);
-    expect((await core.getPolicy("mike")).knowledgeAreas.find((area) => area.kind === "system-map")?.tierInEffect).toBe(2);
+    expect((await core.getPolicy("demo")).knowledgeAreas.find((area) => area.kind === "system-map")?.tierInEffect).toBe(2);
     expect(activityCount()).toBe(before + 1);
     expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({ action: "policy.tightened", subject: "knowledge:system-map" });
 
-    const next = await core.propose("mike", { kind: "system-map", title: "Marketer", body: "b" }, system);
+    const next = await core.propose("demo", { kind: "system-map", title: "Marketer", body: "b" }, system);
     expect(next.status).toBe("pending");
   });
 
   describe("the owner setting a code area's tier", () => {
     beforeEach(async () => {
-      const area = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["backend/src/Billing"], description: "Stripe" } }, system);
-      await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner);
+      const area = await core.propose("demo", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["backend/src/Billing"], description: "Stripe" } }, system);
+      await core.decideQueueItem("demo", area.id, { decision: "accept" }, owner);
     });
 
-    const billingTier = async () => (await core.getPolicy("mike")).codeAreas.find((area) => area.id === "billing")?.tierInEffect;
+    const billingTier = async () => (await core.getPolicy("demo")).codeAreas.find((area) => area.id === "billing")?.tierInEffect;
 
     it("only the owner in the web app can do it", async () => {
-      await expectCode(core.setAreaTier("mike", "billing", 1, undefined, agent), "forbidden");
-      await expectCode(core.setAreaTier("mike", "billing", 1, undefined, system), "forbidden");
+      await expectCode(core.setAreaTier("demo", "billing", 1, undefined, agent), "forbidden");
+      await expectCode(core.setAreaTier("demo", "billing", 1, undefined, system), "forbidden");
       expect(await billingTier()).toBe(0);
     });
 
     it("refuses a tier outside 0 to 3 and an unknown area", async () => {
-      await expectCode(core.setAreaTier("mike", "billing", 4 as never, undefined, owner), "invalid");
-      await expectCode(core.setAreaTier("mike", "billing", -1 as never, undefined, owner), "invalid");
-      await expectCode(core.setAreaTier("mike", "ghost", 2, undefined, owner), "invalid");
+      await expectCode(core.setAreaTier("demo", "billing", 4 as never, undefined, owner), "invalid");
+      await expectCode(core.setAreaTier("demo", "billing", -1 as never, undefined, owner), "invalid");
+      await expectCode(core.setAreaTier("demo", "ghost", 2, undefined, owner), "invalid");
       await expectCode(core.setAreaTier("nope", "billing", 2, undefined, owner), "not_found");
       expect(await billingTier()).toBe(0);
     });
 
     it("loosening records an accepted tier item decided by the owner and logs policy.loosened", async () => {
-      const policy = await core.setAreaTier("mike", "billing", 1, "Well covered by tests.", owner);
+      const policy = await core.setAreaTier("demo", "billing", 1, "Well covered by tests.", owner);
       expect(policy.codeAreas.find((area) => area.id === "billing")?.tierInEffect).toBe(1);
       expect(await billingTier()).toBe(1);
-      expect(fs.readFileSync(path.join(yardPath, "projects/mike/policy.yaml"), "utf8")).toMatch(/id: billing[\s\S]*tierInEffect: 1/);
+      expect(fs.readFileSync(path.join(yardPath, "projects/demo/policy.yaml"), "utf8")).toMatch(/id: billing[\s\S]*tierInEffect: 1/);
 
-      const items = await core.listQueue({ projectId: "mike", kind: "tier" });
+      const items = await core.listQueue({ projectId: "demo", kind: "tier" });
       expect(items).toHaveLength(1);
       expect(items[0]).toMatchObject({
         status: "accepted",
@@ -422,35 +422,35 @@ describe("tiers", () => {
     });
 
     it("raising the tier to 2 and lowering it again logs policy.tier-changed", async () => {
-      await core.setAreaTier("mike", "billing", 2, undefined, owner);
+      await core.setAreaTier("demo", "billing", 2, undefined, owner);
       expect(await billingTier()).toBe(2);
       expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({ action: "policy.loosened" });
 
-      await core.setAreaTier("mike", "billing", 3, undefined, owner);
+      await core.setAreaTier("demo", "billing", 3, undefined, owner);
       expect(await billingTier()).toBe(3);
       expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({ action: "policy.tier-changed", detail: "tier 2 to 3" });
 
-      await core.setAreaTier("mike", "billing", 0, undefined, owner);
+      await core.setAreaTier("demo", "billing", 0, undefined, owner);
       expect(await billingTier()).toBe(0);
       expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({ action: "policy.tier-changed", detail: "tier 3 to 0" });
-      expect(await core.listQueue({ projectId: "mike", kind: "tier", status: "accepted" })).toHaveLength(3);
+      expect(await core.listQueue({ projectId: "demo", kind: "tier", status: "accepted" })).toHaveLength(3);
     });
 
     it("writes nothing when the tier would not change", async () => {
       const commits = commitCount();
       const activities = activityCount();
-      await core.setAreaTier("mike", "billing", 0, undefined, owner);
+      await core.setAreaTier("demo", "billing", 0, undefined, owner);
       expect(commitCount()).toBe(commits);
       expect(activityCount()).toBe(activities);
-      expect(await core.listQueue({ projectId: "mike", kind: "tier" })).toHaveLength(0);
+      expect(await core.listQueue({ projectId: "demo", kind: "tier" })).toHaveLength(0);
     });
   });
 
   it("a pending item is governed by the stricter of its tier and the current one", async () => {
-    const item = await core.propose("mike", { kind: "system-map", title: "Backend", body: "b" }, system);
-    await tighten(core, "mike", { type: "knowledge", kind: "system-map" }, "tighten while pending", system);
-    expect((await core.canDecide("mike", item.id, agent)).allowed).toBe(false);
-    expect((await core.canDecide("mike", item.id, owner)).allowed).toBe(true);
+    const item = await core.propose("demo", { kind: "system-map", title: "Backend", body: "b" }, system);
+    await tighten(core, "demo", { type: "knowledge", kind: "system-map" }, "tighten while pending", system);
+    expect((await core.canDecide("demo", item.id, agent)).allowed).toBe(false);
+    expect((await core.canDecide("demo", item.id, owner)).allowed).toBe(true);
   });
 });
 
@@ -461,14 +461,14 @@ describe("records", () => {
     let areaId = "";
     steps.push(() => makeProject());
     steps.push(async () => {
-      itemId = (await core.propose("mike", { kind: "system-map", title: "Backend", body: "b" }, system)).id;
+      itemId = (await core.propose("demo", { kind: "system-map", title: "Backend", body: "b" }, system)).id;
     });
-    steps.push(() => core.decideQueueItem("mike", itemId, { decision: "accept" }, owner));
+    steps.push(() => core.decideQueueItem("demo", itemId, { decision: "accept" }, owner));
     steps.push(async () => {
-      areaId = (await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system)).id;
+      areaId = (await core.propose("demo", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system)).id;
     });
-    steps.push(() => core.decideQueueItem("mike", areaId, { decision: "reject" }, owner));
-    steps.push(() => tighten(core, "mike", { type: "knowledge", kind: "hotspot" }, "test", system));
+    steps.push(() => core.decideQueueItem("demo", areaId, { decision: "reject" }, owner));
+    steps.push(() => tighten(core, "demo", { type: "knowledge", kind: "hotspot" }, "test", system));
 
     for (const step of steps) {
       const commits = commitCount();
@@ -477,13 +477,13 @@ describe("records", () => {
       expect(commitCount()).toBe(commits + 1);
       expect(activityCount()).toBeGreaterThan(lines);
     }
-    expect(lastCommit()).toBe("shipyard|policy.tightened mike/knowledge:hotspot by system:relearn-map via job");
+    expect(lastCommit()).toBe("shipyard|policy.tightened demo/knowledge:hotspot by system:relearn-map via job");
     expect(execFileSync("git", ["status", "--porcelain"], { cwd: yardPath }).toString().trim()).toBe("");
 
-    const activity = await core.listActivity({ projectId: "mike" });
+    const activity = await core.listActivity({ projectId: "demo" });
     expect(activity[0]?.action).toBe("policy.tightened");
     expect(activity.at(-1)).toMatchObject({ action: "project.created", actor: owner });
-    expect(await core.listActivity({ projectId: "mike", limit: 2 })).toHaveLength(2);
+    expect(await core.listActivity({ projectId: "demo", limit: 2 })).toHaveLength(2);
   });
 });
 
@@ -498,12 +498,12 @@ describe("quiet jobs in the activity list", () => {
     core = await createCore({ yardPath, worker: fakeWorker, handlers: [handler, createIntakeHandler({ issues })] });
     await core.createProject(
       {
-        id: "mike",
-        name: "Mike",
-        owner: { name: "Francisco" },
+        id: "demo",
+        name: "Demo",
+        owner: { name: "Ada" },
         entry: "relearn",
         repo: { path: repoPath },
-        signals: [{ kind: "github", ref: "acme/mike" }],
+        signals: [{ kind: "github", ref: "acme/demo" }],
       },
       owner,
     );
@@ -519,13 +519,13 @@ describe("quiet jobs in the activity list", () => {
   const ofJob = (entries: Activity[], jobId: string) => entries.filter((entry) => entry.ref?.type === "job" && entry.ref.id === jobId);
 
   it("hides an intake run that created nothing only when asked, and still writes both its lines with quiet on the success", async () => {
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "intake" }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "intake" }, owner)).id);
     expect(job.status).toBe("succeeded");
 
     expect(ofJob(await core.listActivity(), job.id).map((entry) => entry.action)).toEqual(["job.succeeded", "job.started"]);
-    expect(ofJob(await core.listActivity({ projectId: "mike" }), job.id)).toHaveLength(2);
+    expect(ofJob(await core.listActivity({ projectId: "demo" }), job.id)).toHaveLength(2);
     expect(ofJob(await core.listActivity({ hideQuiet: true }), job.id)).toEqual([]);
-    expect(ofJob(await core.listActivity({ projectId: "mike", hideQuiet: true }), job.id)).toEqual([]);
+    expect(ofJob(await core.listActivity({ projectId: "demo", hideQuiet: true }), job.id)).toEqual([]);
     // Other lines are still listed.
     expect((await core.listActivity({ hideQuiet: true })).some((entry) => entry.action === "project.created")).toBe(true);
 
@@ -538,29 +538,29 @@ describe("quiet jobs in the activity list", () => {
   });
 
   it("still lists an intake run that created a work item", async () => {
-    openIssues = [{ number: 4, title: "Crash", body: "It crashes", url: "https://github.com/acme/mike/issues/4", labels: [] }];
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "intake" }, owner)).id);
+    openIssues = [{ number: 4, title: "Crash", body: "It crashes", url: "https://github.com/acme/demo/issues/4", labels: [] }];
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "intake" }, owner)).id);
     expect(job.status).toBe("succeeded");
-    expect(await core.listWorkItems("mike")).toHaveLength(1);
+    expect(await core.listWorkItems("demo")).toHaveLength(1);
 
     expect(ofJob(await core.listActivity({ hideQuiet: true }), job.id).map((entry) => entry.action)).toEqual(["job.succeeded", "job.started"]);
     expect(ofJob(fileLines(), job.id).every((entry) => entry.quiet === undefined)).toBe(true);
   });
 
   it("still lists an intake run that left issues for people, or found no GitHub signal", async () => {
-    openIssues = [{ number: 5, title: "Hard", body: "b", url: "https://github.com/acme/mike/issues/5", labels: ["human-needed"] }];
-    const labelled = await waitForJob((await core.startJob({ projectId: "mike", type: "intake" }, owner)).id);
+    openIssues = [{ number: 5, title: "Hard", body: "b", url: "https://github.com/acme/demo/issues/5", labels: ["human-needed"] }];
+    const labelled = await waitForJob((await core.startJob({ projectId: "demo", type: "intake" }, owner)).id);
     expect(labelled.summary).toContain("1 issue left for people");
     expect(ofJob(await core.listActivity({ hideQuiet: true }), labelled.id)).toHaveLength(2);
 
-    await core.updateProject("mike", { signals: [] }, owner);
-    const bare = await waitForJob((await core.startJob({ projectId: "mike", type: "intake" }, owner)).id);
+    await core.updateProject("demo", { signals: [] }, owner);
+    const bare = await waitForJob((await core.startJob({ projectId: "demo", type: "intake" }, owner)).id);
     expect(bare.summary).toMatch(/no GitHub signal/);
     expect(ofJob(await core.listActivity({ hideQuiet: true }), bare.id)).toHaveLength(2);
   });
 
   it("skips `offset` matching entries, newest first, after filtering", async () => {
-    for (const title of ["one", "two", "three", "four"]) await core.createWorkItem("mike", { title, intent: "x" }, owner);
+    for (const title of ["one", "two", "three", "four"]) await core.createWorkItem("demo", { title, intent: "x" }, owner);
     const all = await core.listActivity();
     expect(all.length).toBeGreaterThanOrEqual(5);
     const page = await core.listActivity({ offset: 2, limit: 2 });
@@ -569,7 +569,7 @@ describe("quiet jobs in the activity list", () => {
     expect(await core.listActivity({ offset: all.length })).toEqual([]);
 
     // The offset counts only entries that pass the filters.
-    const quiet = await waitForJob((await core.startJob({ projectId: "mike", type: "intake" }, owner)).id);
+    const quiet = await waitForJob((await core.startJob({ projectId: "demo", type: "intake" }, owner)).id);
     expect(ofJob(await core.listActivity({ limit: 2 }), quiet.id)).toHaveLength(2);
     expect(await core.listActivity({ hideQuiet: true, offset: 2, limit: 2 })).toEqual(all.slice(2, 4));
   });
@@ -606,7 +606,7 @@ describe("transcripts", () => {
 
   it("keeps the fake worker's messages after a task marker, and never commits them", async () => {
     await reopen(createFakeWorker());
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
     expect(job.status).toBe("succeeded");
     expect(job.hasTranscript).toBe(true);
     expect(readTranscript(job.id).map(shape)).toEqual([
@@ -641,7 +641,7 @@ describe("transcripts", () => {
       },
     };
     await reopen(worker);
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
     expect(job).toMatchObject({ status: "failed", spentUsd: 0.3, hasTranscript: true });
     expect(readTranscript(job.id).map(shape)).toEqual(["task:a map", "assistant:text", "assistant:tool_use"]);
   });
@@ -656,7 +656,7 @@ describe("transcripts", () => {
         }),
     };
     await reopen(worker);
-    const started = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+    const started = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner);
     for (let i = 0; i < 200 && !fs.existsSync(transcriptPath(started.id)); i++) await new Promise((resolve) => setTimeout(resolve, 5));
     await core.cancelJob(started.id, owner);
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -667,7 +667,7 @@ describe("transcripts", () => {
   it("writes every agent task of a job to one file, each after its own marker", async () => {
     await reopen(createFakeWorker());
     run = twoTasks;
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-policy", budgetUsd: 1 }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-policy", budgetUsd: 1 }, owner)).id);
     expect(job.status).toBe("succeeded");
     const messages = ["assistant:text", "assistant:tool_use", "user:tool_result", "result:success"];
     expect(readTranscript(job.id).map(shape)).toEqual([
@@ -685,7 +685,7 @@ describe("transcripts", () => {
       fs.mkdirSync(transcriptPath(ctx.job.id), { recursive: true });
       return twoTasks(ctx);
     };
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-policy", budgetUsd: 1 }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-policy", budgetUsd: 1 }, owner)).id);
     expect(job).toMatchObject({ status: "succeeded", summary: "two tasks" });
     expect(job.hasTranscript).toBeUndefined();
     const warnings = job.log.filter((entry) => entry.message.startsWith("Warning: could not write the transcript"));
@@ -696,7 +696,7 @@ describe("transcripts", () => {
 
   it("says when a job has no transcript, and refuses an unknown job", async () => {
     await makeProject();
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
     expect(job.hasTranscript).toBeUndefined();
     expect(await core.getJobTranscript(job.id)).toEqual({ available: false, reason: "not-recorded" });
     await expectCode(core.getJobTranscript("job-00000000-zzzzzz"), "not_found");
@@ -708,7 +708,7 @@ describe("transcripts", () => {
     const jobsDir = path.join(yardPath, ".state/jobs");
     const old = (i: number): Job => ({
       id: `job-20260101-old${String(i).padStart(3, "0")}`,
-      projectId: "mike",
+      projectId: "demo",
       type: "relearn-map",
       status: "succeeded",
       budgetUsd: 1,
@@ -731,7 +731,7 @@ describe("transcripts", () => {
     fs.writeFileSync(path.join(jobsDir, `${other.id}.json`), JSON.stringify(other));
     fs.writeFileSync(transcriptPath(other.id), "{}\n");
 
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
     for (let i = 0; i < 200 && fs.existsSync(transcriptPath(old(1).id)); i++) await new Promise((resolve) => setTimeout(resolve, 5));
 
     const left = fs.readdirSync(jobsDir).filter((file) => file.endsWith(".transcript.jsonl"));
@@ -756,13 +756,13 @@ describe("jobs", () => {
       ctx.log("exploring");
       ctx.addSpend(0.4);
       expect(ctx.remainingBudgetUsd()).toBeCloseTo(1.6);
-      expect(ctx.project.id).toBe("mike");
+      expect(ctx.project.id).toBe("demo");
       expect(ctx.worker.name).toBe("fake");
       await ctx.propose({ kind: "system-map", title: "Backend", body: "b" });
       await ctx.propose({ kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } });
       return { summary: "Proposed 2 items." };
     };
-    const started = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 2 }, owner);
+    const started = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 2 }, owner);
     expect(started.status).toBe("queued");
     expect(started.id).toMatch(/^job-\d{8}-[a-z0-9]{6}$/);
 
@@ -772,11 +772,11 @@ describe("jobs", () => {
     expect(job.log.map((entry) => entry.message)).toEqual(["exploring"]);
     expect(job.startedAt && job.finishedAt).toBeTruthy();
 
-    const items = await core.listQueue({ projectId: "mike" });
+    const items = await core.listQueue({ projectId: "demo" });
     expect(items).toHaveLength(2);
     expect(items.every((item) => item.jobId === job.id && item.proposedBy.kind === "system")).toBe(true);
 
-    expect(await core.listJobs({ projectId: "mike" })).toHaveLength(1);
+    expect(await core.listJobs({ projectId: "demo" })).toHaveLength(1);
     expect(JSON.parse(fs.readFileSync(path.join(yardPath, ".state/jobs", `${job.id}.json`), "utf8")).status).toBe("succeeded");
     const actions = (await core.listActivity()).map((entry) => entry.action);
     expect(actions).toContain("job.started");
@@ -790,9 +790,9 @@ describe("jobs", () => {
       ctx.addSpend(1);
       throw new BudgetStop();
     };
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
     expect(job.status).toBe("stopped-budget");
-    const items = await core.listQueue({ projectId: "mike", kind: "budget" });
+    const items = await core.listQueue({ projectId: "demo", kind: "budget" });
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({ status: "pending", tier: 2, jobId: job.id });
     expect(job.itemIds).toEqual([items[0]?.id]);
@@ -802,7 +802,7 @@ describe("jobs", () => {
     run = async () => {
       throw new Error("worker exploded");
     };
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
     expect(job).toMatchObject({ status: "failed", error: "worker exploded" });
   });
 
@@ -816,8 +816,8 @@ describe("jobs", () => {
         });
         release = () => resolve({ summary: "late" });
       });
-    const first = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
-    await expectCode(core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner), "conflict");
+    const first = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner);
+    await expectCode(core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner), "conflict");
     for (let i = 0; i < 100 && (await core.getJob(first.id)).status !== "running"; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -826,28 +826,28 @@ describe("jobs", () => {
     expect(cancelled.status).toBe("cancelled");
     expect(aborted).toBe(true);
     // The handler has not returned yet, so the project's slot is still taken.
-    await expectCode(core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner), "conflict");
+    await expectCode(core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner), "conflict");
     release();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect((await core.getJob(first.id)).status).toBe("cancelled");
     await expectCode(core.cancelJob(first.id, owner), "conflict");
 
     run = async () => ({ summary: "done" });
-    const second = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+    const second = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner);
     expect((await waitForJob(second.id)).status).toBe("succeeded");
   });
 
   it("with jobs at a time above 1, runs that many, one of each project-wide type, and says how many run when full", async () => {
-    await core.updateProject("mike", { concurrency: 2 }, owner);
+    await core.updateProject("demo", { concurrency: 2 }, owner);
     const releases: (() => void)[] = [];
     run = () => new Promise((resolve) => releases.push(() => resolve({ summary: "done" })));
-    const map = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+    const map = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner);
     // A second job of the same project-wide type is refused even with a free slot.
-    const same = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner).catch((error: unknown) => error);
+    const same = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner).catch((error: unknown) => error);
     expect(same).toMatchObject({ code: "conflict" });
     expect((same as Error).message).toMatch(/already has a relearn-map job/);
-    const policy = await core.startJob({ projectId: "mike", type: "relearn-policy", budgetUsd: 1 }, owner);
-    const full = await core.startJob({ projectId: "mike", type: "intake" }, owner).catch((error: unknown) => error);
+    const policy = await core.startJob({ projectId: "demo", type: "relearn-policy", budgetUsd: 1 }, owner);
+    const full = await core.startJob({ projectId: "demo", type: "intake" }, owner).catch((error: unknown) => error);
     expect(full).toMatchObject({ code: "conflict" });
     expect((full as Error).message).toMatch(/already has 2 jobs running/);
     expect((full as Error).message).toContain(map.id);
@@ -861,8 +861,8 @@ describe("jobs", () => {
 
   it("validates the project, the budget and the checkout", async () => {
     await expectCode(core.startJob({ projectId: "nope", type: "relearn-map", budgetUsd: 1 }, owner), "not_found");
-    await expectCode(core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 0 }, owner), "invalid");
-    await expectCode(core.startJob({ projectId: "mike", type: "unknown" as never, budgetUsd: 1 }, owner), "invalid");
+    await expectCode(core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 0 }, owner), "invalid");
+    await expectCode(core.startJob({ projectId: "demo", type: "unknown" as never, budgetUsd: 1 }, owner), "invalid");
     await core.createProject({ id: "no-repo", name: "No repo", owner: { name: "F" }, entry: "shape" }, owner);
     await expectCode(core.startJob({ projectId: "no-repo", type: "relearn-map", budgetUsd: 1 }, owner), "invalid");
     await expectCode(core.getJob("job-00000000-zzzzzz"), "not_found");
@@ -871,7 +871,7 @@ describe("jobs", () => {
   it("marks jobs interrupted by a restart as failed", async () => {
     const stale: Job = {
       id: "job-20261205-abc123",
-      projectId: "mike",
+      projectId: "demo",
       type: "relearn-map",
       status: "running",
       budgetUsd: 1,
@@ -889,7 +889,7 @@ describe("jobs", () => {
     expect(await core.getJob(stale.id)).toMatchObject({ status: "failed", error: "interrupted by restart" });
     expect(await core.getJob("job-20261205-queued")).toMatchObject({ status: "failed", error: "interrupted by restart" });
     // The project is free again.
-    const next = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+    const next = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner);
     expect((await waitForJob(next.id)).status).toBe("succeeded");
   });
 
@@ -903,7 +903,7 @@ describe("jobs", () => {
           resolve({ summary: "late" });
         };
       });
-    const first = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 2 }, owner);
+    const first = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 2 }, owner);
     for (let i = 0; i < 100 && (await core.getJob(first.id)).status !== "running"; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -918,7 +918,7 @@ describe("jobs", () => {
       ctx.addSpend(1.2);
       throw new WorkerError("the run hit its turn limit", 1.2);
     };
-    const failed = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 2 }, owner)).id);
+    const failed = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 2 }, owner)).id);
     expect(failed).toMatchObject({ status: "failed", spentUsd: 1.2, error: "the run hit its turn limit" });
   });
 
@@ -929,16 +929,16 @@ describe("jobs", () => {
     const warn = console.warn;
     console.warn = () => undefined;
     try {
-      const policyFile = path.join(yardPath, "projects/mike/policy.yaml");
+      const policyFile = path.join(yardPath, "projects/demo/policy.yaml");
       const good = fs.readFileSync(policyFile, "utf8");
       fs.writeFileSync(policyFile, "codeAreas: [unclosed\n  : : :\n");
-      const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+      const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
       expect(job.status).toBe("failed");
       expect(job.error).toBeTruthy();
       expect(JSON.parse(fs.readFileSync(path.join(yardPath, ".state/jobs", `${job.id}.json`), "utf8")).status).toBe("failed");
 
       fs.writeFileSync(policyFile, good);
-      const next = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+      const next = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner);
       expect((await waitForJob(next.id)).status).toBe("succeeded");
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(unhandled).toEqual([]);
@@ -951,7 +951,7 @@ describe("jobs", () => {
   it("gives a job its project's queue, so it can avoid proposing twice", async () => {
     await core.createProject({ id: "other", name: "Other", owner: { name: "F" }, entry: "shape" }, owner);
     await core.propose("other", { kind: "hotspot", title: "Elsewhere", body: "b" }, system);
-    await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
+    await core.propose("demo", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
     let seen: string[] = [];
     let pendingAreas = 0;
     run = async (ctx) => {
@@ -959,8 +959,8 @@ describe("jobs", () => {
       pendingAreas = (await ctx.listQueue({ status: "pending", kind: "area" })).length;
       return { summary: "looked" };
     };
-    await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
-    expect(seen).toEqual(["mike:Billing"]);
+    await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    expect(seen).toEqual(["demo:Billing"]);
     expect(pendingAreas).toBe(1);
   });
 
@@ -969,17 +969,17 @@ describe("jobs", () => {
       ctx.addSpend(1);
       throw new BudgetStop();
     };
-    const stopped = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
-    const [item] = await core.listQueue({ projectId: "mike", kind: "budget" });
+    const stopped = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const [item] = await core.listQueue({ projectId: "demo", kind: "budget" });
     expect(item?.payload).toEqual({ jobId: stopped.id, type: "relearn-map", budgetUsd: 1 });
 
     run = async () => ({ summary: "continued" });
-    const accepted = await core.decideQueueItem("mike", item!.id, { decision: "accept" }, agent);
-    let jobs = await core.listJobs({ projectId: "mike" });
+    const accepted = await core.decideQueueItem("demo", item!.id, { decision: "accept" }, agent);
+    let jobs = await core.listJobs({ projectId: "demo" });
     expect(jobs).toHaveLength(2);
     // The decision records the job it started, and so does the stored item.
     expect(accepted.decision?.startedJobId).toBe(jobs[0]!.id);
-    expect((await core.getQueueItem("mike", item!.id)).decision?.startedJobId).toBe(jobs[0]!.id);
+    expect((await core.getQueueItem("demo", item!.id)).decision?.startedJobId).toBe(jobs[0]!.id);
     const restarted = await waitForJob(jobs[0]!.id);
     expect(restarted).toMatchObject({ status: "succeeded", budgetUsd: 1, type: "relearn-map", startedBy: agent, summary: "continued" });
 
@@ -987,18 +987,18 @@ describe("jobs", () => {
     run = async () => {
       throw new BudgetStop();
     };
-    await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
-    const pending = await core.listQueue({ projectId: "mike", kind: "budget", status: "pending" });
+    await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const pending = await core.listQueue({ projectId: "demo", kind: "budget", status: "pending" });
     expect(pending).toHaveLength(1);
-    const rejected = await core.decideQueueItem("mike", pending[0]!.id, { decision: "reject" }, owner);
+    const rejected = await core.decideQueueItem("demo", pending[0]!.id, { decision: "reject" }, owner);
     expect(rejected.decision?.startedJobId).toBeUndefined();
-    expect(await core.listJobs({ projectId: "mike" })).toHaveLength(3);
+    expect(await core.listJobs({ projectId: "demo" })).toHaveLength(3);
 
-    await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
-    const again = (await core.listQueue({ projectId: "mike", kind: "budget", status: "pending" }))[0]!;
+    await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const again = (await core.listQueue({ projectId: "demo", kind: "budget", status: "pending" }))[0]!;
     run = async () => ({ summary: "bigger" });
-    const bigger = await core.decideQueueItem("mike", again.id, { decision: "accept", editedPayload: { ...(again.payload as object), budgetUsd: 4 } }, owner);
-    jobs = await core.listJobs({ projectId: "mike" });
+    const bigger = await core.decideQueueItem("demo", again.id, { decision: "accept", editedPayload: { ...(again.payload as object), budgetUsd: 4 } }, owner);
+    jobs = await core.listJobs({ projectId: "demo" });
     expect(jobs).toHaveLength(5);
     expect(bigger.decision?.startedJobId).toBe(jobs[0]!.id);
     expect(await waitForJob(jobs[0]!.id)).toMatchObject({ status: "succeeded", budgetUsd: 4, startedBy: owner });
@@ -1008,14 +1008,14 @@ describe("jobs", () => {
     run = async () => {
       throw new BudgetStop();
     };
-    await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
-    const item = (await core.listQueue({ projectId: "mike", kind: "budget" }))[0]!;
+    await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const item = (await core.listQueue({ projectId: "demo", kind: "budget" }))[0]!;
 
     let release: () => void = () => undefined;
     run = () => new Promise((resolve) => (release = () => resolve({ summary: "done" })));
-    const busy = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
-    await expectCode(core.decideQueueItem("mike", item.id, { decision: "accept" }, owner), "conflict");
-    expect((await core.getQueueItem("mike", item.id)).status).toBe("pending");
+    const busy = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner);
+    await expectCode(core.decideQueueItem("demo", item.id, { decision: "accept" }, owner), "conflict");
+    expect((await core.getQueueItem("demo", item.id)).status).toBe("pending");
     for (let i = 0; i < 100 && (await core.getJob(busy.id)).status !== "running"; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -1026,7 +1026,7 @@ describe("jobs", () => {
 
 describe("after the first run", () => {
   it("refuses a relative repo.path", async () => {
-    for (const repo of [".", "checkouts/mike", "./mike", "../mike"]) {
+    for (const repo of [".", "checkouts/demo", "./demo", "../demo"]) {
       await expectCode(core.createProject({ id: "rel", name: "Rel", owner: { name: "F" }, entry: "relearn", repo: { path: repo } }, agent), "invalid");
     }
     const project = await core.createProject({ id: "abs", name: "Abs", owner: { name: "F" }, entry: "relearn", repo: { path: repoPath } }, agent);
@@ -1037,18 +1037,18 @@ describe("after the first run", () => {
 
   it("the owner can edit a memory entry, which marks it as reviewed and edited by a human", async () => {
     await makeProject();
-    const item = await core.propose("mike", { kind: "system-map", title: "Backend", body: "An Express API." }, system);
-    await core.decideQueueItem("mike", item.id, { decision: "accept" }, agent);
-    await expectCode(core.updateMemoryEntry("mike", "system-map", "backend", { body: "x" }, agent), "forbidden");
-    await expectCode(core.updateMemoryEntry("mike", "system-map", "backend", { body: "x" }, system), "forbidden");
-    await expectCode(core.updateMemoryEntry("mike", "system-map", "backend", {}, owner), "invalid");
-    await expectCode(core.updateMemoryEntry("mike", "system-map", "backend", { title: " " }, owner), "invalid");
-    await expectCode(core.updateMemoryEntry("mike", "system-map", "missing", { body: "x" }, owner), "not_found");
+    const item = await core.propose("demo", { kind: "system-map", title: "Backend", body: "An Express API." }, system);
+    await core.decideQueueItem("demo", item.id, { decision: "accept" }, agent);
+    await expectCode(core.updateMemoryEntry("demo", "system-map", "backend", { body: "x" }, agent), "forbidden");
+    await expectCode(core.updateMemoryEntry("demo", "system-map", "backend", { body: "x" }, system), "forbidden");
+    await expectCode(core.updateMemoryEntry("demo", "system-map", "backend", {}, owner), "invalid");
+    await expectCode(core.updateMemoryEntry("demo", "system-map", "backend", { title: " " }, owner), "invalid");
+    await expectCode(core.updateMemoryEntry("demo", "system-map", "missing", { body: "x" }, owner), "not_found");
 
     const commits = commitCount();
-    const updated = await core.updateMemoryEntry("mike", "system-map", "backend", { title: "Backend API", body: "An Express API on port 3001.\n" }, owner);
+    const updated = await core.updateMemoryEntry("demo", "system-map", "backend", { title: "Backend API", body: "An Express API on port 3001.\n" }, owner);
     expect(updated).toMatchObject({ id: "backend", title: "Backend API", body: "An Express API on port 3001.", acceptance: { by: owner, mode: "human-web", edited: true } });
-    expect(await core.getMemoryEntry("mike", "system-map", "backend")).toEqual(updated);
+    expect(await core.getMemoryEntry("demo", "system-map", "backend")).toEqual(updated);
     expect(updated.source.itemId).toBe(item.id);
     expect(commitCount()).toBe(commits + 1);
     expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({
@@ -1060,56 +1060,56 @@ describe("after the first run", () => {
 
   it("the owner can retire an entry; retiring an automatically accepted one tightens that kind", async () => {
     await makeProject();
-    const reviewed = await core.propose("mike", { kind: "system-map", title: "Reviewed", body: "b" }, system);
-    await core.decideQueueItem("mike", reviewed.id, { decision: "accept" }, owner);
-    const loosen = await core.propose("mike", { kind: "tier", title: "System map to tier 1", body: "b", payload: { target: { type: "knowledge", kind: "system-map" }, from: 2, to: 1 } }, system);
-    await core.decideQueueItem("mike", loosen.id, { decision: "accept" }, owner);
-    await core.propose("mike", { kind: "system-map", title: "Unreviewed", body: "wrong" }, system);
-    const tierNow = async () => (await core.getPolicy("mike")).knowledgeAreas.find((area) => area.kind === "system-map")?.tierInEffect;
+    const reviewed = await core.propose("demo", { kind: "system-map", title: "Reviewed", body: "b" }, system);
+    await core.decideQueueItem("demo", reviewed.id, { decision: "accept" }, owner);
+    const loosen = await core.propose("demo", { kind: "tier", title: "System map to tier 1", body: "b", payload: { target: { type: "knowledge", kind: "system-map" }, from: 2, to: 1 } }, system);
+    await core.decideQueueItem("demo", loosen.id, { decision: "accept" }, owner);
+    await core.propose("demo", { kind: "system-map", title: "Unreviewed", body: "wrong" }, system);
+    const tierNow = async () => (await core.getPolicy("demo")).knowledgeAreas.find((area) => area.kind === "system-map")?.tierInEffect;
     expect(await tierNow()).toBe(1);
 
-    await expectCode(core.retireMemoryEntry("mike", "system-map", "reviewed", { reason: "x" }, agent), "forbidden");
-    await expectCode(core.retireMemoryEntry("mike", "system-map", "reviewed", { reason: " " }, owner), "invalid");
-    await expectCode(core.retireMemoryEntry("mike", "system-map", "missing", { reason: "x" }, owner), "not_found");
+    await expectCode(core.retireMemoryEntry("demo", "system-map", "reviewed", { reason: "x" }, agent), "forbidden");
+    await expectCode(core.retireMemoryEntry("demo", "system-map", "reviewed", { reason: " " }, owner), "invalid");
+    await expectCode(core.retireMemoryEntry("demo", "system-map", "missing", { reason: "x" }, owner), "not_found");
 
     // A human-reviewed entry: retired, and the tier is left alone.
-    await core.retireMemoryEntry("mike", "system-map", "reviewed", { reason: "Out of date." }, owner);
-    expect(fs.existsSync(path.join(yardPath, "projects/mike/memory/system-map/reviewed.md"))).toBe(false);
-    await expectCode(core.getMemoryEntry("mike", "system-map", "reviewed"), "not_found");
+    await core.retireMemoryEntry("demo", "system-map", "reviewed", { reason: "Out of date." }, owner);
+    expect(fs.existsSync(path.join(yardPath, "projects/demo/memory/system-map/reviewed.md"))).toBe(false);
+    await expectCode(core.getMemoryEntry("demo", "system-map", "reviewed"), "not_found");
     expect(await tierNow()).toBe(1);
     expect((await core.listActivity({ limit: 1 }))[0]).toMatchObject({ action: "memory.retired", actor: owner, ref: { type: "item", id: reviewed.id } });
     expect((await core.listActivity({ limit: 1 }))[0]?.detail).toContain("Out of date.");
 
     // An automatically accepted entry: retired, and the kind is tightened at once.
-    await core.retireMemoryEntry("mike", "system-map", "unreviewed", { reason: "It was wrong." }, owner);
+    await core.retireMemoryEntry("demo", "system-map", "unreviewed", { reason: "It was wrong." }, owner);
     expect(await tierNow()).toBe(2);
     const [tightened, retired] = await core.listActivity({ limit: 2 });
     expect(tightened).toMatchObject({ action: "policy.tightened", subject: "knowledge:system-map", actor: { kind: "system" } });
     expect(retired?.action).toBe("memory.retired");
-    expect(await core.listMemory("mike")).toHaveLength(0);
+    expect(await core.listMemory("demo")).toHaveLength(0);
     expect(execFileSync("git", ["status", "--porcelain"], { cwd: yardPath }).toString().trim()).toBe("");
     // The file's history is still in git.
-    expect(execFileSync("git", ["log", "--format=%s", "--", "projects/mike/memory/system-map/unreviewed.md"], { cwd: yardPath }).toString()).toContain("memory.retired");
+    expect(execFileSync("git", ["log", "--format=%s", "--", "projects/demo/memory/system-map/unreviewed.md"], { cwd: yardPath }).toString()).toContain("memory.retired");
   });
 
   it("counts pending items and memory entries per project", async () => {
     await makeProject();
     await core.createProject({ id: "empty", name: "Empty", owner: { name: "F" }, entry: "shape" }, owner);
-    const a = await core.propose("mike", { kind: "system-map", title: "A", body: "b" }, system);
-    await core.propose("mike", { kind: "hotspot", title: "B", body: "b" }, system);
-    const c = await core.propose("mike", { kind: "hotspot", title: "C", body: "b" }, system);
-    await core.decideQueueItem("mike", a.id, { decision: "accept" }, owner);
-    await core.decideQueueItem("mike", c.id, { decision: "reject" }, owner);
-    expect(await core.countsByProject()).toEqual({ mike: { pending: 1, memory: 1, work: 0 }, empty: { pending: 0, memory: 0, work: 0 } });
+    const a = await core.propose("demo", { kind: "system-map", title: "A", body: "b" }, system);
+    await core.propose("demo", { kind: "hotspot", title: "B", body: "b" }, system);
+    const c = await core.propose("demo", { kind: "hotspot", title: "C", body: "b" }, system);
+    await core.decideQueueItem("demo", a.id, { decision: "accept" }, owner);
+    await core.decideQueueItem("demo", c.id, { decision: "reject" }, owner);
+    expect(await core.countsByProject()).toEqual({ demo: { pending: 1, memory: 1, work: 0 }, empty: { pending: 0, memory: 0, work: 0 } });
   });
 
   it("activity lines link to what they are about", async () => {
     await makeProject();
-    const item = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
-    await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const item = await core.propose("demo", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
+    await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
     const byAction = new Map((await core.listActivity()).map((entry) => [entry.action, entry.ref]));
-    expect(byAction.get("project.created")).toEqual({ type: "project", id: "mike" });
+    expect(byAction.get("project.created")).toEqual({ type: "project", id: "demo" });
     expect(byAction.get("item.proposed")).toEqual({ type: "item", id: item.id });
     expect(byAction.get("item.accepted")).toEqual({ type: "item", id: item.id });
     expect(byAction.get("policy.area-added")).toEqual({ type: "item", id: item.id });
@@ -1122,91 +1122,91 @@ describe("updating a project", () => {
   beforeEach(() => makeProject());
 
   it("only the owner in the web app can change a project", async () => {
-    await expectCode(core.updateProject("mike", { name: "X" }, agent), "forbidden");
-    await expectCode(core.updateProject("mike", { name: "X" }, system), "forbidden");
+    await expectCode(core.updateProject("demo", { name: "X" }, agent), "forbidden");
+    await expectCode(core.updateProject("demo", { name: "X" }, system), "forbidden");
     await expectCode(core.updateProject("nope", { name: "X" }, owner), "not_found");
   });
 
   it("changes the given fields, logs their names and commits", async () => {
     const commits = commitCount();
     const project = await core.updateProject(
-      "mike",
+      "demo",
       {
-        name: "Mike 2",
+        name: "Demo 2",
         description: "A product",
-        signals: [{ kind: "github", ref: "acme/mike", excludeLabels: ["human-needed", " later "] }],
+        signals: [{ kind: "github", ref: "acme/demo", excludeLabels: ["human-needed", " later "] }],
         mode: { access: "act" },
       },
       owner,
     );
-    expect(project).toMatchObject({ id: "mike", name: "Mike 2", description: "A product", mode: { storage: "overlay", access: "act" } });
-    expect(project.signals).toEqual([{ kind: "github", ref: "acme/mike", excludeLabels: ["human-needed", "later"] }]);
+    expect(project).toMatchObject({ id: "demo", name: "Demo 2", description: "A product", mode: { storage: "overlay", access: "act" } });
+    expect(project.signals).toEqual([{ kind: "github", ref: "acme/demo", excludeLabels: ["human-needed", "later"] }]);
     expect(project.repo.path).toBe(repoPath);
-    expect((await core.getProject("mike")).name).toBe("Mike 2");
+    expect((await core.getProject("demo")).name).toBe("Demo 2");
     expect(commitCount()).toBe(commits + 1);
-    const [latest] = await core.listActivity({ projectId: "mike", limit: 1 });
-    expect(latest).toMatchObject({ action: "project.updated", detail: "name, description, signals, mode", ref: { type: "project", id: "mike" } });
+    const [latest] = await core.listActivity({ projectId: "demo", limit: 1 });
+    expect(latest).toMatchObject({ action: "project.updated", detail: "name, description, signals, mode", ref: { type: "project", id: "demo" } });
 
     // Nothing actually different: no commit, no activity.
-    await core.updateProject("mike", { name: "Mike 2" }, owner);
+    await core.updateProject("demo", { name: "Demo 2" }, owner);
     expect(commitCount()).toBe(commits + 1);
   });
 
   it("validates like creation", async () => {
-    await expectCode(core.updateProject("mike", { repo: { path: "relative/path" } }, owner), "invalid");
-    await expectCode(core.updateProject("mike", { name: "  " }, owner), "invalid");
-    await expectCode(core.updateProject("mike", { owner: { name: "" } }, owner), "invalid");
-    await expectCode(core.updateProject("mike", { mode: { access: "write" as never } }, owner), "invalid");
-    await expectCode(core.updateProject("mike", { signals: [{ kind: "rss" as never, ref: "x" }] }, owner), "invalid");
-    expect((await core.getProject("mike")).name).toBe("Mike");
+    await expectCode(core.updateProject("demo", { repo: { path: "relative/path" } }, owner), "invalid");
+    await expectCode(core.updateProject("demo", { name: "  " }, owner), "invalid");
+    await expectCode(core.updateProject("demo", { owner: { name: "" } }, owner), "invalid");
+    await expectCode(core.updateProject("demo", { mode: { access: "write" as never } }, owner), "invalid");
+    await expectCode(core.updateProject("demo", { signals: [{ kind: "rss" as never, ref: "x" }] }, owner), "invalid");
+    expect((await core.getProject("demo")).name).toBe("Demo");
   });
 
   it("only the owner sets jobs at a time, a whole number from 1 to 4; 1 is the default and is not stored", async () => {
-    expect((await core.getProject("mike")).concurrency).toBeUndefined();
-    await expectCode(core.updateProject("mike", { concurrency: 2 }, agent), "forbidden");
-    await expectCode(core.updateProject("mike", { concurrency: 2 }, system), "forbidden");
-    await expectCode(core.updateProject("mike", { concurrency: 2 }, { kind: "system", id: "automation", via: "job" }), "forbidden");
+    expect((await core.getProject("demo")).concurrency).toBeUndefined();
+    await expectCode(core.updateProject("demo", { concurrency: 2 }, agent), "forbidden");
+    await expectCode(core.updateProject("demo", { concurrency: 2 }, system), "forbidden");
+    await expectCode(core.updateProject("demo", { concurrency: 2 }, { kind: "system", id: "automation", via: "job" }), "forbidden");
     for (const bad of [0, 5, -1, 1.5, "2", null, Number.NaN]) {
-      await expectCode(core.updateProject("mike", { concurrency: bad as never }, owner), "invalid");
+      await expectCode(core.updateProject("demo", { concurrency: bad as never }, owner), "invalid");
     }
-    expect((await core.getProject("mike")).concurrency).toBeUndefined();
+    expect((await core.getProject("demo")).concurrency).toBeUndefined();
 
     const made = await core.createProject({ id: "sneaky", name: "S", owner: { name: "F" }, entry: "shape", concurrency: 4 } as never, agent);
     expect(made.concurrency).toBeUndefined();
 
-    expect((await core.updateProject("mike", { concurrency: 3 }, owner)).concurrency).toBe(3);
-    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).toContain("concurrency: 3");
-    const [latest] = await core.listActivity({ projectId: "mike", limit: 1 });
+    expect((await core.updateProject("demo", { concurrency: 3 }, owner)).concurrency).toBe(3);
+    expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).toContain("concurrency: 3");
+    const [latest] = await core.listActivity({ projectId: "demo", limit: 1 });
     expect(latest).toMatchObject({ action: "project.updated", detail: "concurrency", actor: owner });
-    expect((await core.updateProject("mike", { concurrency: 1 }, owner)).concurrency).toBeUndefined();
-    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).not.toContain("concurrency");
+    expect((await core.updateProject("demo", { concurrency: 1 }, owner)).concurrency).toBeUndefined();
+    expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).not.toContain("concurrency");
   });
 
   it("only the owner sets the sandbox; hosts are exact names or a leading wildcard, nothing else", async () => {
-    expect((await core.getProject("mike")).sandbox).toBeUndefined();
+    expect((await core.getProject("demo")).sandbox).toBeUndefined();
     const on = { enabled: true, allowedDomains: ["registry.npmjs.org"] };
-    await expectCode(core.updateProject("mike", { sandbox: on }, agent), "forbidden");
-    await expectCode(core.updateProject("mike", { sandbox: on }, system), "forbidden");
+    await expectCode(core.updateProject("demo", { sandbox: on }, agent), "forbidden");
+    await expectCode(core.updateProject("demo", { sandbox: on }, system), "forbidden");
     for (const bad of ["https://registry.npmjs.org", "registry.npmjs.org/x", "registry.npmjs.org:443", "*", "*.", "a.*.org", "user@host.org", "-bad.org", "*npmjs.org"]) {
-      await expectCode(core.updateProject("mike", { sandbox: { enabled: true, allowedDomains: [bad] } }, owner), "invalid");
+      await expectCode(core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [bad] } }, owner), "invalid");
     }
     for (const bad of [null, "on", { enabled: "yes", allowedDomains: [] }, { enabled: true, allowedDomains: "x.org" }, { enabled: true, allowedDomains: [1] }]) {
-      await expectCode(core.updateProject("mike", { sandbox: bad as never }, owner), "invalid");
+      await expectCode(core.updateProject("demo", { sandbox: bad as never }, owner), "invalid");
     }
-    expect((await core.getProject("mike")).sandbox).toBeUndefined();
+    expect((await core.getProject("demo")).sandbox).toBeUndefined();
 
     const made = await core.createProject({ id: "sneaky", name: "S", owner: { name: "F" }, entry: "shape", sandbox: on } as never, owner);
     expect(made.sandbox).toBeUndefined();
 
     const saved = await core.updateProject(
-      "mike",
+      "demo",
       { sandbox: { enabled: true, allowedDomains: [" Registry.NPMjs.org ", "*.npmjs.org", "registry.npmjs.org", ""] } },
       owner,
     );
     expect(saved.sandbox).toEqual({ enabled: true, allowedDomains: ["registry.npmjs.org", "*.npmjs.org"] });
-    const [latest] = await core.listActivity({ projectId: "mike", limit: 1 });
+    const [latest] = await core.listActivity({ projectId: "demo", limit: 1 });
     expect(latest).toMatchObject({ action: "project.updated", detail: "sandbox", actor: owner });
-    expect((await core.updateProject("mike", { sandbox: { enabled: false, allowedDomains: [] } }, owner)).sandbox).toEqual({
+    expect((await core.updateProject("demo", { sandbox: { enabled: false, allowedDomains: [] } }, owner)).sandbox).toEqual({
       enabled: false,
       allowedDomains: [],
     });
@@ -1214,29 +1214,29 @@ describe("updating a project", () => {
 
   it("only the owner sets sandbox.localSockets, as a boolean; missing means off", async () => {
     const on = { enabled: true, allowedDomains: [], localSockets: true };
-    await expectCode(core.updateProject("mike", { sandbox: on }, agent), "forbidden");
-    await expectCode(core.updateProject("mike", { sandbox: on }, system), "forbidden");
+    await expectCode(core.updateProject("demo", { sandbox: on }, agent), "forbidden");
+    await expectCode(core.updateProject("demo", { sandbox: on }, system), "forbidden");
     for (const bad of ["yes", 1, null, {}]) {
-      await expectCode(core.updateProject("mike", { sandbox: { enabled: true, allowedDomains: [], localSockets: bad as never } }, owner), "invalid");
+      await expectCode(core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [], localSockets: bad as never } }, owner), "invalid");
     }
-    expect((await core.getProject("mike")).sandbox?.localSockets).toBeUndefined();
-    expect((await core.updateProject("mike", { sandbox: on }, owner)).sandbox).toEqual(on);
-    expect((await core.getProject("mike")).sandbox?.localSockets).toBe(true);
-    expect((await core.updateProject("mike", { sandbox: { ...on, localSockets: false } }, owner)).sandbox?.localSockets).toBe(false);
+    expect((await core.getProject("demo")).sandbox?.localSockets).toBeUndefined();
+    expect((await core.updateProject("demo", { sandbox: on }, owner)).sandbox).toEqual(on);
+    expect((await core.getProject("demo")).sandbox?.localSockets).toBe(true);
+    expect((await core.updateProject("demo", { sandbox: { ...on, localSockets: false } }, owner)).sandbox?.localSockets).toBe(false);
     // A project file without the field loads, and the setting is off.
-    const missing = await core.updateProject("mike", { sandbox: { enabled: true, allowedDomains: [] } }, owner);
+    const missing = await core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [] } }, owner);
     expect(missing.sandbox).toEqual({ enabled: true, allowedDomains: [] });
-    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).not.toContain("localSockets");
-    expect((await core.getProject("mike")).sandbox?.localSockets).toBeUndefined();
+    expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).not.toContain("localSockets");
+    expect((await core.getProject("demo")).sandbox?.localSockets).toBeUndefined();
   });
 
   it("tier changes are not blocked in observe mode", async () => {
-    const area = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
-    await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner);
-    expect((await core.getProject("mike")).mode.access).toBe("observe");
-    const tier = await core.propose("mike", { kind: "tier", title: "Billing to 3", body: "b", payload: { target: { type: "code", areaId: "billing" }, from: 0, to: 3 } }, system);
-    await core.decideQueueItem("mike", tier.id, { decision: "accept" }, owner);
-    expect((await core.getPolicy("mike")).codeAreas[0]?.tierInEffect).toBe(3);
+    const area = await core.propose("demo", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
+    await core.decideQueueItem("demo", area.id, { decision: "accept" }, owner);
+    expect((await core.getProject("demo")).mode.access).toBe("observe");
+    const tier = await core.propose("demo", { kind: "tier", title: "Billing to 3", body: "b", payload: { target: { type: "code", areaId: "billing" }, from: 0, to: 3 } }, system);
+    await core.decideQueueItem("demo", tier.id, { decision: "accept" }, owner);
+    expect((await core.getPolicy("demo")).codeAreas[0]?.tierInEffect).toBe(3);
   });
 });
 
@@ -1272,7 +1272,7 @@ describe("checkouts", () => {
     });
   };
   const create = (id: string, repo: Project["repo"], actor: Actor = owner) =>
-    core.createProject({ id, name: id, owner: { name: "Francisco" }, entry: "relearn", repo }, actor);
+    core.createProject({ id, name: id, owner: { name: "Ada" }, entry: "relearn", repo }, actor);
 
   beforeEach(async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-checkouts-"));
@@ -1443,7 +1443,7 @@ describe("checkouts", () => {
 describe("work items", () => {
   beforeEach(() => makeProject());
 
-  const issue = (number: number, repo = "acme/mike"): WorkSource => ({
+  const issue = (number: number, repo = "acme/demo"): WorkSource => ({
     type: "github-issue",
     repo,
     number,
@@ -1453,70 +1453,70 @@ describe("work items", () => {
   });
 
   it("a yard from before work items has none", async () => {
-    expect(await core.listWorkItems("mike")).toEqual([]);
-    expect((await core.countsByProject()).mike?.work).toBe(0);
-    await expectCode(core.getWorkItem("mike", "w-20260101-aaaaaa"), "not_found");
+    expect(await core.listWorkItems("demo")).toEqual([]);
+    expect((await core.countsByProject()).demo?.work).toBe(0);
+    await expectCode(core.getWorkItem("demo", "w-20260101-aaaaaa"), "not_found");
   });
 
   it("the owner and agents create work items, stored as a readable file", async () => {
     const commits = commitCount();
-    const manual = await core.createWorkItem("mike", { title: " Add export ", intent: "Let people export.\n" }, owner);
+    const manual = await core.createWorkItem("demo", { title: " Add export ", intent: "Let people export.\n" }, owner);
     expect(manual).toMatchObject({ title: "Add export", intent: "Let people export.", status: "new", source: { type: "manual" }, createdBy: owner });
     expect(manual.id).toMatch(/^w-\d{8}-[a-z0-9]{6}$/);
-    const fromIssue = await core.createWorkItem("mike", { title: "Crash", intent: "", source: issue(7) }, agent);
+    const fromIssue = await core.createWorkItem("demo", { title: "Crash", intent: "", source: issue(7) }, agent);
     expect(fromIssue.source).toEqual(issue(7));
     expect(commitCount()).toBe(commits + 2);
 
-    const file = fs.readFileSync(path.join(yardPath, "projects/mike/work", manual.id, "item.md"), "utf8");
+    const file = fs.readFileSync(path.join(yardPath, "projects/demo/work", manual.id, "item.md"), "utf8");
     expect(file).toContain("title: Add export");
     expect(file).toContain("status: new");
     expect(file.trimEnd().endsWith("Let people export.")).toBe(true);
 
-    expect((await core.listWorkItems("mike")).map((item) => item.id).sort()).toEqual([manual.id, fromIssue.id].sort());
-    expect(await core.listWorkItems("mike", { status: "ready" })).toEqual([]);
-    expect((await core.getWorkItem("mike", manual.id)).spec).toBeUndefined();
-    expect((await core.countsByProject()).mike?.work).toBe(2);
+    expect((await core.listWorkItems("demo")).map((item) => item.id).sort()).toEqual([manual.id, fromIssue.id].sort());
+    expect(await core.listWorkItems("demo", { status: "ready" })).toEqual([]);
+    expect((await core.getWorkItem("demo", manual.id)).spec).toBeUndefined();
+    expect((await core.countsByProject()).demo?.work).toBe(2);
     const created = (await core.listActivity()).find((entry) => entry.action === "work.created" && entry.subject === manual.id);
     expect(created?.ref).toEqual({ type: "work", id: manual.id });
   });
 
   it("refuses bad input and a second work item for the same issue", async () => {
-    await expectCode(core.createWorkItem("mike", { title: "", intent: "x" }, owner), "invalid");
-    await expectCode(core.createWorkItem("mike", { title: "T", intent: "x", source: { type: "github-issue", repo: "a/b", number: 0, url: "u", labels: [] } }, owner), "invalid");
-    await expectCode(core.createWorkItem("mike", { title: "T", intent: "x", source: { type: "rss" } as never }, owner), "invalid");
-    await core.createWorkItem("mike", { title: "Crash", intent: "x", source: issue(7) }, owner);
-    await expectCode(core.createWorkItem("mike", { title: "Crash again", intent: "x", source: issue(7, "Acme/Mike") }, agent), "conflict");
-    await core.createWorkItem("mike", { title: "Other", intent: "x", source: issue(8) }, owner);
-    await core.createWorkItem("mike", { title: "Other repo", intent: "x", source: issue(7, "acme/other") }, owner);
-    expect(await core.listWorkItems("mike")).toHaveLength(3);
+    await expectCode(core.createWorkItem("demo", { title: "", intent: "x" }, owner), "invalid");
+    await expectCode(core.createWorkItem("demo", { title: "T", intent: "x", source: { type: "github-issue", repo: "a/b", number: 0, url: "u", labels: [] } }, owner), "invalid");
+    await expectCode(core.createWorkItem("demo", { title: "T", intent: "x", source: { type: "rss" } as never }, owner), "invalid");
+    await core.createWorkItem("demo", { title: "Crash", intent: "x", source: issue(7) }, owner);
+    await expectCode(core.createWorkItem("demo", { title: "Crash again", intent: "x", source: issue(7, "Acme/Demo") }, agent), "conflict");
+    await core.createWorkItem("demo", { title: "Other", intent: "x", source: issue(8) }, owner);
+    await core.createWorkItem("demo", { title: "Other repo", intent: "x", source: issue(7, "acme/other") }, owner);
+    expect(await core.listWorkItems("demo")).toHaveLength(3);
   });
 
   it("a spec item is tier 3, moves the work item to spec-review, and only the owner can decide it", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
-    const item = await core.propose("mike", { kind: "spec", title: "Spec: Add export", body: "Do this.", payload: specPayload(work.id) }, system);
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
+    const item = await core.propose("demo", { kind: "spec", title: "Spec: Add export", body: "Do this.", payload: specPayload(work.id) }, system);
     expect(item.tier).toBe(3);
     expect(item.status).toBe("pending");
-    expect(await core.getWorkItem("mike", work.id)).toMatchObject({ item: { status: "spec-review", specItemId: item.id } });
-    expect((await core.canDecide("mike", item.id, agent)).allowed).toBe(false);
-    await expectCode(core.decideQueueItem("mike", item.id, { decision: "accept" }, agent), "forbidden");
-    expect((await core.canDecide("mike", item.id, owner)).allowed).toBe(true);
+    expect(await core.getWorkItem("demo", work.id)).toMatchObject({ item: { status: "spec-review", specItemId: item.id } });
+    expect((await core.canDecide("demo", item.id, agent)).allowed).toBe(false);
+    await expectCode(core.decideQueueItem("demo", item.id, { decision: "accept" }, agent), "forbidden");
+    expect((await core.canDecide("demo", item.id, owner)).allowed).toBe(true);
     // A second spec while one is waiting is refused.
-    await expectCode(core.propose("mike", { kind: "spec", title: "Again", body: "b", payload: specPayload(work.id) }, system), "conflict");
+    await expectCode(core.propose("demo", { kind: "spec", title: "Again", body: "b", payload: specPayload(work.id) }, system), "conflict");
   });
 
   it("validates the spec payload", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
-    await expectCode(core.propose("mike", { kind: "spec", title: "S", body: "b" }, system), "invalid");
-    await expectCode(core.propose("mike", { kind: "spec", title: "S", body: "b", payload: specPayload("w-20260101-zzzzzz") }, system), "invalid");
-    await expectCode(core.propose("mike", { kind: "spec", title: "S", body: "b", payload: specPayload(work.id, { acceptanceCriteria: "one" }) }, system), "invalid");
-    await expectCode(core.propose("mike", { kind: "spec", title: "S", body: "b", payload: specPayload(work.id, { tier: 7 }) }, system), "invalid");
-    await expectCode(core.propose("mike", { kind: "spec", title: "S", body: "b", payload: specPayload(work.id, { memoryRefs: [{ kind: "nope", id: "x" }] }) }, system), "invalid");
-    expect((await core.getWorkItem("mike", work.id)).item.status).toBe("new");
-    expect(await core.listQueue({ projectId: "mike" })).toHaveLength(0);
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
+    await expectCode(core.propose("demo", { kind: "spec", title: "S", body: "b" }, system), "invalid");
+    await expectCode(core.propose("demo", { kind: "spec", title: "S", body: "b", payload: specPayload("w-20260101-zzzzzz") }, system), "invalid");
+    await expectCode(core.propose("demo", { kind: "spec", title: "S", body: "b", payload: specPayload(work.id, { acceptanceCriteria: "one" }) }, system), "invalid");
+    await expectCode(core.propose("demo", { kind: "spec", title: "S", body: "b", payload: specPayload(work.id, { tier: 7 }) }, system), "invalid");
+    await expectCode(core.propose("demo", { kind: "spec", title: "S", body: "b", payload: specPayload(work.id, { memoryRefs: [{ kind: "nope", id: "x" }] }) }, system), "invalid");
+    expect((await core.getWorkItem("demo", work.id)).item.status).toBe("new");
+    expect(await core.listQueue({ projectId: "demo" })).toHaveLength(0);
   });
 
   it("refuses a spec past the margin of any limit with a TooLongError naming the field, and stores nothing", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
     const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(" ");
     const over = (limit: number) => lengthCeiling(limit) + 1;
     const card = (extra: Record<string, unknown> = {}) => ({ headline: "Add an export.", attention: [], notVerified: [], ...extra });
@@ -1532,7 +1532,7 @@ describe("work items", () => {
     ];
     for (const entry of cases) {
       const error = await core
-        .propose("mike", { kind: "spec", title: "S", body: entry.body ?? "b", payload: specPayload(work.id, entry.extra) }, system)
+        .propose("demo", { kind: "spec", title: "S", body: entry.body ?? "b", payload: specPayload(work.id, entry.extra) }, system)
         .then(
           () => undefined,
           (caught: unknown) => caught,
@@ -1543,8 +1543,8 @@ describe("work items", () => {
       expect((error as TooLongError).overruns.map((overrun) => overrun.field)).toEqual([entry.field]);
       expect((error as TooLongError).message).toContain(entry.field);
     }
-    expect((await core.getWorkItem("mike", work.id)).item.status).toBe("new");
-    expect(await core.listQueue({ projectId: "mike" })).toHaveLength(0);
+    expect((await core.getWorkItem("demo", work.id)).item.status).toBe("new");
+    expect(await core.listQueue({ projectId: "demo" })).toHaveLength(0);
     // Within the margin, at ceil(limit * 1.2), the spec is taken with no mark.
     const atCeiling = specPayload(work.id, {
       acceptanceCriteria: [words(lengthCeiling(TEXT_LIMITS.criterionWords))],
@@ -1555,9 +1555,9 @@ describe("work items", () => {
         notVerified: Array(lengthCeiling(TEXT_LIMITS.notVerifiedItems)).fill("A gap."),
       }),
     });
-    const item = await core.propose("mike", { kind: "spec", title: "S", body: words(lengthCeiling(TEXT_LIMITS.specBodyWords)), payload: atCeiling }, system);
+    const item = await core.propose("demo", { kind: "spec", title: "S", body: words(lengthCeiling(TEXT_LIMITS.specBodyWords)), payload: atCeiling }, system);
     expect((item.payload as SpecPayload).lengthOverruns).toBeUndefined();
-    expect((await core.listActivity({ projectId: "mike" })).some((entry) => entry.action === "item.over-limit")).toBe(false);
+    expect((await core.listActivity({ projectId: "demo" })).some((entry) => entry.action === "item.over-limit")).toBe(false);
   });
 
   it("puts the margin at ceil(limit * 1.2), for word and entry-count limits alike", () => {
@@ -1572,12 +1572,12 @@ describe("work items", () => {
   });
 
   it("refuses a spec with two fields past the margin with one TooLongError that names both", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
     const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(" ");
     const body = words(lengthCeiling(TEXT_LIMITS.specBodyWords) + 1);
     const headline = words(lengthCeiling(TEXT_LIMITS.headlineWords) + 1);
     const error = await core
-      .propose("mike", { kind: "spec", title: "S", body, payload: specPayload(work.id, { card: { headline, attention: [], notVerified: [] } }) }, system)
+      .propose("demo", { kind: "spec", title: "S", body, payload: specPayload(work.id, { card: { headline, attention: [], notVerified: [] } }) }, system)
       .then(
         () => undefined,
         (caught: unknown) => caught,
@@ -1590,11 +1590,11 @@ describe("work items", () => {
     ]);
     expect(tooLong.message).toContain(`body is ${lengthCeiling(TEXT_LIMITS.specBodyWords) + 1} words; the limit is ${TEXT_LIMITS.specBodyWords}`);
     expect(tooLong.message).toContain(`card.headline is ${lengthCeiling(TEXT_LIMITS.headlineWords) + 1} words; the limit is ${TEXT_LIMITS.headlineWords}`);
-    expect(await core.listQueue({ projectId: "mike" })).toHaveLength(0);
+    expect(await core.listQueue({ projectId: "demo" })).toHaveLength(0);
   });
 
   it("a job may hand over a spec still over a limit: stored as written, marked on the payload and in the activity, never at tier 1", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
     const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(" ");
     const body = `${words(lengthCeiling(TEXT_LIMITS.specBodyWords) + 5)}\n\nThe end.`;
     const criterion = words(lengthCeiling(TEXT_LIMITS.criterionWords) + 2);
@@ -1608,10 +1608,10 @@ describe("work items", () => {
       await ctx.propose(input, { acceptOverLimit: true });
       return { summary: "shaped" };
     };
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
     expect(job.status).toBe("succeeded");
     expect(refused[0]).toBeInstanceOf(TooLongError);
-    const [item] = await core.listQueue({ projectId: "mike", kind: "spec" });
+    const [item] = await core.listQueue({ projectId: "demo", kind: "spec" });
     expect(item!.body).toBe(body);
     expect((item!.payload as SpecPayload).acceptanceCriteria).toEqual([criterion]);
     const overruns = [
@@ -1620,64 +1620,64 @@ describe("work items", () => {
     ];
     expect((item!.payload as SpecPayload).lengthOverruns).toEqual(overruns);
     expect(item!.tier).not.toBe(1);
-    const marked = (await core.listActivity({ projectId: "mike" })).find((entry) => entry.action === "item.over-limit");
+    const marked = (await core.listActivity({ projectId: "demo" })).find((entry) => entry.action === "item.over-limit");
     expect(marked?.subject).toBe(item!.id);
     expect(marked?.detail).toContain(`body: ${overruns[0]!.count - TEXT_LIMITS.specBodyWords} words over its limit of ${TEXT_LIMITS.specBodyWords}`);
     expect(marked?.detail).toContain("acceptanceCriteria[0]: 8 words over its limit of 30");
     // The mark stays with the spec the owner accepts as it is.
-    await core.decideQueueItem("mike", item!.id, { decision: "accept" }, owner);
-    expect((await core.getWorkItem("mike", work.id)).spec?.lengthOverruns).toEqual(overruns);
+    await core.decideQueueItem("demo", item!.id, { decision: "accept" }, owner);
+    expect((await core.getWorkItem("demo", work.id)).spec?.lengthOverruns).toEqual(overruns);
   });
 
   it("the propose that the owner's API and MCP call never stores text over a limit, nor takes a mark from the caller", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
     const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(" ");
     const long = words(lengthCeiling(TEXT_LIMITS.specBodyWords) + 1);
     // Extra arguments and fields are ignored: the option exists only on the job's context.
     const propose = core.propose.bind(core) as unknown as (...args: unknown[]) => Promise<unknown>;
     const attempts = [
-      propose("mike", { kind: "spec", title: "S", body: long, payload: specPayload(work.id) }, system, { acceptOverLimit: true }),
-      propose("mike", { kind: "spec", title: "S", body: long, payload: specPayload(work.id), acceptOverLimit: true }, system),
+      propose("demo", { kind: "spec", title: "S", body: long, payload: specPayload(work.id) }, system, { acceptOverLimit: true }),
+      propose("demo", { kind: "spec", title: "S", body: long, payload: specPayload(work.id), acceptOverLimit: true }, system),
     ];
     for (const attempt of attempts) {
       expect(await attempt.then(() => undefined, (caught: unknown) => caught)).toBeInstanceOf(TooLongError);
     }
-    expect(await core.listQueue({ projectId: "mike" })).toHaveLength(0);
+    expect(await core.listQueue({ projectId: "demo" })).toHaveLength(0);
     // A mark the caller writes into the payload is dropped.
     const marked = specPayload(work.id, { lengthOverruns: [{ field: "body", count: 999, limit: 250, unit: "words" }] });
-    const item = await core.propose("mike", { kind: "spec", title: "S", body: "Short.", payload: marked }, system);
+    const item = await core.propose("demo", { kind: "spec", title: "S", body: "Short.", payload: marked }, system);
     expect((item.payload as SpecPayload).lengthOverruns).toBeUndefined();
   });
 
   it("keeps a spec's card through acceptance, and a spec without a card loads as before", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
     const card = { headline: "Add a CSV export.", attention: ["It touches billing."], notVerified: ["Large files."] };
-    const item = await core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id, { card }) }, system);
-    expect((await core.getQueueItem("mike", item.id)).payload).toMatchObject({ card });
-    await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
-    expect((await core.getWorkItem("mike", work.id)).spec?.card).toEqual(card);
+    const item = await core.propose("demo", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id, { card }) }, system);
+    expect((await core.getQueueItem("demo", item.id)).payload).toMatchObject({ card });
+    await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+    expect((await core.getWorkItem("demo", work.id)).spec?.card).toEqual(card);
 
-    const plain = await core.createWorkItem("mike", { title: "Plain", intent: "x" }, owner);
-    const old = await core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(plain.id) }, system);
-    const loaded = await core.getQueueItem("mike", old.id);
+    const plain = await core.createWorkItem("demo", { title: "Plain", intent: "x" }, owner);
+    const old = await core.propose("demo", { kind: "spec", title: "Spec", body: "b", payload: specPayload(plain.id) }, system);
+    const loaded = await core.getQueueItem("demo", old.id);
     expect(loaded.body).toBe("b");
     expect((loaded.payload as SpecPayload).card).toBeUndefined();
   });
 
   it("accepting a spec writes spec.md, using the owner's edits, and makes the work ready", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
-    const item = await core.propose("mike", { kind: "spec", title: "Spec: Add export", body: "Do this.", payload: specPayload(work.id), anchor: { commit: "abc" } }, system);
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
+    const item = await core.propose("demo", { kind: "spec", title: "Spec: Add export", body: "Do this.", payload: specPayload(work.id), anchor: { commit: "abc" } }, system);
     await expectCode(
-      core.decideQueueItem("mike", item.id, { decision: "accept", editedPayload: specPayload("w-20260101-other1") }, owner),
+      core.decideQueueItem("demo", item.id, { decision: "accept", editedPayload: specPayload("w-20260101-other1") }, owner),
       "invalid",
     );
     await core.decideQueueItem(
-      "mike",
+      "demo",
       item.id,
       { decision: "accept", editedBody: "Do that.", editedPayload: specPayload(work.id, { acceptanceCriteria: ["It exports", "It is fast"] }) },
       owner,
     );
-    const { item: ready, spec } = await core.getWorkItem("mike", work.id);
+    const { item: ready, spec } = await core.getWorkItem("demo", work.id);
     expect(ready.status).toBe("ready");
     expect(spec).toMatchObject({
       workItemId: work.id,
@@ -1689,57 +1689,57 @@ describe("work items", () => {
       acceptance: { by: owner, edited: true },
       source: { itemId: item.id },
     });
-    const file = fs.readFileSync(path.join(yardPath, "projects/mike/work", work.id, "spec.md"), "utf8");
+    const file = fs.readFileSync(path.join(yardPath, "projects/demo/work", work.id, "spec.md"), "utf8");
     expect(file).toContain("acceptanceCriteria:");
     expect(file.trimEnd().endsWith("Do that.")).toBe(true);
     // Authorised work takes no further spec.
-    await expectCode(core.propose("mike", { kind: "spec", title: "Again", body: "b", payload: specPayload(work.id) }, system), "conflict");
+    await expectCode(core.propose("demo", { kind: "spec", title: "Again", body: "b", payload: specPayload(work.id) }, system), "conflict");
     const statuses = (await core.listActivity()).filter((entry) => entry.action === "work.status").map((entry) => entry.detail);
     expect(statuses).toEqual(["spec-review -> ready", "new -> spec-review"]);
   });
 
   it("rejecting a spec sends the work item back to new, so it can be shaped again", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
-    const item = await core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system);
-    await core.decideQueueItem("mike", item.id, { decision: "reject", note: "Too broad" }, owner);
-    const { item: back, spec } = await core.getWorkItem("mike", work.id);
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
+    const item = await core.propose("demo", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system);
+    await core.decideQueueItem("demo", item.id, { decision: "reject", note: "Too broad" }, owner);
+    const { item: back, spec } = await core.getWorkItem("demo", work.id);
     expect(back.status).toBe("new");
     expect(spec).toBeUndefined();
-    const second = await core.propose("mike", { kind: "spec", title: "Spec 2", body: "b", payload: specPayload(work.id) }, system);
-    expect((await core.getWorkItem("mike", work.id)).item.specItemId).toBe(second.id);
+    const second = await core.propose("demo", { kind: "spec", title: "Spec 2", body: "b", payload: specPayload(work.id) }, system);
+    expect((await core.getWorkItem("demo", work.id)).item.specItemId).toBe(second.id);
   });
 
   it("only the owner drops a work item, with a reason; a waiting spec is rejected with it", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
-    const item = await core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system);
-    await expectCode(core.dropWorkItem("mike", work.id, { reason: "no" }, agent), "forbidden");
-    await expectCode(core.dropWorkItem("mike", work.id, { reason: " " }, owner), "invalid");
-    await expectCode(core.dropWorkItem("mike", "w-20260101-zzzzzz", { reason: "no" }, owner), "not_found");
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
+    const item = await core.propose("demo", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system);
+    await expectCode(core.dropWorkItem("demo", work.id, { reason: "no" }, agent), "forbidden");
+    await expectCode(core.dropWorkItem("demo", work.id, { reason: " " }, owner), "invalid");
+    await expectCode(core.dropWorkItem("demo", "w-20260101-zzzzzz", { reason: "no" }, owner), "not_found");
 
-    const dropped = await core.dropWorkItem("mike", work.id, { reason: "Not needed" }, owner);
+    const dropped = await core.dropWorkItem("demo", work.id, { reason: "Not needed" }, owner);
     expect(dropped).toMatchObject({ status: "dropped", dropReason: "Not needed" });
-    expect(await core.getQueueItem("mike", item.id)).toMatchObject({ status: "rejected", decision: { note: "work item dropped", by: owner } });
-    expect((await core.countsByProject()).mike?.work).toBe(0);
-    await expectCode(core.dropWorkItem("mike", work.id, { reason: "again" }, owner), "conflict");
-    await expectCode(core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system), "conflict");
-    const [latest] = await core.listActivity({ projectId: "mike", limit: 1 });
+    expect(await core.getQueueItem("demo", item.id)).toMatchObject({ status: "rejected", decision: { note: "work item dropped", by: owner } });
+    expect((await core.countsByProject()).demo?.work).toBe(0);
+    await expectCode(core.dropWorkItem("demo", work.id, { reason: "again" }, owner), "conflict");
+    await expectCode(core.propose("demo", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system), "conflict");
+    const [latest] = await core.listActivity({ projectId: "demo", limit: 1 });
     expect(latest).toMatchObject({ action: "work.dropped", ref: { type: "work", id: work.id } });
   });
 
   it("a ready work item can still be dropped", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
-    const item = await core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system);
-    await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
-    expect((await core.dropWorkItem("mike", work.id, { reason: "Changed our mind" }, owner)).status).toBe("dropped");
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
+    const item = await core.propose("demo", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system);
+    await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+    expect((await core.dropWorkItem("demo", work.id, { reason: "Changed our mind" }, owner)).status).toBe("dropped");
   });
 });
 
 describe("reading a work item's issue again", () => {
   const source: WorkSource = {
     type: "github-issue",
-    repo: "acme/mike",
+    repo: "acme/demo",
     number: 7,
-    url: "https://github.com/acme/mike/issues/7",
+    url: "https://github.com/acme/demo/issues/7",
     labels: ["bug"],
   };
   let current: IssueSnapshot;
@@ -1764,26 +1764,26 @@ describe("reading a work item's issue again", () => {
       },
     });
     await core.createProject(
-      { id: "mike", name: "Mike", owner: { name: "Francisco" }, entry: "relearn", repo: { path: repoPath }, signals: [{ kind: "github", ref: "acme/mike" }] },
+      { id: "demo", name: "Demo", owner: { name: "Ada" }, entry: "relearn", repo: { path: repoPath }, signals: [{ kind: "github", ref: "acme/demo" }] },
       owner,
     );
   });
 
-  const create = () => core.createWorkItem("mike", { title: "Crash", intent: "It crashes.", source }, system);
-  const itemFile = (id: string) => fs.readFileSync(path.join(yardPath, "projects/mike/work", id, "item.md"), "utf8");
+  const create = () => core.createWorkItem("demo", { title: "Crash", intent: "It crashes.", source }, system);
+  const itemFile = (id: string) => fs.readFileSync(path.join(yardPath, "projects/demo/work", id, "item.md"), "utf8");
   const shapeOnce = (id: string) => {
     run = async (ctx) => {
       await ctx.setWorkStatus(id, "shaping");
       await ctx.propose({ kind: "spec", title: "Spec", body: "b", payload: specPayload(id, { openQuestions: [] }) });
       return { summary: "shaped" };
     };
-    return core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: id } }, owner).then((job) => waitForJob(job.id));
+    return core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: { workItemId: id } }, owner).then((job) => waitForJob(job.id));
   };
 
   it("updates the title, intent and labels to the issue's current ones, and the next shape reads them", async () => {
     const work = await create();
     current = { ...current, title: " Crash on save ", body: "It crashes when saving.\n\n", labels: ["bug", "urgent"] };
-    const result = await core.rereadIssue("mike", work.id, owner);
+    const result = await core.rereadIssue("demo", work.id, owner);
     expect(result).toMatchObject({
       changed: true,
       textChanged: true,
@@ -1792,8 +1792,8 @@ describe("reading a work item's issue again", () => {
       before: { title: "Crash", intent: "It crashes.", labels: ["bug"] },
       after: { title: "Crash on save", intent: "It crashes when saving.", labels: ["bug", "urgent"] },
     });
-    expect(reads).toEqual([["acme/mike", 7]]);
-    const { item } = await core.getWorkItem("mike", work.id);
+    expect(reads).toEqual([["acme/demo", 7]]);
+    const { item } = await core.getWorkItem("demo", work.id);
     expect(item).toMatchObject({ title: "Crash on save", intent: "It crashes when saving.", status: "new", source: { ...source, labels: ["bug", "urgent"] } });
     expect(lastCommit()).toContain("work.issue-reread");
 
@@ -1802,17 +1802,17 @@ describe("reading a work item's issue again", () => {
       seen = (await ctx.getWorkItem(work.id)).item.intent;
       return { summary: "read" };
     };
-    await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+    await waitForJob((await core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
     expect(seen).toBe("It crashes when saving.");
   });
 
   it("leaves the file untouched when nothing changed, and still logs the reread with its actor", async () => {
     const work = await create();
     const before = itemFile(work.id);
-    const result = await core.rereadIssue("mike", work.id, owner);
+    const result = await core.rereadIssue("demo", work.id, owner);
     expect(result).toMatchObject({ changed: false, textChanged: false });
     expect(itemFile(work.id)).toBe(before);
-    const entry = (await core.listActivity({ projectId: "mike" })).find((a) => a.action === "work.issue-reread");
+    const entry = (await core.listActivity({ projectId: "demo" })).find((a) => a.action === "work.issue-reread");
     expect(entry).toMatchObject({ actor: owner, subject: work.id, ref: { type: "work", id: work.id } });
     expect(entry?.detail).toContain("nothing changed");
   });
@@ -1822,52 +1822,52 @@ describe("reading a work item's issue again", () => {
     const before = itemFile(work.id);
     const activity = activityCount();
     current = { ...current, title: "Other", state: "CLOSED" };
-    await expect(core.rereadIssue("mike", work.id, owner)).rejects.toThrow(/closed/);
+    await expect(core.rereadIssue("demo", work.id, owner)).rejects.toThrow(/closed/);
     readError = new Error("Could not resolve to an issue with the number of 7.");
-    await expect(core.rereadIssue("mike", work.id, owner)).rejects.toThrow(/Could not resolve to an issue/);
+    await expect(core.rereadIssue("demo", work.id, owner)).rejects.toThrow(/Could not resolve to an issue/);
     expect(itemFile(work.id)).toBe(before);
     expect(activityCount()).toBe(activity);
   });
 
   it("only the owner rereads, only a github-issue item, and not once done or dropped", async () => {
     const work = await create();
-    await expectCode(core.rereadIssue("mike", work.id, agent), "forbidden");
-    await expectCode(core.rereadIssue("mike", work.id, system), "forbidden");
-    const manual = await core.createWorkItem("mike", { title: "M", intent: "" }, owner);
-    await expectCode(core.rereadIssue("mike", manual.id, owner), "invalid");
-    await core.dropWorkItem("mike", work.id, { reason: "no" }, owner);
-    await expectCode(core.rereadIssue("mike", work.id, owner), "conflict");
+    await expectCode(core.rereadIssue("demo", work.id, agent), "forbidden");
+    await expectCode(core.rereadIssue("demo", work.id, system), "forbidden");
+    const manual = await core.createWorkItem("demo", { title: "M", intent: "" }, owner);
+    await expectCode(core.rereadIssue("demo", manual.id, owner), "invalid");
+    await core.dropWorkItem("demo", work.id, { reason: "no" }, owner);
+    await expectCode(core.rereadIssue("demo", work.id, owner), "conflict");
     expect(reads).toEqual([]);
   });
 
   it("applies a label intake excludes, with a warning", async () => {
     const work = await create();
     current = { ...current, labels: ["bug", "human-needed"] };
-    const result = await core.rereadIssue("mike", work.id, owner);
+    const result = await core.rereadIssue("demo", work.id, owner);
     expect(result).toMatchObject({ changed: true, textChanged: false, excludedLabels: ["human-needed"] });
-    expect((await core.getWorkItem("mike", work.id)).item.source).toMatchObject({ labels: ["bug", "human-needed"] });
+    expect((await core.getWorkItem("demo", work.id)).item.source).toMatchObject({ labels: ["bug", "human-needed"] });
   });
 
   it("leaves the status, the accepted spec and a running job alone", async () => {
     const work = await create();
     expect((await shapeOnce(work.id)).status).toBe("succeeded");
-    const specItemId = (await core.getWorkItem("mike", work.id)).item.specItemId!;
-    await core.decideQueueItem("mike", specItemId, { decision: "accept" }, owner);
-    const accepted = await core.getWorkItem("mike", work.id);
+    const specItemId = (await core.getWorkItem("demo", work.id)).item.specItemId!;
+    await core.decideQueueItem("demo", specItemId, { decision: "accept" }, owner);
+    const accepted = await core.getWorkItem("demo", work.id);
     expect(accepted.item.status).toBe("ready");
 
     current = { ...current, body: "New text." };
-    const result = await core.rereadIssue("mike", work.id, owner);
+    const result = await core.rereadIssue("demo", work.id, owner);
     expect(result).toMatchObject({ changed: true, textChanged: true, canShape: false });
-    const after = await core.getWorkItem("mike", work.id);
+    const after = await core.getWorkItem("demo", work.id);
     expect(after.item).toMatchObject({ status: "ready", specItemId, intent: "New text." });
     expect(after.item.changeItemId).toBe(accepted.item.changeItemId);
     expect(after.spec).toEqual(accepted.spec);
     expect(after.change).toEqual(accepted.change);
-    expect(await core.getQueueItem("mike", specItemId)).toMatchObject({ status: "accepted" });
+    expect(await core.getQueueItem("demo", specItemId)).toMatchObject({ status: "accepted" });
 
     // A job under way keeps running, and its item keeps its status.
-    const other = await core.createWorkItem("mike", { title: "Crash", intent: "", source: { ...source, number: 8 } }, system);
+    const other = await core.createWorkItem("demo", { title: "Crash", intent: "", source: { ...source, number: 8 } }, system);
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     run = async (ctx) => {
@@ -1875,12 +1875,12 @@ describe("reading a work item's issue again", () => {
       await held;
       return { summary: "done" };
     };
-    const job = await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: other.id } }, owner);
-    for (let i = 0; i < 200 && (await core.getWorkItem("mike", other.id)).item.status !== "shaping"; i++) await new Promise((r) => setTimeout(r, 5));
+    const job = await core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: { workItemId: other.id } }, owner);
+    for (let i = 0; i < 200 && (await core.getWorkItem("demo", other.id)).item.status !== "shaping"; i++) await new Promise((r) => setTimeout(r, 5));
     current = { ...current, number: 8, title: "Changed" };
-    expect((await core.rereadIssue("mike", other.id, owner)).canShape).toBe(false);
+    expect((await core.rereadIssue("demo", other.id, owner)).canShape).toBe(false);
     expect((await core.getJob(job.id)).status).toBe("running");
-    expect((await core.getWorkItem("mike", other.id)).item).toMatchObject({ status: "shaping", title: "Changed" });
+    expect((await core.getWorkItem("demo", other.id)).item).toMatchObject({ status: "shaping", title: "Changed" });
     release();
     expect((await waitForJob(job.id)).status).toBe("succeeded");
   });
@@ -1894,10 +1894,10 @@ describe("reading a work item's issue again", () => {
         return { stdout: JSON.stringify({ number: 7, title: "T", body: null, url: "u", labels: [{ name: "bug" }], author: { login: "ana" }, state: "OPEN" }), stderr: "" };
       },
     });
-    expect(await reader.getIssue("acme/mike", 7)).toEqual({ number: 7, title: "T", body: "", url: "u", labels: ["bug"], author: "ana", state: "OPEN" });
-    expect(calls).toEqual([["issue", "view", "7", "--repo", "acme/mike", "--json", "number,title,body,url,labels,author,state"]]);
+    expect(await reader.getIssue("acme/demo", 7)).toEqual({ number: 7, title: "T", body: "", url: "u", labels: ["bug"], author: "ana", state: "OPEN" });
+    expect(calls).toEqual([["issue", "view", "7", "--repo", "acme/demo", "--json", "number,title,body,url,labels,author,state"]]);
     const failing = createGhIssueReader({ exec: async () => Promise.reject(new Error("HTTP 404: Not Found")) });
-    await expect(failing.getIssue("acme/mike", 7)).rejects.toThrow("Could not read issue acme/mike#7: HTTP 404: Not Found");
+    await expect(failing.getIssue("acme/demo", 7)).rejects.toThrow("Could not read issue acme/demo#7: HTTP 404: Not Found");
   });
 
   it("intake still skips known issues without reading them again", async () => {
@@ -1910,9 +1910,9 @@ describe("reading a work item's issue again", () => {
       handlers: [createIntakeHandler({ issues: { listOpenIssues: async () => listed } })],
       issueSource: { getIssue: async (repo, number) => (reads.push([repo, number]), current) },
     });
-    expect((await waitForJob((await core.startJob({ projectId: "mike", type: "intake" }, owner)).id)).status).toBe("succeeded");
-    expect(await core.listWorkItems("mike")).toHaveLength(1);
-    expect((await core.getWorkItem("mike", work.id)).item).toMatchObject({ title: "Crash", intent: "It crashes." });
+    expect((await waitForJob((await core.startJob({ projectId: "demo", type: "intake" }, owner)).id)).status).toBe("succeeded");
+    expect(await core.listWorkItems("demo")).toHaveLength(1);
+    expect((await core.getWorkItem("demo", work.id)).item).toMatchObject({ title: "Crash", intent: "It crashes." });
     expect(reads).toEqual([]);
   });
 
@@ -1922,9 +1922,9 @@ describe("reading a work item's issue again", () => {
     const OTHER = "https://user-images.githubusercontent.com/1/other.png";
     const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
     const GIF = new TextEncoder().encode("GIF89a-other");
-    const imagesDir = (id: string) => path.join(yardPath, "projects/mike/work", id, "images");
+    const imagesDir = (id: string) => path.join(yardPath, "projects/demo/work", id, "images");
     const withImages = (images: { link: string; data: Uint8Array; type: "image/png" | "image/gif" }[], skipped: { link: string; reason: string }[] = []) =>
-      core.createWorkItem("mike", { title: "Crash", intent: `It crashes. ![shot](${LINK})`, source, images: { images, skipped } }, system);
+      core.createWorkItem("demo", { title: "Crash", intent: `It crashes. ![shot](${LINK})`, source, images: { images, skipped } }, system);
 
     it("stores an issue's images with the work item, commits them, and serves only the listed files", async () => {
       const work = await withImages([{ link: LINK, type: "image/png", data: PNG }], [{ link: OTHER, reason: "It is not a PNG, JPEG, GIF or WebP image." }]);
@@ -1933,22 +1933,22 @@ describe("reading a work item's issue again", () => {
       const file = work.images![0]!.file;
       expect(fs.readFileSync(path.join(imagesDir(work.id), file))).toEqual(Buffer.from(PNG));
       expect(itemFile(work.id)).toContain(LINK);
-      expect(execFileSync("git", ["-C", yardPath, "ls-files", "projects/mike/work"], { encoding: "utf8" })).toContain(`${work.id}/images/${file}`);
-      expect((await core.listActivity({ projectId: "mike" })).find((a) => a.action === "work.created")?.detail).toContain("1 image(s) not stored");
+      expect(execFileSync("git", ["-C", yardPath, "ls-files", "projects/demo/work"], { encoding: "utf8" })).toContain(`${work.id}/images/${file}`);
+      expect((await core.listActivity({ projectId: "demo" })).find((a) => a.action === "work.created")?.detail).toContain("1 image(s) not stored");
 
-      const image = await core.getWorkImage("mike", work.id, file);
+      const image = await core.getWorkImage("demo", work.id, file);
       expect(image.type).toBe("image/png");
       expect(Buffer.from(image.data)).toEqual(Buffer.from(PNG));
-      await expectCode(core.getWorkImage("mike", work.id, "item.md"), "not_found");
-      await expectCode(core.getWorkImage("mike", work.id, `../${work.id}/item.md`), "not_found");
+      await expectCode(core.getWorkImage("demo", work.id, "item.md"), "not_found");
+      await expectCode(core.getWorkImage("demo", work.id, `../${work.id}/item.md`), "not_found");
     });
 
     it("takes images only from a job creating an issue's work item", async () => {
       const images = { images: [{ link: LINK, type: "image/png" as const, data: PNG }], skipped: [] };
-      await expectCode(core.createWorkItem("mike", { title: "T", intent: "", source, images }, owner), "invalid");
-      await expectCode(core.createWorkItem("mike", { title: "T", intent: "", images }, system), "invalid");
+      await expectCode(core.createWorkItem("demo", { title: "T", intent: "", source, images }, owner), "invalid");
+      await expectCode(core.createWorkItem("demo", { title: "T", intent: "", images }, system), "invalid");
       await expectCode(
-        core.createWorkItem("mike", { title: "T", intent: "", source, images: { images: [{ link: LINK, type: "text/html", data: PNG }], skipped: [] } } as never, system),
+        core.createWorkItem("demo", { title: "T", intent: "", source, images: { images: [{ link: LINK, type: "text/html", data: PNG }], skipped: [] } } as never, system),
         "invalid",
       );
     });
@@ -1958,22 +1958,22 @@ describe("reading a work item's issue again", () => {
       const first = work.images![0]!.file;
 
       current = { ...current, body: `It crashes. ![shot](${LINK}) ![more](${OTHER})`, images: { images: [{ link: LINK, type: "image/png", data: PNG }, { link: OTHER, type: "image/gif", data: GIF }], skipped: [] } };
-      const added = await core.rereadIssue("mike", work.id, owner);
+      const added = await core.rereadIssue("demo", work.id, owner);
       expect(added).toMatchObject({ changed: true, images: { added: [OTHER], removed: [] } });
       expect(added.item.images!.map((image) => image.link)).toEqual([LINK, OTHER]);
       expect(fs.readdirSync(imagesDir(work.id)).sort()).toEqual(added.item.images!.map((image) => image.file).sort());
-      const log = async () => (await core.listActivity({ projectId: "mike" })).find((a) => a.action === "work.issue-reread")?.detail;
+      const log = async () => (await core.listActivity({ projectId: "demo" })).find((a) => a.action === "work.issue-reread")?.detail;
       expect(await log()).toContain("images (1 added, 0 removed) changed");
 
       // The first image could not be read this time, but its link is still there: the stored copy stays.
       current = { ...current, images: { images: [{ link: OTHER, type: "image/gif", data: GIF }], skipped: [{ link: LINK, reason: "It could not be read: timeout." }] } };
-      const same = await core.rereadIssue("mike", work.id, owner);
+      const same = await core.rereadIssue("demo", work.id, owner);
       expect(same).toMatchObject({ changed: false });
       expect(same.images).toBeUndefined();
       expect(fs.existsSync(path.join(imagesDir(work.id), first))).toBe(true);
 
       current = { ...current, body: `It crashes. ![more](${OTHER})`, images: { images: [{ link: OTHER, type: "image/gif", data: GIF }], skipped: [] } };
-      const removed = await core.rereadIssue("mike", work.id, owner);
+      const removed = await core.rereadIssue("demo", work.id, owner);
       expect(removed).toMatchObject({ changed: true, textChanged: true, images: { added: [], removed: [LINK] } });
       expect(fs.existsSync(path.join(imagesDir(work.id), first))).toBe(false);
       expect(await log()).toContain("images (0 added, 1 removed) changed");
@@ -1989,13 +1989,13 @@ describe("reading a work item's issue again", () => {
         expect(fs.readFileSync(staged[0]!.path)).toEqual(Buffer.from(PNG));
         return { summary: "read" };
       };
-      await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+      await waitForJob((await core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
       expect(staged).toEqual([{ path: expect.stringContaining(path.join(os.tmpdir(), "shipyard-images-")), link: LINK }]);
       expect(path.relative(yardPath, staged[0]!.path).startsWith("..")).toBe(true);
       expect(path.relative(repoPath, staged[0]!.path).startsWith("..")).toBe(true);
       expect(fs.existsSync(path.dirname(staged[0]!.path))).toBe(false);
       // The project's own directory in the yard, which only the shape job passes on to its agent.
-      expect(yardDir).toBe(path.join(yardPath, "projects", "mike"));
+      expect(yardDir).toBe(path.join(yardPath, "projects", "demo"));
     });
 
     it("the gh reader downloads the images of the issue it reads", async () => {
@@ -2012,7 +2012,7 @@ describe("reading a work item's issue again", () => {
           return new Response(PNG, { status: 200 });
         }) as unknown as typeof fetch,
       });
-      const issue = await reader.getIssue("acme/mike", 7);
+      const issue = await reader.getIssue("acme/demo", 7);
       expect(calls.map((args) => args[0])).toEqual(["issue", "api"]);
       expect(issue.images).toEqual({ images: [{ link: LINK, type: "image/png", data: Buffer.from(PNG) }], skipped: [] });
     });
@@ -2041,14 +2041,14 @@ describe("jobs with work items", () => {
     expect(await core.listWorkItems("bare")).toHaveLength(1);
     // A worker job on the same project still needs its checkout and a budget.
     await expectCode(core.startJob({ projectId: "bare", type: "relearn-policy", budgetUsd: 1 }, owner), "invalid");
-    await expectCode(core.startJob({ projectId: "mike", type: "relearn-policy" }, owner), "invalid");
+    await expectCode(core.startJob({ projectId: "demo", type: "relearn-policy" }, owner), "invalid");
   });
 
   it("shape needs a new work item named in its params, and carries the params on the job", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
-    await expectCode(core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1 }, owner), "invalid");
-    await expectCode(core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: "w-20260101-zzzzzz" } }, owner), "invalid");
-    await expectCode(core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: [] as never }, owner), "invalid");
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
+    await expectCode(core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1 }, owner), "invalid");
+    await expectCode(core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: { workItemId: "w-20260101-zzzzzz" } }, owner), "invalid");
+    await expectCode(core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: [] as never }, owner), "invalid");
 
     run = async (ctx) => {
       const id = ctx.job.params?.workItemId as string;
@@ -2056,15 +2056,15 @@ describe("jobs with work items", () => {
       await ctx.propose({ kind: "spec", title: "Spec", body: "b", payload: specPayload(id) });
       return { summary: "shaped" };
     };
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
     expect(job).toMatchObject({ status: "succeeded", params: { workItemId: work.id } });
-    expect((await core.getWorkItem("mike", work.id)).item.status).toBe("spec-review");
+    expect((await core.getWorkItem("demo", work.id)).item.status).toBe("spec-review");
     // No longer new: it cannot be shaped again until the spec is rejected.
-    await expectCode(core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner), "conflict");
+    await expectCode(core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner), "conflict");
   });
 
   it("a job may only move a work item between new and shaping", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
     const seen: string[] = [];
     run = async (ctx) => {
       await ctx.setWorkStatus(work.id, "shaping");
@@ -2074,28 +2074,28 @@ describe("jobs with work items", () => {
       await ctx.setWorkStatus(work.id, "new").catch((error: ShipyardError) => seen.push(error.code));
       return { summary: "ok" };
     };
-    await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+    await waitForJob((await core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
     expect(seen).toEqual(["conflict", "invalid", "conflict"]);
-    expect((await core.getWorkItem("mike", work.id)).item.status).toBe("new");
+    expect((await core.getWorkItem("demo", work.id)).item.status).toBe("new");
   });
 
   it("a stopped shape job restarts with the same params when its budget item is accepted", async () => {
-    const work = await core.createWorkItem("mike", { title: "Add export", intent: "x" }, owner);
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
     run = async () => {
       throw new BudgetStop();
     };
-    const stopped = await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
-    const [item] = await core.listQueue({ projectId: "mike", kind: "budget" });
+    const stopped = await waitForJob((await core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+    const [item] = await core.listQueue({ projectId: "demo", kind: "budget" });
     expect(item?.payload).toEqual({ jobId: stopped.id, type: "shape", budgetUsd: 1, params: { workItemId: work.id } });
     run = async () => ({ summary: "continued" });
-    await core.decideQueueItem("mike", item!.id, { decision: "accept" }, owner);
-    const [latest] = await core.listJobs({ projectId: "mike" });
+    await core.decideQueueItem("demo", item!.id, { decision: "accept" }, owner);
+    const [latest] = await core.listJobs({ projectId: "demo" });
     expect(await waitForJob(latest!.id)).toMatchObject({ status: "succeeded", type: "shape", params: { workItemId: work.id } });
   });
 
   it("setProposedTier records a suggestion without changing the tier in effect", async () => {
-    const area = await core.propose("mike", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
-    await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner);
+    const area = await core.propose("demo", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
+    await core.decideQueueItem("demo", area.id, { decision: "accept" }, owner);
     const seen: string[] = [];
     run = async (ctx) => {
       await ctx.setProposedTier("billing", 3, ["touches money", " "]);
@@ -2103,9 +2103,9 @@ describe("jobs with work items", () => {
       await ctx.setProposedTier("billing", 9 as never, []).catch((error: ShipyardError) => seen.push(error.code));
       return { summary: "ok" };
     };
-    await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-policy", budgetUsd: 1 }, owner)).id);
+    await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-policy", budgetUsd: 1 }, owner)).id);
     expect(seen).toEqual(["invalid", "invalid"]);
-    expect((await core.getPolicy("mike")).codeAreas[0]).toMatchObject({ tierInEffect: 0, proposedTier: 3, proposedEvidence: ["touches money"] });
+    expect((await core.getPolicy("demo")).codeAreas[0]).toMatchObject({ tierInEffect: 0, proposedTier: 3, proposedEvidence: ["touches money"] });
     expect((await core.listActivity()).some((entry) => entry.action === "policy.tier-proposed" && entry.subject === "code:billing")).toBe(true);
   });
 });
@@ -2131,18 +2131,18 @@ describe("automation", () => {
 
   /** A work item with a spec waiting for review. */
   async function specFor(title = "Add export"): Promise<{ workId: string; itemId: string }> {
-    const work = await core.createWorkItem("mike", { title, intent: "x" }, owner);
-    const item = await core.propose("mike", { kind: "spec", title: `Spec: ${title}`, body: "b", payload: specPayload(work.id) }, system);
+    const work = await core.createWorkItem("demo", { title, intent: "x" }, owner);
+    const item = await core.propose("demo", { kind: "spec", title: `Spec: ${title}`, body: "b", payload: specPayload(work.id) }, system);
     return { workId: work.id, itemId: item.id };
   }
 
   const jobsOf = async (workItemId: string): Promise<Job[]> =>
-    (await core.listJobs({ projectId: "mike" })).filter((job) => job.params?.workItemId === workItemId);
+    (await core.listJobs({ projectId: "demo" })).filter((job) => job.params?.workItemId === workItemId);
 
   /** Waits until every given work item has a finished job of this type. */
   async function finished(type: string, workItemIds: string[]): Promise<Job[]> {
     for (let i = 0; i < 400; i++) {
-      const jobs = (await core.listJobs({ projectId: "mike" })).filter((job) => job.type === type);
+      const jobs = (await core.listJobs({ projectId: "demo" })).filter((job) => job.type === type);
       const done = workItemIds.every((id) =>
         jobs.some((job) => job.params?.workItemId === id && !["queued", "running"].includes(job.status)),
       );
@@ -2166,129 +2166,129 @@ describe("automation", () => {
 
   it("only the owner in the web app sets automation, and a switch needs a budget to be on", async () => {
     const automation = { shapeOnArrival: { enabled: true, budgetUsd: 2 } };
-    await expectCode(core.updateProject("mike", { automation }, agent), "forbidden");
-    await expectCode(core.updateProject("mike", { automation }, system), "forbidden");
-    await expectCode(core.updateProject("mike", { automation }, { kind: "system", id: "intake", via: "job" }), "forbidden");
-    await expectCode(core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 0 } } }, owner), "invalid");
-    await expectCode(core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true } } as never }, owner), "invalid");
-    await expectCode(core.updateProject("mike", { automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: -1 } } }, owner), "invalid");
-    await expectCode(core.updateProject("mike", { automation: { deployOnMerge: { enabled: true, budgetUsd: 1 } } as never }, owner), "invalid");
-    expect((await core.getProject("mike")).automation).toBeUndefined();
+    await expectCode(core.updateProject("demo", { automation }, agent), "forbidden");
+    await expectCode(core.updateProject("demo", { automation }, system), "forbidden");
+    await expectCode(core.updateProject("demo", { automation }, { kind: "system", id: "intake", via: "job" }), "forbidden");
+    await expectCode(core.updateProject("demo", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 0 } } }, owner), "invalid");
+    await expectCode(core.updateProject("demo", { automation: { shapeOnArrival: { enabled: true } } as never }, owner), "invalid");
+    await expectCode(core.updateProject("demo", { automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: -1 } } }, owner), "invalid");
+    await expectCode(core.updateProject("demo", { automation: { deployOnMerge: { enabled: true, budgetUsd: 1 } } as never }, owner), "invalid");
+    expect((await core.getProject("demo")).automation).toBeUndefined();
 
     // Creating a project never takes automation, whoever asks.
     const made = await core.createProject({ id: "sneaky", name: "S", owner: { name: "F" }, entry: "shape", automation } as never, agent);
     expect(made.automation).toBeUndefined();
 
-    await core.updateProject("mike", { automation }, owner);
-    const updated = await core.updateProject("mike", { automation: { buildOnSpecAccepted: { enabled: false, budgetUsd: 0 } } }, owner);
+    await core.updateProject("demo", { automation }, owner);
+    const updated = await core.updateProject("demo", { automation: { buildOnSpecAccepted: { enabled: false, budgetUsd: 0 } } }, owner);
     expect(updated.automation).toEqual({ shapeOnArrival: { enabled: true, budgetUsd: 2 }, buildOnSpecAccepted: { enabled: false, budgetUsd: 0 } });
-    expect((await core.getProject("mike")).automation).toEqual(updated.automation);
-    const [latest] = await core.listActivity({ projectId: "mike", limit: 1 });
+    expect((await core.getProject("demo")).automation).toEqual(updated.automation);
+    const [latest] = await core.listActivity({ projectId: "demo", limit: 1 });
     expect(latest).toMatchObject({ action: "project.updated", detail: "automation", actor: owner });
   });
 
   it("a project.yaml without automation has both switches off and starts nothing by itself", async () => {
-    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).not.toContain("automation");
-    await core.updateProject("mike", { mode: { access: "act" } }, owner);
+    expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).not.toContain("automation");
+    await core.updateProject("demo", { mode: { access: "act" } }, owner);
     const { workId, itemId } = await specFor();
-    await core.decideQueueItem("mike", itemId, { decision: "accept" }, owner);
+    await core.decideQueueItem("demo", itemId, { decision: "accept" }, owner);
     await sleep(30);
-    expect(await core.listJobs({ projectId: "mike" })).toEqual([]);
-    expect((await core.getWorkItem("mike", workId)).item.status).toBe("ready");
+    expect(await core.listJobs({ projectId: "demo" })).toEqual([]);
+    expect((await core.getWorkItem("demo", workId)).item.status).toBe("ready");
   });
 
   it("accepting a spec in act mode starts a build with the switch's budget, started by the system", async () => {
-    await core.updateProject("mike", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
+    await core.updateProject("demo", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
     const seen: string[] = [];
     run = async (ctx) => {
       seen.push(`${ctx.job.type} ${String(ctx.job.params?.workItemId)}`);
       return { summary: "built" };
     };
     const { workId, itemId } = await specFor();
-    const accepted = await core.decideQueueItem("mike", itemId, { decision: "accept" }, owner);
+    const accepted = await core.decideQueueItem("demo", itemId, { decision: "accept" }, owner);
 
     const [job] = await jobsOf(workId);
     expect(job).toMatchObject({ type: "build", budgetUsd: 4, startedBy: automationActor, params: { workItemId: workId } });
     expect(accepted.decision?.startedJobId).toBe(job!.id);
-    expect((await core.getQueueItem("mike", itemId)).decision?.startedJobId).toBe(job!.id);
+    expect((await core.getQueueItem("demo", itemId)).decision?.startedJobId).toBe(job!.id);
     expect(await waitForJob(job!.id)).toMatchObject({ status: "succeeded" });
     expect(seen).toEqual([`build ${workId}`]);
-    const started = (await core.listActivity({ projectId: "mike" })).find((entry) => entry.action === "job.started" && entry.subject === job!.id);
+    const started = (await core.listActivity({ projectId: "demo" })).find((entry) => entry.action === "job.started" && entry.subject === job!.id);
     expect(started?.actor).toEqual(automationActor);
     expect(started?.detail).toContain("Build when a spec is accepted");
     expect(started?.detail).toContain("automation.buildOnSpecAccepted");
   });
 
   it("accepting a spec starts nothing with the build switch off, or with the project in observe mode", async () => {
-    await core.updateProject("mike", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: false, budgetUsd: 4 } } }, owner);
+    await core.updateProject("demo", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: false, budgetUsd: 4 } } }, owner);
     const off = await specFor("Off");
-    const offAccepted = await core.decideQueueItem("mike", off.itemId, { decision: "accept" }, owner);
+    const offAccepted = await core.decideQueueItem("demo", off.itemId, { decision: "accept" }, owner);
     expect(offAccepted.decision?.startedJobId).toBeUndefined();
 
-    await core.updateProject("mike", { mode: { access: "observe" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
+    await core.updateProject("demo", { mode: { access: "observe" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
     const observing = await specFor("Observing");
-    const observingAccepted = await core.decideQueueItem("mike", observing.itemId, { decision: "accept" }, owner);
+    const observingAccepted = await core.decideQueueItem("demo", observing.itemId, { decision: "accept" }, owner);
     expect(observingAccepted.decision?.startedJobId).toBeUndefined();
 
     await sleep(30);
-    expect(await core.listJobs({ projectId: "mike" })).toEqual([]);
-    expect((await core.getWorkItem("mike", off.workId)).item.status).toBe("ready");
-    expect((await core.getWorkItem("mike", observing.workId)).item.status).toBe("ready");
-    expect((await core.getWorkItem("mike", observing.workId)).autoStart).toBeUndefined();
-    expect((await core.listActivity({ projectId: "mike" })).filter((entry) => entry.action.startsWith("automation."))).toEqual([]);
+    expect(await core.listJobs({ projectId: "demo" })).toEqual([]);
+    expect((await core.getWorkItem("demo", off.workId)).item.status).toBe("ready");
+    expect((await core.getWorkItem("demo", observing.workId)).item.status).toBe("ready");
+    expect((await core.getWorkItem("demo", observing.workId)).autoStart).toBeUndefined();
+    expect((await core.listActivity({ projectId: "demo" })).filter((entry) => entry.action.startsWith("automation."))).toEqual([]);
   });
 
   it("accepting a spec while the project is busy only queues the build, and records no started job", async () => {
-    await core.updateProject("mike", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
+    await core.updateProject("demo", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     run = async (ctx) => {
       if (ctx.job.type === "relearn-map") await held;
       return { summary: "done" };
     };
-    const blocker = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+    const blocker = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner);
     const { workId, itemId } = await specFor("Busy");
-    const accepted = await core.decideQueueItem("mike", itemId, { decision: "accept" }, owner);
+    const accepted = await core.decideQueueItem("demo", itemId, { decision: "accept" }, owner);
     expect(accepted.decision?.startedJobId).toBeUndefined();
-    expect((await core.getQueueItem("mike", itemId)).decision?.startedJobId).toBeUndefined();
+    expect((await core.getQueueItem("demo", itemId)).decision?.startedJobId).toBeUndefined();
     expect(await jobsOf(workId)).toEqual([]);
-    expect((await core.getWorkItem("mike", workId)).autoStart).toMatchObject({ type: "build" });
+    expect((await core.getWorkItem("demo", workId)).autoStart).toMatchObject({ type: "build" });
 
     release();
     await waitForJob(blocker.id);
     await finished("build", [workId]);
     // The build started later by the pending list is not attributed to the decision.
-    expect((await core.getQueueItem("mike", itemId)).decision?.startedJobId).toBeUndefined();
+    expect((await core.getQueueItem("demo", itemId)).decision?.startedJobId).toBeUndefined();
   });
 
   it("rejecting any item, and accepting memory, area or tier items, records no started job", async () => {
-    await core.updateProject("mike", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
-    const memory = await core.propose("mike", { kind: "system-map", title: "Backend", body: "b" }, system);
+    await core.updateProject("demo", { mode: { access: "act" }, automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } }, owner);
+    const memory = await core.propose("demo", { kind: "system-map", title: "Backend", body: "b" }, system);
     const area = await core.propose(
-      "mike",
+      "demo",
       { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["backend/src/Billing"], description: "" } },
       system,
     );
     const tier = await core.propose(
-      "mike",
+      "demo",
       { kind: "tier", title: "System map to tier 1", body: "b", payload: { target: { type: "knowledge", kind: "system-map" }, from: 2, to: 1 } },
       system,
     );
-    const rejectedMemory = await core.propose("mike", { kind: "hotspot", title: "Hot", body: "b" }, system);
+    const rejectedMemory = await core.propose("demo", { kind: "hotspot", title: "Hot", body: "b" }, system);
     const rejectedSpec = await specFor("Rejected");
 
     const decided = [
-      await core.decideQueueItem("mike", memory.id, { decision: "accept" }, owner),
-      await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner),
-      await core.decideQueueItem("mike", tier.id, { decision: "accept" }, owner),
-      await core.decideQueueItem("mike", rejectedMemory.id, { decision: "reject" }, owner),
-      await core.decideQueueItem("mike", rejectedSpec.itemId, { decision: "reject" }, owner),
+      await core.decideQueueItem("demo", memory.id, { decision: "accept" }, owner),
+      await core.decideQueueItem("demo", area.id, { decision: "accept" }, owner),
+      await core.decideQueueItem("demo", tier.id, { decision: "accept" }, owner),
+      await core.decideQueueItem("demo", rejectedMemory.id, { decision: "reject" }, owner),
+      await core.decideQueueItem("demo", rejectedSpec.itemId, { decision: "reject" }, owner),
     ];
     for (const item of decided) {
       expect(item.decision, item.kind).toBeDefined();
       expect(item.decision?.startedJobId, item.kind).toBeUndefined();
     }
-    expect(await core.listJobs({ projectId: "mike" })).toEqual([]);
+    expect(await core.listJobs({ projectId: "demo" })).toEqual([]);
   });
 
   describe("accepting specs that stay in tier 1 areas", () => {
@@ -2296,14 +2296,14 @@ describe("automation", () => {
 
     /** Adds a code area as the owner and puts it at the given tier. */
     async function areaAt(id: string, tier: 0 | 1 | 2 | 3): Promise<void> {
-      const item = await core.propose("mike", { kind: "area", title: id, body: "b", payload: { id, name: id, paths: [id], description: "" } }, system);
-      await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
-      if (tier !== 0) await core.setAreaTier("mike", id, tier, undefined, owner);
+      const item = await core.propose("demo", { kind: "area", title: id, body: "b", payload: { id, name: id, paths: [id], description: "" } }, system);
+      await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+      if (tier !== 0) await core.setAreaTier("demo", id, tier, undefined, owner);
     }
 
     async function proposeSpec(extra: Record<string, unknown>, title = "Add export") {
-      const work = await core.createWorkItem("mike", { title, intent: "x" }, owner);
-      const item = await core.propose("mike", { kind: "spec", title: `Spec: ${title}`, body: "b", payload: specPayload(work.id, extra) }, system);
+      const work = await core.createWorkItem("demo", { title, intent: "x" }, owner);
+      const item = await core.propose("demo", { kind: "spec", title: `Spec: ${title}`, body: "b", payload: specPayload(work.id, extra) }, system);
       return { workId: work.id, item };
     }
 
@@ -2317,39 +2317,39 @@ describe("automation", () => {
     });
 
     it("only the owner in the web app turns it on, and it needs no budget", async () => {
-      await expectCode(core.updateProject("mike", { automation: acceptOn }, agent), "forbidden");
-      await expectCode(core.updateProject("mike", { automation: acceptOn }, system), "forbidden");
-      expect((await core.getProject("mike")).automation).toBeUndefined();
-      const updated = await core.updateProject("mike", { automation: acceptOn }, owner);
+      await expectCode(core.updateProject("demo", { automation: acceptOn }, agent), "forbidden");
+      await expectCode(core.updateProject("demo", { automation: acceptOn }, system), "forbidden");
+      expect((await core.getProject("demo")).automation).toBeUndefined();
+      const updated = await core.updateProject("demo", { automation: acceptOn }, owner);
       expect(updated.automation).toEqual(acceptOn);
-      await expectCode(core.updateProject("mike", { automation: { acceptTier1Specs: { enabled: true, budgetUsd: -1 } } }, owner), "invalid");
+      await expectCode(core.updateProject("demo", { automation: { acceptTier1Specs: { enabled: true, budgetUsd: -1 } } }, owner), "invalid");
     });
 
     it("with the switch absent or off, a spec naming only tier 1 areas waits for the owner", async () => {
-      await core.updateProject("mike", { mode: { access: "act" } }, owner);
+      await core.updateProject("demo", { mode: { access: "act" } }, owner);
       const absent = await proposeSpec(tier1Spec, "Absent");
       expect(absent.item).toMatchObject({ status: "pending" });
       expect(absent.item.autoAcceptSkipped).toBeUndefined();
-      expect((await core.getWorkItem("mike", absent.workId)).item.status).toBe("spec-review");
+      expect((await core.getWorkItem("demo", absent.workId)).item.status).toBe("spec-review");
 
-      await core.updateProject("mike", { automation: { acceptTier1Specs: { enabled: false, budgetUsd: 0 } } }, owner);
+      await core.updateProject("demo", { automation: { acceptTier1Specs: { enabled: false, budgetUsd: 0 } } }, owner);
       const off = await proposeSpec(tier1Spec, "Off");
       expect(off.item).toMatchObject({ status: "pending" });
       expect(off.item.autoAcceptSkipped).toBeUndefined();
-      expect((await core.getWorkItem("mike", off.workId)).item.status).toBe("spec-review");
-      expect((await core.getWorkItem("mike", off.workId)).spec).toBeUndefined();
+      expect((await core.getWorkItem("demo", off.workId)).item.status).toBe("spec-review");
+      expect((await core.getWorkItem("demo", off.workId)).spec).toBeUndefined();
     });
 
     it("in act mode, a spec naming only tier 1 areas with no open questions is accepted by automation", async () => {
-      await core.updateProject("mike", { mode: { access: "act" }, automation: acceptOn }, owner);
+      await core.updateProject("demo", { mode: { access: "act" }, automation: acceptOn }, owner);
       const { workId, item } = await proposeSpec(tier1Spec);
       expect(item).toMatchObject({ status: "accepted", decision: { by: automationActor, mode: "auto", edited: false } });
       expect(item.decision?.note).toContain("automation.acceptTier1Specs");
-      expect(await core.getQueueItem("mike", item.id)).toMatchObject({ status: "accepted", decision: { by: { id: "automation" }, mode: "auto" } });
-      const { item: work, spec } = await core.getWorkItem("mike", workId);
+      expect(await core.getQueueItem("demo", item.id)).toMatchObject({ status: "accepted", decision: { by: { id: "automation" }, mode: "auto" } });
+      const { item: work, spec } = await core.getWorkItem("demo", workId);
       expect(work.status).toBe("ready");
       expect(spec?.acceptance).toMatchObject({ by: automationActor, mode: "auto", setting: "acceptTier1Specs" });
-      const accepted = (await core.listActivity({ projectId: "mike" })).find((entry) => entry.action === "item.accepted" && entry.subject === item.id);
+      const accepted = (await core.listActivity({ projectId: "demo" })).find((entry) => entry.action === "item.accepted" && entry.subject === item.id);
       expect(accepted?.actor).toEqual(automationActor);
       expect(accepted?.detail).toContain("automation.acceptTier1Specs");
       // The build switch is off, so nothing starts.
@@ -2358,8 +2358,8 @@ describe("automation", () => {
     });
 
     it("a spec a job stored over the length limit is kept from automatic acceptance and waits for the owner", async () => {
-      await core.updateProject("mike", { mode: { access: "act" }, automation: acceptOn }, owner);
-      const work = await core.createWorkItem("mike", { title: "Long", intent: "x" }, owner);
+      await core.updateProject("demo", { mode: { access: "act" }, automation: acceptOn }, owner);
+      const work = await core.createWorkItem("demo", { title: "Long", intent: "x" }, owner);
       const headline = Array.from({ length: lengthCeiling(TEXT_LIMITS.headlineWords) + 1 }, (_, i) => `w${i}`).join(" ");
       run = async (ctx) => {
         await ctx.setWorkStatus(work.id, "shaping");
@@ -2367,17 +2367,17 @@ describe("automation", () => {
         await ctx.propose({ kind: "spec", title: "Spec: Long", body: "b", payload }, { acceptOverLimit: true });
         return { summary: "shaped" };
       };
-      const job = await waitForJob((await core.startJob({ projectId: "mike", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
+      const job = await waitForJob((await core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: { workItemId: work.id } }, owner)).id);
       expect(job.status).toBe("succeeded");
-      const [item] = await core.listQueue({ projectId: "mike", kind: "spec" });
+      const [item] = await core.listQueue({ projectId: "demo", kind: "spec" });
       expect(item).toMatchObject({ status: "pending" });
       expect(item!.autoAcceptSkipped).toMatch(/over the length limit \(card\.headline\)/);
-      expect((await core.getWorkItem("mike", work.id)).item.status).toBe("spec-review");
+      expect((await core.getWorkItem("demo", work.id)).item.status).toBe("spec-review");
     });
 
     it("an automatically accepted spec starts a build only when the build switch is on", async () => {
       await core.updateProject(
-        "mike",
+        "demo",
         { mode: { access: "act" }, automation: { ...acceptOn, buildOnSpecAccepted: { enabled: true, budgetUsd: 4 } } },
         owner,
       );
@@ -2389,7 +2389,7 @@ describe("automation", () => {
     });
 
     it("a spec naming a tier 0, 2 or 3 area, an unknown area or no area, or with open questions, waits and says why", async () => {
-      await core.updateProject("mike", { mode: { access: "act" }, automation: acceptOn }, owner);
+      await core.updateProject("demo", { mode: { access: "act" }, automation: acceptOn }, owner);
       const cases: [string, Record<string, unknown>, RegExp][] = [
         ["Tier 0", { areaIds: ["vault"], openQuestions: [], tier: 1 }, /vault is at tier 0/],
         ["Tier 2 claimed as 1", { areaIds: ["docs", "app"], openQuestions: [], tier: 1 }, /app is at tier 2/],
@@ -2405,27 +2405,27 @@ describe("automation", () => {
         expect(item.autoAcceptSkipped, title).toMatch(reason);
         expect(item.autoAcceptSkipped, title).not.toContain("\n");
         // It is stored on the item, and the work item waits for the owner.
-        expect((await core.getQueueItem("mike", item.id)).autoAcceptSkipped, title).toMatch(reason);
-        expect((await core.getWorkItem("mike", workId)).item.status, title).toBe("spec-review");
-        expect((await core.canDecide("mike", item.id, owner)).allowed, title).toBe(true);
+        expect((await core.getQueueItem("demo", item.id)).autoAcceptSkipped, title).toMatch(reason);
+        expect((await core.getWorkItem("demo", workId)).item.status, title).toBe("spec-review");
+        expect((await core.canDecide("demo", item.id, owner)).allowed, title).toBe(true);
       }
-      expect((await core.listActivity({ projectId: "mike" })).filter((entry) => entry.actor.id === "automation")).toEqual([]);
+      expect((await core.listActivity({ projectId: "demo" })).filter((entry) => entry.actor.id === "automation")).toEqual([]);
     });
 
     it("a project in observe mode never accepts a spec automatically", async () => {
-      await core.updateProject("mike", { mode: { access: "observe" }, automation: acceptOn }, owner);
+      await core.updateProject("demo", { mode: { access: "observe" }, automation: acceptOn }, owner);
       const { workId, item } = await proposeSpec(tier1Spec);
       expect(item.status).toBe("pending");
       expect(item.autoAcceptSkipped).toMatch(/observe mode/);
-      expect((await core.getWorkItem("mike", workId)).item.status).toBe("spec-review");
+      expect((await core.getWorkItem("demo", workId)).item.status).toBe("spec-review");
     });
 
     it("specs already waiting when the switch is turned on are left for the owner", async () => {
-      await core.updateProject("mike", { mode: { access: "act" } }, owner);
+      await core.updateProject("demo", { mode: { access: "act" } }, owner);
       const { workId, item } = await proposeSpec(tier1Spec);
-      await core.updateProject("mike", { automation: acceptOn }, owner);
-      expect((await core.getQueueItem("mike", item.id)).status).toBe("pending");
-      expect((await core.getWorkItem("mike", workId)).item.status).toBe("spec-review");
+      await core.updateProject("demo", { automation: acceptOn }, owner);
+      expect((await core.getQueueItem("demo", item.id)).status).toBe("pending");
+      expect((await core.getWorkItem("demo", workId)).item.status).toBe("spec-review");
     });
   });
 
@@ -2434,14 +2434,14 @@ describe("automation", () => {
     const questionsOf = (extra: Record<string, unknown> = {}) => ({ areaIds: ["docs"], tier: 1, openQuestions: ["Which format?", "Who pays?"], ...extra });
 
     beforeEach(async () => {
-      const area = await core.propose("mike", { kind: "area", title: "docs", body: "b", payload: { id: "docs", name: "docs", paths: ["docs"], description: "" } }, system);
-      await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner);
-      await core.setAreaTier("mike", "docs", 1, undefined, owner);
+      const area = await core.propose("demo", { kind: "area", title: "docs", body: "b", payload: { id: "docs", name: "docs", paths: ["docs"], description: "" } }, system);
+      await core.decideQueueItem("demo", area.id, { decision: "accept" }, owner);
+      await core.setAreaTier("demo", "docs", 1, undefined, owner);
     });
 
     async function draft(extra: Record<string, unknown> = {}, title = "Add export") {
-      const work = await core.createWorkItem("mike", { title, intent: "x" }, owner);
-      const item = await core.propose("mike", { kind: "spec", title: `Spec: ${title}`, body: "The draft.", payload: specPayload(work.id, questionsOf(extra)) }, system);
+      const work = await core.createWorkItem("demo", { title, intent: "x" }, owner);
+      const item = await core.propose("demo", { kind: "spec", title: `Spec: ${title}`, body: "The draft.", payload: specPayload(work.id, questionsOf(extra)) }, system);
       return { workId: work.id, item };
     }
 
@@ -2449,7 +2449,7 @@ describe("automation", () => {
     async function redraftWhenFree(itemId: string): Promise<Awaited<ReturnType<ShipyardCore["redraftSpec"]>>> {
       for (let i = 0; ; i++) {
         try {
-          return await core.redraftSpec("mike", itemId, { budgetUsd: 1 }, owner);
+          return await core.redraftSpec("demo", itemId, { budgetUsd: 1 }, owner);
         } catch (error) {
           if (i > 200 || !(error instanceof ShipyardError) || !/already has a job/.test(error.message)) throw error;
           await sleep(10);
@@ -2471,13 +2471,13 @@ describe("automation", () => {
       const { workId, item } = await draft();
       const commits = commitCount();
 
-      const answered = await core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: " CSV " }, owner);
+      const answered = await core.settleSpecQuestion("demo", item.id, 0, { state: "answered", answer: " CSV " }, owner);
       expect(answered.questions?.[0]).toMatchObject({ text: "Which format?", state: "answered", answer: "CSV", settledBy: owner });
       expect(answered.questions?.[0]?.settledAt).toMatch(/^\d{4}-/);
       expect(answered.questions?.[1]).toEqual({ text: "Who pays?", state: "open" });
-      await core.settleSpecQuestion("mike", item.id, 1, { state: "discarded", reason: "Not our concern" }, owner);
+      await core.settleSpecQuestion("demo", item.id, 1, { state: "discarded", reason: "Not our concern" }, owner);
 
-      const stored = await core.getQueueItem("mike", item.id);
+      const stored = await core.getQueueItem("demo", item.id);
       expect(stored.questions).toMatchObject([
         { text: "Which format?", state: "answered", answer: "CSV", settledBy: owner },
         { text: "Who pays?", state: "discarded", reason: "Not our concern", settledBy: owner },
@@ -2488,35 +2488,35 @@ describe("automation", () => {
       expect(stored.status).toBe("pending");
 
       // Changed and reopened while the spec waits.
-      await core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: "JSON" }, owner);
-      const reopened = await core.settleSpecQuestion("mike", item.id, 1, { state: "open" }, owner);
+      await core.settleSpecQuestion("demo", item.id, 0, { state: "answered", answer: "JSON" }, owner);
+      const reopened = await core.settleSpecQuestion("demo", item.id, 1, { state: "open" }, owner);
       expect(reopened.questions?.[0]).toMatchObject({ state: "answered", answer: "JSON" });
       expect(reopened.questions?.[1]).toMatchObject({ text: "Who pays?", state: "open", settledBy: owner });
       expect(reopened.questions?.[1]?.reason).toBeUndefined();
 
       expect(commitCount()).toBe(commits + 4);
-      const actions = (await core.listActivity({ projectId: "mike" }))
+      const actions = (await core.listActivity({ projectId: "demo" }))
         .filter((entry) => entry.subject === item.id && entry.action.startsWith("item.question-"))
         .map((entry) => entry.action)
         .sort();
       expect(actions).toEqual(["item.question-answered", "item.question-answered", "item.question-discarded", "item.question-reopened"]);
-      expect((await core.getWorkItem("mike", workId)).item.status).toBe("spec-review");
+      expect((await core.getWorkItem("demo", workId)).item.status).toBe("spec-review");
 
-      await expectCode(core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: " " }, owner), "invalid");
-      await expectCode(core.settleSpecQuestion("mike", item.id, 2, { state: "discarded" }, owner), "not_found");
-      await expectCode(core.settleSpecQuestion("mike", item.id, -1, { state: "discarded" }, owner), "invalid");
-      const memory = await core.propose("mike", { kind: "hotspot", title: "Hot", body: "b" }, system);
-      await expectCode(core.settleSpecQuestion("mike", memory.id, 0, { state: "discarded" }, owner), "invalid");
+      await expectCode(core.settleSpecQuestion("demo", item.id, 0, { state: "answered", answer: " " }, owner), "invalid");
+      await expectCode(core.settleSpecQuestion("demo", item.id, 2, { state: "discarded" }, owner), "not_found");
+      await expectCode(core.settleSpecQuestion("demo", item.id, -1, { state: "discarded" }, owner), "invalid");
+      const memory = await core.propose("demo", { kind: "hotspot", title: "Hot", body: "b" }, system);
+      await expectCode(core.settleSpecQuestion("demo", memory.id, 0, { state: "discarded" }, owner), "invalid");
     });
 
     it("an agent through MCP, or the system, can neither settle a question nor ask for a redraft", async () => {
       const { item } = await draft();
-      await expectCode(core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: "CSV" }, agent), "forbidden");
-      await expectCode(core.settleSpecQuestion("mike", item.id, 0, { state: "discarded" }, system), "forbidden");
-      await core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: "CSV" }, owner);
-      await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 1 }, agent), "forbidden");
-      await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 1 }, system), "forbidden");
-      const stored = await core.getQueueItem("mike", item.id);
+      await expectCode(core.settleSpecQuestion("demo", item.id, 0, { state: "answered", answer: "CSV" }, agent), "forbidden");
+      await expectCode(core.settleSpecQuestion("demo", item.id, 0, { state: "discarded" }, system), "forbidden");
+      await core.settleSpecQuestion("demo", item.id, 0, { state: "answered", answer: "CSV" }, owner);
+      await expectCode(core.redraftSpec("demo", item.id, { budgetUsd: 1 }, agent), "forbidden");
+      await expectCode(core.redraftSpec("demo", item.id, { budgetUsd: 1 }, system), "forbidden");
+      const stored = await core.getQueueItem("demo", item.id);
       expect(stored.status).toBe("pending");
       expect(stored.questions?.[0]?.settledBy).toEqual(owner);
     });
@@ -2524,10 +2524,10 @@ describe("automation", () => {
     it("questions are fixed once the spec is accepted, rejected or replaced; the accepted spec carries the answers", async () => {
       run = async () => ({ summary: "shaped" });
       const accepted = await draft({}, "Accepted");
-      await core.settleSpecQuestion("mike", accepted.item.id, 0, { state: "answered", answer: "CSV" }, owner);
-      await core.settleSpecQuestion("mike", accepted.item.id, 1, { state: "discarded" }, owner);
-      await core.decideQueueItem("mike", accepted.item.id, { decision: "accept" }, owner);
-      const { spec } = await core.getWorkItem("mike", accepted.workId);
+      await core.settleSpecQuestion("demo", accepted.item.id, 0, { state: "answered", answer: "CSV" }, owner);
+      await core.settleSpecQuestion("demo", accepted.item.id, 1, { state: "discarded" }, owner);
+      await core.decideQueueItem("demo", accepted.item.id, { decision: "accept" }, owner);
+      const { spec } = await core.getWorkItem("demo", accepted.workId);
       expect(spec?.questions).toMatchObject([
         { text: "Which format?", state: "answered", answer: "CSV" },
         { text: "Who pays?", state: "discarded" },
@@ -2535,21 +2535,21 @@ describe("automation", () => {
       expect(spec?.openQuestions).toEqual(["Which format?", "Who pays?"]);
 
       const rejected = await draft({}, "Rejected");
-      await core.decideQueueItem("mike", rejected.item.id, { decision: "reject", note: "Only CSV, please." }, owner);
+      await core.decideQueueItem("demo", rejected.item.id, { decision: "reject", note: "Only CSV, please." }, owner);
       // Rejecting with a note works as before.
-      expect(await core.getQueueItem("mike", rejected.item.id)).toMatchObject({ status: "rejected", decision: { note: "Only CSV, please." } });
-      expect((await core.getWorkItem("mike", rejected.workId)).item.status).toBe("new");
+      expect(await core.getQueueItem("demo", rejected.item.id)).toMatchObject({ status: "rejected", decision: { note: "Only CSV, please." } });
+      expect((await core.getWorkItem("demo", rejected.workId)).item.status).toBe("new");
 
       const replaced = await draft({}, "Replaced");
-      await core.settleSpecQuestion("mike", replaced.item.id, 0, { state: "answered", answer: "CSV" }, owner);
-      const { job } = await core.redraftSpec("mike", replaced.item.id, { budgetUsd: 1 }, owner);
+      await core.settleSpecQuestion("demo", replaced.item.id, 0, { state: "answered", answer: "CSV" }, owner);
+      const { job } = await core.redraftSpec("demo", replaced.item.id, { budgetUsd: 1 }, owner);
       await waitForJob(job.id);
 
       for (const { item } of [accepted, rejected, replaced]) {
-        await expectCode(core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: "Other" }, owner), "conflict");
-        await expectCode(core.settleSpecQuestion("mike", item.id, 1, { state: "open" }, owner), "conflict");
+        await expectCode(core.settleSpecQuestion("demo", item.id, 0, { state: "answered", answer: "Other" }, owner), "conflict");
+        await expectCode(core.settleSpecQuestion("demo", item.id, 1, { state: "open" }, owner), "conflict");
       }
-      expect((await core.getQueueItem("mike", accepted.item.id)).questions?.[0]).toMatchObject({ state: "answered", answer: "CSV" });
+      expect((await core.getQueueItem("demo", accepted.item.id)).questions?.[0]).toMatchObject({ state: "answered", answer: "CSV" });
     });
 
     it("a redraft needs a settled question, closes the item as replaced and starts a shape job with redraftOf", async () => {
@@ -2559,34 +2559,34 @@ describe("automation", () => {
         return { summary: "shaped" };
       };
       const { workId, item } = await draft();
-      await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 2 }, owner), "invalid");
-      await core.settleSpecQuestion("mike", item.id, 1, { state: "discarded", reason: "Not ours" }, owner);
+      await expectCode(core.redraftSpec("demo", item.id, { budgetUsd: 2 }, owner), "invalid");
+      await core.settleSpecQuestion("demo", item.id, 1, { state: "discarded", reason: "Not ours" }, owner);
       // A job that cannot start changes nothing.
-      await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 0 }, owner), "invalid");
-      expect((await core.getQueueItem("mike", item.id)).status).toBe("pending");
-      expect((await core.getWorkItem("mike", workId)).item.status).toBe("spec-review");
+      await expectCode(core.redraftSpec("demo", item.id, { budgetUsd: 0 }, owner), "invalid");
+      expect((await core.getQueueItem("demo", item.id)).status).toBe("pending");
+      expect((await core.getWorkItem("demo", workId)).item.status).toBe("spec-review");
 
-      const { item: closed, job } = await core.redraftSpec("mike", item.id, { budgetUsd: 2 }, owner);
+      const { item: closed, job } = await core.redraftSpec("demo", item.id, { budgetUsd: 2 }, owner);
       expect(closed).toMatchObject({ status: "replaced", decision: { by: owner, mode: "human-web", startedJobId: job.id } });
       expect(job).toMatchObject({ type: "shape", budgetUsd: 2, startedBy: owner, params: { workItemId: workId, redraftOf: item.id } });
-      expect((await core.getQueueItem("mike", item.id)).status).toBe("replaced");
-      expect((await core.getWorkItem("mike", workId)).item.status).toBe("new");
+      expect((await core.getQueueItem("demo", item.id)).status).toBe("replaced");
+      expect((await core.getWorkItem("demo", workId)).item.status).toBe("new");
       await waitForJob(job.id);
       expect(seen).toEqual([{ workItemId: workId, redraftOf: item.id }]);
 
-      expect((await core.listQueue({ projectId: "mike", status: "rejected" })).map((entry) => entry.id)).not.toContain(item.id);
-      expect((await core.listQueue({ projectId: "mike", status: "replaced" })).map((entry) => entry.id)).toEqual([item.id]);
-      const activity = (await core.listActivity({ projectId: "mike" })).filter((entry) => entry.subject === item.id);
+      expect((await core.listQueue({ projectId: "demo", status: "rejected" })).map((entry) => entry.id)).not.toContain(item.id);
+      expect((await core.listQueue({ projectId: "demo", status: "replaced" })).map((entry) => entry.id)).toEqual([item.id]);
+      const activity = (await core.listActivity({ projectId: "demo" })).filter((entry) => entry.subject === item.id);
       expect(activity.map((entry) => entry.action)).toContain("item.replaced");
       expect(activity.map((entry) => entry.action)).not.toContain("item.rejected");
-      await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 2 }, owner), "conflict");
+      await expectCode(core.redraftSpec("demo", item.id, { budgetUsd: 2 }, owner), "conflict");
     });
 
     /** A ready work item whose spec the owner accepted. */
     async function readyItem(title = "Add export") {
       const { workId, item } = await draft({ openQuestions: [] }, title);
-      await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
-      expect((await core.getWorkItem("mike", workId)).item.status).toBe("ready");
+      await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+      expect((await core.getWorkItem("demo", workId)).item.status).toBe("ready");
       return workId;
     }
 
@@ -2596,23 +2596,23 @@ describe("automation", () => {
         seen.push(ctx.job.params);
         return { summary: "shaped" };
       };
-      await core.updateProject("mike", { mode: { access: "act" } }, owner);
+      await core.updateProject("demo", { mode: { access: "act" } }, owner);
       const workId = await readyItem();
-      const { item, job } = await core.reshapeWorkItem("mike", workId, { instructions: " Only CSV, no JSON. ", budgetUsd: 2 }, owner);
+      const { item, job } = await core.reshapeWorkItem("demo", workId, { instructions: " Only CSV, no JSON. ", budgetUsd: 2 }, owner);
       expect(item).toMatchObject({ status: "new", specNeedsOwner: true });
       expect(job).toMatchObject({ type: "shape", budgetUsd: 2, startedBy: owner, params: { workItemId: workId, reshape: "Only CSV, no JSON." } });
       await waitForJob(job.id);
       expect(seen).toEqual([{ workItemId: workId, reshape: "Only CSV, no JSON." }]);
-      const after = await core.getWorkItem("mike", workId);
+      const after = await core.getWorkItem("demo", workId);
       expect(after.item).toMatchObject({ status: "new", specNeedsOwner: true });
       // The accepted spec stays until a new one is accepted, but a new item cannot be built.
       expect(after.spec?.body).toBe("The draft.");
-      await expectCode(core.startJob({ projectId: "mike", type: "build", budgetUsd: 1, params: { workItemId: workId } }, owner), "conflict");
-      const reshaped = (await core.listActivity({ projectId: "mike" })).find((entry) => entry.action === "work.reshaped");
+      await expectCode(core.startJob({ projectId: "demo", type: "build", budgetUsd: 1, params: { workItemId: workId } }, owner), "conflict");
+      const reshaped = (await core.listActivity({ projectId: "demo" })).find((entry) => entry.action === "work.reshaped");
       expect(reshaped).toMatchObject({ subject: workId, detail: "Only CSV, no JSON.", ref: { type: "work", id: workId } });
       // Now new: it cannot be reshaped again, and nobody can pass reshape instructions through a plain shape job.
-      await expectCode(core.reshapeWorkItem("mike", workId, { instructions: "Again", budgetUsd: 1 }, owner), "conflict");
-      const shapeWithReshape = { projectId: "mike", type: "shape" as const, budgetUsd: 1, params: { workItemId: workId, reshape: "Mine" } };
+      await expectCode(core.reshapeWorkItem("demo", workId, { instructions: "Again", budgetUsd: 1 }, owner), "conflict");
+      const shapeWithReshape = { projectId: "demo", type: "shape" as const, budgetUsd: 1, params: { workItemId: workId, reshape: "Mine" } };
       await expectCode(core.startJob(shapeWithReshape, agent), "forbidden");
       await expectCode(core.startJob(shapeWithReshape, owner), "forbidden");
       expect(seen).toHaveLength(1);
@@ -2620,74 +2620,74 @@ describe("automation", () => {
 
     it("reshaping is refused, changing nothing, for a work item that is not ready, for an agent, or with bad input", async () => {
       const pending = await draft({}, "Pending");
-      await expectCode(core.reshapeWorkItem("mike", pending.workId, { instructions: "Redo", budgetUsd: 1 }, owner), "conflict");
-      expect((await core.getWorkItem("mike", pending.workId)).item.status).toBe("spec-review");
-      expect((await core.getQueueItem("mike", pending.item.id)).status).toBe("pending");
+      await expectCode(core.reshapeWorkItem("demo", pending.workId, { instructions: "Redo", budgetUsd: 1 }, owner), "conflict");
+      expect((await core.getWorkItem("demo", pending.workId)).item.status).toBe("spec-review");
+      expect((await core.getQueueItem("demo", pending.item.id)).status).toBe("pending");
 
       const workId = await readyItem("Ready");
-      const before = await core.getWorkItem("mike", workId);
+      const before = await core.getWorkItem("demo", workId);
       const commits = commitCount();
-      await expectCode(core.reshapeWorkItem("mike", workId, { instructions: "Redo", budgetUsd: 1 }, agent), "forbidden");
-      await expectCode(core.reshapeWorkItem("mike", workId, { instructions: "Redo", budgetUsd: 1 }, system), "forbidden");
-      await expectCode(core.reshapeWorkItem("mike", workId, { instructions: "  ", budgetUsd: 1 }, owner), "invalid");
-      await expectCode(core.reshapeWorkItem("mike", workId, { instructions: "Redo", budgetUsd: 0 }, owner), "invalid");
-      await expectCode(core.reshapeWorkItem("mike", workId, { instructions: "Redo", budgetUsd: -1 }, owner), "invalid");
+      await expectCode(core.reshapeWorkItem("demo", workId, { instructions: "Redo", budgetUsd: 1 }, agent), "forbidden");
+      await expectCode(core.reshapeWorkItem("demo", workId, { instructions: "Redo", budgetUsd: 1 }, system), "forbidden");
+      await expectCode(core.reshapeWorkItem("demo", workId, { instructions: "  ", budgetUsd: 1 }, owner), "invalid");
+      await expectCode(core.reshapeWorkItem("demo", workId, { instructions: "Redo", budgetUsd: 0 }, owner), "invalid");
+      await expectCode(core.reshapeWorkItem("demo", workId, { instructions: "Redo", budgetUsd: -1 }, owner), "invalid");
       expect(commitCount()).toBe(commits);
-      expect(await core.getWorkItem("mike", workId)).toEqual(before);
-      expect((await core.listActivity({ projectId: "mike" })).some((entry) => entry.action === "work.reshaped")).toBe(false);
+      expect(await core.getWorkItem("demo", workId)).toEqual(before);
+      expect((await core.listActivity({ projectId: "demo" })).some((entry) => entry.action === "work.reshaped")).toBe(false);
     });
 
     it("after a reshape the new draft waits for the owner even with acceptTier1Specs on", async () => {
       const workId = await readyItem();
-      await core.updateProject("mike", { mode: { access: "act" }, automation: acceptOn }, owner);
+      await core.updateProject("demo", { mode: { access: "act" }, automation: acceptOn }, owner);
       shapeProposing({ areaIds: ["docs"], tier: 1, openQuestions: [] });
-      const { job } = await core.reshapeWorkItem("mike", workId, { instructions: "Only CSV.", budgetUsd: 1 }, owner);
+      const { job } = await core.reshapeWorkItem("demo", workId, { instructions: "Only CSV.", budgetUsd: 1 }, owner);
       await waitForJob(job.id);
-      const after = await core.getWorkItem("mike", workId);
+      const after = await core.getWorkItem("demo", workId);
       expect(after.item.status).toBe("spec-review");
-      const newDraft = await core.getQueueItem("mike", after.item.specItemId!);
+      const newDraft = await core.getQueueItem("demo", after.item.specItemId!);
       expect(newDraft.status).toBe("pending");
       expect(newDraft.autoAcceptSkipped).toMatch(/reshaped/);
       // The old spec is still the one on record until the new draft is accepted.
       expect(after.spec?.body).toBe("The draft.");
-      await core.decideQueueItem("mike", newDraft.id, { decision: "accept" }, owner);
-      const accepted = await core.getWorkItem("mike", workId);
+      await core.decideQueueItem("demo", newDraft.id, { decision: "accept" }, owner);
+      const accepted = await core.getWorkItem("demo", workId);
       expect(accepted.item.status).toBe("ready");
       expect(accepted.spec?.body).toBe("The redraft.");
     });
 
     it("a first draft with open questions stays pending whatever is settled; its redraft is accepted automatically only with the setting on", async () => {
-      await core.updateProject("mike", { mode: { access: "act" }, automation: acceptOn }, owner);
+      await core.updateProject("demo", { mode: { access: "act" }, automation: acceptOn }, owner);
       const { workId, item } = await draft();
       expect(item.status).toBe("pending");
       expect(item.autoAcceptSkipped).toMatch(/2 open questions/);
-      await core.settleSpecQuestion("mike", item.id, 0, { state: "answered", answer: "CSV" }, owner);
-      await core.settleSpecQuestion("mike", item.id, 1, { state: "discarded" }, owner);
-      const settled = await core.getQueueItem("mike", item.id);
+      await core.settleSpecQuestion("demo", item.id, 0, { state: "answered", answer: "CSV" }, owner);
+      await core.settleSpecQuestion("demo", item.id, 1, { state: "discarded" }, owner);
+      const settled = await core.getQueueItem("demo", item.id);
       expect(settled.status).toBe("pending");
       expect(settled.autoAcceptSkipped).toMatch(/2 open questions/);
-      expect((await core.getWorkItem("mike", workId)).item.status).toBe("spec-review");
+      expect((await core.getWorkItem("demo", workId)).item.status).toBe("spec-review");
 
       // The redraft has no open questions and names only a tier 1 area.
       shapeProposing({ areaIds: ["docs"], tier: 1, openQuestions: [] });
-      const { job } = await core.redraftSpec("mike", item.id, { budgetUsd: 1 }, owner);
+      const { job } = await core.redraftSpec("demo", item.id, { budgetUsd: 1 }, owner);
       await waitForJob(job.id);
-      const { item: work, spec } = await core.getWorkItem("mike", workId);
+      const { item: work, spec } = await core.getWorkItem("demo", workId);
       expect(work.status).toBe("ready");
       expect(spec?.acceptance).toMatchObject({ by: automationActor, mode: "auto", setting: "acceptTier1Specs" });
       expect(spec?.source.itemId).not.toBe(item.id);
-      expect((await core.getQueueItem("mike", item.id)).status).toBe("replaced");
+      expect((await core.getQueueItem("demo", item.id)).status).toBe("replaced");
 
       // With the setting off, the same redraft waits for the owner.
-      await core.updateProject("mike", { automation: { acceptTier1Specs: { enabled: false, budgetUsd: 0 } } }, owner);
+      await core.updateProject("demo", { automation: { acceptTier1Specs: { enabled: false, budgetUsd: 0 } } }, owner);
       const second = await draft({}, "Second");
-      await core.settleSpecQuestion("mike", second.item.id, 0, { state: "answered", answer: "CSV" }, owner);
+      await core.settleSpecQuestion("demo", second.item.id, 0, { state: "answered", answer: "CSV" }, owner);
       const redraft = await redraftWhenFree(second.item.id);
       await waitForJob(redraft.job.id);
-      const after = await core.getWorkItem("mike", second.workId);
+      const after = await core.getWorkItem("demo", second.workId);
       expect(after.item.status).toBe("spec-review");
       expect(after.spec).toBeUndefined();
-      const newDraft = await core.getQueueItem("mike", after.item.specItemId!);
+      const newDraft = await core.getQueueItem("demo", after.item.specItemId!);
       expect(newDraft.id).not.toBe(second.item.id);
       expect(newDraft.status).toBe("pending");
       expect(newDraft.autoAcceptSkipped).toBeUndefined();
@@ -2703,45 +2703,45 @@ describe("automation", () => {
 
     beforeEach(async () => {
       for (const [id, tier] of [["docs", 1], ["app", 2]] as const) {
-        const area = await core.propose("mike", { kind: "area", title: id, body: "b", payload: { id, name: id, paths: [id], description: "" } }, system);
-        await core.decideQueueItem("mike", area.id, { decision: "accept" }, owner);
-        await core.setAreaTier("mike", id, tier, undefined, owner);
+        const area = await core.propose("demo", { kind: "area", title: id, body: "b", payload: { id, name: id, paths: [id], description: "" } }, system);
+        await core.decideQueueItem("demo", area.id, { decision: "accept" }, owner);
+        await core.setAreaTier("demo", id, tier, undefined, owner);
       }
     });
 
     async function draft(extra: Record<string, unknown>, title = "Restyle") {
-      const work = await core.createWorkItem("mike", { title, intent: "x" }, owner);
+      const work = await core.createWorkItem("demo", { title, intent: "x" }, owner);
       const payload = specPayload(work.id, { areaIds: ["docs"], tier: 1, openQuestions: [], assumptions: [colour, width], ...extra });
-      const item = await core.propose("mike", { kind: "spec", title: `Spec: ${title}`, body: "The draft.", payload }, system);
+      const item = await core.propose("demo", { kind: "spec", title: `Spec: ${title}`, body: "The draft.", payload }, system);
       return { workId: work.id, item };
     }
 
     const payloadOf = (item: { payload?: unknown }) => item.payload as SpecPayload;
 
     it("only the owner in the web app turns the switch on; it is off by default and needs no budget", async () => {
-      expect((await core.getProject("mike")).automation?.assumeInTier1).toBeUndefined();
-      await expectCode(core.updateProject("mike", { automation: assumeOn }, agent), "forbidden");
-      await expectCode(core.updateProject("mike", { automation: assumeOn }, system), "forbidden");
-      expect((await core.getProject("mike")).automation?.assumeInTier1).toBeUndefined();
-      expect((await core.updateProject("mike", { automation: assumeOn }, owner)).automation).toEqual(assumeOn);
+      expect((await core.getProject("demo")).automation?.assumeInTier1).toBeUndefined();
+      await expectCode(core.updateProject("demo", { automation: assumeOn }, agent), "forbidden");
+      await expectCode(core.updateProject("demo", { automation: assumeOn }, system), "forbidden");
+      expect((await core.getProject("demo")).automation?.assumeInTier1).toBeUndefined();
+      expect((await core.updateProject("demo", { automation: assumeOn }, owner)).automation).toEqual(assumeOn);
     });
 
     it("with the switch off, every assumption is stored as an open question carrying the agent's proposal", async () => {
       const { item } = await draft({ openQuestions: ["Who pays?"] });
-      const stored = payloadOf(await core.getQueueItem("mike", item.id));
+      const stored = payloadOf(await core.getQueueItem("demo", item.id));
       expect(stored.assumptions).toBeUndefined();
       expect(stored.openQuestions).toEqual(["Who pays?", asQuestion(colour), asQuestion(width)]);
 
-      await core.updateProject("mike", { automation: { assumeInTier1: { enabled: false, budgetUsd: 0 } } }, owner);
+      await core.updateProject("demo", { automation: { assumeInTier1: { enabled: false, budgetUsd: 0 } } }, owner);
       const off = await draft({}, "Off");
       expect(payloadOf(off.item).assumptions).toBeUndefined();
       expect(payloadOf(off.item).openQuestions).toEqual([asQuestion(colour), asQuestion(width)]);
     });
 
     it("assumptions are kept for tier 2 and unknown areas", async () => {
-      await core.updateProject("mike", { automation: assumeOn }, owner);
+      await core.updateProject("demo", { automation: assumeOn }, owner);
       const kept = await draft({});
-      const stored = payloadOf(await core.getQueueItem("mike", kept.item.id));
+      const stored = payloadOf(await core.getQueueItem("demo", kept.item.id));
       expect(stored.assumptions).toEqual([colour, width]);
       expect(stored.openQuestions).toEqual([]);
 
@@ -2752,33 +2752,33 @@ describe("automation", () => {
       ];
       for (const [title, extra] of cases) {
         const { item } = await draft(extra, title);
-        const payload = payloadOf(await core.getQueueItem("mike", item.id));
+        const payload = payloadOf(await core.getQueueItem("demo", item.id));
         expect(payload.assumptions, title).toEqual([colour, width]);
         expect(payload.openQuestions, title).toEqual([]);
       }
       // The check is the core's: an agent proposing through MCP gets the same treatment.
-      const work = await core.createWorkItem("mike", { title: "By an agent", intent: "x" }, owner);
+      const work = await core.createWorkItem("demo", { title: "By an agent", intent: "x" }, owner);
       const byAgent = await core.propose(
-        "mike",
+        "demo",
         { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id, { areaIds: ["app"], tier: 1, openQuestions: [], assumptions: [colour] }) },
         agent,
       );
       expect(payloadOf(byAgent).assumptions).toEqual([colour]);
       expect(payloadOf(byAgent).openQuestions).toEqual([]);
       // An assumption without a reason is refused.
-      const bad = await core.createWorkItem("mike", { title: "Bad", intent: "x" }, owner);
+      const bad = await core.createWorkItem("demo", { title: "Bad", intent: "x" }, owner);
       await expectCode(
-        core.propose("mike", { kind: "spec", title: "Spec", body: "b", payload: specPayload(bad.id, { assumptions: [{ question: "Q?", assumption: "A" }] }) }, system),
+        core.propose("demo", { kind: "spec", title: "Spec", body: "b", payload: specPayload(bad.id, { assumptions: [{ question: "Q?", assumption: "A" }] }) }, system),
         "invalid",
       );
     });
 
     it("with both switches on, a tier 1 spec with assumptions and no open questions is accepted; with one open question it waits", async () => {
-      await core.updateProject("mike", { mode: { access: "act" }, automation: { ...assumeOn, ...acceptOn } }, owner);
+      await core.updateProject("demo", { mode: { access: "act" }, automation: { ...assumeOn, ...acceptOn } }, owner);
       const { workId, item } = await draft({});
       expect(item).toMatchObject({ status: "accepted", decision: { by: automationActor, mode: "auto" } });
       expect(item.decision?.note).toContain("2 assumptions");
-      const { item: work, spec } = await core.getWorkItem("mike", workId);
+      const { item: work, spec } = await core.getWorkItem("demo", workId);
       expect(work.status).toBe("ready");
       expect(spec?.assumptions).toEqual([colour, width]);
 
@@ -2786,7 +2786,7 @@ describe("automation", () => {
       expect(waiting.item.status).toBe("pending");
       expect(waiting.item.autoAcceptSkipped).toMatch(/1 open question/);
       expect(payloadOf(waiting.item).assumptions).toEqual([colour, width]);
-      expect((await core.getWorkItem("mike", waiting.workId)).item.status).toBe("spec-review");
+      expect((await core.getWorkItem("demo", waiting.workId)).item.status).toBe("spec-review");
 
       const above = await draft({ areaIds: ["docs", "app"], tier: 2 }, "Above tier 1");
       expect(above.item.status).toBe("pending");
@@ -2796,39 +2796,39 @@ describe("automation", () => {
     });
 
     it("the owner replaces an assumption and can put it back; an agent or the system cannot; the accepted spec carries the answer", async () => {
-      await core.updateProject("mike", { automation: assumeOn }, owner);
+      await core.updateProject("demo", { automation: assumeOn }, owner);
       const { workId, item } = await draft({});
-      await expectCode(core.settleSpecAssumption("mike", item.id, 0, { state: "replaced", answer: "Blue" }, agent), "forbidden");
-      await expectCode(core.settleSpecAssumption("mike", item.id, 0, { state: "kept" }, system), "forbidden");
-      await expectCode(core.settleSpecAssumption("mike", item.id, 0, { state: "replaced", answer: " " }, owner), "invalid");
-      await expectCode(core.settleSpecAssumption("mike", item.id, 2, { state: "kept" }, owner), "not_found");
+      await expectCode(core.settleSpecAssumption("demo", item.id, 0, { state: "replaced", answer: "Blue" }, agent), "forbidden");
+      await expectCode(core.settleSpecAssumption("demo", item.id, 0, { state: "kept" }, system), "forbidden");
+      await expectCode(core.settleSpecAssumption("demo", item.id, 0, { state: "replaced", answer: " " }, owner), "invalid");
+      await expectCode(core.settleSpecAssumption("demo", item.id, 2, { state: "kept" }, owner), "not_found");
 
-      const replaced = await core.settleSpecAssumption("mike", item.id, 0, { state: "replaced", answer: " Blue " }, owner);
+      const replaced = await core.settleSpecAssumption("demo", item.id, 0, { state: "replaced", answer: " Blue " }, owner);
       expect(replaced.assumptionRecords?.[0]).toMatchObject({ ...colour, state: "replaced", answer: "Blue", settledBy: owner });
       expect(replaced.assumptionRecords?.[1]).toEqual({ ...width, state: "kept" });
-      const back = await core.settleSpecAssumption("mike", item.id, 0, { state: "kept" }, owner);
+      const back = await core.settleSpecAssumption("demo", item.id, 0, { state: "kept" }, owner);
       expect(back.assumptionRecords?.[0]).toMatchObject({ state: "kept", settledBy: owner });
       expect(back.assumptionRecords?.[0]?.answer).toBeUndefined();
-      await core.settleSpecAssumption("mike", item.id, 1, { state: "replaced", answer: "Every page." }, owner);
+      await core.settleSpecAssumption("demo", item.id, 1, { state: "replaced", answer: "Every page." }, owner);
       // The spec itself is never rewritten.
-      expect(payloadOf(await core.getQueueItem("mike", item.id)).assumptions).toEqual([colour, width]);
+      expect(payloadOf(await core.getQueueItem("demo", item.id)).assumptions).toEqual([colour, width]);
 
-      await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
-      const { spec } = await core.getWorkItem("mike", workId);
+      await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+      const { spec } = await core.getWorkItem("demo", workId);
       expect(spec?.assumptionRecords).toMatchObject([
         { question: "Which colour?", state: "kept" },
         { question: "How wide?", state: "replaced", answer: "Every page." },
       ]);
-      await expectCode(core.settleSpecAssumption("mike", item.id, 0, { state: "replaced", answer: "Red" }, owner), "conflict");
+      await expectCode(core.settleSpecAssumption("demo", item.id, 0, { state: "replaced", answer: "Red" }, owner), "conflict");
     });
 
     it("a replaced assumption counts as a settled point for a redraft", async () => {
       run = async () => ({ summary: "shaped" });
-      await core.updateProject("mike", { automation: assumeOn }, owner);
+      await core.updateProject("demo", { automation: assumeOn }, owner);
       const { workId, item } = await draft({});
-      await expectCode(core.redraftSpec("mike", item.id, { budgetUsd: 1 }, owner), "invalid");
-      await core.settleSpecAssumption("mike", item.id, 0, { state: "replaced", answer: "Blue" }, owner);
-      const { item: closed, job } = await core.redraftSpec("mike", item.id, { budgetUsd: 1 }, owner);
+      await expectCode(core.redraftSpec("demo", item.id, { budgetUsd: 1 }, owner), "invalid");
+      await core.settleSpecAssumption("demo", item.id, 0, { state: "replaced", answer: "Blue" }, owner);
+      const { item: closed, job } = await core.redraftSpec("demo", item.id, { budgetUsd: 1 }, owner);
       expect(closed.status).toBe("replaced");
       expect(closed.assumptionRecords?.[0]).toMatchObject({ state: "replaced", answer: "Blue" });
       expect(job.params).toEqual({ workItemId: workId, redraftOf: item.id });
@@ -2837,25 +2837,25 @@ describe("automation", () => {
   });
 
   it("shapes work items created by the owner, by an agent through MCP and by intake, each with the default budget", async () => {
-    await core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 2 } } }, owner);
+    await core.updateProject("demo", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 2 } } }, owner);
     run = async (ctx) => {
       if (ctx.job.type === "intake") {
         await ctx.createWorkItem({
           title: "Crash",
           intent: "It crashes",
-          source: { type: "github-issue", repo: "acme/mike", number: 3, url: "https://github.com/acme/mike/issues/3", labels: [] },
+          source: { type: "github-issue", repo: "acme/demo", number: 3, url: "https://github.com/acme/demo/issues/3", labels: [] },
         });
         return { summary: "1 created" };
       }
       return { summary: "shaped" };
     };
-    const byOwner = await core.createWorkItem("mike", { title: "By the owner", intent: "x" }, owner);
-    const byAgent = await core.createWorkItem("mike", { title: "By an agent", intent: "x" }, agent);
+    const byOwner = await core.createWorkItem("demo", { title: "By the owner", intent: "x" }, owner);
+    const byAgent = await core.createWorkItem("demo", { title: "By an agent", intent: "x" }, agent);
     await finished("shape", [byOwner.id, byAgent.id]);
 
-    const intake = await startWhenFree({ projectId: "mike", type: "intake" });
+    const intake = await startWhenFree({ projectId: "demo", type: "intake" });
     await waitForJob(intake.id);
-    const fromIssue = (await core.listWorkItems("mike")).find((item) => item.createdBy.kind === "system");
+    const fromIssue = (await core.listWorkItems("demo")).find((item) => item.createdBy.kind === "system");
     expect(fromIssue?.createdBy).toMatchObject({ kind: "system", id: "intake" });
     const shapes = await finished("shape", [byOwner.id, byAgent.id, fromIssue!.id]);
 
@@ -2867,7 +2867,7 @@ describe("automation", () => {
   });
 
   it("work items arriving while the project is busy are all shaped, one after another, oldest first; a dropped one never is", async () => {
-    await core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 1 } } }, owner);
+    await core.updateProject("demo", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 1 } } }, owner);
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     const order: string[] = [];
@@ -2880,17 +2880,17 @@ describe("automation", () => {
       await sleep(5);
       return { summary: "shaped" };
     };
-    const blocker = await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
-    const first = await core.createWorkItem("mike", { title: "First", intent: "x" }, owner);
-    const second = await core.createWorkItem("mike", { title: "Second", intent: "x" }, agent);
-    const third = await core.createWorkItem("mike", { title: "Third", intent: "x" }, owner);
-    const dropped = await core.createWorkItem("mike", { title: "Dropped", intent: "x" }, owner);
+    const blocker = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner);
+    const first = await core.createWorkItem("demo", { title: "First", intent: "x" }, owner);
+    const second = await core.createWorkItem("demo", { title: "Second", intent: "x" }, agent);
+    const third = await core.createWorkItem("demo", { title: "Third", intent: "x" }, owner);
+    const dropped = await core.createWorkItem("demo", { title: "Dropped", intent: "x" }, owner);
 
-    expect((await core.getWorkItem("mike", first.id)).autoStart).toMatchObject({ type: "shape", setting: "shapeOnArrival", budgetUsd: 1 });
-    await core.dropWorkItem("mike", dropped.id, { reason: "Not needed" }, owner);
-    expect((await core.getWorkItem("mike", dropped.id)).autoStart).toBeUndefined();
-    expect(await core.listJobs({ projectId: "mike" })).toHaveLength(1);
-    const waiting = (await core.listActivity({ projectId: "mike" })).filter((entry) => entry.action === "automation.waiting");
+    expect((await core.getWorkItem("demo", first.id)).autoStart).toMatchObject({ type: "shape", setting: "shapeOnArrival", budgetUsd: 1 });
+    await core.dropWorkItem("demo", dropped.id, { reason: "Not needed" }, owner);
+    expect((await core.getWorkItem("demo", dropped.id)).autoStart).toBeUndefined();
+    expect(await core.listJobs({ projectId: "demo" })).toHaveLength(1);
+    const waiting = (await core.listActivity({ projectId: "demo" })).filter((entry) => entry.action === "automation.waiting");
     expect(waiting).toHaveLength(4);
 
     release();
@@ -2899,19 +2899,19 @@ describe("automation", () => {
     await sleep(30);
 
     expect(order).toEqual([first.id, second.id, third.id]);
-    expect((await core.listJobs({ projectId: "mike" })).filter((job) => job.type === "shape")).toHaveLength(3);
+    expect((await core.listJobs({ projectId: "demo" })).filter((job) => job.type === "shape")).toHaveLength(3);
     expect(await jobsOf(dropped.id)).toEqual([]);
     // One after another: each started after the one before had finished.
     const sorted = [...shapes].sort((a, b) => order.indexOf(String(a.params?.workItemId)) - order.indexOf(String(b.params?.workItemId)));
     for (let i = 1; i < sorted.length; i++) {
       expect(sorted[i]!.createdAt >= sorted[i - 1]!.finishedAt!).toBe(true);
     }
-    for (const id of [first.id, second.id, third.id]) expect((await core.getWorkItem("mike", id)).autoStart).toBeUndefined();
+    for (const id of [first.id, second.id, third.id]) expect((await core.getWorkItem("demo", id)).autoStart).toBeUndefined();
   });
 
   it("a failed automatic build and a cancelled automatic shape are not restarted, and their items go back as today", async () => {
     await core.updateProject(
-      "mike",
+      "demo",
       {
         mode: { access: "act" },
         automation: { buildOnSpecAccepted: { enabled: true, budgetUsd: 3 }, shapeOnArrival: { enabled: false, budgetUsd: 0 } },
@@ -2923,26 +2923,26 @@ describe("automation", () => {
       throw new Error("boom");
     };
     const built = await specFor("Fails");
-    await core.decideQueueItem("mike", built.itemId, { decision: "accept" }, owner);
+    await core.decideQueueItem("demo", built.itemId, { decision: "accept" }, owner);
     const [build] = await jobsOf(built.workId);
     expect(await waitForJob(build!.id)).toMatchObject({ status: "failed", startedBy: automationActor });
     await sleep(50);
     expect(await jobsOf(built.workId)).toHaveLength(1);
-    expect((await core.getWorkItem("mike", built.workId)).item.status).toBe("ready");
+    expect((await core.getWorkItem("demo", built.workId)).item.status).toBe("ready");
 
-    await core.updateProject("mike", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 1 } } }, owner);
+    await core.updateProject("demo", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 1 } } }, owner);
     run = (ctx) =>
       new Promise<{ summary: string }>((_, reject) => {
         ctx.signal.addEventListener("abort", () => reject(new Error("cancelled")));
       });
-    const work = await core.createWorkItem("mike", { title: "Cancelled", intent: "x" }, owner);
+    const work = await core.createWorkItem("demo", { title: "Cancelled", intent: "x" }, owner);
     const [shape] = await jobsOf(work.id);
     for (let i = 0; i < 100 && (await core.getJob(shape!.id)).status !== "running"; i++) await sleep(10);
     await core.cancelJob(shape!.id, owner);
     expect(await waitForJob(shape!.id)).toMatchObject({ status: "cancelled", startedBy: automationActor });
     await sleep(50);
     expect(await jobsOf(work.id)).toHaveLength(1);
-    expect((await core.getWorkItem("mike", work.id)).item.status).toBe("new");
+    expect((await core.getWorkItem("demo", work.id)).item.status).toBe("new");
   });
 });
 
@@ -3009,32 +3009,32 @@ describe("schedule", () => {
     await makeProject();
     const schedule = { intake: { enabled: true, everyMinutes: 15 } };
     for (const actor of [agent, system, schedulerActor, { kind: "system", id: "automation", via: "job" } as Actor]) {
-      await expectCode(core.updateProject("mike", { schedule }, actor), "forbidden");
+      await expectCode(core.updateProject("demo", { schedule }, actor), "forbidden");
     }
     for (const everyMinutes of [4, 0, -5, 7.5, "10", null, Number.NaN, Number.POSITIVE_INFINITY]) {
       await expectCode(
-        core.updateProject("mike", { schedule: { intake: { enabled: true, everyMinutes: everyMinutes as never } } }, owner),
+        core.updateProject("demo", { schedule: { intake: { enabled: true, everyMinutes: everyMinutes as never } } }, owner),
         "invalid",
       );
     }
-    await expectCode(core.updateProject("mike", { schedule: { intake: { enabled: true } } as never }, owner), "invalid");
-    await expectCode(core.updateProject("mike", { schedule: { relearn: { enabled: true, everyMinutes: 60 } } as never }, owner), "invalid");
-    expect((await core.getProject("mike")).schedule).toBeUndefined();
+    await expectCode(core.updateProject("demo", { schedule: { intake: { enabled: true } } as never }, owner), "invalid");
+    await expectCode(core.updateProject("demo", { schedule: { relearn: { enabled: true, everyMinutes: 60 } } as never }, owner), "invalid");
+    expect((await core.getProject("demo")).schedule).toBeUndefined();
 
     // Creating a project never takes a schedule, whoever asks.
     const made = await core.createProject({ id: "sneaky", name: "S", owner: { name: "F" }, entry: "shape", schedule } as never, agent);
     expect(made.schedule).toBeUndefined();
 
-    expect((await core.updateProject("mike", { schedule }, owner)).schedule).toEqual(schedule);
-    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).toContain("everyMinutes: 15");
-    const [latest] = await core.listActivity({ projectId: "mike", limit: 1 });
+    expect((await core.updateProject("demo", { schedule }, owner)).schedule).toEqual(schedule);
+    expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).toContain("everyMinutes: 15");
+    const [latest] = await core.listActivity({ projectId: "demo", limit: 1 });
     expect(latest).toMatchObject({ action: "project.updated", detail: "schedule", actor: owner });
   });
 
   it("starts intake once per interval, at the project's offset, started by the scheduler", async () => {
     await makeProject();
-    await core.updateProject("mike", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
-    const offset = scheduleOffset("mike", 5);
+    await core.updateProject("demo", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
+    const offset = scheduleOffset("demo", 5);
     const turns: number[] = [];
     for (let m = 1; m <= 15; m++) {
       await minute();
@@ -3046,13 +3046,13 @@ describe("schedule", () => {
     await shutdownCore(core);
 
     expect(turns).toHaveLength(3);
-    expect(await startMinutes("mike")).toEqual(turns);
+    expect(await startMinutes("demo")).toEqual(turns);
     const jobs = await scheduled();
     expect(jobs).toHaveLength(3);
     for (const job of jobs) {
-      expect(job).toMatchObject({ projectId: "mike", type: "intake", status: "succeeded", budgetUsd: 0, startedBy: schedulerActor });
+      expect(job).toMatchObject({ projectId: "demo", type: "intake", status: "succeeded", budgetUsd: 0, startedBy: schedulerActor });
     }
-    const started = (await core.listActivity({ projectId: "mike" })).filter((entry) => entry.action === "job.started");
+    const started = (await core.listActivity({ projectId: "demo" })).filter((entry) => entry.action === "job.started");
     expect(started).toHaveLength(3);
     for (const entry of started) {
       expect(entry.actor).toEqual(schedulerActor);
@@ -3094,14 +3094,14 @@ describe("schedule", () => {
 
   it("skips a turn while the project's intake is still running, and logs schedule.skipped", async () => {
     await makeProject();
-    await core.updateProject("mike", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
+    await core.updateProject("demo", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     run = async () => {
       await held;
       return { summary: "checked" };
     };
-    const offset = scheduleOffset("mike", 5);
+    const offset = scheduleOffset("demo", 5);
     for (let m = 1; m <= (offset === 0 ? 5 : offset); m++) await minute();
     let first: Job | undefined;
     for (let i = 0; i < 400 && !(first = (await scheduled())[0]); i++) await sleep(10);
@@ -3112,24 +3112,24 @@ describe("schedule", () => {
     for (let m = 1; m <= 5; m++) await minute();
     let skipped: Activity | undefined;
     for (let i = 0; i < 400; i++) {
-      skipped = (await core.listActivity({ projectId: "mike" })).find((entry) => entry.action === "schedule.skipped");
+      skipped = (await core.listActivity({ projectId: "demo" })).find((entry) => entry.action === "schedule.skipped");
       if (skipped) break;
       await sleep(10);
     }
-    expect(skipped).toMatchObject({ actor: schedulerActor, projectId: "mike", action: "schedule.skipped" });
+    expect(skipped).toMatchObject({ actor: schedulerActor, projectId: "demo", action: "schedule.skipped" });
     expect(skipped!.detail).toContain(first!.id);
-    expect((await core.listJobs({ projectId: "mike" })).filter((job) => job.type === "intake")).toHaveLength(1);
+    expect((await core.listJobs({ projectId: "demo" })).filter((job) => job.type === "intake")).toHaveLength(1);
 
     release();
     expect(await waitForJob(first!.id)).toMatchObject({ status: "succeeded", startedBy: schedulerActor });
-    expect((await core.listJobs({ projectId: "mike" })).filter((job) => job.type === "intake")).toHaveLength(1);
+    expect((await core.listJobs({ projectId: "demo" })).filter((job) => job.type === "intake")).toHaveLength(1);
   });
 
   it("never starts a job for a project without a schedule, or with its schedule off", async () => {
     await makeProject();
     await core.createProject({ id: "off", name: "Off", owner: { name: "F" }, entry: "shape" }, owner);
     await core.updateProject("off", { schedule: { intake: { enabled: false, everyMinutes: 5 } } }, owner);
-    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).not.toContain("schedule");
+    expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).not.toContain("schedule");
     for (let m = 1; m <= 60; m++) await minute();
     // Waits for the last turn to finish.
     await shutdownCore(core);
@@ -3140,7 +3140,7 @@ describe("schedule", () => {
 
   it("clears the timer on shutdown, so no scheduled job starts afterwards", async () => {
     await makeProject();
-    await core.updateProject("mike", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
+    await core.updateProject("demo", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
     expect(vi.getTimerCount()).toBe(1);
     await shutdownCore(core);
     expect(vi.getTimerCount()).toBe(0);
@@ -3153,7 +3153,7 @@ describe("schedule", () => {
 describe("the pull request description", () => {
   const work: WorkItem = {
     id: "w-1",
-    projectId: "mike",
+    projectId: "demo",
     title: "Restyle",
     intent: "x",
     source: { type: "manual" },
@@ -3207,7 +3207,7 @@ describe("the pull request description", () => {
         ],
       }),
       change,
-      "acme/mike",
+      "acme/demo",
     );
     expect(body).toContain("## Assumptions");
     expect(body).toContain("- Which colour? Assumed: The accent colour. (Easiest to undo.)");
@@ -3216,7 +3216,7 @@ describe("the pull request description", () => {
   });
 
   it("has no Assumptions section when the spec has none", () => {
-    expect(pullRequestBody(work, spec(), change, "acme/mike")).not.toContain("## Assumptions");
+    expect(pullRequestBody(work, spec(), change, "acme/demo")).not.toContain("## Assumptions");
   });
 
   it("carries the card and a link to the item, not the builder's account", () => {
@@ -3230,22 +3230,22 @@ describe("the pull request description", () => {
         facts: { files: 1, linesAdded: 3, linesRemoved: 1, tier: 1, checksPassed: 1, checksFailed: 0, checksSkipped: 0, outsideSpec: [], round: 0 },
       },
     };
-    const body = pullRequestBody(work, spec(), carded, "acme/mike", "https://yard.example");
+    const body = pullRequestBody(work, spec(), carded, "acme/demo", "https://yard.example");
     expect(body).toContain("**Restyled the docs page; checks passed.**");
     expect(body).toContain("**Worth your attention**");
     expect(body).toContain("- Check failed: `npm test`.");
     expect(body).toContain("**Not verified**");
     expect(body).toContain("- Dark mode.");
     expect(body).toContain("1 file(s), +3 −1 lines");
-    expect(body).toContain("(https://yard.example/projects/mike/work/w-1)");
+    expect(body).toContain("(https://yard.example/projects/demo/work/w-1)");
     expect(body).not.toContain("The builder's account");
     expect(body).not.toContain("BUILDER-ACCOUNT-TEXT");
     // The card comes before the rest of the description.
     expect(body.indexOf("Restyled the docs page")).toBeLessThan(body.indexOf("## Acceptance criteria"));
 
     // Without a public address, the item is named by its path; a card with nothing unusual says so.
-    const plain = pullRequestBody(work, spec(), { ...carded, card: { ...carded.card!, attention: [] } }, "acme/mike");
-    expect(plain).toContain("`/projects/mike/work/w-1`");
+    const plain = pullRequestBody(work, spec(), { ...carded, card: { ...carded.card!, attention: [] } }, "acme/demo");
+    expect(plain).toContain("`/projects/demo/work/w-1`");
     expect(plain).toContain("Nothing unusual.");
     expect(plain).not.toContain("BUILDER-ACCOUNT-TEXT");
   });
@@ -3259,27 +3259,27 @@ describe("the pull request description", () => {
         { jobId: "job-revise", commit: "head", at: "2026-12-05T01:00:00.000Z", shots: [{ ...shot, file: "01.png" }, { ...shot, file: "02.png" }] },
       ],
     };
-    const body = pullRequestBody(work, spec(), proved, "acme/mike", "https://yard.example");
+    const body = pullRequestBody(work, spec(), proved, "acme/demo", "https://yard.example");
     const line = body.split("\n").find((entry) => entry.startsWith("**Proof of work:**"))!;
     expect(line).toContain("2 screenshots by the building agent");
-    expect(body).toContain("(https://yard.example/projects/mike/work/w-1)");
-    expect(body.split("(https://yard.example/projects/mike/work/w-1)").length).toBe(2);
+    expect(body).toContain("(https://yard.example/projects/demo/work/w-1)");
+    expect(body.split("(https://yard.example/projects/demo/work/w-1)").length).toBe(2);
     expect(body).not.toMatch(/!\[|\.png|\/proof\/|image\/|data:/);
     // The agent was asked and took none: the count says 0. Never asked, or a change from before proof: no line.
     const none = { jobId: "job-build", commit: "head", at: "2026-12-05T00:00:00.000Z", shots: [] };
-    expect(pullRequestBody(work, spec(), { ...change, proofs: [{ ...none, note: "No page changed.", noteBy: "agent" }] }, "acme/mike")).toContain("**Proof of work:** 0 screenshots");
-    expect(pullRequestBody(work, spec(), { ...change, proofs: [{ ...none, note: "The sandbox is off.", noteBy: "shipyard" }] }, "acme/mike")).not.toContain("Proof of work");
-    expect(pullRequestBody(work, spec(), change, "acme/mike")).not.toContain("Proof of work");
+    expect(pullRequestBody(work, spec(), { ...change, proofs: [{ ...none, note: "No page changed.", noteBy: "agent" }] }, "acme/demo")).toContain("**Proof of work:** 0 screenshots");
+    expect(pullRequestBody(work, spec(), { ...change, proofs: [{ ...none, note: "The sandbox is off.", noteBy: "shipyard" }] }, "acme/demo")).not.toContain("Proof of work");
+    expect(pullRequestBody(work, spec(), change, "acme/demo")).not.toContain("Proof of work");
   });
 
   it("lists the latest screenshots for the source issue as text, with the link, and nothing without an issue or a screenshot", () => {
     const shot = { criterion: 2, caption: "The page\nis blue.", url: "http://127.0.0.1:4173/", viewport: "1280x800", type: "image/png" as const, file: "01.png" };
     const set = { jobId: "job-revise", commit: "0123456789abcdef", at: "2026-12-05T01:00:00.000Z", shots: [shot] };
-    const fromIssue: WorkItem = { ...work, source: { type: "github-issue", repo: "acme/mike", number: 4, url: "https://github.com/acme/mike/issues/4", labels: [] } };
+    const fromIssue: WorkItem = { ...work, source: { type: "github-issue", repo: "acme/demo", number: 4, url: "https://github.com/acme/demo/issues/4", labels: [] } };
     const comment = proofIssueComment(fromIssue, set, "https://yard.example")!;
     expect(comment).toContain("**Proof of work:** 1 screenshot by the building agent, at commit `0123456789ab`.");
     expect(comment).toContain("- Criterion 2: The page is blue. (http://127.0.0.1:4173/, 1280x800)");
-    expect(comment).toContain("(https://yard.example/projects/mike/work/w-1)");
+    expect(comment).toContain("(https://yard.example/projects/demo/work/w-1)");
     expect(comment).not.toMatch(/!\[|\.png|\/proof\/|image\/|data:/);
     expect(proofIssueComment(work, set)).toBeUndefined();
     expect(proofIssueComment(fromIssue, { ...set, shots: [] })).toBeUndefined();
@@ -4591,14 +4591,14 @@ describe("mapping new files after a merge", () => {
 });
 
 describe("the shipyard's hosts", () => {
-  /** The effective hosts the next relearn-map job of "mike" receives. */
+  /** The effective hosts the next relearn-map job of "demo" receives. */
   async function hostsOfNextJob(): Promise<string[]> {
     let seen: string[] | undefined;
     run = async (ctx) => {
       seen = ctx.allowedDomains;
       return { summary: "done" };
     };
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
     expect(job.status).toBe("succeeded");
     return seen!;
   }
@@ -4615,7 +4615,7 @@ describe("the shipyard's hosts", () => {
     await makeProject();
     expect(await core.getShipyardSettings()).toEqual({ allowedDomains: [], skills: [] });
     expect(await hostsOfNextJob()).toEqual([]);
-    await core.updateProject("mike", { sandbox: { enabled: false, allowedDomains: ["registry.npmjs.org", "*.npmjs.org"] } }, owner);
+    await core.updateProject("demo", { sandbox: { enabled: false, allowedDomains: ["registry.npmjs.org", "*.npmjs.org"] } }, owner);
     expect(await hostsOfNextJob()).toEqual(["registry.npmjs.org", "*.npmjs.org"]);
     expect(fs.existsSync(shipyardFile())).toBe(false);
   });
@@ -4624,10 +4624,10 @@ describe("the shipyard's hosts", () => {
     await makeProject();
     await core.setShipyardHosts(["github.com", "registry.npmjs.org"], owner);
     expect(await hostsOfNextJob()).toEqual(["github.com", "registry.npmjs.org"]);
-    await core.updateProject("mike", { sandbox: { enabled: true, allowedDomains: ["registry.npmjs.org", "example.org"] } }, owner);
+    await core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: ["registry.npmjs.org", "example.org"] } }, owner);
     expect(await hostsOfNextJob()).toEqual(["github.com", "registry.npmjs.org", "example.org"]);
-    expect((await core.getProject("mike")).sandbox?.allowedDomains).toEqual(["registry.npmjs.org", "example.org"]);
-    expect(fs.readFileSync(path.join(yardPath, "projects/mike/project.yaml"), "utf8")).not.toContain("github.com");
+    expect((await core.getProject("demo")).sandbox?.allowedDomains).toEqual(["registry.npmjs.org", "example.org"]);
+    expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).not.toContain("github.com");
   });
 
   it("are read again for each job, so a change to shipyard.yaml reaches the next job", async () => {
@@ -4641,7 +4641,7 @@ describe("the shipyard's hosts", () => {
   it("cannot be taken away by anything in the project file", async () => {
     await makeProject();
     await core.setShipyardHosts(["github.com"], owner);
-    const file = path.join(yardPath, "projects/mike/project.yaml");
+    const file = path.join(yardPath, "projects/demo/project.yaml");
     const project = parseYaml(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
     const contents: Record<string, unknown>[] = [
       {},
@@ -4685,13 +4685,13 @@ describe("the shipyard's hosts", () => {
     await expectCode(core.setShipyardHosts(["github.com"], system), "forbidden");
     for (const bad of ["https://registry.npmjs.org", "registry.npmjs.org/x", "registry.npmjs.org:443", "*", "*.", "a.*.org"]) {
       const forShipyard = await errorOf(core.setShipyardHosts(["github.com", bad], owner));
-      const forProject = await errorOf(core.updateProject("mike", { sandbox: { enabled: true, allowedDomains: ["github.com", bad] } }, owner));
+      const forProject = await errorOf(core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: ["github.com", bad] } }, owner));
       expect(forShipyard.code).toBe("invalid");
       expect(forShipyard.message).toBe(forProject.message);
     }
     for (const bad of ["github.com", [1]]) {
       const forShipyard = await errorOf(core.setShipyardHosts(bad as never, owner));
-      const forProject = await errorOf(core.updateProject("mike", { sandbox: { enabled: true, allowedDomains: bad as never } }, owner));
+      const forProject = await errorOf(core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: bad as never } }, owner));
       expect(forShipyard.code).toBe("invalid");
       expect(forShipyard.message).toBe(forProject.message);
     }
@@ -4756,7 +4756,7 @@ describe("the shipyard's skills", () => {
       if (fail) throw new Error("the agent failed");
       return { summary: "done" };
     };
-    const job = await waitForJob((await core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
     expect(job.status).toBe(fail ? "failed" : "succeeded");
     return { job, staged: seen };
   }
@@ -4941,7 +4941,7 @@ describe("the shipyard's skills", () => {
         }
         return { summary: "done" };
       };
-      return core.startJob({ projectId: "mike", type: "relearn-map", budgetUsd: 1 }, owner);
+      return core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner);
     }
 
     it("mark a skill loaded when any run of the job loaded it, and the job's API response carries it", async () => {
@@ -5470,11 +5470,11 @@ describe("files in no area", () => {
   }
 
   async function addArea(id: string, paths: string[]): Promise<void> {
-    const item = await core.propose("mike", { kind: "area", title: id, body: "b", payload: { id, name: id, paths, description: id } }, system);
-    await core.decideQueueItem("mike", item.id, { decision: "accept" }, owner);
+    const item = await core.propose("demo", { kind: "area", title: id, body: "b", payload: { id, name: id, paths, description: id } }, system);
+    await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
   }
 
-  const policyFile = () => fs.readFileSync(path.join(yardPath, "projects/mike/policy.yaml"));
+  const policyFile = () => fs.readFileSync(path.join(yardPath, "projects/demo/policy.yaml"));
 
   beforeEach(async () => {
     git("init", "-q", "-b", "main");
@@ -5494,7 +5494,7 @@ describe("files in no area", () => {
 
   it("returns exactly the tracked files in no area, sorted, with the area most common in each folder", async () => {
     const before = { policy: policyFile(), status: git("status", "--porcelain", "--ignored"), activity: activityCount(), commits: commitCount() };
-    expect(await core.unmappedFiles("mike")).toEqual({
+    expect(await core.unmappedFiles("demo")).toEqual({
       files: [
         { path: ".gitignore", suggestedAreaId: "server" },
         { path: "README.md", suggestedAreaId: "server" },
@@ -5519,7 +5519,7 @@ describe("files in no area", () => {
     git("add", "bulk");
     git("commit", "-q", "-m", "bulk");
     const before = { policy: policyFile(), status: git("status", "--porcelain", "--ignored") };
-    const result = await core.unmappedFiles("mike");
+    const result = await core.unmappedFiles("demo");
     expect(result.files).toHaveLength(500);
     expect(result.total).toBe(507);
     expect(result.files[0]!.path).toBe(".gitignore");
@@ -5530,26 +5530,26 @@ describe("files in no area", () => {
 
   it("is not_found for an unknown project and empty with a reason without a checkout", async () => {
     await expectCode(core.unmappedFiles("ghost"), "not_found");
-    await core.createProject({ id: "bare", name: "Bare", owner: { name: "Francisco" }, entry: "shape" }, owner);
+    await core.createProject({ id: "bare", name: "Bare", owner: { name: "Ada" }, entry: "shape" }, owner);
     const result = await core.unmappedFiles("bare");
     expect(result).toMatchObject({ files: [], total: 0 });
     expect(result.reason).toContain("checkout");
   });
 
   it("gives a change to an added file and its area's other files the area's tier", async () => {
-    await core.setAreaTier("mike", "server", 2, undefined, owner);
+    await core.setAreaTier("demo", "server", 2, undefined, owner);
     const change = [
       { path: "src/server/schemas.ts", status: "modified" as const },
       { path: "src/server/app.ts", status: "modified" as const },
     ];
-    expect(classifyPaths(await core.getPolicy("mike"), change).map((file) => file.tier)).toEqual([3, 2]);
-    const server = (await core.getPolicy("mike")).codeAreas.find((area) => area.id === "server")!;
-    await core.setAreaPaths("mike", "server", [...server.paths, "src/server/schemas.ts"], owner);
-    expect(classifyPaths(await core.getPolicy("mike"), change)).toEqual([
+    expect(classifyPaths(await core.getPolicy("demo"), change).map((file) => file.tier)).toEqual([3, 2]);
+    const server = (await core.getPolicy("demo")).codeAreas.find((area) => area.id === "server")!;
+    await core.setAreaPaths("demo", "server", [...server.paths, "src/server/schemas.ts"], owner);
+    expect(classifyPaths(await core.getPolicy("demo"), change)).toEqual([
       { path: "src/server/schemas.ts", status: "modified", areaId: "server", tier: 2 },
       { path: "src/server/app.ts", status: "modified", areaId: "server", tier: 2 },
     ]);
-    expect((await core.unmappedFiles("mike")).files.map((file) => file.path)).not.toContain("src/server/schemas.ts");
+    expect((await core.unmappedFiles("demo")).files.map((file) => file.path)).not.toContain("src/server/schemas.ts");
   });
 });
 
@@ -5565,14 +5565,14 @@ describe("the project's chat", () => {
     core = await createCore({ yardPath, worker, handlers: [chatHandler] });
     await makeProject();
 
-    await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, agent), "forbidden");
-    await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, system), "forbidden");
-    await expectCode(core.startJob({ projectId: "mike", type: "chat", budgetUsd: 1, params: { message: " " } }, owner), "invalid");
-    expect(await core.listJobs({ projectId: "mike" })).toEqual([]);
+    await expectCode(core.startJob({ projectId: "demo", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, agent), "forbidden");
+    await expectCode(core.startJob({ projectId: "demo", type: "chat", budgetUsd: 1, params: { message: "Hi" } }, system), "forbidden");
+    await expectCode(core.startJob({ projectId: "demo", type: "chat", budgetUsd: 1, params: { message: " " } }, owner), "invalid");
+    expect(await core.listJobs({ projectId: "demo" })).toEqual([]);
 
-    const first = await waitForJob((await core.startJob({ projectId: "mike", type: "chat", params: { message: "Hi" } }, owner)).id);
+    const first = await waitForJob((await core.startJob({ projectId: "demo", type: "chat", params: { message: "Hi" } }, owner)).id);
     expect(first).toMatchObject({ status: "succeeded", chat: { reply: "Reply 1", sessionId: "session-1" } });
-    const second = await waitForJob((await core.startJob({ projectId: "mike", type: "chat", params: { message: "And?" } }, owner)).id);
+    const second = await waitForJob((await core.startJob({ projectId: "demo", type: "chat", params: { message: "And?" } }, owner)).id);
     expect(second).toMatchObject({ status: "succeeded", chat: { reply: "Reply 2", sessionId: "session-1" } });
     expect(tasks.map((task) => task.session)).toEqual([{}, { resume: "session-1" }]);
     expect(tasks.every((task) => task.access === "read-only" && fs.realpathSync(task.cwd) === fs.realpathSync(repoPath))).toBe(true);
@@ -5590,16 +5590,16 @@ describe("the project's chat", () => {
     core = await createCore({ yardPath, worker, handlers: [chatHandler] });
     await makeProject();
 
-    const started = await core.startJob({ projectId: "mike", type: "chat", budgetUsd: 0.5, params: { message: "Hi" } }, owner);
+    const started = await core.startJob({ projectId: "demo", type: "chat", budgetUsd: 0.5, params: { message: "Hi" } }, owner);
     expect(started.budgetUsd).toBe(0);
     const costly = await waitForJob(started.id);
     expect(costly).toMatchObject({ status: "succeeded", budgetUsd: 0, spentUsd: 250 });
     expect(tasks[0]!.budgetUsd).toBe(Infinity);
-    expect((await core.listActivity({ projectId: "mike" })).find((e) => e.action === "job.started")?.detail).toBe("chat, no budget cap");
+    expect((await core.listActivity({ projectId: "demo" })).find((e) => e.action === "job.started")?.detail).toBe("chat, no budget cap");
 
     fail = true;
-    const failed = await waitForJob((await core.startJob({ projectId: "mike", type: "chat", params: { message: "Again" } }, owner)).id);
+    const failed = await waitForJob((await core.startJob({ projectId: "demo", type: "chat", params: { message: "Again" } }, owner)).id);
     expect(failed).toMatchObject({ status: "failed", spentUsd: 3.5 });
-    expect(await core.listQueue({ projectId: "mike", kind: "budget" })).toEqual([]);
+    expect(await core.listQueue({ projectId: "demo", kind: "budget" })).toEqual([]);
   });
 });
