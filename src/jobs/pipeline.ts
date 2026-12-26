@@ -4,7 +4,7 @@
  */
 import type { JobContext, JobHandler } from "../core/types.js";
 import { nextStep, plural, requireCheckout, requireWorkItemId } from "./common.js";
-import { runSetupAndChecks, type RunnerDeps } from "./implement.js";
+import { runnerFor, runSetupAndChecks, type RunnerDeps } from "./implement.js";
 import { createShellRunner } from "./runner.js";
 
 /** Pushes the branch and opens the pull request. */
@@ -41,8 +41,10 @@ export function createMergeHandler(deps: RunnerDeps): JobHandler {
       const workItemId = requireWorkItemId(ctx);
       requireCheckout(ctx);
       const { item } = await ctx.getWorkItem(workItemId);
+      // Here, not in `check`: the core records an error thrown there as a failed check, and a sandbox that cannot start must fail the job.
+      const runner = runnerFor(ctx, deps);
       const { merged, change } = await ctx.finalizeChange(workItemId, {
-        check: (workspace) => runSetupAndChecks(ctx, deps, workspace.path),
+        check: (workspace) => runSetupAndChecks(ctx, runner, workspace.path),
       });
       const where = change.pr ? ` Pull request #${change.pr.number}: ${change.pr.url}` : "";
       const updated = change.update
@@ -98,9 +100,11 @@ export function createAdoptHandler(deps: RunnerDeps): JobHandler {
       const workItemId = requireWorkItemId(ctx);
       requireCheckout(ctx);
       const { item } = await ctx.getWorkItem(workItemId);
+      // Here, not in `check`: the core records an error thrown there as a failed check, and a sandbox that cannot start must fail the job.
+      const runner = runnerFor(ctx, deps);
       ctx.log(`Running the checks on the branch of "${item.title}", resolved by hand`);
       const change = await ctx.checkHandResolution(workItemId, {
-        check: (workspace) => runSetupAndChecks(ctx, deps, workspace.path),
+        check: (workspace) => runSetupAndChecks(ctx, runner, workspace.path),
       });
       const hand = change.handResolution;
       const commits = hand ? plural(hand.commits.length, "commit") : "the commits";

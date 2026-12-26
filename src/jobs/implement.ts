@@ -125,9 +125,9 @@ export function assertAdmissible(change: WorkspaceChange, options: { checkIgnore
  * For the merge step, after the shipyard brought a change up to date: runs the project's setup
  * once, then every check, in the worktree. No agent is involved and nothing is repaired. A setup
  * command that fails ends it there, and its result is returned with the others as a failure.
+ * `runner` comes from `runnerFor`, called by the job before it asks the core to act.
  */
-export async function runSetupAndChecks(ctx: JobContext, deps: RunnerDeps, worktree: string): Promise<CheckResult[]> {
-  const runner = runnerFor(ctx, deps);
+export async function runSetupAndChecks(ctx: JobContext, runner: CommandRunner, worktree: string): Promise<CheckResult[]> {
   const run = async (command: string, kind: string): Promise<CheckResult> => {
     if (ctx.signal.aborted) throw new Error("The job was cancelled.");
     ctx.log(`Running ${kind} after the update, ${where(ctx)}: ${command}`);

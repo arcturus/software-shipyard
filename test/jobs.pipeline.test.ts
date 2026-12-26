@@ -965,18 +965,23 @@ describe("setup and check commands with the project's sandbox on", () => {
     expect(results.flat().every((check) => check.sandboxed === true)).toBe(true);
   });
 
-  it("fail the merge with the reason when the sandbox cannot start, and nothing runs", async () => {
+  it("fail merge and adopt with the reason when the sandbox cannot start, before the core runs anything", async () => {
     const stub = setup(createFakeWorker(), { type: "merge", change: workChange("w-1", { next: "merge", tier: 1 }), project: { sandbox } });
-    stub.ctx.finalizeChange = async (_id, options) => {
-      await options!.check!(workspace);
-      throw new Error("not reached");
-    };
+    // The stub core's own methods, only counted: the real core would record an error thrown in `check` as a failed check.
+    const asked: string[] = [];
+    const finalize = stub.ctx.finalizeChange;
+    stub.ctx.finalizeChange = (id, options) => (asked.push("finalize"), finalize(id, options));
+    const adopt = stub.ctx.checkHandResolution;
+    stub.ctx.checkHandResolution = (id, options) => (asked.push("adopt"), adopt(id, options));
     const host = fakeRunner();
     const inSandbox = fakeRunner();
-    const error = await createMergeHandler(deps(host.runner, inSandbox.runner, "socat is not installed."))
-      .run(stub.ctx)
-      .then(() => undefined, (caught: Error) => caught);
-    expect(error?.message).toBe("socat is not installed.");
+    for (const handler of [createMergeHandler, createAdoptHandler]) {
+      const error = await handler(deps(host.runner, inSandbox.runner, "socat is not installed."))
+        .run(stub.ctx)
+        .then(() => undefined, (caught: Error) => caught);
+      expect(error?.message).toBe("socat is not installed.");
+    }
+    expect(asked).toEqual([]);
     expect(host.calls).toEqual([]);
     expect(inSandbox.calls).toEqual([]);
   });
