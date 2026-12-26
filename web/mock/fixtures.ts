@@ -415,12 +415,13 @@ export function seed(empty: boolean): MockState {
     ],
     tier: 2,
     checks: [
-      { command: "npm run typecheck", ok: true, exitCode: 0, durationMs: 6400, outputTail: "> lantern@1.4.0 typecheck\n> tsc --noEmit\n" },
+      { command: "npm run typecheck", ok: true, exitCode: 0, durationMs: 6400, outputTail: "> lantern@1.4.0 typecheck\n> tsc --noEmit\n", sandboxed: true },
       {
         command: "npm test",
         ok: true,
         exitCode: 0,
         durationMs: 18200,
+        sandboxed: true,
         outputTail: " ✓ app/reader/settings/FontSize.test.tsx (4 tests) 38ms\n ✓ app/reader/ReaderView.test.tsx (11 tests) 120ms\n\n Test Files  14 passed (14)\n      Tests  96 passed (96)\n",
       },
     ],

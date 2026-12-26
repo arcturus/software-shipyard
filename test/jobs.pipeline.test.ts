@@ -18,7 +18,7 @@ import {
 } from "../src/core/types.js";
 import { buildInstructions, createBuildHandler } from "../src/jobs/build.js";
 import { handlers } from "../src/jobs/index.js";
-import { createMergeHandler, mergeHandler, openPrHandler } from "../src/jobs/pipeline.js";
+import { createAdoptHandler, createMergeHandler, mergeHandler, openPrHandler } from "../src/jobs/pipeline.js";
 import { REVIEW_DIFF_CHARS, completeReview, reviewHandler, reviewInstructions, reviewJsonSchema } from "../src/jobs/review.js";
 import { createReviseHandler, reviseInstructions, reviseJsonSchema, revisedAccount } from "../src/jobs/revise.js";
 import type { CommandRunner } from "../src/jobs/runner.js";
@@ -401,7 +401,7 @@ describe("review instructions", () => {
 describe("revise handler", () => {
   const reviewed = (extra: Partial<Parameters<typeof workChange>[1]> = {}) => workChange("w-1", { reviews: [round(1)], next: "revise", ...extra });
   const handler = (runner: CommandRunner, isIgnored: (worktree: string, rel: string) => boolean = () => false) =>
-    createReviseHandler({ runner, isIgnored });
+    createReviseHandler({ runner, isIgnored, sandboxedRunner: () => runner, sandboxUnavailable: () => undefined });
 
   it("resets the worktree, applies the findings, checks and submits a new account", async () => {
     const seen: WorkerTask[] = [];
@@ -853,7 +853,8 @@ describe("project secrets in a revision", () => {
       project: { sandbox: { enabled: true, allowedDomains: [] } },
     });
     revise.ctx.secrets = [{ name: "API_TEST_KEY", value: "s3cr3t-value-123" }];
-    const error = await createReviseHandler({ runner: fakeRunner().runner, isIgnored: () => false })
+    const sandboxed = fakeRunner();
+    const error = await createReviseHandler({ runner: fakeRunner().runner, isIgnored: () => false, sandboxedRunner: () => sandboxed.runner, sandboxUnavailable: () => undefined })
       .run(revise.ctx)
       .then(() => undefined, (caught: Error) => caught);
     expect(seen[0]!.sandbox?.env).toEqual({ API_TEST_KEY: "s3cr3t-value-123" });
@@ -929,5 +930,73 @@ describe("images attached to the issue", () => {
     expect(seen[0]!.readFiles).toBeUndefined();
     expect(seen[0]!.instructions).not.toContain("Images attached to the request");
     stub.cleanup();
+  });
+});
+
+describe("setup and check commands with the project's sandbox on", () => {
+  const sandbox = { enabled: true, allowedDomains: ["registry.npmjs.org"] };
+  const workspace = { path: repo, branch: "shipyard/w-1", baseCommit: "tip000000000000" };
+  const deps = (host: CommandRunner, inSandbox: CommandRunner, unavailable?: string) => ({
+    runner: host,
+    sandboxedRunner: () => inSandbox,
+    sandboxUnavailable: () => unavailable,
+  });
+
+  it("run in the sandbox at the merge step and for adopt, and every result is marked", async () => {
+    const stub = setup(createFakeWorker(), { type: "merge", change: workChange("w-1", { next: "merge", tier: 1 }), project: { sandbox } });
+    const results: CheckResult[][] = [];
+    const finalize = stub.ctx.finalizeChange;
+    stub.ctx.finalizeChange = async (id, options) => {
+      results.push(await options!.check!(workspace));
+      return finalize(id, options);
+    };
+    const adopt = stub.ctx.checkHandResolution;
+    stub.ctx.checkHandResolution = async (id, options) => {
+      results.push(await options!.check!(workspace));
+      return adopt(id, options);
+    };
+    const host = fakeRunner();
+    const inSandbox = fakeRunner();
+    await createMergeHandler(deps(host.runner, inSandbox.runner)).run(stub.ctx);
+    await createAdoptHandler(deps(host.runner, inSandbox.runner)).run(stub.ctx);
+    expect(host.calls).toEqual([]);
+    expect(inSandbox.calls).toEqual(["npm ci", "npm test", "npm ci", "npm test"]);
+    expect(results.flat()).toHaveLength(2);
+    expect(results.flat().every((check) => check.sandboxed === true)).toBe(true);
+  });
+
+  it("fail merge and adopt with the reason when the sandbox cannot start, before the core runs anything", async () => {
+    const stub = setup(createFakeWorker(), { type: "merge", change: workChange("w-1", { next: "merge", tier: 1 }), project: { sandbox } });
+    // The stub core's own methods, only counted: the real core would record an error thrown in `check` as a failed check.
+    const asked: string[] = [];
+    const finalize = stub.ctx.finalizeChange;
+    stub.ctx.finalizeChange = (id, options) => (asked.push("finalize"), finalize(id, options));
+    const adopt = stub.ctx.checkHandResolution;
+    stub.ctx.checkHandResolution = (id, options) => (asked.push("adopt"), adopt(id, options));
+    const host = fakeRunner();
+    const inSandbox = fakeRunner();
+    for (const handler of [createMergeHandler, createAdoptHandler]) {
+      const error = await handler(deps(host.runner, inSandbox.runner, "socat is not installed."))
+        .run(stub.ctx)
+        .then(() => undefined, (caught: Error) => caught);
+      expect(error?.message).toBe("socat is not installed.");
+    }
+    expect(asked).toEqual([]);
+    expect(host.calls).toEqual([]);
+    expect(inSandbox.calls).toEqual([]);
+  });
+
+  it("run in the sandbox for a revision", async () => {
+    const stub = setup(writingWorker([{ files: { "src/api/jobs.ts": "fixed" } }]), {
+      type: "revise",
+      change: workChange("w-1", { reviews: [round(1)], next: "revise" }),
+      project: { sandbox },
+    });
+    const host = fakeRunner();
+    const inSandbox = fakeRunner();
+    await createReviseHandler({ ...deps(host.runner, inSandbox.runner), isIgnored: () => false }).run(stub.ctx);
+    expect(host.calls).toEqual([]);
+    expect(inSandbox.calls).toEqual(["npm ci", "npm test"]);
+    expect(stub.submitted[0]!.checks.every((check) => check.sandboxed === true)).toBe(true);
   });
 });

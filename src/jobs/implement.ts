@@ -4,16 +4,45 @@
  */
 import { spawnSync } from "node:child_process";
 import { writeRefusal } from "../core/paths.js";
-import { BudgetStop, type CheckResult, type JobContext, type Workspace, type WorkspaceChange } from "../core/types.js";
+import { BudgetStop, type CheckResult, type JobContext, type SandboxSettings, type Workspace, type WorkspaceChange } from "../core/types.js";
+import { sandboxUnavailable } from "../worker/sandbox.js";
+import { sandboxOf } from "./build.js";
 import { plural } from "./common.js";
-import { COMMAND_TIMEOUT_MS, type CommandRunner } from "./runner.js";
+import { COMMAND_TIMEOUT_MS, createSandboxedRunner, type CommandRunner } from "./runner.js";
 import { wrapUntrusted } from "./shape.js";
 
 /** How many times the worker is asked to repair a change whose checks fail. */
 export const MAX_FIX_ROUNDS = 2;
 
-export interface ImplementDeps {
+/** How a job runs the project's setup and check commands: `runner` on the host, or in the sandbox when the project's is on. */
+export interface RunnerDeps {
   runner: CommandRunner;
+  /** The runner for a project whose sandbox is on. Defaults to `createSandboxedRunner`. */
+  sandboxedRunner?: (settings: SandboxSettings) => CommandRunner;
+  /** Why the sandbox cannot start on this machine. Defaults to `sandboxUnavailable`. */
+  sandboxUnavailable?: () => string | undefined;
+}
+
+/**
+ * The runner for this job's project. With the sandbox on: throws the reason when it cannot start
+ * (nothing ever falls back to the host), else the sandboxed runner, given the hosts but no secrets,
+ * whose results are marked `sandboxed`. With it off: `deps.runner`.
+ */
+export function runnerFor(ctx: JobContext, deps: RunnerDeps): CommandRunner {
+  const settings = sandboxOf(ctx.project, ctx.allowedDomains);
+  if (!settings) return deps.runner;
+  const reason = (deps.sandboxUnavailable ?? sandboxUnavailable)();
+  if (reason) throw new Error(reason);
+  const sandboxed = (deps.sandboxedRunner ?? createSandboxedRunner)(settings);
+  return { run: async (command, cwd, options) => ({ ...(await sandboxed.run(command, cwd, options)), sandboxed: true }) };
+}
+
+/** For the job log: where `runnerFor` runs the commands. */
+function where(ctx: JobContext): string {
+  return ctx.project.sandbox?.enabled === true ? "in the sandbox" : "on the host";
+}
+
+export interface ImplementDeps extends RunnerDeps {
   /**
    * True when git ignores `relativePath` in the worktree. An agent may not write such a path:
    * it would never appear in the change, yet the checks would run with it. Defaults to `git check-ignore`.
@@ -96,11 +125,12 @@ export function assertAdmissible(change: WorkspaceChange, options: { checkIgnore
  * For the merge step, after the shipyard brought a change up to date: runs the project's setup
  * once, then every check, in the worktree. No agent is involved and nothing is repaired. A setup
  * command that fails ends it there, and its result is returned with the others as a failure.
+ * `runner` comes from `runnerFor`, called by the job before it asks the core to act.
  */
 export async function runSetupAndChecks(ctx: JobContext, runner: CommandRunner, worktree: string): Promise<CheckResult[]> {
   const run = async (command: string, kind: string): Promise<CheckResult> => {
     if (ctx.signal.aborted) throw new Error("The job was cancelled.");
-    ctx.log(`Running ${kind} after the update: ${command}`);
+    ctx.log(`Running ${kind} after the update, ${where(ctx)}: ${command}`);
     const result = await runner.run(command, worktree, { timeoutMs: COMMAND_TIMEOUT_MS, signal: ctx.signal });
     if (ctx.signal.aborted) throw new Error("The job was cancelled.");
     ctx.log(`${result.ok ? "Passed" : "Failed"} in ${(result.durationMs / 1000).toFixed(1)}s: ${command}`);
@@ -147,11 +177,13 @@ export async function implementAndCheck<T>(
   const { workItemId, workspace, what } = options;
   const setup = ctx.project.build?.setup ?? [];
   const checks = ctx.project.build?.checks ?? [];
+  // Before the agent runs, so a sandbox that cannot start costs nothing.
+  const runner = runnerFor(ctx, deps);
 
   const runCommand = async (command: string, kind: string): Promise<CheckResult> => {
     if (ctx.signal.aborted) throw new Error("The job was cancelled.");
-    ctx.log(`Running ${kind}: ${command}`);
-    const result = await deps.runner.run(command, workspace.path, { timeoutMs: COMMAND_TIMEOUT_MS, signal: ctx.signal });
+    ctx.log(`Running ${kind} ${where(ctx)}: ${command}`);
+    const result = await runner.run(command, workspace.path, { timeoutMs: COMMAND_TIMEOUT_MS, signal: ctx.signal });
     if (ctx.signal.aborted) throw new Error("The job was cancelled.");
     ctx.log(`${result.ok ? "Passed" : "Failed"} in ${(result.durationMs / 1000).toFixed(1)}s: ${command}`);
     return result;
