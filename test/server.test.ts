@@ -468,36 +468,56 @@ describe("jobs", () => {
 });
 
 describe("a project's chat", () => {
-  it("starts a chat job with only the message and no budget, as the owner", async () => {
+  it("streams a turn as server-sent events, progress and text then done, as the owner", async () => {
     const res = await call("POST", "/api/projects/demo/chat", { message: "What should we build next?" });
-    expect(res.status).toBe(202);
-    expect((await res.json()).job).toMatchObject({ type: "chat", projectId: "demo" });
-    expect(lastCall("startJob")!.args).toEqual([{ projectId: "demo", type: "chat", params: { message: "What should we build next?" } }, OWNER]);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    const events = (await res.text())
+      .trim()
+      .split("\n\n")
+      .map((block) => {
+        const [event, data] = block.split("\n");
+        return { event: event!.replace("event: ", ""), data: JSON.parse(data!.replace("data: ", "")) };
+      });
+    expect(events.map((e) => e.event)).toEqual(["progress", "text", "text", "done"]);
+    expect(events[0]!.data).toEqual({ type: "progress", message: "Reading README.md" });
+    expect(events[3]!.data.turn).toMatchObject({ status: "succeeded", reply: "Hello there.", spentUsd: 0.02 });
+    expect(lastCall("sendChat")!.args.slice(0, 3)).toEqual(["demo", "What should we build next?", OWNER]);
   });
 
-  it("refuses a missing message and a budget field", async () => {
-    const before = core.calls.filter((c) => c.method === "startJob").length;
+  it("refuses a missing message, a budget field and an agent's token on every chat endpoint", async () => {
     for (const body of [{}, { message: "  " }, { message: "Hi", budgetUsd: 1 }]) {
       expect((await call("POST", "/api/projects/demo/chat", body)).status).toBe(400);
     }
-    expect(core.calls.filter((c) => c.method === "startJob")).toHaveLength(before);
     expect((await call("POST", "/api/projects/demo/chat", { message: "Hi" }, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("POST", "/api/projects/demo/chat/cancel", undefined, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("GET", "/api/projects/demo/chat", undefined, MANAGER_TOKEN)).status).toBe(401);
+    expect(core.calls.filter((c) => c.method === "sendChat" || c.method === "cancelChat")).toEqual([]);
   });
 
-  it("lists the project's chat turns oldest first, and no other project's", async () => {
-    const turn = (projectId: string, id: string, createdAt: string, message: string, extra: object = {}) =>
-      core.jobs.push({ ...core.jobs[0]!, id, projectId, type: "chat", status: "succeeded", createdAt, params: { message }, ...extra });
-    turn("demo", "chat-2", "2026-12-05T10:02:00.000Z", "Second", { status: "running", spentUsd: 0 });
-    turn("demo", "chat-1", "2026-12-05T10:01:00.000Z", "First", { chat: { reply: "An answer", sessionId: "s-1" }, spentUsd: 0.12 });
-    turn("ship", "chat-other", "2026-12-05T10:00:00.000Z", "Not mine", { chat: { reply: "No" } });
+  it("refuses a second message while a turn runs, with a reason, and cancels the running turn", async () => {
+    core.chat.push({ id: "chat-1", projectId: "demo", message: "First", status: "running", spentUsd: 0, createdAt: NOW });
+    const refused = await call("POST", "/api/projects/demo/chat", { message: "Second" });
+    expect(refused.status).toBe(409);
+    expect((await refused.json()).error.message).toBe("The agent is still answering the last message. Wait for the reply, or cancel it.");
 
+    const cancelled = await call("POST", "/api/projects/demo/chat/cancel");
+    expect((await cancelled.json()).turn).toMatchObject({ id: "chat-1", status: "cancelled" });
+    expect(lastCall("cancelChat")!.args).toEqual(["demo", OWNER]);
+    expect((await call("POST", "/api/projects/demo/chat/cancel")).status).toBe(409);
+  });
+
+  it("lists the project's turns from the core", async () => {
+    core.chat.push({ id: "chat-1", projectId: "demo", message: "First", reply: "An answer", status: "succeeded", spentUsd: 0.12, createdAt: NOW });
     const res = await call("GET", "/api/projects/demo/chat");
-    expect(res.status).toBe(200);
-    expect((await res.json()).turns).toEqual([
-      { jobId: "chat-1", message: "First", reply: "An answer", status: "succeeded", spentUsd: 0.12, createdAt: "2026-12-05T10:01:00.000Z" },
-      { jobId: "chat-2", message: "Second", status: "running", spentUsd: 0, createdAt: "2026-12-05T10:02:00.000Z" },
-    ]);
+    expect((await res.json()).turns).toEqual([core.chat[0]]);
     expect((await call("GET", "/api/projects/ghost/chat")).status).toBe(404);
+  });
+
+  it("refuses to start a chat job through the jobs API", async () => {
+    const res = await call("POST", "/api/projects/demo/jobs", { type: "chat", params: { message: "Hi" } });
+    expect(res.status).toBe(400);
+    expect(core.jobs.some((job) => job.type === "chat")).toBe(false);
   });
 });
 

@@ -1,6 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { Hono, type Context } from "hono";
+import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import {
   GUIDE_ROLES,
@@ -9,6 +10,7 @@ import {
   REVIEW_KINDS,
   ShipyardError,
   type Actor,
+  type ChatEvent,
   type ErrorCode,
   type GuideRole,
   type MemoryKind,
@@ -478,31 +480,32 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ job: await core.startJob({ projectId, ...compact(input) }, OWNER) }, 202);
   });
 
-  // The project's chat: each turn is a chat job, and the job records are its history, oldest first.
-  api.get("/projects/:id/chat", async (c) => {
-    const projectId = c.req.param("id");
-    await core.getProject(projectId);
-    const jobs = (await core.listJobs({ projectId }))
-      .filter((job) => job.type === "chat")
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-    const turns = jobs.map((job) => ({
-      jobId: job.id,
-      message: typeof job.params?.["message"] === "string" ? job.params["message"] : "",
-      ...(job.chat ? { reply: job.chat.reply } : {}),
-      status: job.status,
-      spentUsd: job.spentUsd,
-      ...(job.error ? { error: job.error } : {}),
-      createdAt: job.createdAt,
-    }));
-    return c.json({ turns });
+  // The project's chat: turns, not jobs. The history lists the chat jobs from before turns too, oldest first.
+  api.get("/projects/:id/chat", async (c) => c.json({ turns: await core.listChat(c.req.param("id")) }));
+
+  // Starts a turn and streams it as server-sent events: progress, text, then done with the turn.
+  // A refusal (a turn already running) is a JSON error before any stream. Closing the stream never stops the turn.
+  api.post("/projects/:id/chat", async (c) => {
+    const { message } = parse(chatMessageSchema, await jsonBody(c));
+    const events: ChatEvent[] = [];
+    let wake = () => {};
+    await core.sendChat(c.req.param("id"), message, OWNER, (event) => {
+      events.push(event);
+      wake();
+    });
+    return streamSSE(c, async (stream) => {
+      for (;;) {
+        for (let event = events.shift(); event; event = events.shift()) {
+          await stream.writeSSE({ event: event.type, data: JSON.stringify(event) });
+          if (event.type === "done") return;
+        }
+        if (stream.aborted) return;
+        await new Promise<void>((resolve) => (wake = resolve));
+      }
+    });
   });
 
-  api.post("/projects/:id/chat", async (c) => {
-    const projectId = c.req.param("id");
-    const { message } = parse(chatMessageSchema, await jsonBody(c));
-    // A chat turn has no budget: the core runs it uncapped and records what it spends.
-    return c.json({ job: await core.startJob({ projectId, type: "chat", params: { message } }, OWNER) }, 202);
-  });
+  api.post("/projects/:id/chat/cancel", async (c) => c.json({ turn: await core.cancelChat(c.req.param("id"), OWNER) }));
 
   api.get("/jobs/:jobId", async (c) => {
     const job = await core.getJob(c.req.param("jobId"));

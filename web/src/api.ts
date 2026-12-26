@@ -3,6 +3,8 @@ import type {
   Actor,
   AddGuideInput,
   BranchState,
+  ChatEvent,
+  ChatTurn,
   CheckoutUpdate,
   CreateProjectInput,
   DecideInput,
@@ -80,6 +82,17 @@ export class ApiError extends Error {
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const response = await send(method, path, body);
+  const text = await response.text();
+  try {
+    return (text ? JSON.parse(text) : undefined) as T;
+  } catch {
+    return undefined as T;
+  }
+}
+
+/** Sends a request with the owner token and returns the response, or throws its error as an `ApiError`. */
+async function send(method: string, path: string, body?: unknown): Promise<Response> {
   const token = getToken();
   if (!token) {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
@@ -101,24 +114,41 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   if (response.status === 401) {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
   }
+  if (response.ok) return response;
   let data: unknown = undefined;
-  const text = await response.text();
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = undefined;
+  try {
+    data = JSON.parse(await response.text());
+  } catch {
+    data = undefined;
+  }
+  const err = (data as { error?: { code?: ErrorCode; message?: string } } | undefined)?.error;
+  throw new ApiError(response.status, err?.code ?? "unknown", err?.message ?? `The server answered ${response.status}.`);
+}
+
+/**
+ * Sends one chat message and reads the turn's server-sent events until it is done. A refusal (such as
+ * a turn already running) throws before any event. If the stream breaks, the turn goes on on the server.
+ */
+async function streamChat(projectId: string, input: { message: string }, onEvent: (event: ChatEvent) => void): Promise<void> {
+  const response = await send("POST", `/api/projects/${enc(projectId)}/chat`, input);
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    buffer += value;
+    let end: number;
+    while ((end = buffer.indexOf("\n\n")) >= 0) {
+      const data = buffer
+        .slice(0, end)
+        .split("\n")
+        .filter((line) => line.startsWith("data: "))
+        .map((line) => line.slice(6))
+        .join("\n");
+      buffer = buffer.slice(end + 2);
+      if (data) onEvent(JSON.parse(data) as ChatEvent);
     }
   }
-  if (!response.ok) {
-    const err = (data as { error?: { code?: ErrorCode; message?: string } } | undefined)?.error;
-    throw new ApiError(
-      response.status,
-      err?.code ?? "unknown",
-      err?.message ?? `The server answered ${response.status}.`,
-    );
-  }
-  return data as T;
 }
 
 /** A work item's stored image as an object URL for an <img>: the API needs the owner token, which an <img> cannot send. */
@@ -181,17 +211,6 @@ export interface ChangeDiff {
   available: boolean;
 }
 export type JobItemSummary = Pick<QueueItem, "id" | "title" | "kind" | "status">;
-/** One turn of a project's chat, from its chat job: the reply is there once the job succeeded. */
-export interface ChatTurn {
-  jobId: string;
-  message: string;
-  reply?: string;
-  status: Job["status"];
-  /** What the turn has cost so far, in US dollars. A chat turn has no budget. */
-  spentUsd: number;
-  error?: string;
-  createdAt: string;
-}
 /** A project that turned a guide on, and for which role. */
 export interface GuideUse {
   projectId: string;
@@ -356,8 +375,9 @@ export const api = {
 
   listChat: (projectId: string) =>
     request<{ turns: ChatTurn[] }>("GET", `/api/projects/${enc(projectId)}/chat`).then((r) => r.turns),
-  sendChat: (projectId: string, input: { message: string }) =>
-    request<{ job: Job }>("POST", `/api/projects/${enc(projectId)}/chat`, input).then((r) => r.job),
+  sendChat: streamChat,
+  cancelChat: (projectId: string) =>
+    request<{ turn: ChatTurn }>("POST", `/api/projects/${enc(projectId)}/chat/cancel`).then((r) => r.turn),
   listJobs: (projectId?: string) =>
     request<{ jobs: Job[] }>("GET", `/api/jobs${query({ projectId })}`).then((r) => r.jobs),
   startJob: (projectId: string, input: { type: JobType; budgetUsd?: number; params?: Record<string, unknown> }) =>

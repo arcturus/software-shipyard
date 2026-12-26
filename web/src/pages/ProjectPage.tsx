@@ -48,6 +48,7 @@ export function ProjectPage() {
     shouldPoll: (list) => list.some((j) => isJobActive(j.status)),
   });
   const memory = useAsync(() => api.listMemory(projectId), [projectId]);
+  const chat = useAsync(() => api.listChat(projectId), [projectId]);
   const work = useAsync(() => api.listWork(projectId), [projectId]);
   const activity = useAsync(() => api.listActivity({ projectId, limit: 10, hideQuiet: true }), [projectId]);
 
@@ -135,9 +136,9 @@ export function ProjectPage() {
           <span className="stat-label">code {policy.codeAreas.length === 1 ? "area" : "areas"}</span>
         </div>
         <div className="stat">
-          <span className="stat-value">{jobs.data ? formatUsd(totalSpentUsd(jobs.data)) : "…"}</span>
+          <span className="stat-value">{jobs.data ? formatUsd(totalSpentUsd(jobs.data, chat.data)) : "…"}</span>
           <span className="stat-label">spent so far</span>
-          <Button variant="subtle" size="compact-sm" onClick={() => void jobs.reload()}>
+          <Button variant="subtle" size="compact-sm" onClick={() => void Promise.all([jobs.reload(), chat.reload()])}>
             Recalculate
           </Button>
         </div>
@@ -336,7 +337,7 @@ export function ProjectPage() {
       </Tabs.Panel>
       </Tabs>
 
-      <ProjectChat key={project.id} project={project} onStarted={() => void jobs.reload()} />
+      <ProjectChat key={project.id} project={project} onTurnEnded={() => void chat.reload()} />
     </div>
   );
 }

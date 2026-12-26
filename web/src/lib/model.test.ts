@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Job } from "../../../src/core/types";
+import type { ChatTurn, Job } from "../../../src/core/types";
 import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, formatDuration, reviewFamilyOf, skillRefNotes, skillsUsedLine, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
 
 describe("reviewFamilyOf", () => {
@@ -42,6 +42,12 @@ describe("totalSpentUsd", () => {
   it("adds fractional costs and rounds to a millionth of a dollar", () => {
     expect(totalSpentUsd([job(0.1), job(0.2), job(0)])).toBe(0.3);
     expect(totalSpentUsd([job(1.2345674), job(0.0000002), job(2)])).toBe(3.234568);
+  });
+
+  it("adds the chat's turns, counting a turn that is an old chat job once", () => {
+    const jobs = [{ id: "job-1", spentUsd: 0.5 }, { id: "job-chat", spentUsd: 0.2 }] as Job[];
+    const chat = [{ id: "job-chat", spentUsd: 0.2 }, { id: "chat-1", spentUsd: 0.04 }] as ChatTurn[];
+    expect(totalSpentUsd(jobs, chat)).toBe(0.74);
   });
 });
 

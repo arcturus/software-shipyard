@@ -6,7 +6,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createCore, shutdownCore } from "../src/core/index.js";
 import type { ChangePayload } from "../src/core/types.js";
-import { chatHandler } from "../src/jobs/chat.js";
+import { handlers } from "../src/jobs/index.js";
 import { createFakeWorker } from "../src/worker/fake.js";
 import { matchArea } from "../src/mcp/server.js";
 import { createApp } from "../src/server/app.js";
@@ -1074,17 +1074,18 @@ describe("the review pipeline", () => {
 });
 
 describe("the project's chat", () => {
-  it("is refused to an agent on start_job, by the real core", async () => {
+  it("cannot be started as a job through start_job, by the real core", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "shipyard-mcp-chat-"));
-    const real = await createCore({ yardPath: path.join(dir, "yard"), worker: createFakeWorker(), handlers: [chatHandler] });
+    const real = await createCore({ yardPath: path.join(dir, "yard"), worker: createFakeWorker(), handlers });
     try {
       await real.createProject({ id: "demo", name: "Demo", owner: { name: "Owner" }, entry: "relearn", repo: { path: dir } }, { kind: "human", id: "owner", via: "web" });
       app = createApp({ core: real, tokens: TOKENS });
       const client = await connect(MANAGER_TOKEN);
       const refused = await callTool(client, "start_job", { projectId: "demo", type: "chat", budgetUsd: 1, params: { message: "Hi" } });
       expect(refused.isError).toBe(true);
-      expect(refused.data.error.code).toBe("forbidden");
+      expect(refused.data.error.code).toBe("invalid");
       expect(await real.listJobs({ projectId: "demo" })).toEqual([]);
+      expect(await real.listChat("demo")).toEqual([]);
     } finally {
       await shutdownCore(real);
       await rm(dir, { recursive: true, force: true });
