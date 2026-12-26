@@ -140,6 +140,7 @@ Environment variables, read when the server starts:
 | `SHIPYARD_CHECKOUTS` | `~/.shipyard/checkouts` | Where projects are cloned, as `<folder>/<id>`. Must be outside the yard. Same refusal as `SHIPYARD_YARD` |
 | `SHIPYARD_PORT` | `4780` | Port |
 | `SHIPYARD_HOST` | `127.0.0.1` | Address to listen on |
+| `SHIPYARD_PUBLIC_URL` | unset | http(s) base URL, such as `http://localhost:4780`, used for the web app link and MCP endpoint printed at startup. Use it when the listen address is not one your browser can open, for example inside a container. Unset, the links use this machine's address and the port |
 | `SHIPYARD_YARD_PUSH` | on | Pushes the yard to its `origin` remote after each commit, as a backup. `off` disables it |
 | `SHIPYARD_GITHUB_WRITE` | `on` | `off` stops all writes to GitHub; changes are then merged locally |
 | `SHIPYARD_WORKER` | `claude` | `claude`, or `fake` for a free stand-in |

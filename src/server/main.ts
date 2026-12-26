@@ -70,7 +70,18 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, home: string = 
     throw new Error(`SHIPYARD_GITHUB_WRITE must be "on" or "off", got "${rawGithubWrite}".`);
   }
 
-  return { yardPath, checkoutsRoot, port, workerName, githubWrite: rawGithubWrite === "on" } as const;
+  // The address the printed links use, for when the bind address is not what the owner's browser can open.
+  const rawPublicUrl = env.SHIPYARD_PUBLIC_URL?.trim() || undefined;
+  if (rawPublicUrl !== undefined) {
+    const protocol = URL.canParse(rawPublicUrl) ? new URL(rawPublicUrl).protocol : "";
+    // The links append `/?token=` and `/mcp`, so a query or fragment would break them.
+    if ((protocol !== "http:" && protocol !== "https:") || /[?#]/.test(rawPublicUrl)) {
+      throw new Error(`SHIPYARD_PUBLIC_URL must be an http(s) URL, got "${rawPublicUrl}".`);
+    }
+  }
+  const publicUrl = rawPublicUrl?.replace(/\/+$/, "");
+
+  return { yardPath, checkoutsRoot, port, workerName, githubWrite: rawGithubWrite === "on", publicUrl } as const;
 }
 
 async function main(): Promise<void> {
@@ -97,7 +108,7 @@ async function main(): Promise<void> {
   const app = createApp({ core, tokens, ...(hasWeb ? { webDist } : {}) });
 
   const server = serve({ fetch: app.fetch, port: config.port, hostname: HOST }, (info) => {
-    const base = `http://${linkHost()}:${info.port}`;
+    const base = config.publicUrl ?? `http://${linkHost()}:${info.port}`;
     const lines = [
       "",
       "Shipyard is running.",
