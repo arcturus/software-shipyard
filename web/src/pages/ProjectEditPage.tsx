@@ -836,16 +836,24 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
             (for example <code>npm ci</code>); then every check must pass for the change to be proposed (for example{" "}
             <code>npm run typecheck</code> and <code>npm test</code>).
           </p>
-          <Note tone="warn">
-            <p>
-              <strong>These commands run on this machine with your rights, on code an agent wrote, before anyone has reviewed it.</strong>
-            </p>
-            <p>
-              A test run executes whatever the agent put in the code and the tests. The agent itself has no shell
-              outside the sandbox below, but these commands run its code outside any sandbox. Only list commands you would be willing to run on an unread change,
-              and keep secrets out of the environment the shipyard runs in. Only you can set these, and only here.
-            </p>
-          </Note>
+          {sandboxOn ? (
+            <Note tone="info">
+              These commands run in the sandbox below, with its limits and its allowed hosts, and without the project's
+              secrets. A command that fails because a host is not allowed names the host in its output. Only you can set
+              these, and only here.
+            </Note>
+          ) : (
+            <Note tone="warn">
+              <p>
+                <strong>These commands run code written by agents with your rights on this machine. Turn the sandbox on to confine them.</strong>
+              </p>
+              <p>
+                A test run executes whatever the agent put in the code and the tests, before anyone has reviewed it. Only
+                list commands you would be willing to run on an unread change, and keep secrets out of the environment the
+                shipyard runs in. Only you can set these, and only here.
+              </p>
+            </Note>
+          )}
           <Textarea label="Setup commands (optional)" description="One per line. A failing setup command fails the build."
               rows={Math.max(2, setupCommands.length + 1)}
               value={buildSetup}
@@ -876,7 +884,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           <p className="field-hint">
             Off by default. When it is on, build and revise agents get a shell whose commands run in a sandbox
             (bubblewrap and socat on Linux), so they can add a dependency and run the type check and tests while they
-            work. The setup and check commands above still run outside it, as before. Review and shaping agents never
+            work. The setup and check commands above then run in it too, without the project's secrets. Review and shaping agents never
             get a shell.
           </p>
           <Checkbox

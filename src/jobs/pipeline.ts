@@ -4,8 +4,8 @@
  */
 import type { JobContext, JobHandler } from "../core/types.js";
 import { nextStep, plural, requireCheckout, requireWorkItemId } from "./common.js";
-import { runSetupAndChecks } from "./implement.js";
-import { createShellRunner, type CommandRunner } from "./runner.js";
+import { runSetupAndChecks, type RunnerDeps } from "./implement.js";
+import { createShellRunner } from "./runner.js";
 
 /** Pushes the branch and opens the pull request. */
 export const openPrHandler: JobHandler = {
@@ -29,10 +29,10 @@ export const openPrHandler: JobHandler = {
 /**
  * Merges the change when the policy allows it without a person; otherwise hands it to a person.
  * When the target branch moved since the build, the core first merges it into the change as the
- * shipyard's own commit; this job then runs the project's setup and checks on the result, through
- * `deps.runner`, on this machine. A conflict or a failing check sends the change back to `revise`.
+ * shipyard's own commit; this job then runs the project's setup and checks on the result, in the
+ * project's sandbox when it is on, else through `deps.runner` on this machine. A conflict or a failing check sends the change back to `revise`.
  */
-export function createMergeHandler(deps: { runner: CommandRunner }): JobHandler {
+export function createMergeHandler(deps: RunnerDeps): JobHandler {
   return {
     type: "merge",
     usesWorker: false,
@@ -42,7 +42,7 @@ export function createMergeHandler(deps: { runner: CommandRunner }): JobHandler 
       requireCheckout(ctx);
       const { item } = await ctx.getWorkItem(workItemId);
       const { merged, change } = await ctx.finalizeChange(workItemId, {
-        check: (workspace) => runSetupAndChecks(ctx, deps.runner, workspace.path),
+        check: (workspace) => runSetupAndChecks(ctx, deps, workspace.path),
       });
       const where = change.pr ? ` Pull request #${change.pr.number}: ${change.pr.url}` : "";
       const updated = change.update
@@ -80,16 +80,16 @@ export function createMergeHandler(deps: { runner: CommandRunner }): JobHandler 
   };
 }
 
-/** The merge job that runs the project's commands through the shell. */
+/** The merge job: the project's commands run through the shell, or in the sandbox when it is on. */
 export const mergeHandler: JobHandler = createMergeHandler({ runner: createShellRunner() });
 
 /**
  * After the owner's "I resolved it by hand": runs the project's setup and checks on the tip of the
- * change's branch, through `deps.runner`, on this machine. The core decides what follows: passing,
+ * change's branch, in the project's sandbox when it is on, else through `deps.runner` on this machine. The core decides what follows: passing,
  * the tip becomes the change's head and the agent review is next; failing, the change keeps its
  * head and comes back to a person showing the failing check. Only the owner can start this task.
  */
-export function createAdoptHandler(deps: { runner: CommandRunner }): JobHandler {
+export function createAdoptHandler(deps: RunnerDeps): JobHandler {
   return {
     type: "adopt",
     usesWorker: false,
@@ -100,7 +100,7 @@ export function createAdoptHandler(deps: { runner: CommandRunner }): JobHandler 
       const { item } = await ctx.getWorkItem(workItemId);
       ctx.log(`Running the checks on the branch of "${item.title}", resolved by hand`);
       const change = await ctx.checkHandResolution(workItemId, {
-        check: (workspace) => runSetupAndChecks(ctx, deps.runner, workspace.path),
+        check: (workspace) => runSetupAndChecks(ctx, deps, workspace.path),
       });
       const hand = change.handResolution;
       const commits = hand ? plural(hand.commits.length, "commit") : "the commits";
@@ -116,5 +116,5 @@ export function createAdoptHandler(deps: { runner: CommandRunner }): JobHandler 
   };
 }
 
-/** The adopt job that runs the project's commands through the shell. */
+/** The adopt job: the project's commands run through the shell, or in the sandbox when it is on. */
 export const adoptHandler: JobHandler = createAdoptHandler({ runner: createShellRunner() });

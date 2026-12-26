@@ -7334,6 +7334,7 @@ function checkChecks(checks: unknown): CheckResult[] {
       exitCode: typeof entry.exitCode === "number" ? entry.exitCode : null,
       durationMs: typeof entry.durationMs === "number" && entry.durationMs >= 0 ? entry.durationMs : 0,
       outputTail: typeof entry.outputTail === "string" ? entry.outputTail.slice(-4000) : "",
+      ...(entry.sandboxed === true ? { sandboxed: true } : {}),
     };
   });
 }

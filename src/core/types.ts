@@ -96,9 +96,10 @@ export interface Project {
 }
 
 /**
- * Shell commands the shipyard runs in a build's worktree, on this machine, with the
- * rights of the user running the shipyard. They execute code an agent wrote, before
- * any person has read it. Only the owner, in the web app, may set them.
+ * Shell commands the shipyard runs in a build's worktree. They execute code an agent wrote,
+ * before any person has read it: in the project's sandbox when it is on (with no secrets), else
+ * on this machine with the rights of the user running the shipyard. Only the owner, in the web
+ * app, may set them.
  */
 export interface BuildConfig {
   /** Run once before the checks, e.g. `npm ci`. A failure fails the build. */
@@ -735,6 +736,8 @@ export interface CheckResult {
   durationMs: number;
   /** The last part of the command's output. */
   outputTail: string;
+  /** True when it ran in the project's sandbox. Absent (results from before) means on the host. */
+  sandboxed?: boolean;
 }
 
 /**

@@ -325,7 +325,7 @@ export function buildInstructions(input: {
     ...(checks.length
       ? [
           sandbox
-            ? "After you finish, the shipyard also runs these commands in this working copy, outside the sandbox, and each must succeed:"
+            ? "After you finish, the shipyard also runs these commands in this working copy, in the sandbox, and each must succeed:"
             : "You cannot run anything. After you finish, the shipyard runs these commands in this working copy, and each must succeed:",
           "",
           ...checks.map((command) => `- \`${command}\``),

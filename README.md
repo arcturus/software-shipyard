@@ -81,6 +81,7 @@ Tightening a tier is automatic. Loosening one always needs the owner.
 **Sandbox, secrets and proof**
 
 - An optional sandbox gives build and revise agents a shell that writes only in the worktree and `/tmp`, hides the rest of your home folder, and reaches only the hosts you allow.
+- With the sandbox on, the project's setup and check commands run in it too, with the same limits and no secrets, in every build, repair round, revision, merge and adopt. Each check result says whether it ran in the sandbox or on the host. If the sandbox cannot start, the job fails; it never falls back to the host.
 - Project secrets are given only to those sandboxed commands, and are hidden in logs and in text sent to GitHub.
 - **Proof of work:** the build agent takes screenshots of the running application. They are shown with the change in the web app and posted in a comment on the pull request.
 
@@ -179,12 +180,12 @@ npm run web:dev     # web app with reload, proxying /api to the server
 Two opt-in test runs make real agent calls:
 
 - `SHIPYARD_SMOKE=1 npm test` runs one small call (a few cents).
-- `SHIPYARD_SANDBOX_SMOKE=1 npx vitest run test/worker.test.ts` runs real commands in the real sandbox. It needs bubblewrap and socat.
+- `SHIPYARD_SANDBOX_SMOKE=1 npx vitest run test/worker.test.ts` runs real commands in the real sandbox, through an agent and through the runner for setup and check commands. It needs bubblewrap and socat.
 
 ## Known limits
 
 > [!CAUTION]
-> - A project's check commands run code an agent wrote, on your machine and with your rights, before you have reviewed it. They run outside the sandbox. Only the owner can set them.
+> - In a project with the sandbox off, the setup and check commands run code an agent wrote, on your machine and with your rights, before you have reviewed it. Turn the sandbox on to confine them. Only the owner can set them.
 > - An agent running as the same operating-system user can read the owner's token.
 > - Secrets are hidden only as exact values. An encoded value or a screenshot is not caught, and a command can send a value to any allowed host. Use test accounts and keys with a spending limit.
 

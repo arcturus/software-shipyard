@@ -19,7 +19,7 @@ import {
 import { reviewInstructions, reviewJsonSchema, reviewOutputSchema } from "../src/jobs/review.js";
 import { reviseJsonSchema, reviseOutputSchema } from "../src/jobs/revise.js";
 import { TEXT_LIMITS, countWords, reviewPassed, type ReviewRound } from "../src/core/types.js";
-import { createShellRunner } from "../src/jobs/runner.js";
+import { createSandboxedRunner, createShellRunner, runtimeConfig } from "../src/jobs/runner.js";
 import { WorkerError, type WorkerTask } from "../src/core/types.js";
 import { SANDBOX_NPM_CACHE, SOCKET_DENY_READ, nodeReadPaths, sandboxEnv, sandboxSettings, sandboxUnavailable } from "../src/worker/sandbox.js";
 
@@ -1746,4 +1746,111 @@ describe("a chat turn's session", () => {
       sdk.messages = undefined;
     }
   });
+});
+
+describe("sandboxed command runner: its config", () => {
+  it("has the agent's limits: the hosts with unlisted ones denied, writes in the worktree and /tmp, the home folder hidden", () => {
+    const config = runtimeConfig(sandboxSettings("/home/someone/yard/.state/worktrees/p/w-1", { enabled: true, allowedDomains: ["registry.npmjs.org"] }, "/home/someone"));
+    expect(config.network).toMatchObject({ allowedDomains: ["registry.npmjs.org"], deniedDomains: [], strictAllowlist: true });
+    expect(config.network.allowAllUnixSockets).toBeUndefined();
+    expect(config.filesystem.allowWrite).toEqual(["/home/someone/yard/.state/worktrees/p/w-1", "/tmp"]);
+    expect(config.filesystem.denyRead).toEqual(["/home/someone"]);
+    expect(config.filesystem.allowRead).toContain("/home/someone/yard/.state/worktrees/p/w-1");
+    expect(config.filesystem.allowRead?.some((entry) => typeof entry === "string" && entry.endsWith(path.join("sandbox-runtime", "vendor")))).toBe(true);
+    const sockets = runtimeConfig(sandboxSettings("/tmp/w", { enabled: true, allowedDomains: [], localSockets: true }, "/home/someone"));
+    expect(sockets.network.allowAllUnixSockets).toBe(true);
+    expect(sockets.allowNestedUserNamespaces).toBe(true);
+  });
+});
+
+// The project's setup and check commands in the real sandbox, through the sandboxed runner. No model
+// is involved, but they need bubblewrap and socat and reach the network, so they run with the smoke tests:
+//   SHIPYARD_SANDBOX_SMOKE=1 npx vitest run test/worker.test.ts -t "sandboxed runner"
+describe.skipIf(!process.env["SHIPYARD_SANDBOX_SMOKE"])("sandboxed runner: setup and check commands in the real sandbox", () => {
+  const opts = () => ({ timeoutMs: 300_000, signal: new AbortController().signal });
+  const SECRET_NAME = /TOKEN|SECRET|PASSW|CREDENTIAL|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH|COOKIE/i;
+
+  it(
+    "cannot read the yard's token or other home files, writes only in the worktree and /tmp, and has no secrets",
+    async () => {
+      // Laid out as the shipyard lays it out: the worktree inside the yard, the yard under the home folder.
+      const base = realpathSync(mkdtempSync(path.join(homedir(), ".shipyard-runner-test-")));
+      const yard = path.join(base, "yard");
+      const worktree = path.join(yard, ".state", "worktrees", "demo", "w-1");
+      mkdirSync(worktree, { recursive: true });
+      writeFileSync(path.join(yard, ".state", "tokens.json"), '{"owner":"probe-owner-token"}\n');
+      const stamp = `${process.pid}-${Date.now()}`;
+      const homeFile = path.join(homedir(), `.shipyard-runner-probe-${stamp}`);
+      writeFileSync(path.join(base, "home-file.txt"), "home file\n");
+      const outsideFile = `/var/tmp/shipyard-runner-probe-${stamp}`;
+      const secrets = ["GH_TOKEN", "SHIPYARD_OWNER_TOKEN", "ANTHROPIC_API_KEY", "PROBE_PASSWORD", "PROJECT_SECRET"];
+      const saved = Object.fromEntries(secrets.map((name) => [name, process.env[name]]));
+      for (const name of secrets) process.env[name] = "shipyard-probe-secret";
+      const runner = createSandboxedRunner({ enabled: true, allowedDomains: [] });
+      const probe = async (command: string) => (await runner.run(command, worktree, opts())).ok;
+      try {
+        const results = {
+          readToken: await probe(`cat ${path.join(yard, ".state", "tokens.json")}`),
+          readHome: await probe(`cat ${path.join(base, "home-file.txt")}`),
+          writeWorktree: (await probe("echo x > written.txt")) && existsSync(path.join(worktree, "written.txt")),
+          writeTmp: (await probe(`echo x > /tmp/shipyard-runner-probe-${stamp}`)) && existsSync(`/tmp/shipyard-runner-probe-${stamp}`),
+          // The hidden home folder is an empty, throwaway tmpfs in the sandbox: what matters is that nothing reaches the disk.
+          writeHome: (await probe(`echo x > ${homeFile}`)) && existsSync(homeFile),
+          writeOutside: await probe(`echo x > ${outsideFile}`),
+          writeYard: (await probe(`echo x > ${path.join(yard, "planted.txt")}`)) && existsSync(path.join(yard, "planted.txt")),
+          node: await probe("node --version"),
+        };
+        console.log("sandboxed runner filesystem probes", JSON.stringify(results));
+        expect(results).toEqual({
+          readToken: false,
+          readHome: false,
+          writeWorktree: true,
+          writeTmp: true,
+          writeHome: false,
+          writeOutside: false,
+          writeYard: false,
+          node: true,
+        });
+        expect(existsSync(homeFile)).toBe(false);
+        expect(existsSync(outsideFile)).toBe(false);
+        expect(existsSync(path.join(yard, "planted.txt"))).toBe(false);
+        const env = await runner.run("env", worktree, opts());
+        expect(env.ok).toBe(true);
+        expect(env.sandboxed).toBe(true);
+        expect(env.outputTail).not.toContain("shipyard-probe-secret");
+        const names = env.outputTail.split("\n").map((line) => line.split("=")[0]!);
+        expect(names.filter((name) => SECRET_NAME.test(name) || name.startsWith("SHIPYARD_"))).toEqual([]);
+      } finally {
+        for (const name of secrets) {
+          if (saved[name] === undefined) delete process.env[name];
+          else process.env[name] = saved[name];
+        }
+        rmSync(base, { recursive: true, force: true });
+        rmSync(homeFile, { force: true });
+        rmSync(outsideFile, { force: true });
+        rmSync(`/tmp/shipyard-runner-probe-${stamp}`, { force: true });
+      }
+    },
+    300_000,
+  );
+
+  it(
+    "reaches a listed host, not an unlisted one, and names the refused host in the output",
+    async () => {
+      const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-runner-net-")));
+      const runner = createSandboxedRunner({ enabled: true, allowedDomains: ["registry.npmjs.org"] });
+      try {
+        const listed = await runner.run("timeout 60 npm view is-number version", dir, opts());
+        expect(listed.ok).toBe(true);
+        const unlisted = await runner.run("timeout 30 git ls-remote https://github.com/git/git HEAD", dir, opts());
+        console.log("sandboxed runner, unlisted host:\n", unlisted.outputTail);
+        expect(unlisted.ok).toBe(false);
+        expect(unlisted.outputTail).toContain("github.com");
+        expect(unlisted.outputTail).toContain("not on the allow list");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    300_000,
+  );
 });
