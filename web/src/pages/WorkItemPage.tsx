@@ -1,7 +1,7 @@
 import { Button, Group, Modal, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import type { IssueReread, Job, PendingAutoStart, Project, WorkImage, WorkItem } from "../../../src/core/types";
+import type { IssueReread, Job, PendingAutoStart, Project, RestorePreview, WorkImage, WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api, type WorkDetail } from "../api";
 import {
@@ -467,6 +467,7 @@ export function WorkItemPage() {
         <section className="panel">
           <h3>Dropped</h3>
           <p>{item.dropReason ?? "No reason was recorded."}</p>
+          <RestoreForm item={item} onRestored={() => void work.reload()} />
         </section>
       ) : null}
 
@@ -1416,6 +1417,9 @@ function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }
       <Modal opened={open} onClose={close} title="Drop this work item" size="lg">
       <form onSubmit={submit}>
         <p>
+          <strong>{item.title}</strong>
+        </p>
+        <p>
           Dropping means this work will not be done. The item is kept with your reason
           {item.status === "spec-review" ? ", and the spec waiting for review is rejected" : ""}
           {item.status === "building" ? ", the running build is cancelled and its branch is removed" : ""}
@@ -1447,5 +1451,91 @@ function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }
       </form>
       </Modal>
     </section>
+  );
+}
+
+const RESTORED_TO: Record<RestorePreview["status"], string> = {
+  "spec-review": "The spec the drop rejected waits for your review again, with its open questions, answers and assumptions as they were, and the work item goes back to spec review.",
+  ready: "The work item goes back to ready to build, with its accepted spec. Nothing starts by itself: you start the build.",
+  new: "The work item goes back to new, ready to shape.",
+};
+
+function RestoreForm({ item, onRestored }: { item: WorkItem; onRestored: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [preview, setPreview] = useState<RestorePreview | undefined>(undefined);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  const fail = (e: unknown) => setError(e instanceof Error ? e : new Error(String(e)));
+
+  function show() {
+    setOpen(true);
+    setPreview(undefined);
+    setError(undefined);
+    api.restorePreview(item.projectId, item.id).then(setPreview, fail);
+  }
+
+  async function restore() {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api.restoreWorkItem(item.projectId, item.id);
+      setOpen(false);
+      onRestored();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <Button variant="default" size="compact-sm" onClick={show}>
+        Restore
+      </Button>
+      <Modal opened={open} onClose={() => setOpen(false)} title="Restore this work item" size="lg">
+        <p>
+          <strong>{item.title}</strong>
+        </p>
+        {preview ? (
+          <>
+            <p>
+              It keeps its id, its source, its text, images and history; the reason it was dropped stays in the history.{" "}
+              {RESTORED_TO[preview.status]}
+            </p>
+            {preview.prUrl ? (
+              <p>
+                The change the drop discarded does not come back: its pull request{" "}
+                <a href={preview.prUrl} target="_blank" rel="noreferrer noopener">
+                  {preview.prUrl}
+                </a>{" "}
+                stays closed and its branch may be gone. The work item is restored to the state before that change.
+              </p>
+            ) : null}
+            {preview.issueState === "closed" ? (
+              <Note tone="warn">
+                <p>The GitHub issue is closed. Restoring does not reopen it.</p>
+              </Note>
+            ) : null}
+            {preview.issueState === "unknown" ? (
+              <Note tone="warn">
+                <p>Could not check whether the GitHub issue is still open. Restoring does not reopen it.</p>
+              </Note>
+            ) : null}
+          </>
+        ) : error ? null : (
+          <Loading />
+        )}
+        {error ? <ErrorNote error={error} /> : null}
+        <Group justify="flex-end" mt="md">
+          <Button variant="default" onClick={() => setOpen(false)}>
+            Keep it dropped
+          </Button>
+          <Button onClick={() => void restore()} disabled={busy || !preview}>
+            {busy ? "Restoring…" : "Restore work item"}
+          </Button>
+        </Group>
+      </Modal>
+    </>
   );
 }

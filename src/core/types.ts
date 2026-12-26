@@ -1456,6 +1456,18 @@ export interface IssueFields {
   labels: string[];
 }
 
+/** What restoring a dropped work item would give back. */
+export interface RestorePreview {
+  /** The status the work item goes back to. */
+  status: "new" | "spec-review" | "ready";
+  /** True when the spec the drop rejected goes back to waiting for review. */
+  pendingSpec: boolean;
+  /** The pull request of the change the drop discarded, which stays closed. */
+  prUrl?: string;
+  /** The issue's state on GitHub now; `unknown` when it could not be read. Absent for a work item without an issue. */
+  issueState?: "open" | "closed" | "unknown";
+}
+
 /** The result of reading a work item's issue again. */
 export interface IssueReread {
   item: WorkItem;
@@ -2290,6 +2302,14 @@ export interface ShipyardCore {
   createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem>;
   /** Owner in the web app only. Not allowed once the item is done. */
   dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem>;
+  /** Owner in the web app only. What restoring a `dropped` work item would give back (otherwise `conflict`). Reads only. */
+  restorePreview(projectId: string, workItemId: string, actor: Actor): Promise<RestorePreview>;
+  /**
+   * Owner in the web app only. For a `dropped` work item (otherwise `conflict`): a spec the drop
+   * rejected goes back to pending and the item to `spec-review`; otherwise `ready` with an accepted
+   * spec, else `new`. Removes `dropReason`, logs `work.restored`. Starts nothing; a discarded change stays discarded.
+   */
+  restoreWorkItem(projectId: string, workItemId: string, actor: Actor): Promise<WorkItem>;
   /**
    * Owner in the web app only. For a `ready` work item (otherwise `conflict`): removes any build
    * waiting to start automatically, sets `specNeedsOwner`, moves it to `new`, logs `work.reshaped`

@@ -138,6 +138,16 @@ describe("computeMetrics", () => {
     expect(m.previous).toEqual(expect.objectContaining({ merged: 0, dropped: 0 }));
   });
 
+  it("counts a work item that was dropped, restored and later merged as merged, not dropped", () => {
+    const records = example();
+    // D was dropped on 10 Dec, restored, and merged on 12 Dec; its work.dropped line stays in the log.
+    records.work[3] = { item: work("D", "done", "2026-12-08T00:00:00.000Z", { changeItemId: "cD" }), spec: spec("human-web"), change: change() };
+    records.queue.push(queue("cD", "change", { workItemId: "D" }, "2026-12-11T00:00:00.000Z", "2026-12-12T00:00:00.000Z", "human-web"));
+    const m = computeMetrics(records, 30, NOW);
+    expect(m.headline.merged).toBe(4);
+    expect(m.headline.dropped).toBe(0);
+  });
+
   it("lists send-backs, spec waits and calendar weeks of the example", () => {
     const m = computeMetrics(example(), 30, NOW);
     expect(m.sendBacks).toEqual({ reviewFindings: 1, conflict: 1, checks: 1, githubChecks: 0 });

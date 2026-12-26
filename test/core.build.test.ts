@@ -1609,6 +1609,33 @@ describe("the chain with a pull request", () => {
     expect(branches()).toBe("");
     expect(fs.existsSync(worktreeOf(workItemId))).toBe(false);
   });
+
+  it("restoring a work item dropped in change review gives it back ready with its spec; the pull request stays closed", async () => {
+    const gh = await withHost();
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    expect(await status(workItemId)).toBe("change-review");
+    await core.dropWorkItem("ship", workItemId, { reason: "wrong one" }, owner);
+
+    const preview = await core.restorePreview("ship", workItemId, owner);
+    expect(preview).toEqual({ status: "ready", pendingSpec: false, prUrl: "https://github.com/acme/ship/pull/1" });
+    const jobs = (await core.listJobs({ projectId: "ship" })).length;
+    const restored = await core.restoreWorkItem("ship", workItemId, owner);
+    expect(restored.status).toBe("ready");
+    expect(restored.dropReason).toBeUndefined();
+    expect((await core.getWorkItem("ship", workItemId)).spec).toBeDefined();
+    expect((await core.getQueueItem("ship", item!.id)).status).toBe("rejected");
+    expect((await changeOf(workItemId)).next).toBeNull();
+    expect(gh.prs.get(1)!.state).toBe("closed");
+    expect((await core.listJobs({ projectId: "ship" })).length).toBe(jobs);
+  });
+
+  it("a done work item cannot be restored", async () => {
+    const workItemId = await readyWork(["docs"]);
+    await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(await status(workItemId)).toBe("done");
+    await expect(core.restoreWorkItem("ship", workItemId, owner)).rejects.toThrow(/is done; only a dropped work item can be restored/);
+  });
 });
 
 describe("rejecting a change and keeping its branch", () => {

@@ -1733,6 +1733,75 @@ describe("work items", () => {
     await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
     expect((await core.dropWorkItem("demo", work.id, { reason: "Changed our mind" }, owner)).status).toBe("dropped");
   });
+
+  it("restoring a work item dropped in spec review gives back the same spec, pending, as it was", async () => {
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
+    const assumption = { question: "Which format?", assumption: "CSV.", reason: "The simplest." };
+    const item = await core.propose(
+      "demo",
+      { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id, { openQuestions: ["Who pays?", "When?"], assumptions: [assumption] }) },
+      system,
+    );
+    await core.settleSpecQuestion("demo", item.id, 0, { state: "answered", answer: "The customer" }, owner);
+    const before = await core.getQueueItem("demo", item.id);
+    expect(before.questions?.length).toBeGreaterThan(0);
+    await core.dropWorkItem("demo", work.id, { reason: "Wrong one" }, owner);
+
+    expect(await core.restorePreview("demo", work.id, owner)).toEqual({ status: "spec-review", pendingSpec: true });
+    const commits = commitCount();
+    const activity = activityCount();
+    const restored = await core.restoreWorkItem("demo", work.id, owner);
+    expect(restored.status).toBe("spec-review");
+    expect(restored.dropReason).toBeUndefined();
+    expect(restored.specItemId).toBe(item.id);
+    expect(await core.getQueueItem("demo", item.id)).toEqual(before);
+    expect(commitCount()).toBe(commits + 1);
+    expect(lastCommit()).toContain(`work.restored demo/${work.id} by`);
+    expect(lastCommit()).toContain("owner");
+    expect(activityCount()).toBe(activity + 1);
+    const [latest] = await core.listActivity({ projectId: "demo", limit: 1 });
+    expect(latest).toMatchObject({ action: "work.restored", actor: owner, detail: "dropped -> spec-review", ref: { type: "work", id: work.id } });
+    // The drop's reason stays readable in the history.
+    expect((await core.listActivity({ projectId: "demo" })).find((a) => a.action === "work.dropped")?.detail).toContain("Wrong one");
+  });
+
+  it("restoring a dropped ready work item gives it back as ready, and nothing starts", async () => {
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
+    const item = await core.propose("demo", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id) }, system);
+    await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+    await core.dropWorkItem("demo", work.id, { reason: "Wrong one" }, owner);
+    const jobsBefore = (await core.listJobs({ projectId: "demo" })).length;
+
+    expect(await core.restorePreview("demo", work.id, owner)).toEqual({ status: "ready", pendingSpec: false });
+    const restored = await core.restoreWorkItem("demo", work.id, owner);
+    expect(restored.status).toBe("ready");
+    expect(restored.dropReason).toBeUndefined();
+    const view = await core.getWorkItem("demo", work.id);
+    expect(view.item.dropReason).toBeUndefined();
+    expect(view.spec).toBeDefined();
+    expect(view.autoStart).toBeUndefined();
+    expect(await core.listJobs({ projectId: "demo" })).toHaveLength(jobsBefore);
+    expect((await core.listJobs({ projectId: "demo" })).some((job) => job.params?.workItemId === work.id)).toBe(false);
+  });
+
+  it("restoring a work item dropped with no spec gives it back as new", async () => {
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
+    await core.dropWorkItem("demo", work.id, { reason: "no" }, owner);
+    expect((await core.restoreWorkItem("demo", work.id, owner)).status).toBe("new");
+  });
+
+  it("only the owner restores, and only a dropped work item", async () => {
+    const work = await core.createWorkItem("demo", { title: "Add export", intent: "x" }, owner);
+    await expect(core.restoreWorkItem("demo", work.id, owner)).rejects.toThrow(/is new; only a dropped work item can be restored/);
+    await expectCode(core.restorePreview("demo", work.id, owner), "conflict");
+    await core.dropWorkItem("demo", work.id, { reason: "no" }, owner);
+    const commits = commitCount();
+    await expectCode(core.restoreWorkItem("demo", work.id, agent), "forbidden");
+    await expectCode(core.restoreWorkItem("demo", work.id, system), "forbidden");
+    await expectCode(core.restorePreview("demo", work.id, agent), "forbidden");
+    expect(commitCount()).toBe(commits);
+    expect((await core.getWorkItem("demo", work.id)).item.status).toBe("dropped");
+  });
 });
 
 describe("reading a work item's issue again", () => {
@@ -1839,6 +1908,17 @@ describe("reading a work item's issue again", () => {
     await core.dropWorkItem("demo", work.id, { reason: "no" }, owner);
     await expectCode(core.rereadIssue("demo", work.id, owner), "conflict");
     expect(reads).toEqual([]);
+  });
+
+  it("the restore preview reports the issue's state, unknown when it cannot be read, and never reopens it", async () => {
+    const work = await create();
+    await core.dropWorkItem("demo", work.id, { reason: "no" }, owner);
+    expect((await core.restorePreview("demo", work.id, owner)).issueState).toBe("open");
+    current = { ...current, state: "CLOSED" };
+    expect(await core.restorePreview("demo", work.id, owner)).toEqual({ status: "new", pendingSpec: false, issueState: "closed" });
+    readError = new Error("network");
+    expect((await core.restorePreview("demo", work.id, owner)).issueState).toBe("unknown");
+    expect((await core.restoreWorkItem("demo", work.id, owner)).status).toBe("new");
   });
 
   it("applies a label intake excludes, with a warning", async () => {

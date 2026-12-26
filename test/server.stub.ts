@@ -603,6 +603,22 @@ export function createStubCore(): StubCore {
       item.dropReason = input.reason;
       return item;
     },
+    async restorePreview(projectId, workItemId, actor) {
+      record("restorePreview", projectId, workItemId, actor);
+      const item = needWork(projectId, workItemId);
+      ownerOnly(actor);
+      if (item.status !== "dropped") throw new ShipyardError("conflict", `This work item is ${item.status}.`);
+      return { status: "ready", pendingSpec: false, issueState: "closed" };
+    },
+    async restoreWorkItem(projectId, workItemId, actor) {
+      record("restoreWorkItem", projectId, workItemId, actor);
+      const item = needWork(projectId, workItemId);
+      ownerOnly(actor);
+      if (item.status !== "dropped") throw new ShipyardError("conflict", `This work item is ${item.status}.`);
+      item.status = "ready";
+      delete item.dropReason;
+      return item;
+    },
     async reshapeWorkItem(projectId, workItemId, input, actor) {
       record("reshapeWorkItem", projectId, workItemId, input, actor);
       const item = needWork(projectId, workItemId);
