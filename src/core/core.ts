@@ -128,6 +128,7 @@ import {
   type ProposeInput,
   type QueueItem,
   type QueueStatus,
+  type RestorePreview,
   type ReviewFinding,
   type ReviewInput,
   type ReviewKind,
@@ -2445,6 +2446,60 @@ export class Core implements ShipyardCore {
       }
       return item;
     });
+  }
+
+  async restorePreview(projectId: string, workItemId: string, actor: Actor): Promise<RestorePreview> {
+    ownerOnly(actor, "restore a work item");
+    this.loadProject(projectId);
+    const item = this.loadWork(projectId, workItemId);
+    const { status, spec } = this.restoreTarget(item);
+    const preview: RestorePreview = { status, pendingSpec: spec !== undefined };
+    const prUrl = this.changeOf(projectId, item.id)?.pr?.url;
+    if (prUrl) preview.prUrl = prUrl;
+    if (item.source.type === "github-issue") {
+      preview.issueState = "unknown";
+      if (this.issueSource) {
+        try {
+          const issue = await this.issueSource.getIssue(item.source.repo, item.source.number);
+          preview.issueState = issue.state.toUpperCase() === "OPEN" ? "open" : "closed";
+        } catch {
+          // The preview only reads: an issue that cannot be read now shows as unknown.
+        }
+      }
+    }
+    return preview;
+  }
+
+  async restoreWorkItem(projectId: string, workItemId: string, actor: Actor): Promise<WorkItem> {
+    ownerOnly(actor, "restore a work item");
+    this.loadProject(projectId);
+    return this.yard.exclusive(async () => {
+      const item = this.loadWork(projectId, workItemId);
+      const { status, spec } = this.restoreTarget(item);
+      // The spec the drop rejected waits for review again, as it was; no automation accepts it here.
+      if (spec) {
+        spec.status = "pending";
+        delete spec.decision;
+        this.saveItem(spec);
+      }
+      item.status = status;
+      delete item.dropReason;
+      item.updatedAt = this.iso();
+      this.saveWork(item);
+      this.record({ actor, projectId, action: "work.restored", subject: item.id, ref: { type: "work", id: item.id }, detail: `dropped -> ${status}` });
+      await this.yard.commit(`work.restored ${projectId}/${item.id} by ${describe(actor)}`);
+      return item;
+    });
+  }
+
+  /** Where a dropped work item goes back to, read from what the drop left behind. */
+  private restoreTarget(item: WorkItem): { status: RestorePreview["status"]; spec?: QueueItem } {
+    if (item.status !== "dropped") throw new ShipyardError("conflict", `Work item ${item.id} is ${item.status}; only a dropped work item can be restored.`);
+    if (item.specItemId && this.yard.exists("projects", item.projectId, "queue", `${item.specItemId}.md`)) {
+      const spec = this.readItem(item.projectId, item.specItemId);
+      if (spec.status === "rejected" && spec.decision?.note === "work item dropped") return { status: "spec-review", spec };
+    }
+    return { status: this.specOf(item.projectId, item.id) ? "ready" : "new" };
   }
 
   async rereadIssue(projectId: string, workItemId: string, actor: Actor): Promise<IssueReread> {

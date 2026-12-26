@@ -343,6 +343,16 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ item: await core.dropWorkItem(id, workItemId, input, OWNER) });
   });
 
+  api.get("/projects/:id/work/:workItemId/restore", async (c) => {
+    const { id, workItemId } = c.req.param();
+    return c.json(await core.restorePreview(id, workItemId, OWNER));
+  });
+
+  api.post("/projects/:id/work/:workItemId/restore", async (c) => {
+    const { id, workItemId } = c.req.param();
+    return c.json({ item: await core.restoreWorkItem(id, workItemId, OWNER) });
+  });
+
   api.post("/projects/:id/work/:workItemId/reshape", async (c) => {
     const { id, workItemId } = c.req.param();
     const input = parse(reshapeWorkItemSchema, await jsonBody(c));

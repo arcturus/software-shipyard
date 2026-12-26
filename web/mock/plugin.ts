@@ -1376,6 +1376,36 @@ function createApi(state: MockState) {
           log({ actor: OWNER, projectId: b, action: "work.dropped", subject: w.id, detail: reason, ref: { type: "work", id: w.id } });
           return [200, { item: w }];
         }
+        if (e === "restore") {
+          if (w.status !== "dropped") throw new HttpError(409, "conflict", `Work item ${w.id} is ${w.status}; only a dropped work item can be restored.`);
+          const rejectedSpec = state.queue.find(
+            (i) => i.projectId === b && i.id === w.specItemId && i.status === "rejected" && i.decision?.note === "work item dropped",
+          );
+          const target = rejectedSpec ? "spec-review" : state.specs[w.id] ? "ready" : "new";
+          if (method === "GET") {
+            const prUrl = state.changes[w.id]?.pr?.url;
+            return [
+              200,
+              {
+                status: target,
+                pendingSpec: rejectedSpec !== undefined,
+                ...(prUrl ? { prUrl } : {}),
+                ...(w.source.type === "github-issue" ? { issueState: "closed" } : {}),
+              },
+            ];
+          }
+          if (method === "POST") {
+            if (rejectedSpec) {
+              rejectedSpec.status = "pending";
+              delete rejectedSpec.decision;
+            }
+            w.status = target;
+            delete w.dropReason;
+            w.updatedAt = now();
+            log({ actor: OWNER, projectId: b, action: "work.restored", subject: w.id, detail: `dropped -> ${target}`, ref: { type: "work", id: w.id } });
+            return [200, { item: w }];
+          }
+        }
         if (e === "reshape" && method === "POST") {
           const input = (body ?? {}) as { instructions?: string; budgetUsd?: number };
           const instructions = input.instructions?.trim();

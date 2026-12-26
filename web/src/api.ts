@@ -27,6 +27,7 @@ import type {
   ProjectSecret,
   QueueItem,
   QueueStatus,
+  RestorePreview,
   ReviewKind,
   SettleAssumptionInput,
   SettleQuestionInput,
@@ -276,6 +277,12 @@ export const api = {
       `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/drop`,
       input,
     ).then((r) => r.item),
+  /** Owner only: what restoring a dropped work item would give back, and the issue's state now. */
+  restorePreview: (projectId: string, workItemId: string) =>
+    request<RestorePreview>("GET", `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/restore`),
+  /** Owner only: brings a dropped work item back. */
+  restoreWorkItem: (projectId: string, workItemId: string) =>
+    request<{ item: WorkItem }>("POST", `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/restore`).then((r) => r.item),
   /** Owner only: sends a ready work item back to new and starts a shape job with the instructions. */
   reshapeWorkItem: (projectId: string, workItemId: string, input: { instructions: string; budgetUsd: number }) =>
     request<{ item: WorkItem; job: Job }>(

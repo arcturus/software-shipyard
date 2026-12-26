@@ -880,6 +880,21 @@ describe("policy pass, work items and Shape", () => {
     expect((await call("POST", "/api/projects/demo/work/w-done/drop", { reason: "r" })).status).toBe(409);
   });
 
+  it("previews and restores a dropped work item, as the owner", async () => {
+    const url = "/api/projects/demo/work/w-issue/restore";
+    expect((await call("GET", url)).status).toBe(409);
+    await call("POST", "/api/projects/demo/work/w-issue/drop", { reason: "By mistake." });
+    const preview = await call("GET", url);
+    expect(preview.status).toBe(200);
+    expect(await preview.json()).toMatchObject({ status: "ready", issueState: "closed" });
+    expect(lastCall("restorePreview")!.args).toEqual(["demo", "w-issue", OWNER]);
+    const res = await call("POST", url);
+    expect(res.status).toBe(200);
+    expect((await res.json()).item.status).toBe("ready");
+    expect(lastCall("restoreWorkItem")!.args).toEqual(["demo", "w-issue", OWNER]);
+    expect((await call("POST", url)).status).toBe(409);
+  });
+
   it("reshapes a ready work item with instructions and a budget, as the owner", async () => {
     const url = "/api/projects/shipyard/work/w-ship/reshape";
     expect((await call("POST", url)).status).toBe(400);
