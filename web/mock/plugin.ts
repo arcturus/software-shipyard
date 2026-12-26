@@ -47,7 +47,7 @@ import type {
   WorkItem,
 } from "../../src/core/types";
 import { computeMetrics } from "../../src/server/metrics";
-import { seed, type MockState } from "./fixtures.ts";
+import { seed, setupChecks, setupProjectChecks, type MockState } from "./fixtures.ts";
 
 /**
  * A made-up transcript for a job that used a worker and has started: the shape the fake worker
@@ -1028,6 +1028,15 @@ function createApi(state: MockState) {
     { name: "code-review", description: "Reviews a change against its spec.", source: "review-kit@acme", size: 31500, refs: ["pdf", "code-review", "npm"] },
   ];
 
+  /** The setup check as the server keeps it in memory. gh is signed out until the owner presses Check again. */
+  let ghSignedIn = false;
+  let setupReport: { checkedAt?: string; checks: unknown[]; projects: { projectId: string; name: string; checks: unknown[] }[] } = {
+    checkedAt: now(),
+    checks: setupChecks(false),
+    projects: [],
+  };
+  const projectSetup = (p: Project) => ({ projectId: p.id, name: p.name, checks: setupProjectChecks(p, ghSignedIn) });
+
   /** Returns [status, body]. */
   return function route(method: string, url: URL, body: unknown): [number, unknown] {
     const parts = url.pathname.replace(/^\/api\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
@@ -1043,6 +1052,23 @@ function createApi(state: MockState) {
         if (input.skills) shipyardSkills = input.skills.map(({ always, ...skill }) => ({ ...skill, ...(always ? { always: true } : {}) }));
       }
       if (method === "GET" || method === "PUT") return [200, { settings: { allowedDomains: shipyardHosts, skills: shipyardSkills } }];
+    }
+    if (a === "setup" && !c) {
+      if (method === "GET" && !b) return [200, { setup: setupReport }];
+      if (method === "POST" && b === "check") {
+        const projectId = (body as { projectId?: string } | undefined)?.projectId;
+        if (projectId) {
+          const p = state.projects.find((x) => x.id === projectId);
+          if (!p) return [404, { error: { code: "not_found", message: `No project "${projectId}".` } }];
+          const others = setupReport.projects.filter((x) => x.projectId !== projectId);
+          const mine = projectSetup(p);
+          setupReport = { ...setupReport, projects: mine.checks.length ? [...others, mine] : others };
+        } else {
+          ghSignedIn = true;
+          setupReport = { checkedAt: now(), checks: setupChecks(true), projects: state.projects.map(projectSetup).filter((x) => x.checks.length) };
+        }
+        return [200, { setup: setupReport }];
+      }
     }
     if (method === "GET" && a === "shipyard" && b === "skills" && !c) return [200, { skills: installedSkills }];
 

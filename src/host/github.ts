@@ -181,6 +181,9 @@ export function commentArgs(pr: PullRequestRef): string[] {
   return ["pr", "comment", String(pr.number), "--repo", pr.repo, "--body-file", "-"];
 }
 
+/** The `gh pr comment` option that uploads pictures. Older gh versions do not have it. */
+export const ATTACH_FLAG = "--attach";
+
 /**
  * A comment that uploads pictures: one `--attach ./<file>#<alt>` each, the file in the working
  * directory. gh rewrites the body's `![alt](./<file>)` to the uploaded picture.
@@ -188,7 +191,7 @@ export function commentArgs(pr: PullRequestRef): string[] {
 export function commentImagesArgs(pr: PullRequestRef, images: { file: string; alt: string }[]): string[] {
   const attach = images.flatMap(({ file, alt }) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(file)) throw new ShipyardError("invalid", `"${file}" is not a picture name the shipyard will upload.`);
-    return ["--attach", `./${file}#${alt.replace(/\s+/g, " ").trim()}`];
+    return [ATTACH_FLAG, `./${file}#${alt.replace(/\s+/g, " ").trim()}`];
   });
   return [...commentArgs(pr), ...attach];
 }
@@ -318,10 +321,19 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** What gh and git say when the gh login is missing or no longer valid. Matched on their wording, which may change. */
+const GH_SIGNED_OUT = /gh auth login|not logged in|authentication required|bad credentials|HTTP 401|could not read Username/i;
+
+/** The tool's own text, with a sentence in front of it naming `gh auth login` when the cause is a missing gh login. */
+export function withGhLoginHint(text: string): string {
+  if (!GH_SIGNED_OUT.test(text)) return text;
+  return `gh is not signed in to GitHub: run \`gh auth login\` on the shipyard's machine, then try again. ${text}`;
+}
+
 /** A person reads these, so they say what was being attempted and give the tool's own words. */
 function refused(what: string, error: unknown): ShipyardError {
   if (error instanceof ShipyardError) return error;
-  return new ShipyardError("conflict", `GitHub: could not ${what}. ${message(error)}`);
+  return new ShipyardError("conflict", `GitHub: could not ${what}. ${withGhLoginHint(message(error))}`);
 }
 
 export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
@@ -400,7 +412,7 @@ export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
         });
         await exec("gh", commentImagesArgs(pr, attached), { cwd: dir, input: body });
       } catch (error) {
-        if (/unknown flag: --attach/.test(message(error))) {
+        if (message(error).includes(`unknown flag: ${ATTACH_FLAG}`)) {
           throw new NoAttachError("GitHub: the installed gh has no --attach option, so it cannot upload pictures.");
         }
         throw refused(`comment with pictures on pull request #${pr.number} of ${pr.repo}`, error);

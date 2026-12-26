@@ -15,6 +15,7 @@ import type {
   WorkItem,
   WorkSpec,
 } from "../../src/core/types";
+import type { SetupCheck } from "../../src/server/setup";
 
 /** An open issue as the mock's pretend GitHub would list it. */
 export interface MockIssue {
@@ -230,6 +231,51 @@ const TYPO_ASSUMPTION = {
   assumption: "Only the getting started guide changes.",
   reason: "It is the page the request names, and the narrowest reading.",
 };
+
+/** The machine's setup checks. `signedIn` is gh's login: the mock signs in when the owner presses Check again. */
+export function setupChecks(signedIn: boolean): SetupCheck[] {
+  return [
+    { name: "Node version", state: "ok", required: true, found: "Node 24.11.0 meets >=22." },
+    { name: "git installed", state: "ok", required: true, found: "git version 2.47.3 is installed." },
+    { name: "gh installed", state: "ok", required: true, found: "gh version 2.106.1 (2026-12-04) is installed." },
+    signedIn
+      ? { name: "gh signed in", state: "ok", required: true, found: "gh is signed in to github.com." }
+      : { name: "gh signed in", state: "missing", required: true, found: "gh is not signed in to github.com.", todo: "Run `gh auth login`, then press Check again on the Setup page." },
+    { name: "gh can upload pictures", state: "ok", required: false, found: "gh pr comment has --attach, so screenshots are posted on GitHub." },
+    { name: "Claude signed in", state: "ok", required: true, found: "Claude Code is signed in (method: claude.ai)." },
+    { name: "Sandbox tools", state: "ok", required: true, found: "The sandbox for agents' commands can start on this machine." },
+    {
+      name: "Browser for screenshots",
+      state: "missing",
+      required: false,
+      found: "No chromium, chromium-browser or google-chrome is on the path, so agents cannot take screenshots.",
+      todo: "Install Chromium (on Debian: sudo apt install chromium).",
+    },
+    { name: "Web app built", state: "ok", required: false, found: "The web app is built." },
+  ];
+}
+
+/** A project's read and push checks: lantern is in act mode and its login cannot push. */
+export function setupProjectChecks(project: Project, signedIn: boolean): SetupCheck[] {
+  const repo = /github\.com[/:]([^/]+\/[^/.]+)/.exec(project.repo.remote ?? "")?.[1];
+  if (!repo) return [];
+  const act = project.mode.access === "act";
+  if (!signedIn) {
+    return [
+      { name: `Read ${repo}`, state: "missing", required: true, found: `The gh login cannot read ${repo}.`, todo: "Run `gh auth login` with an account that can see the repository, or check the project's remote." },
+      { name: `Push to ${repo}`, state: act ? "missing" : "skipped", required: act, found: `The gh login cannot push to ${repo}.` },
+    ];
+  }
+  const canPush = project.id !== "lantern";
+  return [
+    { name: `Read ${repo}`, state: "ok", required: true, found: `The gh login can read ${repo}.` },
+    canPush
+      ? { name: `Push to ${repo}`, state: "ok", required: act, found: `The gh login can push to ${repo}.` }
+      : act
+        ? { name: `Push to ${repo}`, state: "missing", required: true, found: `The gh login cannot push to ${repo}, and the project is in act mode.`, todo: "Give the gh account write access to the repository, or sign in with one that has it (`gh auth login`)." }
+        : { name: `Push to ${repo}`, state: "skipped", required: false, found: `The gh login cannot push to ${repo}; the project is in observe mode, so nothing is pushed.` },
+  ];
+}
 
 export function seed(empty: boolean): MockState {
   if (empty) {

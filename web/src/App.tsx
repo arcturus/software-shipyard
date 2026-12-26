@@ -29,6 +29,7 @@ import {
   useSearchParams,
 } from "react-router-dom";
 import { UNAUTHORIZED_EVENT, api, clearToken, getToken, setToken } from "./api";
+import { SetupBanner } from "./components/setup";
 import { Empty, ErrorNote, Loading, PageHeader } from "./components/ui";
 import { checkActivity, notificationPermission, notifyQueue, requestNotificationPermission } from "./lib/notify";
 import { useAsync } from "./lib/useAsync";
@@ -43,6 +44,7 @@ import { ProjectPage } from "./pages/ProjectPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { ProjectEditPage } from "./pages/ProjectEditPage";
 import { QueuePage } from "./pages/QueuePage";
+import { SetupPage } from "./pages/SetupPage";
 import { ShipyardSettingsPage } from "./pages/ShipyardSettingsPage";
 import { WorkItemPage } from "./pages/WorkItemPage";
 import { WorkNewPage } from "./pages/WorkNewPage";
@@ -86,6 +88,7 @@ export function App() {
         <Route path="/guides" element={<GuidesPage />} />
         <Route path="/guides/items/:itemId" element={<GuideItemPage />} />
         <Route path="/settings" element={<ShipyardSettingsPage />} />
+        <Route path="/setup" element={<SetupPage />} />
         {/* Paths from before the app was split by project. */}
         <Route path="/queue" element={<OldPathRedirect page="queue" />} />
         <Route path="/queue/:projectId/:itemId" element={<OldPathRedirect page="queue" />} />
@@ -135,6 +138,7 @@ function Shell({ sidebar }: { sidebar: ReactNode }) {
       </AppShell.Header>
       {sidebar}
       <AppShell.Main className="main" id="main" tabIndex={-1}>
+        <SetupBanner />
         <Outlet />
       </AppShell.Main>
     </AppShell>
@@ -286,6 +290,7 @@ function SidebarFrame({ label, onSignOut, children }: { label: string; onSignOut
       </AppShell.Section>
       <AppShell.Section grow>{children}</AppShell.Section>
       <AppShell.Section className="sidebar-foot">
+        <SideLink to="/setup" label="Setup" />
         <SideLink to="/settings" label="Settings" left={<GearIcon />} />
         <Stack mt="xs" gap={6} align="flex-start">
           <ColorSchemeSwitch />

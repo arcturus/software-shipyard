@@ -1253,3 +1253,47 @@ A build or revise agent takes screenshots of the running application and the shi
 ### Web
 
 - The change on the work item's page and in the review queue has a **Proof of work** section: the screenshots under the acceptance criterion each shows, with its caption, address and window size, and the line "Taken by the building agent at commit `<short id>`". A click opens the picture at full size. A criterion with none says so. With no screenshot at all, the section shows the agent's note or the shipyard's reason. When the change's head is newer than the set's commit, it says the screenshots are from an earlier commit. Skipped files are listed with their reasons.
+
+## Setup check
+
+`src/server/setup.ts` checks whether this machine has what the shipyard needs. Each result is a `SetupCheck`: `{ name, state: "ok" | "missing" | "skipped", required, found, todo? }`, where `found` is one sentence saying what was found and `todo`, when not ok, one sentence saying what to do, with the command to run.
+
+| Check | How | Required |
+|---|---|---|
+| Node version | `process.versions.node` against `engines.node` of `package.json` | Yes |
+| git installed | `git --version` | Yes |
+| gh installed | `gh --version` | Yes, unless `SHIPYARD_GITHUB_WRITE=off` and no project has a GitHub remote or a `github` signal |
+| gh signed in | `gh auth status --hostname github.com` (exit code only; its output is never kept) | As gh installed |
+| gh can upload pictures | `gh pr comment --help` mentions `--attach` (`ATTACH_FLAG` of the host) | No |
+| Claude signed in | `<SDK's Claude Code> auth status --json`, the binary the SDK itself runs (`sdkClaudePath`); only `loggedIn`, `authMethod` and `apiProvider` are read. No agent starts and nothing is spent. `skipped` with `SHIPYARD_WORKER=fake` | Yes, unless the worker is `fake` |
+| Sandbox tools | `sandboxUnavailable` | When a project has the sandbox on |
+| Browser for screenshots | `chromium`, `chromium-browser` or `google-chrome` on the `PATH` | No |
+| Web app built | `web/dist/index.html` exists | No |
+
+Per project with a GitHub remote, `runProjectChecks` runs `gh repo view <repo> --json viewerPermission`: **Read** is ok when it succeeds, **Push** when the permission is `WRITE`, `MAINTAIN` or `ADMIN`. A project in `act` mode that cannot push gets a required `missing` push check; in `observe` mode it is `skipped`.
+
+- Every command runs as an argument array, no shell, through an injected exec. Each check has a 10-second limit (`CHECK_TIMEOUT_MS`); one that times out or fails is `missing` with the reason.
+- `main.ts` runs the machine's checks in the background once the server is listening and prints them after "Shipyard is running", one line each, with what to do under each line that is not ok. Projects' checks are not run at start.
+- The latest results (`SetupReport`: `checkedAt`, `checks`, `projects`) are kept only in the server's memory, never in the yard or `.state`.
+- No result holds an email address, a token or a key: "signed in" and the method only.
+
+### HTTP API
+
+| Method and path | Body | Returns |
+|---|---|---|
+| `GET /api/setup` | | `{ setup: SetupReport }`, the latest results (empty lists and no `checkedAt` until the first check finishes) |
+| `POST /api/setup/check` | `{ projectId? }` | `{ setup: SetupReport }`. Without `projectId`, every check and every project's; with it, only that project's read and push checks (404 for an unknown project) |
+
+Both are owner only, like the rest of `/api`; an agent token is refused.
+
+### Web
+
+- A **Setup** page at `/setup`, linked from the sidebar: the list, with a **Check again** button, and each checked project's read and push results.
+- While a required check is `missing`, every page shows a banner naming it, with a link to the Setup page.
+- A project's edit page runs that project's checks when it opens, and shows them with its own **Check again**.
+
+### Job errors
+
+- A `gh` failure whose text shows a missing login (`withGhLoginHint` in `src/host/github.ts`, used by `refused` and by `createGhIssueSource`) gets "gh is not signed in to GitHub: run `gh auth login` …" in front of the tool's own text.
+- A Claude worker failure whose text shows a missing login (`withClaudeLoginHint` in `src/worker/claude.ts`) gets "Claude Code is not signed in: run `claude auth login` … or set ANTHROPIC_API_KEY …" in front of the SDK's own text.
+- Both match the tools' wording, which can change.

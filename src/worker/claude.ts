@@ -7,6 +7,15 @@ import { createUrlFetcher } from "./fetch.js";
 import { checkReadPath, checkWritePath, deleteFile, realish, type WriteGuard } from "./paths.js";
 import { sandboxEnv, sandboxSettings, sandboxUnavailable } from "./sandbox.js";
 
+/** What Claude Code says when it has no valid login. Matched on its wording, which may change. */
+const CLAUDE_SIGNED_OUT = /not logged in|please run \/login|invalid api key|oauth token has expired|authentication_error/i;
+
+/** The SDK's own text, with a sentence in front of it naming the command to sign in when the cause is a missing Claude login. */
+export function withClaudeLoginHint(text: string): string {
+  if (!CLAUDE_SIGNED_OUT.test(text)) return text;
+  return `Claude Code is not signed in: run \`claude auth login\` on the shipyard's machine, or set ANTHROPIC_API_KEY, then try again. ${text}`;
+}
+
 /** The tools a read-only agent is given. Nothing here can change a file or run a command. */
 const READ_TOOLS = ["Read", "Grep", "Glob"] as const;
 
@@ -516,6 +525,9 @@ export function createClaudeWorker(options: { model?: string } = {}): Worker {
           sessionId = message.session_id;
 
           costUsd = message.total_cost_usd;
+          if (message.subtype === "success" && message.is_error && CLAUDE_SIGNED_OUT.test(message.result)) {
+            throw new WorkerError(withClaudeLoginHint(message.result), costUsd, loaded && [...loaded]);
+          }
           if (message.subtype === "success") {
             if (task.session) return { output: message.result, costUsd, stoppedForBudget: false, ...withSkills(), ...withSession() };
             let output: unknown = message.structured_output;
@@ -531,7 +543,7 @@ export function createClaudeWorker(options: { model?: string } = {}): Worker {
           if (message.subtype === "error_max_budget_usd") {
             return { costUsd, stoppedForBudget: true, ...withSkills(), ...withSession() };
           }
-          const detail = message.errors?.length ? `: ${message.errors.join("; ")}` : "";
+          const detail = message.errors?.length ? `: ${withClaudeLoginHint(message.errors.join("; "))}` : "";
           throw new WorkerError(`The worker stopped (${message.subtype})${detail}`, costUsd, loaded && [...loaded]);
         }
         throw new Error("The worker ended without a result.");
@@ -539,10 +551,11 @@ export function createClaudeWorker(options: { model?: string } = {}): Worker {
         // Whatever went wrong, a run that cost money reports the cost with its failure.
         if (abortController.signal.aborted) throw new WorkerError("The worker was cancelled.", costUsd, loaded && [...loaded]);
         if (error instanceof WorkerError) throw error;
-        const message = error instanceof Error ? error.message : String(error);
+        const raw = error instanceof Error ? error.message : String(error);
+        const message = withClaudeLoginHint(raw);
         // A sandbox that fails to start (failIfUnavailable) ends here, before any command ran.
         if (sandboxed && !(costUsd > 0)) throw new WorkerError(`The sandboxed worker could not start: ${message}`, 0, loaded && [...loaded]);
-        if (!(costUsd > 0)) throw error;
+        if (!(costUsd > 0)) throw message === raw ? error : new Error(message);
         throw new WorkerError(message, costUsd, loaded && [...loaded]);
       } finally {
         task.signal?.removeEventListener("abort", onAbort);

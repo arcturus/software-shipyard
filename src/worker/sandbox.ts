@@ -134,7 +134,7 @@ export function sandboxUnavailable(platform: NodeJS.Platform = process.platform,
     .join(" ")}), or turn the project's sandbox off. No command was run.`;
 }
 
-function onPath(command: string, pathEnv: string): boolean {
+export function onPath(command: string, pathEnv: string): boolean {
   return pathEnv
     .split(path.delimiter)
     .filter(Boolean)
