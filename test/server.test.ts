@@ -1742,3 +1742,31 @@ describe("readConfig folders", () => {
     expect(() => readConfig({ SHIPYARD_YARD: "/srv/yard", SHIPYARD_CHECKOUTS: "/srv/yard/clones" }, home)).toThrow(/outside the yard/);
   });
 });
+
+describe("readConfig public URL", () => {
+  let home: string;
+  beforeEach(async () => {
+    home = await mkdtemp(path.join(os.tmpdir(), "shipyard-home-"));
+  });
+  afterEach(async () => {
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it("leaves publicUrl undefined when unset or blank, and changes nothing else", () => {
+    const plain = readConfig({}, home);
+    expect(plain.publicUrl).toBeUndefined();
+    expect(readConfig({ SHIPYARD_PUBLIC_URL: "  " }, home)).toEqual(plain);
+  });
+
+  it("keeps the URL without trailing slashes, and keeps a path prefix", () => {
+    expect(readConfig({ SHIPYARD_PUBLIC_URL: "http://localhost:4780" }, home).publicUrl).toBe("http://localhost:4780");
+    expect(readConfig({ SHIPYARD_PUBLIC_URL: " http://localhost:4780/ " }, home).publicUrl).toBe("http://localhost:4780");
+    expect(readConfig({ SHIPYARD_PUBLIC_URL: "https://host/shipyard//" }, home).publicUrl).toBe("https://host/shipyard");
+  });
+
+  it.each(["localhost:4780", "ftp://x", "not a url", "http://x/?a=1", "http://x/#top"])("refuses %s", (value) => {
+    expect(() => readConfig({ SHIPYARD_PUBLIC_URL: value }, home)).toThrow(
+      new Error(`SHIPYARD_PUBLIC_URL must be an http(s) URL, got "${value}".`),
+    );
+  });
+});
