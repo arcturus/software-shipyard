@@ -1,6 +1,8 @@
+import fs from "node:fs";
 import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { ShipyardError, type PullRequestRef } from "../src/core/types.js";
+import { NoAttachError, ShipyardError, type PullRequestRef } from "../src/core/types.js";
 import {
   GIT_NETWORK_OPTIONS,
   assertBranch,
@@ -143,6 +145,48 @@ describe("gh change host", () => {
     expect(calls).toEqual([
       { file: "gh", args: ["pr", "comment", "7", "--repo", "acme/demo", "--body-file", "-"], options: { cwd: tmpdir(), input: "Review round 1: `passed`" } },
     ]);
+  });
+
+  it("uploads pictures with one --attach each, the body on standard input, from a temporary folder it removes", async () => {
+    const stored = fs.mkdtempSync(path.join(tmpdir(), "shipyard-stored-"));
+    fs.writeFileSync(path.join(stored, "01.png"), "one");
+    fs.writeFileSync(path.join(stored, "02.png"), "two");
+    let seen: string[] = [];
+    const { exec, calls } = recorder((call) => {
+      seen = fs.readdirSync(call.options!.cwd!).sort();
+      return "";
+    });
+    const body = "Proof of work\n\n![The page says hello.](./01.png)";
+    await createGhChangeHost({ exec }).commentWithImages!(pr, body, [
+      { path: path.join(stored, "01.png"), alt: "The page says hello." },
+      { path: path.join(stored, "02.png"), alt: "The same,\nwide." },
+    ]);
+    fs.rmSync(stored, { recursive: true, force: true });
+    expect(calls).toHaveLength(1);
+    const call = calls[0]!;
+    expect(call.file).toBe("gh");
+    expect(call.args).toEqual([
+      ...["pr", "comment", "7", "--repo", "acme/demo", "--body-file", "-"],
+      ...["--attach", "./01.png#The page says hello.", "--attach", "./02.png#The same, wide."],
+    ]);
+    expect(call.options!.input).toBe(body);
+    const cwd = call.options!.cwd!;
+    expect(path.dirname(cwd)).toBe(tmpdir());
+    expect(path.basename(cwd)).toMatch(/^shipyard-attach-/);
+    expect(seen).toEqual(["01.png", "02.png"]);
+    expect(fs.existsSync(cwd)).toBe(false);
+  });
+
+  it("turns a gh without --attach into NoAttachError, and another failure into a conflict", async () => {
+    const stored = fs.mkdtempSync(path.join(tmpdir(), "shipyard-stored-"));
+    fs.writeFileSync(path.join(stored, "01.png"), "one");
+    const images = [{ path: path.join(stored, "01.png"), alt: "A" }];
+    const old = recorder(() => new Error("unknown flag: --attach\n\nUsage: gh pr comment"));
+    await expect(createGhChangeHost({ exec: old.exec }).commentWithImages!(pr, "B", images)).rejects.toBeInstanceOf(NoAttachError);
+    const failing = recorder(() => new Error("upload failed: HTTP 500"));
+    await conflict(createGhChangeHost({ exec: failing.exec }).commentWithImages!(pr, "B", images), /upload failed: HTTP 500/);
+    fs.rmSync(stored, { recursive: true, force: true });
+    for (const call of [...old.calls, ...failing.calls]) expect(fs.existsSync(call.options!.cwd!)).toBe(false);
   });
 
   it("comments on an issue through standard input, and refuses a bad issue number", async () => {

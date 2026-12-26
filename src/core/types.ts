@@ -1741,6 +1741,14 @@ export class ShipyardError extends Error {
   }
 }
 
+/** Thrown by a change host whose installed `gh` has no `--attach` option, so no picture can be uploaded. */
+export class NoAttachError extends ShipyardError {
+  constructor(message: string) {
+    super("conflict", message);
+    this.name = "NoAttachError";
+  }
+}
+
 /**
  * Thrown by the core when an agent's text is past `lengthCeiling` of one or more limits of
  * `TEXT_LIMITS`. `overruns` lists every such field, and the message names each; `field` is the first.
@@ -2063,6 +2071,12 @@ export interface ChangeHost {
   pushBranch(repo: string, checkoutPath: string, branch: string): Promise<void>;
   openPullRequest(repo: string, input: { head: string; base: string; title: string; body: string }): Promise<PullRequestRef>;
   comment(pr: PullRequestRef, body: string): Promise<void>;
+  /**
+   * Posts a comment with pictures uploaded and shown inline: the body refers to each as
+   * `![alt](./<file name>)`. Rejects with `NoAttachError` when the host cannot upload pictures.
+   * A host without it posts no pictures.
+   */
+  commentWithImages?(pr: PullRequestRef, body: string, images: { path: string; alt: string }[]): Promise<void>;
   /** Posts a comment on an issue. A host without it posts nothing on issues. */
   commentOnIssue?(repo: string, issue: number, body: string): Promise<void>;
   getState(pr: PullRequestRef): Promise<{ state: "open" | "merged" | "closed"; mergeCommit?: string }>;

@@ -40,6 +40,8 @@ import {
   SKILLS_PLUGIN,
   SKILL_ROLES,
   SECRET_LIMITS,
+  NoAttachError,
+  proofByCriterion,
   redactSecrets,
   ShipyardError,
   TEXT_LIMITS,
@@ -3084,6 +3086,40 @@ export class Core implements ShipyardCore {
     }
   }
 
+  /**
+   * Posts the latest screenshots in a comment on the pull request, uploaded by the host. Never
+   * throws: what was not posted, and why, goes to the job's log, and the change is not touched.
+   */
+  private async postProofOnPr(job: Job, change: WorkChange, criteria: readonly string[]): Promise<void> {
+    const set = change.proofs?.at(-1);
+    const comment = proofPrComment(set, criteria, change.builtWithSecrets === true);
+    if (!comment || !set || !change.pr || !this.changeHost) return;
+    const note = (message: string) => job.log.push({ at: this.iso(), message });
+    try {
+      // Captions were redacted when they were submitted; this catches a secret set since.
+      const secrets = this.readSecrets()[job.projectId] ?? [];
+      const body = redactSecrets(comment.body, secrets);
+      if (comment.shots.length === 0) {
+        await this.changeHost.comment(change.pr, body);
+        return;
+      }
+      if (!this.changeHost.commentWithImages) throw new NoAttachError("The GitHub host cannot upload pictures.");
+      const images = comment.shots.map((shot) => ({
+        path: this.yard.path(...proofPath(job.projectId, change.workItemId, set.jobId), shot.file),
+        alt: redactSecrets(oneLine(shot.caption), secrets),
+      }));
+      await this.changeHost.commentWithImages(change.pr, body, images);
+      note(`Posted ${comment.shots.length === 1 ? "1 screenshot" : `${comment.shots.length} screenshots`} in a comment on ${change.pr.url}.`);
+    } catch (error) {
+      if (error instanceof NoAttachError) {
+        note(`No screenshot was posted on ${change.pr.url}: ${errorText(error)}`);
+        return;
+      }
+      if (comment.shots.length === 0) note(`The proof comment was not posted on ${change.pr.url}: ${errorText(error)}`);
+      for (const shot of comment.shots) note(`The screenshot "${shot.file}" was not posted on ${change.pr.url}: ${errorText(error)}`);
+    }
+  }
+
   /** For build and revise: records what was built. Files, tier and outsideSpec are computed here, never taken from the job. */
   private async submitChange(
     job: Job,
@@ -3255,7 +3291,10 @@ export class Core implements ShipyardCore {
             : `**No revision** after ${after}: the builder changed nothing.\n\n${summary}`,
         );
         // Before the pull request is open, its opening posts them instead.
-        if (existing.pr) await this.commentProofOnIssue(project, work, change);
+        if (existing.pr) {
+          await this.commentProofOnIssue(project, work, change);
+          await this.postProofOnPr(job, change, spec?.acceptanceCriteria ?? []);
+        }
       }
       if (overruns.length > 0) {
         this.record({ actor, projectId: project.id, action: "change.over-limit", subject: work.id, ref, detail: overruns.map(overrunExcess).join("; ") });
@@ -3371,6 +3410,7 @@ export class Core implements ShipyardCore {
       this.saveChange(project.id, change);
       this.record({ actor, projectId: project.id, action: "change.pr-opened", subject: work.id, ref: { type: "work", id: work.id }, detail: change.pr.url });
       await this.commentProofOnIssue(project, work, change);
+      await this.postProofOnPr(job, change, spec?.acceptanceCriteria ?? []);
       await this.yard.commit(`change.pr-opened ${project.id}/${work.id} by ${describe(actor)}`);
       return change;
     });
@@ -6670,8 +6710,8 @@ function oneLine(text: string): string {
 
 /**
  * The comment posted on a work item's source issue about its latest screenshots: each one's
- * criterion, caption and page, with the link to see them. Text only: GitHub has no image upload
- * for `gh`, so the pictures stay in the shipyard. Undefined when there is no issue or no screenshot.
+ * criterion, caption and page, with the link to see them. Text only: the pictures are uploaded to
+ * the pull request's comment (`proofPrComment`), not here. Undefined when there is no issue or no screenshot.
  * Exported for tests.
  */
 export function proofIssueComment(work: WorkItem, set: ProofSet | undefined, publicUrl?: string): string | undefined {
@@ -6684,6 +6724,34 @@ export function proofIssueComment(work: WorkItem, set: ProofSet | undefined, pub
     "",
     itemLink(publicUrl, work.projectId, work.id),
   ].join("\n");
+}
+
+/** Said instead of the pictures for a change built with secrets: nobody has checked them for a secret yet. */
+export const PROOF_SECRETS_SENTENCE = "Screenshots are not posted here because this change was built with secrets. They are in the shipyard.";
+
+/**
+ * The comment posted on a pull request with a proof set's screenshots: the heading, then each
+ * criterion that has shots with its pictures (`![caption](./<file>)`) and their captions. With
+ * secrets, the heading and `PROOF_SECRETS_SENTENCE` and no picture. Undefined without shots.
+ * Exported for tests.
+ */
+export function proofPrComment(
+  set: ProofSet | undefined,
+  criteria: readonly string[],
+  builtWithSecrets: boolean,
+): { body: string; shots: ProofShot[] } | undefined {
+  if (!set || set.shots.length === 0) return undefined;
+  const lines = [`Proof of work: screenshots by the building agent at commit \`${set.commit.slice(0, 12)}\``];
+  if (builtWithSecrets) return { body: [...lines, "", PROOF_SECRETS_SENTENCE].join("\n"), shots: [] };
+  proofByCriterion(criteria, set).forEach((group, index) => {
+    if (group.shots.length === 0) return;
+    lines.push("", `### Criterion ${index + 1}: ${oneLine(group.criterion)}`);
+    for (const shot of group.shots) {
+      const caption = oneLine(shot.caption);
+      lines.push("", `![${caption.replace(/[[\]\\]/g, "\\$&")}](./${shot.file})`, "", caption);
+    }
+  });
+  return { body: lines.join("\n"), shots: set.shots.filter((shot) => shot.criterion >= 1 && shot.criterion <= criteria.length) };
 }
 
 /** The description of a change's pull request. Exported for tests. */
@@ -6702,11 +6770,11 @@ export function pullRequestBody(
   // The card first; the agent's full account stays in the shipyard, behind the link.
   if (change.card) lines.push("", cardMarkdown(change.card));
   lines.push("", itemLink(publicUrl, work.projectId, work.id));
-  // A count only, behind the link above: the pictures stay in the shipyard. No line when none were asked for.
+  // A count only: the pictures are posted in a comment once the pull request is open. No line when none were asked for.
   const proof = change.proofs?.at(-1);
   if (proof && proof.noteBy !== "shipyard") {
     const shots = proof.shots.length;
-    lines.push("", `**Proof of work:** ${shots === 1 ? "1 screenshot" : `${shots} screenshots`} by the building agent, shown with the work item in the Software Shipyard (link above).`);
+    lines.push("", `**Proof of work:** ${shots === 1 ? "1 screenshot" : `${shots} screenshots`} by the building agent, in a comment below and in the Software Shipyard (link above).`);
   }
   lines.push("", "## Acceptance criteria", "");
   const criteria = spec?.acceptanceCriteria ?? [];

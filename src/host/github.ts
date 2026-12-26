@@ -10,9 +10,11 @@
  * used whatever SHIPYARD_GITHUB_WRITE says.
  */
 import { spawn } from "node:child_process";
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { z } from "zod";
-import { ShipyardError, type ChangeHost, type GithubCheck, type GuideSource, type PullRequestRef } from "../core/types.js";
+import { NoAttachError, ShipyardError, type ChangeHost, type GithubCheck, type GuideSource, type PullRequestRef } from "../core/types.js";
 
 // ------------------------------------------------------------- validation
 
@@ -177,6 +179,18 @@ export function viewArgs(repo: string, selector: string): string[] {
 export function commentArgs(pr: PullRequestRef): string[] {
   assertPr(pr);
   return ["pr", "comment", String(pr.number), "--repo", pr.repo, "--body-file", "-"];
+}
+
+/**
+ * A comment that uploads pictures: one `--attach ./<file>#<alt>` each, the file in the working
+ * directory. gh rewrites the body's `![alt](./<file>)` to the uploaded picture.
+ */
+export function commentImagesArgs(pr: PullRequestRef, images: { file: string; alt: string }[]): string[] {
+  const attach = images.flatMap(({ file, alt }) => {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(file)) throw new ShipyardError("invalid", `"${file}" is not a picture name the shipyard will upload.`);
+    return ["--attach", `./${file}#${alt.replace(/\s+/g, " ").trim()}`];
+  });
+  return [...commentArgs(pr), ...attach];
 }
 
 export function issueCommentArgs(repo: string, issue: number): string[] {
@@ -372,6 +386,26 @@ export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
         await gh(args, body);
       } catch (error) {
         throw refused(`comment on pull request #${pr.number} of ${pr.repo}`, error);
+      }
+    },
+
+    async commentWithImages(pr, body, images) {
+      // A folder of its own: gh reads the pictures from its working directory, and nothing else is in it.
+      const dir = mkdtempSync(join(tmpdir(), "shipyard-attach-"));
+      try {
+        const attached = images.map(({ path, alt }) => {
+          const file = basename(path);
+          copyFileSync(path, join(dir, file));
+          return { file, alt };
+        });
+        await exec("gh", commentImagesArgs(pr, attached), { cwd: dir, input: body });
+      } catch (error) {
+        if (/unknown flag: --attach/.test(message(error))) {
+          throw new NoAttachError("GitHub: the installed gh has no --attach option, so it cannot upload pictures.");
+        }
+        throw refused(`comment with pictures on pull request #${pr.number} of ${pr.repo}`, error);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
     },
 
