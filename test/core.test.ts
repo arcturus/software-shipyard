@@ -63,7 +63,7 @@ import { computeMetrics, loadMetricsRecords } from "../src/server/metrics.js";
 import { OWNER_TOKEN, TOKENS } from "./server.stub.js";
 import { proofIssueComment, pullRequestBody } from "../src/core/core.js";
 import { classifyPaths, tierZeroDetail, writeRefusal } from "../src/core/paths.js";
-import { isNoCodePath, startingTierAreaIds, type Policy } from "../src/core/types.js";
+import { firstReadJobId, isNoCodePath, startingTierAreaIds, type Policy } from "../src/core/types.js";
 import { skillRefs } from "../src/core/skills.js";
 
 const owner: Actor = { kind: "human", id: "owner", via: "web" };
@@ -2293,9 +2293,10 @@ describe("automation", () => {
     await expectCode(core.updateProject("demo", { automation: { deployOnMerge: { enabled: true, budgetUsd: 1 } } as never }, owner), "invalid");
     expect((await core.getProject("demo")).automation).toBeUndefined();
 
-    // Creating a project never takes automation, whoever asks.
-    const made = await core.createProject({ id: "sneaky", name: "S", owner: { name: "F" }, entry: "shape", automation } as never, agent);
-    expect(made.automation).toBeUndefined();
+    // Only the owner in the web app chooses automation when creating a project.
+    await expectCode(core.createProject({ id: "sneaky", name: "S", owner: { name: "F" }, entry: "shape", automation }, agent), "forbidden");
+    await expectCode(core.createProject({ id: "sneaky", name: "S", owner: { name: "F" }, entry: "shape", automation }, system), "forbidden");
+    expect((await core.listProjects()).map((project) => project.id)).toEqual(["demo"]);
 
     await core.updateProject("demo", { automation }, owner);
     const updated = await core.updateProject("demo", { automation: { buildOnSpecAccepted: { enabled: false, budgetUsd: 0 } } }, owner);
@@ -2303,6 +2304,29 @@ describe("automation", () => {
     expect((await core.getProject("demo")).automation).toEqual(updated.automation);
     const [latest] = await core.listActivity({ projectId: "demo", limit: 1 });
     expect(latest).toMatchObject({ action: "project.updated", detail: "automation", actor: owner });
+  });
+
+  it("a new project stores no automation unless the owner chose some, and the Assisted preset stores what was chosen", async () => {
+    const plain = await core.createProject({ id: "plain", name: "P", owner: { name: "F" }, entry: "shape" }, owner);
+    expect(plain.automation).toBeUndefined();
+    expect(fs.readFileSync(path.join(yardPath, "projects/plain/project.yaml"), "utf8")).not.toContain("automation");
+
+    const assisted = {
+      shapeOnArrival: { enabled: true, budgetUsd: 5 },
+      buildOnSpecAccepted: { enabled: false, budgetUsd: 0 },
+      acceptTier1Specs: { enabled: false, budgetUsd: 0 },
+      assumeInTier1: { enabled: false, budgetUsd: 0 },
+      learnAfterMerge: { enabled: true, budgetUsd: 5 },
+    };
+    const made = await core.createProject({ id: "helped", name: "H", owner: { name: "F" }, entry: "shape", automation: assisted }, owner);
+    expect(made.automation).toEqual(assisted);
+    expect((await core.getProject("helped")).automation).toEqual(assisted);
+
+    await expectCode(
+      core.createProject({ id: "nobudget", name: "N", owner: { name: "F" }, entry: "shape", automation: { learnAfterMerge: { enabled: true, budgetUsd: 0 } } }, owner),
+      "invalid",
+    );
+    expect(await core.listProjects()).toHaveLength(3);
   });
 
   it("a project.yaml without automation has both switches off and starts nothing by itself", async () => {
@@ -2956,14 +2980,17 @@ describe("automation", () => {
 
   it("shapes work items created by the owner, by an agent through MCP and by intake, each with the default budget", async () => {
     await core.updateProject("demo", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 2 } } }, owner);
+    let issueNumbers = [2];
     run = async (ctx) => {
       if (ctx.job.type === "intake") {
-        await ctx.createWorkItem({
-          title: "Crash",
-          intent: "It crashes",
-          source: { type: "github-issue", repo: "acme/demo", number: 3, url: "https://github.com/acme/demo/issues/3", labels: [] },
-        });
-        return { summary: "1 created" };
+        for (const number of issueNumbers) {
+          await ctx.createWorkItem({
+            title: "Crash",
+            intent: "It crashes",
+            source: { type: "github-issue", repo: "acme/demo", number, url: `https://github.com/acme/demo/issues/${number}`, labels: [] },
+          });
+        }
+        return { summary: "created" };
       }
       return { summary: "shaped" };
     };
@@ -2971,9 +2998,12 @@ describe("automation", () => {
     const byAgent = await core.createWorkItem("demo", { title: "By an agent", intent: "x" }, agent);
     await finished("shape", [byOwner.id, byAgent.id]);
 
+    // The first read of the project's issues shapes nothing; see "issues open at the first read".
+    await waitForJob((await startWhenFree({ projectId: "demo", type: "intake" })).id);
+    issueNumbers = [3];
     const intake = await startWhenFree({ projectId: "demo", type: "intake" });
     await waitForJob(intake.id);
-    const fromIssue = (await core.listWorkItems("demo")).find((item) => item.createdBy.kind === "system");
+    const fromIssue = (await core.listWorkItems("demo")).find((item) => item.source.type === "github-issue" && item.source.number === 3);
     expect(fromIssue?.createdBy).toMatchObject({ kind: "system", id: "intake" });
     const shapes = await finished("shape", [byOwner.id, byAgent.id, fromIssue!.id]);
 
@@ -2982,6 +3012,70 @@ describe("automation", () => {
       const job = shapes.find((candidate) => candidate.params?.workItemId === id);
       expect(job, id).toMatchObject({ type: "shape", budgetUsd: 2, startedBy: automationActor, status: "succeeded" });
     }
+  });
+
+  describe("issues open at the first read", () => {
+    let issueNumbers: number[];
+    beforeEach(async () => {
+      await core.updateProject("demo", { automation: { shapeOnArrival: { enabled: true, budgetUsd: 2 } } }, owner);
+      issueNumbers = [];
+      run = async (ctx) => {
+        if (ctx.job.type !== "intake") return { summary: "shaped" };
+        for (const number of issueNumbers) {
+          await ctx.createWorkItem({
+            title: `Issue ${number}`,
+            intent: "x",
+            source: { type: "github-issue", repo: "acme/demo", number, url: `https://github.com/acme/demo/issues/${number}`, labels: [] },
+          });
+        }
+        return { summary: "read" };
+      };
+    });
+    const intake = async (numbers: number[]): Promise<void> => {
+      issueNumbers = numbers;
+      await waitForJob((await startWhenFree({ projectId: "demo", type: "intake" })).id);
+    };
+    const shapeJobs = async (): Promise<Job[]> => (await core.listJobs({ projectId: "demo" })).filter((job) => job.type === "shape");
+
+    it("become work items without shaping; an issue filed afterwards is shaped", async () => {
+      // A read that found no issues is not the first read.
+      await intake([]);
+      await intake([1, 2, 3]);
+      const firstRead = await core.listWorkItems("demo");
+      expect(firstRead).toHaveLength(3);
+      await sleep(30);
+      expect(await shapeJobs()).toEqual([]);
+      expect(firstRead.every((item) => item.status === "new")).toBe(true);
+      expect(firstReadJobId(firstRead)).toBe((firstRead[0]!.createdBy as { jobId?: string }).jobId);
+
+      await intake([4]);
+      const later = (await core.listWorkItems("demo")).find((item) => item.source.type === "github-issue" && item.source.number === 4)!;
+      const [shape] = await finished("shape", [later.id]);
+      expect(shape).toMatchObject({ budgetUsd: 2, startedBy: automationActor, params: { workItemId: later.id } });
+      expect(await shapeJobs()).toHaveLength(1);
+    });
+
+    it("the owner shapes them with the given budget: one starts, the others wait for the project", async () => {
+      await intake([1, 2, 3]);
+      await intake([4]);
+      const items = await core.listWorkItems("demo");
+      const firstIds = items.filter((item) => item.source.type === "github-issue" && item.source.number <= 3).map((item) => item.id);
+      const later = items.find((item) => item.source.type === "github-issue" && item.source.number === 4)!;
+      await finished("shape", [later.id]);
+
+      await expectCode(core.shapeFirstRead("demo", { workItemIds: firstIds, budgetUsd: 4 }, agent), "forbidden");
+      await expectCode(core.shapeFirstRead("demo", { workItemIds: [later.id], budgetUsd: 4 }, owner), "invalid");
+      await expectCode(core.shapeFirstRead("demo", { workItemIds: [firstIds[0]!], budgetUsd: 0 }, owner), "invalid");
+
+      // With one slot at most one starts now; the others wait as automatic starts do.
+      const result = await core.shapeFirstRead("demo", { workItemIds: firstIds, budgetUsd: 4 }, owner);
+      expect(result.started.length).toBeLessThanOrEqual(1);
+      expect(result.started.length + result.waiting.length).toBe(3);
+      expect(result.started.every((job) => job.startedBy.kind === "human" && job.budgetUsd === 4)).toBe(true);
+      for (const id of result.waiting) expect((await core.getWorkItem("demo", id)).autoStart).toMatchObject({ type: "shape", budgetUsd: 4 });
+      const shapes = await finished("shape", firstIds);
+      for (const id of firstIds) expect(shapes.find((job) => job.params?.workItemId === id)).toMatchObject({ budgetUsd: 4, status: "succeeded" });
+    });
   });
 
   it("work items arriving while the project is busy are all shaped, one after another, oldest first; a dropped one never is", async () => {

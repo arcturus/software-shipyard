@@ -31,6 +31,7 @@ import {
   questionIndexSchema,
   redraftSpecSchema,
   reshapeWorkItemSchema,
+  shapeFirstReadSchema,
   settleAssumptionSchema,
   setSecretSchema,
   settleQuestionSchema,
@@ -383,6 +384,11 @@ export function createApp(options: AppOptions): Hono {
   api.post("/projects/:id/work/:workItemId/restore", async (c) => {
     const { id, workItemId } = c.req.param();
     return c.json({ item: await core.restoreWorkItem(id, workItemId, OWNER) });
+  });
+
+  api.post("/projects/:id/work/shape-first-read", async (c) => {
+    const input = parse(shapeFirstReadSchema, await jsonBody(c));
+    return c.json(await core.shapeFirstRead(c.req.param("id"), input, OWNER), 202);
   });
 
   api.post("/projects/:id/work/:workItemId/reshape", async (c) => {

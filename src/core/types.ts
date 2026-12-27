@@ -176,7 +176,8 @@ export interface AutomationSwitch {
  * - buildOnSpecAccepted: when the owner accepts a `spec` item, start the `build` job for its
  *   work item. Only in `act` mode.
  * - shapeOnArrival: when a work item is created (by the owner, an agent or intake), start the
- *   `shape` job for it.
+ *   `shape` job for it. Not for the work items of the project's first read of its issues (see
+ *   `firstReadJobId`): the owner shapes those with `shapeFirstRead`.
  * - acceptTier1Specs: when a `spec` item is proposed in `act` mode, the shipyard accepts it itself
  *   if it names at least one area, every area it names exists with tier 1 in effect, and it has no
  *   open questions. It starts no job, so its `budgetUsd` is ignored and may be 0. A spec whose only
@@ -235,6 +236,8 @@ export interface CreateProjectInput {
   /** Defaults: storage overlay, access observe. */
   mode?: Partial<Project["mode"]>;
   entry: Project["entry"];
+  /** Owner in the web app only (`forbidden` otherwise). Absent: every switch off. */
+  automation?: AutomationSettings;
 }
 
 /** What the owner may change after creation. The id never changes. */
@@ -294,6 +297,20 @@ export function bugWeight(item: WorkItem): 0 | 1 | 2 {
 }
 
 /** True for a work item from an issue labelled `incident` (case and surrounding spaces ignored, as intake compares labels). */
+/**
+ * The first read of a project's issues: the intake job that created the oldest work item made by
+ * intake. Its work items are not shaped on arrival, whatever `automation.shapeOnArrival` says.
+ * Undefined when intake has created none yet (the next read that creates any is the first).
+ */
+export function firstReadJobId(items: readonly WorkItem[]): string | undefined {
+  let first: WorkItem | undefined;
+  for (const item of items) {
+    if (item.createdBy.kind !== "system" || item.createdBy.id !== "intake") continue;
+    if (!first || item.createdAt < first.createdAt) first = item;
+  }
+  return first?.createdBy.kind === "system" ? first.createdBy.jobId : undefined;
+}
+
 export function isIncident(item: WorkItem): boolean {
   return item.source.type === "github-issue" && item.source.labels.some((label) => label.trim().toLowerCase() === "incident");
 }
@@ -2527,6 +2544,17 @@ export interface ShipyardCore {
     input: { instructions: string; budgetUsd: number },
     actor: Actor,
   ): Promise<{ item: WorkItem; job: Job }>;
+  /**
+   * Owner in the web app only. Shapes work items of the first read (see `firstReadJobId`) that are
+   * still `new`, each with `budgetUsd`. Each starts now when the project has a free slot, otherwise
+   * it waits in the project's pending list as an automatic start does. Refused (`invalid`) when a
+   * listed item is not from the first read; `conflict` when one is no longer `new`.
+   */
+  shapeFirstRead(
+    projectId: string,
+    input: { workItemIds: string[]; budgetUsd: number },
+    actor: Actor,
+  ): Promise<{ started: Job[]; waiting: string[] }>;
   /**
    * Owner in the web app only. Reads a `github-issue` work item's issue again and updates its
    * title, intent, labels and stored images. Never changes its status, spec, change or jobs. Refused for a

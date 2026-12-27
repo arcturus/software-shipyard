@@ -1,0 +1,66 @@
+# What runs by itself
+
+The shipyard turns a piece of work into a change in steps: shape a spec, accept it, build, review, merge, learn. On a new project, every step waits for you to click. Five switches let some steps start by themselves. Three of them start agent jobs, which cost money. Two of them take decisions away from you.
+
+This page is for someone who has never used the shipyard. [`contract.md`](contract.md#automation-steps-that-start-by-themselves) is the precise description. Where this page and the contract disagree, the contract is right.
+
+## The five switches
+
+You find them under **Edit project**, in **Automatic steps**. Each one is off until you turn it on.
+
+**Shape new work items as they arrive** (`shapeOnArrival`). When a work item is created (from a GitHub issue, by you, or by an agent), an agent drafts its spec for you to review. Shaping only reads the project, so it works in observe mode too.
+- Off: a new issue shows up as a work item with status `new`, and its page has a **Shape this work item** button.
+- On: a new issue shows up already being shaped, and its spec soon waits for you in the review queue.
+
+**Build when a spec is accepted** (`buildOnSpecAccepted`). When a spec is accepted, an agent starts building the change on its own branch. The change then goes through review as usual. It only works when the project is in `act` mode.
+- Off: after you accept a spec, the work item is `ready` and waits for you to press **Build this work item**.
+- On: accepting the spec starts the build. One budget covers the build and the review and revisions that follow it.
+
+**Accept specs that stay in tier 1 areas** (`acceptTier1Specs`). The shipyard accepts a spec itself if every area it names is at tier 1 now and it has no open questions. Any other spec waits for you. It only works in `act` mode. It starts no job, so it has no budget.
+- Off: every spec waits for you in the review queue.
+- On: a spec that only touches tier 1 areas shows as "Spec accepted automatically". If its change then touches anything that is not tier 1, the change is held for you.
+
+**Let the shaping agent record assumptions** (`assumeInTier1`). The shaping agent may settle small open points itself, as assumptions written in the spec with its reasons. It starts no job, so it has no budget.
+- Off: each assumption is turned into an open question for you before the spec is stored.
+- On: the spec lists the agent's assumptions. Together with the switch above, a spec whose only open points are assumptions is accepted with nobody asked. You can still replace an assumption while a spec waits.
+
+**Learn from answers after a merge** (`learnAfterMerge`). When a work item's change is merged, an agent reads what you said while settling it and proposes decisions and system map entries for the memory. A work item with nothing you said to learn from starts no job. See [How the shipyard learns](learning.md#learn-after-merge).
+- Off: you can start the learn job from the work item page.
+- On: the proposals appear in the review queue after the merge. Nothing is written to memory until you accept one.
+
+## Three levels
+
+A level is a quick way to set the five switches. It is not stored: the project only keeps the switches. Edit project shows which level the switches match, or **Custom** when they match none.
+
+| Level | Switches on | Default budgets |
+|---|---|---|
+| By hand | none | none |
+| Assisted | Shape new work items as they arrive, Learn from answers after a merge | $5 per shaping job, $5 per learn job |
+| Hands-off for tier 1 | all five | $5 per shaping job, $100 per build, $5 per learn job |
+
+**By hand** is the default when you register a project.
+
+## What it costs, and how budgets stop a job
+
+Each switch that starts a job has a budget in US dollars, and every job it starts gets that budget. The budget is per job, not per day or per project. When a job reaches its budget, it stops and puts an item in your review queue asking whether to continue. A switch that starts jobs cannot be turned on without a budget greater than 0.
+
+- **By hand** spends nothing unless you click.
+- **Assisted** spends agent money on every new issue, up to the shaping budget each. A check of GitHub that finds twenty new issues can start twenty shaping jobs. Labels that are left for people (`human-needed` by default) keep an issue out.
+- **Hands-off for tier 1** also spends up to the build budget on every accepted spec, and fewer decisions reach you.
+
+A project runs one job at a time unless you raise **Jobs at a time**. When it is busy, an automatic start waits its turn, oldest work item first. A failed or cancelled automatic job is not retried.
+
+## Who can change them
+
+Only the owner, in the web app: on the registration form, or later under **Edit project**. An agent cannot change them. The MCP tool that registers a project offers no switches, so a project registered by an agent has every switch off, and the core refuses switches at registration from anyone but the owner in the web app.
+
+## Two things that surprise people
+
+1. **Nothing runs by itself on a new project until you choose a level.** A project registered with **By hand** waits for a click at every step. It is not stuck.
+2. **Tier 1 automation does nothing until tiers are accepted.** On a project with no confirmed code areas, every file is in no area, so every change counts as tier 3. An accepted area starts at tier 0. Until you map the project and accept a tier 1 for some areas, **Accept specs that stay in tier 1 areas** accepts nothing.
+
+## Issues that were already open
+
+The first time the shipyard reads a project's GitHub issues, every open issue becomes a work item. These are not shaped by themselves, whatever the level, so turning on Assisted on a project with a long backlog does not start one job per old issue. **Shape new work items as they arrive** applies to work items created after that first read. If the first read found no issues, the next read that finds some counts as the first.
+
+The project page says how many of those issues are still waiting and offers to shape them, one by one with **Shape**, or all at once with **Shape all**, which shows the total budget before starting.
