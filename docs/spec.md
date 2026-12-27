@@ -1,6 +1,6 @@
 # Software Shipyard: specification
 
-Status: first version, 5 December 2026. This is the spec of the shipyard as a product. It is also the spec of the first project the shipyard manages, which is the shipyard itself.
+Status: updated 27 December 2026 (first version 5 December 2026). This spec describes the intended product. Parts marked **Not built** or **Partly built** are not in the software, or are there only as the mark says. The [README](../README.md) and [`docs/contract.md`](contract.md) describe what exists.
 
 ## What it is
 
@@ -27,6 +27,8 @@ Collective memory sits in the centre. Six stages surround it, and each one both 
 | Improve | Fixing the parts that running the product showed to be weak |
 | Learn | Turning incidents into knowledge so they don't repeat |
 
+**Not built:** Run and Improve have no job and no screen. Part of Improve exists: the [bug count per area](contract.md#bug-signal) and the [incident review](contract.md#incident-review).
+
 The autonomy policy applies to every stage.
 
 The stages keep these plain names in the product. The shipyard metaphor (design office, slipway, logbook, drydock, harbour master, fleet) explains the idea to people; it is not used for labels.
@@ -39,12 +41,18 @@ A project is one product. It has:
 - **Owner:** one accountable human.
 - **People:** the others who work on it, whose work the shipyard must not disrupt.
 - **Signals:** where bugs, incidents and errors come from, such as a tracker or an error monitor. This can be empty.
+
+  **Partly built:** the kinds `jira`, `sentry` and `other` can be recorded, but only `github` signals are read.
 - **Mode:**
   - *Storage* is `overlay` (shipyard files live only in the yard) or `in-repo` (they also live in the project's repository). A team that isn't ready to carry shipyard files starts as an overlay.
+
+    **Not built:** `in-repo` is accepted and stored, but nothing writes shipyard files into a project's repository.
   - *Access* is `observe` (agents read and record, and never write to the project) or `act` (the tiers apply).
 - **Memory** and **policy**, described below.
 
 A project enters in one of two ways. A new one enters through **Shape**. An existing one enters through **Relearn**. Both end with a registered project that has all of the above.
+
+**Not built:** a new project only records the entry value (`shape` or `relearn`), shown as a label. There is no separate Shape flow for a project: it is registered, then relearnt or given work items, which are shaped one at a time.
 
 A product with several deployable parts is still one project. The parts become areas.
 
@@ -86,6 +94,8 @@ A policy assigns tiers to areas. There are two sorts:
 - **Code areas** are parts of the product a person would name, such as billing or the admin interface, defined by paths in the repository.
 - **Knowledge areas** are the kinds of review item: system map entries, decisions, incidents, hotspots, open questions and drift findings.
 
+**Partly built:** drift findings exist as a review kind. No job produces one; agents may propose one through the MCP `propose` tool, and accepting one changes nothing.
+
 For a knowledge area the tiers mean:
 
 | Tier | For a review item |
@@ -101,7 +111,11 @@ During Relearn or Shape the system proposes the areas and a tier for each, with 
 ### Earned, and asymmetric
 
 - **Loosening always needs the owner.** The system can propose it, for example after many proposals of a kind were accepted unchanged. Only the owner, in the web app, can accept it. One exception, chosen by the owner: after a merge, each new file is added by its exact path to the area it inherited, or to the tier 1 area "no mapped", so it is not left at tier 3.
+
+  **Not built:** the system never proposes loosening. Only the owner loosens, by hand.
 - **Tightening is automatic.** After an agent-caused incident, or when an automatically accepted entry turns out to be wrong, the tier is tightened at once and the owner is told.
+
+  **Partly built:** tightening happens only when an automatically accepted memory entry is retired ([Changes after the first run](contract.md#changes-after-the-first-run)). An agent-caused incident tightens nothing: the [bug signal](contract.md#bug-signal) and the [incident review](contract.md#incident-review) can only propose a higher tier, which the owner decides.
 
 The system can therefore never grant itself more freedom.
 
@@ -110,6 +124,8 @@ The system can therefore never grant itself more freedom.
 - Changes to the policy and to ownership are always tier 3, for every project, including the shipyard itself.
 - Decisions and incidents record why something happened, which only people can confirm. They can never go looser than tier 2.
 - System map entries, hotspots, open questions and drift findings can be checked against the code, so they can reach tier 1.
+
+**Partly built:** no job produces drift findings; see Areas above.
 
 ## The software
 
@@ -133,6 +149,8 @@ Principles:
 - **Every action records who did it:** the owner in the web app, a named agent through MCP, or a job.
 - **Limits are enforced by access where possible.** In observe mode the worker has read-only tools, not an instruction to avoid writing.
 - **The worker can be swapped.** Claude is the first worker. The queue, the formats, the policy and the gates belong to the shipyard.
+
+  **Partly built:** the worker adapter exists, with Claude and a fake worker for tests. There is no second real worker.
 - **A job has a budget.** When it reaches its cap it stops and asks the owner whether to continue.
 
 ### Kit and yard
@@ -161,6 +179,8 @@ Relearning a large product in one go would fill the queue with hundreds of propo
 
 Each pass ends in a review small enough to read properly, and later passes build on what the owner confirmed. A ticket that touches an area not yet learned in depth is the trigger to run a depth pass there.
 
+**Partly built:** only the map pass (`relearn-map`) and the policy pass (`relearn-policy`) exist. There are no depth passes, and no ticket triggers one.
+
 ## Version one
 
 Version one is reached when the shipyard can take one piece of work on itself from intent to merged change, under its own policy, reading its memory before and writing to it after. That covers Shape, Build and Learn with the memory in the middle.
@@ -176,10 +196,23 @@ It is proven on the shipyard project first. Other projects, existing ones includ
 4. **Build under tiers.** With the project in act mode, an agent implements an approved work item on its own branch. The shipyard checks every changed path against the policy in code. The result is a change for the owner to review; changes that only touch tier 1 areas merge without waiting.
 5. **Learn after merge.** A job proposes the memory updates the change implies: a decision entry, and a refreshed system map for the areas touched.
 
+   **Partly built:** the learn job proposes `decision` or `system-map` entries only from what the owner said while settling the work item, not from the change itself ([Learn after merge](contract.md#learn-after-merge-memory-proposals-from-the-owners-answers)).
+
 ### After version one
 
-- Relearn in depth on existing products: depth passes, a drift report (where documents and code disagree) and ticket briefings.
-- Live signals from an error monitor; incident entries.
-- Keeping memory current as a project changes outside the shipyard.
-- Product signals, end of life, and the portfolio view across projects.
-- Hosting for a team.
+- **Not built:** Relearn in depth on existing products: depth passes, a drift report (where documents and code disagree) and ticket briefings.
+- **Not built:** Live signals from an error monitor.
+- **Built:** incident entries, through the [incident review](contract.md#incident-review).
+- **Built:** the bug count per area, through the [bug signal](contract.md#bug-signal).
+- **Not built:** Keeping memory current as a project changes outside the shipyard.
+- **Not built:** Product signals, end of life, and the portfolio view across projects.
+- **Not built:** Hosting for a team.
+
+Built since this spec was first written:
+
+- **Built:** a [sandboxed shell for build and revise agents](contract.md#sandboxed-shell-for-build-and-revise-agents).
+- **Built:** [project secrets](contract.md#project-secrets), given to the sandbox and kept out of what is stored.
+- **Built:** [proof of work](contract.md#proof-of-work-the-building-agents-screenshots), the building agent's screenshots.
+- **Built:** [flow metrics](contract.md#flow-metrics).
+- **Built:** [checks on GitHub before a merge](contract.md#checks-on-github-before-a-merge).
+- **Built:** the [setup check](contract.md#setup-check).

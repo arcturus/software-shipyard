@@ -258,7 +258,7 @@ Not built yet:
 
 ## Documentation
 
-- [`docs/spec.md`](docs/spec.md): what the shipyard is and how it is meant to work.
+- [`docs/spec.md`](docs/spec.md): the intended product: what the shipyard is and how it is meant to work. It marks the parts that are not built or only partly built.
 - [`docs/contract.md`](docs/contract.md): the yard's file layout, the HTTP API, the MCP tools and every rule the core enforces. This is the most precise description of the current behaviour.
 - [`docs/learning.md`](docs/learning.md): how the shipyard learns from merged work, bugs and incidents, with screenshots.
 - [`docs/first-run.md`](docs/first-run.md): a record of how the first version was built.
