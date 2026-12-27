@@ -93,6 +93,19 @@ Tightening a tier is automatic. Loosening one always needs the owner.
 - A chat with an agent for each project, and browser notifications while the app is open.
 - Claude skills installed on the machine can be enabled for shaping, build and review agents, once for the whole shipyard.
 
+**Learning from bugs and incidents**
+
+[`docs/learning.md`](docs/learning.md) explains everything the shipyard learns from, with screenshots.
+
+- **Bugs are counted per code area.** A merged work item whose GitHub issue is labelled `bug` counts 1, and one labelled `incident` counts 2, in each area its change touched. ([Bug signal: Count](docs/contract.md#count))
+- An area at tier 1 or 2 is flagged when its count over the last `windowDays` reaches `threshold`. A rejected proposal stays quiet for `quietDays`. The defaults are 30, 3 and 30, set by hand in `shipyard.yaml`. ([Settings](docs/contract.md#settings))
+- **The signal proposes raising the area's tier by one, with the bugs as evidence.** Only the owner decides, in the web app. The signal never changes a tier by itself and never lowers one. ([Proposal](docs/contract.md#proposal-core))
+- With it, a hotspot proposal names the area, the count and the bugs. ([Proposal](docs/contract.md#proposal-core))
+- **Bugs by area** on the Metrics tab shows the count per area for the chosen period, with each area's tier now. ([Flow metrics](docs/contract.md#flow-metrics))
+- **Incident review.** After an incident's fix merges, the work item waits in an `incident-review` step. An agent drafts the five whys, with evidence. Only the owner, in the web app, edits, accepts or skips the review. ([Incident review: The stage](docs/contract.md#the-stage), [Deciding: the owner only](docs/contract.md#deciding-the-owner-only))
+- Accepting writes an incident memory entry and changes no tier by itself. A `tier` action only proposes a tier change for the owner to decide. ([Deciding: the owner only](docs/contract.md#deciding-the-owner-only))
+- Once the review is accepted or skipped, the GitHub issue is closed. ([The stage](docs/contract.md#the-stage))
+
 ## Getting started
 
 ### Prerequisites
@@ -168,7 +181,7 @@ Environment variables, read when the server starts:
 Everything else is set in the web app by the owner:
 
 - **Per project:** check commands, the sandbox and its allowed hosts, secrets, automation switches, the number of jobs at a time and scheduled intake.
-- **For the whole shipyard** (`shipyard.yaml` in the yard): hosts every sandbox may reach, and the skills agents get.
+- **For the whole shipyard** (`shipyard.yaml` in the yard): hosts every sandbox may reach, and the skills agents get. `bugSignal` (`windowDays`, `threshold`, `quietDays`, defaults 30, 3 and 30) has no page in the web app: set it by hand in that file. See [Bug signal: Settings](docs/contract.md#settings).
 
 > [!WARNING]
 > `SHIPYARD_HOST=0.0.0.0` makes the shipyard reachable from your network over plain HTTP, with only the tokens as protection. Put it behind a proxy with TLS, or keep it on `127.0.0.1`.
@@ -211,14 +224,16 @@ Two opt-in test runs make real agent calls:
 
 Not built yet:
 
-- The Run and Improve stages, and Learn from incidents.
+- The Run and Improve stages.
 - Depth passes of Relearn and the drift report.
-- Live signals: webhooks, and sources other than GitHub issues.
+- Live signals: webhooks, error monitors, and sources other than GitHub issues. Bugs and incidents are known only from labelled GitHub issues.
+- Automatic tightening after an incident: today an incident changes no tier by itself. The bug signal only proposes a higher tier, which the owner decides.
 - Scheduling of any job other than intake.
 
 ## Documentation
 
 - [`docs/spec.md`](docs/spec.md): what the shipyard is and how it is meant to work.
 - [`docs/contract.md`](docs/contract.md): the yard's file layout, the HTTP API, the MCP tools and every rule the core enforces. This is the most precise description of the current behaviour.
+- [`docs/learning.md`](docs/learning.md): how the shipyard learns from merged work, bugs and incidents, with screenshots.
 - [`docs/first-run.md`](docs/first-run.md): a record of how the first version was built.
 - [`src/core/types.ts`](src/core/types.ts): the shared types every part is written against.
