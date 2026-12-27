@@ -6,6 +6,8 @@
 
 **Build, run and keep improving your products with agents, under rules that say who decides what.**
 
+[![CI](https://github.com/arcturus/software-shipyard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/arcturus/software-shipyard/actions/workflows/ci.yml)
+
 [How it works](#how-it-works) · [Features](#features) · [Getting started](#getting-started) · [Configuration](#configuration) · [Development](#development) · [Documentation](#documentation)
 
 </div>
@@ -235,6 +237,8 @@ npm run typecheck
 npm run dev         # server with reload
 npm run web:dev     # web app with reload, proxying /api to the server
 ```
+
+CI runs `npm run typecheck`, `npm test` and `npm run web:build` on Node 22 and 26 for every pull request.
 
 Two opt-in test runs make real agent calls:
 
