@@ -3,7 +3,9 @@ import { useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { CreateProjectInput, Project } from "../../../src/core/types";
 import { ApiError, api } from "../api";
-import { ErrorNote, Note, PageHeader } from "../components/ui";
+import { MAP_PASS_DEFAULT_BUDGET, MAP_PASS_HELP } from "../components/getting-started";
+import { BudgetInput, ErrorNote, isBudget, Note, PageHeader } from "../components/ui";
+import { afterRegistration } from "../lib/registration";
 import { MIN_SCHEDULE_MINUTES, PROJECT_ID_PATTERN, githubRepoOf, slugify } from "../lib/model";
 import { ACCESS_LABEL, ENTRY_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
@@ -49,6 +51,9 @@ export function ProjectNewPage() {
   const [scheduleMinutes, setScheduleMinutes] = useState(String(MIN_SCHEDULE_MINUTES));
   const [storage, setStorage] = useState<Project["mode"]["storage"]>("overlay");
   const [access, setAccess] = useState<Project["mode"]["access"]>("observe");
+  // Off by default: registering never spends money unless the owner ticks it.
+  const [mapAfter, setMapAfter] = useState(false);
+  const [mapBudget, setMapBudget] = useState(MAP_PASS_DEFAULT_BUDGET);
   const [submitted, setSubmitted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
@@ -76,7 +81,10 @@ export function ProjectNewPage() {
     hasGithub && scheduleOn && scheduleEvery === undefined
       ? `Give a whole number of minutes, at least ${MIN_SCHEDULE_MINUTES}.`
       : undefined;
-  const valid = !idError && !nameError && !ownerError && !pathError && !scheduleError;
+  // A remote cannot be read before it is cloned, so the box is offered whenever there is something to map.
+  const canMap = !!(repoPath.trim() || repoRemote.trim());
+  const mapping = canMap && mapAfter;
+  const valid = !idError && !nameError && !ownerError && !pathError && !scheduleError && !(mapping && !isBudget(mapBudget));
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -110,21 +118,11 @@ export function ProjectNewPage() {
     try {
       const project = await api.createProject(input);
       // The project exists now. What follows may fail without undoing it; the project page says why.
-      const failed: string[] = [];
-      if (hasGithub) {
-        if (scheduleOn && scheduleEvery !== undefined) {
-          try {
-            await api.updateProject(project.id, { schedule: { intake: { enabled: true, everyMinutes: scheduleEvery } } });
-          } catch (e) {
-            failed.push(`The schedule was not saved: ${e instanceof Error ? e.message : String(e)}`);
-          }
-        }
-        try {
-          await api.startJob(project.id, { type: "intake" });
-        } catch (e) {
-          failed.push(`The first check did not start: ${e instanceof Error ? e.message : String(e)}`);
-        }
-      }
+      const failed = await afterRegistration(api, project.id, {
+        mapBudgetUsd: mapping ? Number(mapBudget) : undefined,
+        github: hasGithub,
+        scheduleEveryMinutes: scheduleOn ? scheduleEvery : undefined,
+      });
       const state: RegistrationState | undefined = failed.length ? { afterRegistration: failed } : undefined;
       navigate(`/projects/${project.id}`, { state });
     } catch (e) {
@@ -248,6 +246,25 @@ export function ProjectNewPage() {
               The project is added only once the remote has been cloned. For a large repository that can take minutes.
               If the clone fails, nothing is added.
             </Note>
+          ) : null}
+          {canMap ? (
+            <>
+              <Checkbox
+                checked={mapAfter}
+                onChange={(e) => setMapAfter(e.currentTarget.checked)}
+                label={<strong>Map the project after registering</strong>}
+                description={`Starts the Relearn map pass once the project is added. ${MAP_PASS_HELP} If it cannot start, the project is still added and its page says why.`}
+                mt="md"
+              />
+              {mapAfter ? (
+                <BudgetInput
+                  label="Budget for the map pass (US dollars)"
+                  value={mapBudget}
+                  onChange={setMapBudget}
+                  title="The job stops when it reaches this amount and asks you whether to continue."
+                />
+              ) : null}
+            </>
           ) : null}
         </Fieldset>
 

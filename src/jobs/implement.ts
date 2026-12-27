@@ -66,8 +66,8 @@ export function writeGuardFor(
   isIgnored: (worktree: string, relativePath: string) => boolean = gitIgnores,
 ): (relativePath: string) => string | undefined {
   return (relativePath) => {
-    const refusal = writeRefusal(ctx.policy, relativePath);
-    if (refusal) return refusal;
+    // Which areas are still at their starting tier is read only for a refusal, to point to the policy pass.
+    if (writeRefusal(ctx.policy, relativePath)) return writeRefusal(ctx.policy, relativePath, ctx.startingTierAreaIds?.() ?? []);
     if (isIgnored(workspace.path, relativePath)) {
       return `"${relativePath}" is ignored by git, so a change to it could not be reviewed.`;
     }

@@ -136,6 +136,10 @@ function describeIssues(error: z.ZodError): string {
 
 // ----------------------------------------------------------------- handler
 
+/** Said on every proposed area and in the summary: the map pass proposes no tiers. */
+export const STARTING_TIER_NOTE =
+  "An accepted area starts at tier 0: agents cannot change its files until it has a tier. Tiers are proposed by the policy pass, or set by the owner under Code area tiers in Edit project.";
+
 export const relearnMapHandler: JobHandler = {
   type: "relearn-map",
 
@@ -235,7 +239,15 @@ export const relearnMapHandler: JobHandler = {
         await ctx.propose({
           kind: "area",
           title: `Area: ${area.name}`,
-          body: [area.description, "", "Paths:", "", ...area.paths.map((p) => `- \`${p}\``)].join("\n"),
+          body: [
+            area.description,
+            "",
+            "Paths:",
+            "",
+            ...area.paths.map((p) => `- \`${p}\``),
+            "",
+            STARTING_TIER_NOTE,
+          ].join("\n"),
           areaId: id,
           anchor,
           evidence: area.evidence,
@@ -266,7 +278,7 @@ export const relearnMapHandler: JobHandler = {
     if (skipped) parts.push(`left out ${skipped} already proposed, confirmed or repeated`);
     const summary = `${parts.join(", ")}. Cost $${result.costUsd.toFixed(2)}.${
       result.stoppedForBudget ? " The worker reached its budget, so the map may be incomplete." : ""
-    }`;
+    }${areasProposed > 0 ? ` ${STARTING_TIER_NOTE}` : ""}`;
     ctx.log(summary);
     return { summary };
   },

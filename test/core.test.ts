@@ -62,7 +62,8 @@ import { createApp } from "../src/server/app.js";
 import { computeMetrics, loadMetricsRecords } from "../src/server/metrics.js";
 import { OWNER_TOKEN, TOKENS } from "./server.stub.js";
 import { proofIssueComment, pullRequestBody } from "../src/core/core.js";
-import { classifyPaths } from "../src/core/paths.js";
+import { classifyPaths, tierZeroDetail, writeRefusal } from "../src/core/paths.js";
+import { isNoCodePath, startingTierAreaIds, type Policy } from "../src/core/types.js";
 import { skillRefs } from "../src/core/skills.js";
 
 const owner: Actor = { kind: "human", id: "owner", via: "web" };
@@ -441,13 +442,32 @@ describe("tiers", () => {
       expect(await core.listQueue({ projectId: "demo", kind: "tier", status: "accepted" })).toHaveLength(3);
     });
 
+    it("keeping an area at its starting tier 0 records the choice, so it no longer counts as starting", async () => {
+      const startingNow = async () => startingTierAreaIds(await core.getPolicy("demo"), await core.listQueue({ projectId: "demo" }));
+      expect(await startingNow()).toEqual(["billing"]);
+      await core.setAreaTier("demo", "billing", 0, undefined, owner);
+      expect(await billingTier()).toBe(0);
+      const items = await core.listQueue({ projectId: "demo", kind: "tier" });
+      expect(items).toHaveLength(1);
+      expect(items[0]).toMatchObject({ status: "accepted", title: "Billing: kept at tier 0", payload: { from: 0, to: 0 } });
+      expect(await startingNow()).toEqual([]);
+    });
+
     it("writes nothing when the tier would not change", async () => {
+      await core.setAreaTier("demo", "billing", 2, undefined, owner);
       const commits = commitCount();
       const activities = activityCount();
-      await core.setAreaTier("demo", "billing", 0, undefined, owner);
+      await core.setAreaTier("demo", "billing", 2, undefined, owner);
       expect(commitCount()).toBe(commits);
       expect(activityCount()).toBe(activities);
-      expect(await core.listQueue({ projectId: "demo", kind: "tier" })).toHaveLength(0);
+      expect(await core.listQueue({ projectId: "demo", kind: "tier" })).toHaveLength(1);
+
+      // A chosen 0 is recorded once; choosing it again writes nothing.
+      await core.setAreaTier("demo", "billing", 0, undefined, owner);
+      const after = commitCount();
+      await core.setAreaTier("demo", "billing", 0, undefined, owner);
+      expect(commitCount()).toBe(after);
+      expect(await core.listQueue({ projectId: "demo", kind: "tier" })).toHaveLength(2);
     });
   });
 
@@ -1187,7 +1207,19 @@ describe("updating a project", () => {
     expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).not.toContain("concurrency");
   });
 
-  it("only the owner sets the sandbox; hosts are exact names or a leading wildcard, nothing else", async () => {
+  it("only the owner hides or shows the Getting started list; shown is not stored", async () => {
+    await expectCode(core.updateProject("demo", { gettingStartedHidden: true }, agent), "forbidden");
+    await expectCode(core.updateProject("demo", { gettingStartedHidden: true }, system), "forbidden");
+    await expectCode(core.updateProject("demo", { gettingStartedHidden: "yes" as never }, owner), "invalid");
+    expect((await core.getProject("demo")).gettingStartedHidden).toBeUndefined();
+
+    expect((await core.updateProject("demo", { gettingStartedHidden: true }, owner)).gettingStartedHidden).toBe(true);
+    expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).toContain("gettingStartedHidden: true");
+    expect((await core.updateProject("demo", { gettingStartedHidden: false }, owner)).gettingStartedHidden).toBeUndefined();
+    expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).not.toContain("gettingStartedHidden");
+  });
+
+    it("only the owner sets the sandbox; hosts are exact names or a leading wildcard, nothing else", async () => {
     expect((await core.getProject("demo")).sandbox).toBeUndefined();
     const on = { enabled: true, allowedDomains: ["registry.npmjs.org"] };
     await expectCode(core.updateProject("demo", { sandbox: on }, agent), "forbidden");
@@ -6335,5 +6367,58 @@ describe("the project's chat", () => {
     expect(next.createdAt).toBe(createdAt);
     expect(tasks.map((task) => task.session)).toEqual([{ resume: "session-second" }]);
     expect((await core.listChat("demo")).map((turn) => turn.id)).toEqual(["chat-20261227-zzzzzz", "chat-20261227-aaaaaa", next.id]);
+  });
+});
+
+describe("areas at their starting tier 0", () => {
+  const policy = {
+    codeAreas: [
+      { id: "core", name: "Core", paths: ["src/core"], description: "", tierInEffect: 0 },
+      { id: "vault", name: "Vault", paths: ["secrets"], description: "", tierInEffect: 0 },
+      { id: "web", name: "Web", paths: ["web"], description: "", tierInEffect: 1 },
+    ],
+  } as unknown as Policy;
+  const tierItem = (areaId: string, status: QueueItem["status"]) =>
+    ({ kind: "tier", status, payload: { target: { type: "code", areaId }, from: 0, to: 0 } }) as unknown as QueueItem;
+
+  it("are the tier 0 areas with no accepted tier item targeting them", () => {
+    expect(startingTierAreaIds(policy, [])).toEqual(["core", "vault"]);
+    expect(startingTierAreaIds(policy, [tierItem("vault", "accepted"), tierItem("core", "pending"), tierItem("core", "rejected")])).toEqual(["core"]);
+  });
+
+  it("a write refusal names the area, and points to the policy pass only for a starting area", () => {
+    expect(writeRefusal(policy, "web/a.ts", ["core"])).toBeUndefined();
+    expect(writeRefusal(policy, "nowhere.ts", ["core"])).toBeUndefined();
+    const starting = writeRefusal(policy, "src/core/x.ts", ["core"]);
+    expect(starting).toContain('the area "Core" (core), which is tier 0');
+    expect(starting).toContain("policy pass");
+    const chosen = writeRefusal(policy, "secrets/k.txt", ["core"]);
+    expect(chosen).toContain('"Vault" (vault)');
+    expect(chosen).not.toContain("policy pass");
+  });
+
+  it("a refused change lists each area with its paths", () => {
+    const text = tierZeroDetail(
+      policy,
+      [
+        { path: "src/core/a.ts", areaId: "core" },
+        { path: "secrets/k.txt", areaId: "vault" },
+        { path: "src/core/b.ts", areaId: "core" },
+      ],
+      ["core"],
+    );
+    expect(text).toMatch(/^"Core" \(core\): src\/core\/a\.ts, src\/core\/b\.ts; "Vault" \(vault\): secrets\/k\.txt\. "Core" is still at the starting tier 0/);
+    expect(text).toContain("policy pass");
+  });
+});
+
+describe("the no-code rule", () => {
+  it("matches only root README, licence and copying files, git's own files, and .git/", () => {
+    for (const file of ["README.md", "README", "LICENSE", "LICENCE.txt", "COPYING", ".gitignore", ".gitattributes", ".git/config"]) {
+      expect(isNoCodePath(file), file).toBe(true);
+    }
+    for (const file of ["src/README.md", "readme.md", "index.js", "docs/LICENSE", "package.json", ".github/workflows/ci.yml"]) {
+      expect(isNoCodePath(file), file).toBe(false);
+    }
   });
 });

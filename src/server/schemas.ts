@@ -101,6 +101,8 @@ export const updateProjectSchema = z
     schedule: scheduleSchema.optional(),
     /** The sandboxed shell of build and revise agents. Form only; the core checks the hosts and decides who may set it. */
     sandbox: z.strictObject({ enabled: z.boolean(), allowedDomains: z.array(z.string()), localSockets: z.boolean().optional() }).optional(),
+    /** Hides or shows the project page's Getting started list. */
+    gettingStartedHidden: z.boolean().optional(),
   })
   .refine((value) => Object.values(value).some((v) => v !== undefined), "give at least one field to change");
 

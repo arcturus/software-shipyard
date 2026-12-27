@@ -1127,6 +1127,16 @@ describe("build under tiers", () => {
     expect(lastCall("updateProject")!.args).toEqual(["shipyard", { automation }, OWNER]);
   });
 
+  it("passes the Getting started hide flag to the core with the owner's token; only a boolean", async () => {
+    expect((await call("PATCH", "/api/projects/shipyard", { gettingStartedHidden: "yes" })).status).toBe(400);
+    expect((await call("PATCH", "/api/projects/shipyard", { gettingStartedHidden: true }, MANAGER_TOKEN)).status).toBe(401);
+    expect(lastCall("updateProject")).toBeUndefined();
+    for (const gettingStartedHidden of [true, false]) {
+      expect((await call("PATCH", "/api/projects/shipyard", { gettingStartedHidden })).status).toBe(200);
+      expect(lastCall("updateProject")!.args).toEqual(["shipyard", { gettingStartedHidden }, OWNER]);
+    }
+  });
+
   it("refuses jobs at a time outside 1 to 4, before calling the core; only the owner's token may set it", async () => {
     for (const concurrency of [0, 5, -1, 2.5, "2", null]) {
       const res = await call("PATCH", "/api/projects/shipyard", { concurrency });

@@ -632,7 +632,7 @@ The owner can change the tier in effect of a code area from Edit project, withou
 - Only a `human` via `web` (`forbidden` otherwise, for agents and for every `system` actor). An unknown project is `not_found`; a `to` other than 0, 1, 2 or 3, or an `areaId` that names no code area in the policy, is `invalid`.
 - It records a `tier` item with payload `{ target: { type: "code", areaId }, from, to }`, proposed and accepted by that owner in one locked step (`status: "accepted"`, `decision.mode: "human-web"`, `edited: false`, the note as `decision.note` and as the body), and applies it through the same path as accepting a `tier` item in the queue. Rule 3 above therefore still holds: loosening is only ever applied through an accepted `tier` item.
 - It logs `item.proposed`, `item.accepted` and then `policy.loosened` (when agents get more freedom) or `policy.tier-changed`, and commits once. `proposedTier` and `proposedEvidence` are cleared when `proposedTier` equals `to`.
-- A request that would not change the tier writes nothing: no item, no activity, no commit.
+- A request that would not change the tier writes nothing: no item, no activity, no commit. One exception: tier 0 on an area still at its starting tier 0 (see "Getting started") records the item, titled "<area>: kept at tier 0", so the owner's chosen 0 is told apart from the starting 0. Asking for 0 again then writes nothing.
 - A pending `tier` item from the policy pass for the same area stays pending. Accepting it later replaces the tier the owner set.
 - No MCP tool calls it: agents still cannot change the policy.
 
@@ -646,7 +646,7 @@ The body is checked before the core is called (400 otherwise). It acts as the ow
 
 ### Web
 
-- **Edit project**: a "Code area tiers" section with one 0–3 selector per code area, showing the tier in effect and the proposed tier, if any. Raising a tier above its current value, or loosening it, shows a warning and needs a confirmation tick before saving. On save, after the project update, the page sends one tier request per changed area.
+- **Edit project**: a "Code area tiers" section (`#area-tiers` on the Agents tab) with one 0–3 selector per code area, showing the tier in effect and the proposed tier, if any. Raising a tier above its current value, or loosening it, shows a warning and needs a confirmation tick before saving. An area still at its starting tier 0 also has "Keep it at tier 0 on purpose"; ticked, saving sends a tier request for 0. On save, after the project update, the page sends one tier request per changed area.
 
 ## New files are mapped after a merge
 
@@ -1376,3 +1376,43 @@ Start, edit, accept and skip are owner only (`human` via `web`), whatever the in
 
 - The work item page of an incident shows the path with an "Incident review" step before "Done". In review it shows the review panel: the limitation, Draft or Redraft with a budget, what happened, each why with who answered it (Confirm, edit, Replace, Remove), the agent's questions, Add a why, contributing factors, Save edits, the actions to tick, Accept, and Skip with a reason. A decided review shows the decision and links the memory entry. An incident not yet in review offers "Start the incident review now".
 - The work list shows the "Incident review" status; the review queue lists the incidents waiting for their review above its items.
+
+## Getting started
+
+A new project has no map and no tiers, and nothing else leads the owner from one to the other. The project page shows a "Getting started" list until every step is done or the owner hides it. The states are worked out in the web app from what the project already has; the only thing stored is the owner's choice to hide the list.
+
+### Contract
+
+- `Project.gettingStartedHidden?: boolean`, in `project.yaml`. Absent means shown; `false` is stored as no value. `UpdateProjectInput.gettingStartedHidden` sets it; `updateProject` is owner only, so an agent or a system actor is refused with `forbidden`. A value other than true or false is `invalid`. `PATCH /api/projects/:id` takes it (400 for a non-boolean).
+- `startingTierAreaIds(policy, items)` (in `types.ts`): the code areas at tier 0 with no accepted `tier` item targeting them, by its `payload.target`. These are **at their starting tier 0**: accepted, but never given a tier by an accepted proposal or by the owner. An area the owner set to 0 on purpose has such an item (see "The owner sets a code area's tier") and does not count.
+- `isNoCodePath(path)` (in `types.ts`), the **no-code rule**: a tracked file at the repository root whose name starts with `README`, `LICENSE`, `LICENCE` or `COPYING` (case as written), or is `.gitignore` or `.gitattributes`, or any path under `.git/`. A checkout that can be read, with no code area, whose tracked files (from `GET /api/projects/:id/unmapped-files`, which then lists every tracked file, and only when all of them were returned) all match, has nothing to map.
+
+### The steps and their states
+
+Each step is **to do**, **running**, **waiting for you** or **done**. Once there are confirmed areas and none is at its starting tier 0, steps 1 to 4 are done whatever later passes propose, so an existing project with areas and tiers shows no unfinished mapping steps.
+
+| Step | Running | Waiting for you | Done | Action |
+|---|---|---|---|---|
+| 1. Map the project | a `relearn-map` job queued or running | | a confirmed area, a pending `area` item, or nothing to map (shown as "Nothing to map") | the map pass, with a budget (default $3) |
+| 2. Review the proposed code areas | | pending `area` items, with the count | a confirmed area, or nothing to map | a link to the queue, `?kind=area` |
+| 3. Propose tiers | a `relearn-policy` job queued or running | | every area at its starting tier 0 has a pending `tier` item | the policy pass, with a budget (default $2); refused until there is a confirmed area |
+| 4. Review the proposed tiers | | pending `tier` items for areas at their starting tier 0, with the count | no area at its starting tier 0 | a link to the queue, `?kind=tier`, and to Code area tiers |
+| 5. Let agents work | | | `mode.access` is `act` | links to the mode and to the sandbox in Edit project |
+| 6. Read issues (only with a GitHub signal) | an `intake` job queued or running | | the scheduled check is on, or an intake job has succeeded | a link to the schedule in Edit project |
+
+The list starts nothing by itself: each paid step is a form with a budget and a button.
+
+### Lines that say what a missing map or missing tiers cost
+
+- **Project page**, above the list: with no confirmed code area, "every change is treated as tier 3 and waits for you until the project is mapped". With areas at their starting tier 0, how many there are, that agents cannot change their files, and a link to the policy pass and to Code area tiers.
+- **Queue**: a spec or change of a project with no confirmed code area says the same. A proposed area says that an accepted area starts at tier 0 and that tiers come from the policy pass. After the owner accepts an area and no `area` item is left pending, the queue offers the policy pass.
+- **The map pass**: each proposed area's body and the job's summary say that an accepted area starts at tier 0 and that tiers are proposed by the policy pass.
+- **Builds**: `writeRefusal(policy, path, startingAreaIds)` and the core's tier 0 refusals of a change (`forbidden`) name each area with its paths, and for an area at its starting tier 0 point to the policy pass or to Code area tiers. Jobs get the areas through `JobContext.startingTierAreaIds()`, read only when a write is refused.
+
+### Registration
+
+- With a checkout path or a remote, the form offers "Map the project after registering", not ticked, with a budget field (default $3, same limits as the map pass on the project page). Ticked, the form starts one `relearn-map` job after the project is added (and cloned), before the first GitHub check. A failure to start does not undo the project: the reason is shown on the project page with the other steps after registration. A remote cannot be read before it is cloned, so the box is shown whenever there is a path or a remote; a checkout with no code shows step 1 as nothing to map. Registration through MCP does not change.
+
+### Web
+
+- The list is under the stats on the project page. "Hide this list" sets `gettingStartedHidden`; Edit project, General tab, "Show the Getting started list on the project page" sets it either way.
