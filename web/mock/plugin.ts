@@ -1317,6 +1317,7 @@ function createApi(state: MockState) {
         queue: state.queue.filter((i) => i.projectId === b),
         jobs: state.jobs.filter((j) => j.projectId === b),
         activity: state.activity.filter((x) => x.projectId === b),
+        areas: policy(b).codeAreas,
       };
       return [200, computeMetrics(records, raw === "all" ? "all" : (Number(raw) as 7 | 30 | 90), new Date())];
     }

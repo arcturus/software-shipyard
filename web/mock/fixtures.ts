@@ -1071,6 +1071,8 @@ export function seed(empty: boolean): MockState {
       createdAt: "2026-12-05T07:30:00.000Z",
     }),
     lanternWork("w-20261204-typo01", "Fix the install command in the getting started guide", "The guide tells people to install a package name that no longer exists.", "done", {
+      // A bug: the Metrics tab counts it for the docs area.
+      source: { type: "github-issue", repo: LANTERN_REPO, number: 9, url: `https://github.com/${LANTERN_REPO}/issues/9`, labels: ["bug", "docs"], author: "teammate-one" },
       specItemId: "q-20261204-spec14",
       changeItemId: "q-20261204-chg003",
       mergeCommit: "e5f60718293a4b5c6d7e8f90123456789ab0c1d2",
@@ -1613,7 +1615,10 @@ export function seed(empty: boolean): MockState {
   // Settings label: waited for the owner, who merged the pull request on GitHub instead of here.
   const LABEL = "w-20261203-labl01";
   work.push(
-    lanternWork(LABEL, "Rename the settings button to Reading settings", "People do not find the font options because the button just says Settings.", "done", { specItemId: "q-20261203-spec18", changeItemId: "q-20261203-chg006", mergeCommit: "708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3", createdAt: "2026-12-03T12:00:00.000Z", updatedAt: "2026-12-03T16:40:00.000Z" }),
+    lanternWork(LABEL, "Rename the settings button to Reading settings", "People do not find the font options because the button just says Settings.", "done", {
+      // An incident: the Metrics tab counts it twice for the reader area.
+      source: { type: "github-issue", repo: LANTERN_REPO, number: 10, url: `https://github.com/${LANTERN_REPO}/issues/10`, labels: ["incident"], author: "teammate-two" },
+      specItemId: "q-20261203-spec18", changeItemId: "q-20261203-chg006", mergeCommit: "708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3", createdAt: "2026-12-03T12:00:00.000Z", updatedAt: "2026-12-03T16:40:00.000Z" }),
   );
   specs[LABEL] = lanternSpec(LABEL, "q-20261203-spec18", "## What changes\n\nThe reader's settings button reads \"Reading settings\".", ["The button's label is Reading settings."], ["reader"], 2);
   const labelChange: ChangePayload = {
