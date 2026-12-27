@@ -301,6 +301,9 @@ export const api = {
       `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/reshape`,
       input,
     ),
+  /** Owner only: shapes work items of the first read of the project's issues, each with the budget; some may wait their turn. */
+  shapeFirstRead: (projectId: string, input: { workItemIds: string[]; budgetUsd: number }) =>
+    request<{ started: Job[]; waiting: string[] }>("POST", `/api/projects/${enc(projectId)}/work/shape-first-read`, input),
   /** Owner only: incident reviews. Each answers with the review as stored. */
   startIncidentReview: (projectId: string, workItemId: string) => incident(projectId, workItemId, "start"),
   editIncidentReview: (projectId: string, workItemId: string, input: IncidentEdit) => incident(projectId, workItemId, "edit", input),

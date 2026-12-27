@@ -5,6 +5,7 @@ import type { CreateProjectInput, Project } from "../../../src/core/types";
 import { ApiError, api } from "../api";
 import { MAP_PASS_DEFAULT_BUDGET, MAP_PASS_HELP } from "../components/getting-started";
 import { BudgetInput, ErrorNote, isBudget, Note, PageHeader } from "../components/ui";
+import { AUTOMATION_DOCS_URL, DEFAULT_AUTOMATION_BUDGET, LEVELS, LEVEL_HELP, levelPreset, type BudgetedSetting, type Level } from "../lib/automation";
 import { afterRegistration } from "../lib/registration";
 import { MIN_SCHEDULE_MINUTES, PROJECT_ID_PATTERN, githubRepoOf, slugify } from "../lib/model";
 import { ACCESS_LABEL, ENTRY_LABEL, STORAGE_LABEL } from "./ProjectsPage";
@@ -28,6 +29,18 @@ function parseMinutes(text: string): number | undefined {
   const value = Number(text.trim());
   return text.trim() !== "" && Number.isSafeInteger(value) && value >= MIN_SCHEDULE_MINUTES ? value : undefined;
 }
+
+const BUDGET_LABEL: Record<BudgetedSetting, string> = {
+  shapeOnArrival: "Budget for each shaping job (US dollars)",
+  buildOnSpecAccepted: "Budget for each build (US dollars)",
+  learnAfterMerge: "Budget for each learn job (US dollars)",
+};
+/** The switches that start jobs, and so have a budget, in each level. */
+const LEVEL_BUDGETS: Record<Level, BudgetedSetting[]> = {
+  "By hand": [],
+  Assisted: ["shapeOnArrival", "learnAfterMerge"],
+  "Hands-off for tier 1": ["shapeOnArrival", "buildOnSpecAccepted", "learnAfterMerge"],
+};
 
 /** What the project page shows when a step after registration failed. */
 export type RegistrationState = { afterRegistration?: string[] };
@@ -54,6 +67,13 @@ export function ProjectNewPage() {
   // Off by default: registering never spends money unless the owner ticks it.
   const [mapAfter, setMapAfter] = useState(false);
   const [mapBudget, setMapBudget] = useState(MAP_PASS_DEFAULT_BUDGET);
+  // "By hand" by default: nothing runs by itself unless the owner chooses a level.
+  const [level, setLevel] = useState<Level>("By hand");
+  const [levelBudgets, setLevelBudgets] = useState<Record<BudgetedSetting, string>>(() => ({
+    shapeOnArrival: String(DEFAULT_AUTOMATION_BUDGET.shapeOnArrival),
+    buildOnSpecAccepted: String(DEFAULT_AUTOMATION_BUDGET.buildOnSpecAccepted),
+    learnAfterMerge: String(DEFAULT_AUTOMATION_BUDGET.learnAfterMerge),
+  }));
   const [submitted, setSubmitted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
@@ -84,7 +104,9 @@ export function ProjectNewPage() {
   // A remote cannot be read before it is cloned, so the box is offered whenever there is something to map.
   const canMap = !!(repoPath.trim() || repoRemote.trim());
   const mapping = canMap && mapAfter;
-  const valid = !idError && !nameError && !ownerError && !pathError && !scheduleError && !(mapping && !isBudget(mapBudget));
+  const levelBudgetsValid = LEVEL_BUDGETS[level].every((key) => isBudget(levelBudgets[key]));
+  const valid =
+    !idError && !nameError && !ownerError && !pathError && !scheduleError && !(mapping && !isBudget(mapBudget)) && levelBudgetsValid;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -113,6 +135,9 @@ export function ProjectNewPage() {
       entry,
     };
     if (description.trim()) input.description = description.trim();
+    if (level !== "By hand") {
+      input.automation = levelPreset(level, Object.fromEntries(LEVEL_BUDGETS[level].map((key) => [key, Number(levelBudgets[key])])));
+    }
     setBusy(true);
     setError(undefined);
     try {
@@ -342,6 +367,45 @@ export function ProjectNewPage() {
               ) : null}
             </>
           ) : null}
+        </Fieldset>
+
+        <Fieldset legend="What runs by itself">
+          <Radio.Group value={level} onChange={(value) => setLevel(value as Level)} aria-label="What runs by itself">
+            <Stack gap="sm">
+              {LEVELS.map((value) => (
+                <Radio
+                  key={value}
+                  value={value}
+                  label={<strong>{value}</strong>}
+                  description={
+                    <>
+                      {LEVEL_HELP[value].runs}
+                      <br />
+                      {LEVEL_HELP[value].costs}
+                    </>
+                  }
+                />
+              ))}
+            </Stack>
+          </Radio.Group>
+          {LEVEL_BUDGETS[level].map((key) => (
+            <div key={key}>
+              <BudgetInput
+                label={BUDGET_LABEL[key]}
+                value={levelBudgets[key]}
+                onChange={(value) => setLevelBudgets({ ...levelBudgets, [key]: value })}
+                title="Each job stops when it reaches this amount and asks you whether to continue."
+              />
+              {submitted && !isBudget(levelBudgets[key]) ? <span className="field-error">Give a budget in dollars, greater than 0.</span> : null}
+            </div>
+          ))}
+          <p className="field-hint">
+            On a project with no confirmed tiers every change counts as tier 3, so the tier 1 parts of Hands-off for tier 1
+            do nothing until the project is mapped and its tiers are accepted. You can change this later in Edit project.{" "}
+            <a href={AUTOMATION_DOCS_URL} target="_blank" rel="noreferrer">
+              What each step does and costs
+            </a>
+          </p>
         </Fieldset>
 
         <Fieldset legend="Mode">

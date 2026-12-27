@@ -500,7 +500,7 @@ build -> open-pr -> review -> (revise -> review)* -> merge
 
 ### Rules (core)
 
-- Only `updateProject` sets `automation`, so only a `human` via `web` can (`forbidden` otherwise). `createProject` never takes it. A switch that is on needs `budgetUsd > 0` (`invalid` otherwise), except `acceptTier1Specs` and `assumeInTier1`, which start no job (see below); an unknown setting is `invalid`. No MCP tool reads or changes these settings.
+- Only `updateProject` and `createProject` set `automation`, and only for a `human` via `web` (`forbidden` otherwise, also when another actor gives `CreateProjectInput.automation`). `createProject` without it stores no `automation`, so every switch is off. A switch that is on needs `budgetUsd > 0` (`invalid` otherwise), except `acceptTier1Specs` and `assumeInTier1`, which start no job (see below); an unknown setting is `invalid`. No MCP tool reads or changes these settings.
 - **`buildOnSpecAccepted`**: after a `spec` item is accepted and committed, and only when the project's `mode.access` is `act`, the core asks for a `build` job for its work item with the switch's budget. In observe mode the switch has no effect.
 - **`shapeOnArrival`**: after a work item is created and committed, whoever created it (the owner via web, an agent via MCP, or a job such as `intake` as a `system` actor), the core asks for a `shape` job with the switch's budget. It is not limited to `act` mode: shaping only reads.
 - An automatic start is checked like any job (`checkJobInput`). If the project is free the job starts at once. If the project already has a job, the start waits in the project's pending list, kept as job state in `.state/automation/<projectId>.json`, and `automation.waiting` is logged. It is never refused for being busy.
@@ -512,13 +512,21 @@ build -> open-pr -> review -> (revise -> review)* -> merge
 
 ### HTTP API
 
-- `PATCH /api/projects/:id` also accepts `automation`. Its form is checked before the core is called: a switch is `{ enabled, budgetUsd }` with `budgetUsd >= 0`, and greater than 0 when `enabled` (400 otherwise).
+- `POST /api/projects` and `PATCH /api/projects/:id` also accept `automation`. Its form is checked before the core is called: a switch is `{ enabled, budgetUsd }` with `budgetUsd >= 0`, and greater than 0 when `enabled` (400 otherwise).
 - `GET /api/projects/:id/work/:workItemId` also returns `autoStart?: PendingAutoStart`.
 
 ### Web
 
 - **Edit project**: a section "Automatic steps" with the two switches, a budget for each, and plain explanations. The shaping switch warns that it spends money on every new issue. The build switch says it has no effect while the project is in observe mode.
 - **Work item page**: says when a shape or build job of the item was started automatically, and when an automatic start is waiting for the project to be free.
+
+### Levels and the first read
+
+- **Levels are presets of the web app only.** "By hand" (every switch off), "Assisted" (`shapeOnArrival` and `learnAfterMerge`) and "Hands-off for tier 1" (all five). Their default budgets are $5 for `shapeOnArrival`, $100 for `buildOnSpecAccepted` and $5 for `learnAfterMerge` (`web/src/lib/automation.ts`). The core and the yard keep no level: a level only fills the switches, and `levelOf` names the level the switches match (budgets do not count), or "Custom". The registration form sends `automation` only for a level other than "By hand". Edit project's preset buttons fill the switches without saving. The `create_project` MCP tool takes no `automation`.
+- **First read.** `firstReadJobId(items)` (`src/core/types.ts`) is the job id in `createdBy` of the oldest work item created by `intake`; undefined when intake has created none. Nothing new is stored. When `intake` creates a work item and that job is the first read (it is `firstReadJobId`, or intake has created no work item before), `shapeOnArrival` starts nothing for it. The guard is per project, not per signal: a signal added later is not a first read. If the first read found no issues, the next read that creates work items counts as the first.
+- `shapeFirstRead(projectId, { workItemIds, budgetUsd }, actor)`: owner in the web app only (`forbidden`). Every listed item must be from the first read (`invalid`) and pass the checks of a `shape` job (`new`, a checkout, a budget > 0). Each starts now when the project has a free slot, with the owner as `startedBy`; otherwise it waits in the pending list as an automatic start does (`automation.waiting`, setting `shapeOnArrival`, the given budget) and is started later by `automation`. Returns `{ started, waiting }`.
+- `POST /api/projects/:id/work/shape-first-read` with `{ workItemIds: string[] (at least 1), budgetUsd > 0 }` calls it; 202. No MCP tool.
+- **Project page**: one line with the level and a link to Edit project, and, while items of the first read are still `new`, their count with a Shape button each and "Shape all ($N total)".
 
 ## Automation: accepting specs that stay in tier 1 areas
 

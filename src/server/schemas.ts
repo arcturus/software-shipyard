@@ -81,6 +81,7 @@ export const createProjectSchema = z.object({
   signals: z.array(signalSchema).optional(),
   mode: modeSchema.optional(),
   entry: z.enum(["shape", "relearn"]),
+  automation: automationSchema.optional(),
 });
 
 /** Unknown keys (such as `id` or `entry`) are refused: they cannot be changed. */
@@ -126,6 +127,7 @@ export const createWorkItemSchema = z.strictObject({
 export const dropWorkItemSchema = z.object({ reason: z.string().trim().min(1) });
 
 /** The owner's instructions and the budget of the shape job a reshape starts. The core checks them again. */
+export const shapeFirstReadSchema = z.strictObject({ workItemIds: z.array(z.string().min(1)).min(1), budgetUsd: z.number().positive() });
 export const reshapeWorkItemSchema = z.strictObject({ instructions: z.string().trim().min(1), budgetUsd: z.number().positive() });
 
 /** Form only: the core decides who may settle a question, and when. An answer is needed to answer. */

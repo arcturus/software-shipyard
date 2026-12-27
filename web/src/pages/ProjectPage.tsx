@@ -1,12 +1,14 @@
 import { Button, Group, Select, Table, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
-import { startingTierAreaIds, type CodeArea, type Job, type JobType, type MemoryKind, type PendingAutoStart, type Policy, type Project } from "../../../src/core/types";
+import { firstReadJobId, startingTierAreaIds, type CodeArea, type Job, type JobType, type MemoryKind, type PendingAutoStart, type Policy, type Project, type WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api } from "../api";
 import {
+  BudgetInput,
   Empty,
   ErrorNote,
+  isBudget,
   JobStatusBadge,
   Loading,
   Note,
@@ -16,6 +18,7 @@ import {
 } from "../components/ui";
 import { ActivityTable } from "../components/activity";
 import { GettingStarted, MapCostNotes, MAP_PASS_DEFAULT_BUDGET, PolicyChainNotes, StartJob } from "../components/getting-started";
+import { levelOf } from "../lib/automation";
 import { gettingStartedSteps, hasNoCode } from "../lib/getting-started";
 import { MetricsPanel } from "../components/metrics";
 import { ProjectChat } from "../components/chat";
@@ -167,6 +170,11 @@ export function ProjectPage() {
         </div>
       </div>
 
+      <p className="automation-level">
+        What runs by itself: <strong>{levelOf(project.automation)}</strong>.{" "}
+        <Link to={`/projects/${project.id}/edit`}>Change it in Edit project</Link>
+      </p>
+
       {policyItems.data ? <MapCostNotes project={project} areaCount={policy.codeAreas.length} startingCount={startingCount} /> : null}
       {showSteps ? (
         <GettingStarted
@@ -227,6 +235,7 @@ export function ProjectPage() {
           activeJob={blockerOf("intake")}
           onStarted={() => void jobs.reload()}
         />
+        {work.data ? <FirstReadItems project={project} items={work.data} onStarted={() => void Promise.all([work.reload(), jobs.reload(), detail.reload()])} /> : null}
         {work.error ? <ErrorNote error={work.error} onRetry={() => void work.reload()} /> : null}
         {work.data && openWork.length === 0 ? (
           <p className="muted">
@@ -705,6 +714,62 @@ function Definition({ project }: { project: Project }) {
  * "Check GitHub": runs the intake job. It reads open issues from the project's GitHub signals, and
  * notices pull requests of this project's changes that were merged or closed there. It costs nothing.
  */
+/**
+ * Issues already open at the first read of the project's issues are not shaped by themselves. The
+ * owner shapes them here, one by one or all at once, with the total budget shown before starting.
+ */
+function FirstReadItems({ project, items, onStarted }: { project: Project; items: WorkItem[]; onStarted: () => void }) {
+  const [budget, setBudget] = useState(String(project.automation?.shapeOnArrival?.budgetUsd || 2));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  const firstJob = firstReadJobId(items);
+  const waiting = items.filter((item) => item.status === "new" && firstJob !== undefined && item.createdBy.kind === "system" && item.createdBy.jobId === firstJob);
+  if (waiting.length === 0) return null;
+  const valid = isBudget(budget);
+  const total = valid ? formatUsd(Number(budget) * waiting.length) : undefined;
+
+  async function shape(ids: string[]) {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api.shapeFirstRead(project.id, { workItemIds: ids, budgetUsd: Number(budget) });
+      onStarted();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Note tone="info">
+      <p>
+        <strong>
+          {waiting.length === 1 ? "1 issue was" : `${waiting.length} issues were`} already open when the shipyard first read
+          this project's issues.
+        </strong>{" "}
+        {waiting.length === 1 ? "It became a work item" : "They became work items"} without shaping, whatever runs by itself.
+        Shape {waiting.length === 1 ? "it" : "them"} here; each job stops at its budget.
+      </p>
+      <BudgetInput label="Budget for each shaping job (US dollars)" value={budget} onChange={setBudget} />
+      <ul className="first-read">
+        {waiting.map((item) => (
+          <li key={item.id}>
+            <Link to={`/projects/${project.id}/work/${item.id}`}>{item.title}</Link>{" "}
+            <Button variant="default" size="compact-sm" disabled={busy || !valid} onClick={() => void shape([item.id])}>
+              Shape
+            </Button>
+          </li>
+        ))}
+      </ul>
+      <Button disabled={busy || !valid} onClick={() => void shape(waiting.map((item) => item.id))}>
+        {total ? `Shape all (${total} total)` : "Shape all"}
+      </Button>
+      {error ? <ErrorNote error={error} /> : null}
+    </Note>
+  );
+}
+
 function Intake({
   project,
   githubRepos,

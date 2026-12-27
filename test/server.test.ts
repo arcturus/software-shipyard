@@ -78,6 +78,18 @@ describe("projects", () => {
     expect(lastCall("createProject")!.args[1]).toEqual(OWNER);
   });
 
+  it("passes the chosen automation to the core, and refuses an agent token without calling it", async () => {
+    const automation = { shapeOnArrival: { enabled: true, budgetUsd: 5 }, learnAfterMerge: { enabled: true, budgetUsd: 5 } };
+    const body = { id: "auto-one", name: "Auto", owner: { name: "Me" }, entry: "shape", automation };
+    expect((await call("POST", "/api/projects", body, MANAGER_TOKEN)).status).toBe(401);
+    expect(lastCall("createProject")).toBeUndefined();
+    expect((await call("POST", "/api/projects", body)).status).toBe(201);
+    expect(lastCall("createProject")!.args[0]).toMatchObject({ automation });
+    // A switch that starts jobs cannot be on without a budget.
+    const noBudget = { ...body, id: "auto-two", automation: { shapeOnArrival: { enabled: true, budgetUsd: 0 } } };
+    expect((await call("POST", "/api/projects", noBudget)).status).toBe(400);
+  });
+
   it("returns 400 for a body with the wrong shape, without calling the core", async () => {
     const res = await call("POST", "/api/projects", { id: "x1", name: "X" });
     expect(res.status).toBe(400);
@@ -1017,6 +1029,21 @@ describe("policy pass, work items and Shape", () => {
     expect((await call("POST", "/api/projects/demo/work", { title: "T", intent: "I" }, MANAGER_TOKEN)).status).toBe(401);
     expect((await call("POST", "/api/projects/demo/work/w-issue/drop", { reason: "r" }, MANAGER_TOKEN)).status).toBe(401);
     expect(core.calls).toHaveLength(0);
+  });
+
+  it("shapes the issues of the first read as the owner, and refuses an agent token or a bad body", async () => {
+    const body = { workItemIds: ["w-issue"], budgetUsd: 5 };
+    expect((await call("POST", "/api/projects/demo/work/shape-first-read", body, MANAGER_TOKEN)).status).toBe(401);
+    expect((await call("POST", "/api/projects/demo/work/shape-first-read", { workItemIds: [], budgetUsd: 5 })).status).toBe(400);
+    expect((await call("POST", "/api/projects/demo/work/shape-first-read", { workItemIds: ["w-issue"], budgetUsd: 0 })).status).toBe(400);
+    expect(lastCall("shapeFirstRead")).toBeUndefined();
+
+    const res = await call("POST", "/api/projects/demo/work/shape-first-read", body);
+    expect(res.status).toBe(202);
+    const result = await res.json();
+    expect(result.started).toEqual([expect.objectContaining({ type: "shape", budgetUsd: 5, params: { workItemId: "w-issue" } })]);
+    expect(result.waiting).toEqual([]);
+    expect(lastCall("shapeFirstRead")!.args).toEqual(["demo", body, OWNER]);
   });
 });
 
