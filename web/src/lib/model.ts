@@ -367,6 +367,24 @@ export function isJobActive(status: JobStatus): boolean {
   return status === "queued" || status === "running";
 }
 
+/** The job of this type that finished last, whatever its outcome, or undefined when none has finished. */
+export function latestFinishedJob(jobs: readonly Job[], type: JobType): Job | undefined {
+  let latest: Job | undefined;
+  for (const j of jobs) {
+    if (j.type !== type || isJobActive(j.status) || !j.finishedAt) continue;
+    if (!latest || j.finishedAt > latest.finishedAt!) latest = j;
+  }
+  return latest;
+}
+
+/** When issues were last read: the finish time of the latest intake job that succeeded. */
+export function issuesLastReadAt(jobs: readonly Job[]): string | undefined {
+  return latestFinishedJob(
+    jobs.filter((j) => j.status === "succeeded"),
+    "intake",
+  )?.finishedAt;
+}
+
 export const ACCEPTANCE_LABEL: Record<NonNullable<QueueItem["decision"]>["mode"], string> = {
   "human-web": "Reviewed by a person",
   "agent-on-instruction": "Accepted by an agent on instruction",

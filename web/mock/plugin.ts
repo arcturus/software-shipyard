@@ -292,6 +292,9 @@ function createApi(state: MockState) {
     later(j, 300, () => ((j.status = "running"), (j.startedAt = now())));
     later(j, 900, () => {
       const p = project(j.projectId);
+      // A repository the mock's gh login cannot read, to show a failed check.
+      const locked = p.signals.find((x) => x.kind === "github" && x.ref === "sample/locked");
+      if (locked) return fail(j, `gh could not read ${locked.ref}: HTTP 404: Not Found`);
       let created = 0;
       let skipped = 0;
       let known = 0;
@@ -1196,7 +1199,7 @@ function createApi(state: MockState) {
           throw new HttpError(400, "invalid", "The sandbox setting needs enabled, allowedDomains and, if given, localSockets as true or false.");
         }
       }
-      for (const key of ["name", "description", "owner", "people", "repo", "signals", "build", "sandbox"] as const) {
+      for (const key of ["name", "description", "owner", "people", "repo", "signals", "build", "sandbox", "schedule"] as const) {
         if (input[key] !== undefined && JSON.stringify(input[key]) !== JSON.stringify(p[key] ?? "")) {
           (p as unknown as Record<string, unknown>)[key] = input[key];
           changed.push(key);
