@@ -1219,6 +1219,11 @@ function createApi(state: MockState) {
         }
       }
       if (p.description === "") delete p.description;
+      if (input.gettingStartedHidden !== undefined && input.gettingStartedHidden !== (p.gettingStartedHidden ?? false)) {
+        if (input.gettingStartedHidden) p.gettingStartedHidden = true;
+        else delete p.gettingStartedHidden;
+        changed.push("gettingStartedHidden");
+      }
       if (input.mode && (input.mode.access ?? p.mode.access) !== p.mode.access) changed.push("mode.access");
       if (input.mode && (input.mode.storage ?? p.mode.storage) !== p.mode.storage) changed.push("mode.storage");
       if (input.mode) p.mode = { ...p.mode, ...input.mode };
@@ -1233,6 +1238,10 @@ function createApi(state: MockState) {
       const tracked: Record<string, string[]> = {
         paperboat: ["README.md", "package.json", "scripts/seed.ts", "scripts/what?.sh", "web/admin/index.ts", "web/schemas.ts", "web/storefront/index.ts"],
         lantern: ["CHANGELOG.md", "README.md", "docs/guide.md", ...Array.from({ length: 520 }, (_, i) => `app/legacy/f${String(i).padStart(3, "0")}.ts`)],
+        // Register a project with one of these ids to see the Getting started list: harbor and jetty have code, mooring none.
+        harbor: ["README.md", "package.json", "src/index.ts"],
+        mooring: ["README.md", "LICENSE", ".gitignore"],
+        jetty: ["README.md", "src/main.ts"],
       };
       const areas = policy(b).codeAreas;
       // shortcut: exact paths and "dir/**" only, first area wins; the real core uses matchArea.

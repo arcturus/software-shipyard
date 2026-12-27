@@ -129,9 +129,40 @@ export function classifyPaths(
 /**
  * Why an agent may not write to this path during a build, or undefined when it may.
  * Tier 0 areas are observe-only. Every other path is writable; its tier decides who reviews.
+ * `startingAreaIds` are the areas still at their starting tier 0 (see `startingTierAreaIds`):
+ * for those the refusal points to the policy pass.
  */
-export function writeRefusal(policy: Policy, repoPath: string): string | undefined {
-  const { areaId, tier } = governingTier(policy, repoPath);
-  if (tier === 0) return `"${repoPath}" is in the area "${areaId}", which is tier 0 (observe only).`;
-  return undefined;
+export function writeRefusal(policy: Policy, repoPath: string, startingAreaIds: readonly string[] = []): string | undefined {
+  const match = matchArea(policy.codeAreas, repoPath);
+  if (!match || match.area.tierInEffect !== 0) return undefined;
+  return `"${repoPath}" is in the area ${areaLabel(match.area)}, which is tier 0 (observe only).${startingHint([match.area], startingAreaIds)}`;
+}
+
+/**
+ * For a change refused because it touches tier 0 paths: each area with its paths, then, when some
+ * of them are still at their starting tier 0, where their tiers come from.
+ */
+export function tierZeroDetail(policy: Policy, blocked: { path: string; areaId: string | null }[], startingAreaIds: readonly string[]): string {
+  const byArea = new Map<string, string[]>();
+  for (const file of blocked) {
+    const key = file.areaId ?? "";
+    byArea.set(key, [...(byArea.get(key) ?? []), file.path]);
+  }
+  const areas = [...byArea.keys()].map((id) => policy.codeAreas.find((area) => area.id === id)).filter((area): area is CodeArea => !!area);
+  const parts = [...byArea].map(([id, paths]) => {
+    const area = areas.find((entry) => entry.id === id);
+    return `${area ? areaLabel(area) : `"${id}"`}: ${paths.join(", ")}`;
+  });
+  return `${parts.join("; ")}.${startingHint(areas, startingAreaIds)}`;
+}
+
+function areaLabel(area: CodeArea): string {
+  return area.name === area.id ? `"${area.id}"` : `"${area.name}" (${area.id})`;
+}
+
+function startingHint(areas: CodeArea[], startingAreaIds: readonly string[]): string {
+  const starting = areas.filter((area) => startingAreaIds.includes(area.id));
+  if (starting.length === 0) return "";
+  const names = starting.map((area) => `"${area.name}"`).join(", ");
+  return ` ${names} ${starting.length === 1 ? "is" : "are"} still at the starting tier 0 of an accepted area: no tier has been accepted or set for ${starting.length === 1 ? "it" : "them"} yet. Run the policy pass (Relearn and jobs on the project page) to propose tiers, or set them under Code area tiers in Edit project.`;
 }

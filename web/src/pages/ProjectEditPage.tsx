@@ -1,7 +1,7 @@
 import { Button, Checkbox, Fieldset, Radio, Select, Stack, Tabs, Textarea, TextInput } from "@mantine/core";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import type { AutomationSettings, CodeArea, Policy, Project, Signal, Tier, UpdateProjectInput } from "../../../src/core/types";
+import { startingTierAreaIds, type AutomationSettings, type CodeArea, type Policy, type Project, type Signal, type Tier, type UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
 import { ProjectGuidesSection } from "../components/guides";
 import { ProjectSecretsSection } from "../components/secrets";
@@ -171,6 +171,11 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     Object.fromEntries(policy.codeAreas.map((area) => [area.id, area.tierInEffect])),
   );
   const [confirmTiers, setConfirmTiers] = useState(false);
+  // Areas still at their starting tier 0; the owner may keep one at 0 on purpose, which records the choice.
+  const tierItems = useAsync(() => api.listQueue({ projectId: project.id, kind: "tier" }), [project.id]);
+  const starting = tierItems.data ? startingTierAreaIds(policy, tierItems.data) : [];
+  const [keepZero, setKeepZero] = useState<Record<string, boolean>>({});
+  const [gettingStartedHidden, setGettingStartedHidden] = useState(project.gettingStartedHidden ?? false);
   const [submitted, setSubmitted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
@@ -244,7 +249,9 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const turningOnAct = project.mode.access === "observe" && access === "act";
   const needsConfirm = turningOnAct && !confirmAct;
   const tierOf = (area: CodeArea): Tier => tiers[area.id] ?? area.tierInEffect;
-  const changedAreas = policy.codeAreas.filter((area) => tierOf(area) !== area.tierInEffect);
+  const changedAreas = policy.codeAreas.filter(
+    (area) => tierOf(area) !== area.tierInEffect || (tierOf(area) === 0 && starting.includes(area.id) && keepZero[area.id]),
+  );
   const raisedAreas = changedAreas.filter((area) => needsTierConfirm(area.tierInEffect, tierOf(area)));
   const needsTierConfirmTick = raisedAreas.length > 0 && !confirmTiers;
   // The repository the shipyard would open pull requests in, read from the address as it is typed now.
@@ -300,6 +307,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
     if (scheduleChanged) input.schedule = { intake: nextIntakeSchedule };
     if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets, readPaths: readPathList };
+    if (gettingStartedHidden !== (project.gettingStartedHidden ?? false)) input.gettingStartedHidden = gettingStartedHidden;
     setBusy(true);
     setError(undefined);
     try {
@@ -544,6 +552,15 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           ) : null}
         </Fieldset>
 
+        <Fieldset legend="Getting started">
+          <Checkbox
+            checked={!gettingStartedHidden}
+            onChange={(e) => setGettingStartedHidden(!e.currentTarget.checked)}
+            label={<strong>Show the Getting started list on the project page</strong>}
+            description="The steps from a new project to agents at work: map, review the areas, propose and review tiers, act mode, and reading issues. It shows only while a step is unfinished."
+          />
+        </Fieldset>
+
         </Tabs.Panel>
 
         <Tabs.Panel value="agents">
@@ -625,18 +642,18 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           ) : null}
         </Fieldset>
 
-        <Fieldset className="area-tiers" legend="Code area tiers">
+        <Fieldset id="area-tiers" className="area-tiers" legend="Code area tiers">
           <p className="field-hint">
             The tier in effect of each code area: who accepts a change there after the agent review. Saving a changed
             tier records it as a tier item you proposed and accepted, and the activity log shows it. Adding or changing
             the areas themselves still goes through the review queue.
           </p>
           {policy.codeAreas.length === 0 ? (
-            <p className="field-hint">This project has no code areas yet. The policy pass proposes them.</p>
+            <p className="field-hint">This project has no code areas yet. The map pass proposes them.</p>
           ) : (
             policy.codeAreas.map((area) => (
+              <div key={area.id}>
               <Select
-                key={area.id}
                 label={area.name}
                 description={
                   area.proposedTier !== undefined
@@ -653,6 +670,16 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
                 allowDeselect={false}
                 mb="sm"
               />
+              {starting.includes(area.id) && tierOf(area) === 0 ? (
+                <Checkbox
+                  checked={keepZero[area.id] ?? false}
+                  onChange={(e) => setKeepZero({ ...keepZero, [area.id]: e.currentTarget.checked })}
+                  label="Keep it at tier 0 on purpose"
+                  description="It is still at the starting tier 0 of an accepted area, which the project page counts as not yet decided. Ticking this records your choice."
+                  mb="sm"
+                />
+              ) : null}
+              </div>
             ))
           )}
           {raisedAreas.length > 0 ? (
@@ -895,7 +922,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           ) : null}
         </Fieldset>
 
-        <Fieldset className="sandbox" legend="Shell for build agents">
+        <Fieldset id="sandbox" className="sandbox" legend="Shell for build agents">
           <p className="field-hint">
             Off by default. When it is on, build and revise agents get a shell whose commands run in a sandbox
             (bubblewrap and socat on Linux), so they can add a dependency and run the type check and tests while they

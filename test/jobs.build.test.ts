@@ -226,6 +226,10 @@ describe("build handler", () => {
     const stub = setup(writingWorker([{ files: { "src/core/rules.ts": "x", "node_modules/pkg/index.js": "y", "src/api/a.ts": "z" } }], seen));
     await handler(fakeRunner().runner, (_worktree, rel) => rel.startsWith("node_modules/")).run(stub.ctx);
     expect(seen[0]!.writeGuard?.("node_modules/pkg/index.js")).toMatch(/ignored by git/);
+    expect(seen[0]!.writeGuard?.("src/core/rules.ts")).not.toMatch(/policy pass/);
+    // An area still at its starting tier 0: the refusal points to the policy pass.
+    stub.ctx.startingTierAreaIds = () => ["core"];
+    expect(seen[0]!.writeGuard?.("src/core/rules.ts")).toMatch(/tier 0[\s\S]*starting tier 0[\s\S]*policy pass/);
     expect(existsSync(path.join(stub.workspace()!, "src/core/rules.ts"))).toBe(false);
     expect(existsSync(path.join(stub.workspace()!, "node_modules"))).toBe(false);
     expect(stub.change()!.files.map((file) => file.path)).toEqual(["src/api/a.ts"]);
