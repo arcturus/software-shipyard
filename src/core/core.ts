@@ -13,6 +13,7 @@ import { SKILL_NAME, copySkill, findSkills, hashSkill, skillBody } from "./skill
 import { Yard, trimEnd } from "./store.js";
 import { chatInstructions } from "../jobs/chat.js";
 import { sniffImage } from "../jobs/github.js";
+import { SANDBOX_HOME_ROOT, readPathRefusal } from "../worker/sandbox.js";
 import {
   PROOF_LIMITS,
   AUTOMATION_SETTINGS,
@@ -690,7 +691,7 @@ export class Core implements ShipyardCore {
     const automation = input.automation !== undefined ? checkAutomation(input.automation) : undefined;
     const concurrency = input.concurrency !== undefined ? checkConcurrency(input.concurrency) : undefined;
     const schedule = input.schedule !== undefined ? checkSchedule(input.schedule) : undefined;
-    const sandbox = input.sandbox !== undefined ? checkSandbox(input.sandbox) : undefined;
+    const sandbox = input.sandbox !== undefined ? checkSandbox(input.sandbox, this.yard.root) : undefined;
     if (input.gettingStartedHidden !== undefined && typeof input.gettingStartedHidden !== "boolean") {
       throw new ShipyardError("invalid", "gettingStartedHidden must be true or false.");
     }
@@ -6545,10 +6546,19 @@ export class Core implements ShipyardCore {
           proofFrom = { reason: `The proof folder could not be created (${errorText(error)}), so the building agent was not asked for screenshots.` };
         }
       }
+      // The HOME of the job's sandboxed commands: empty, shared by them, removed when the job ends.
+      let sandboxHome: string | undefined;
+      if (SANDBOX_HOME_JOBS.has(job.type) && project.sandbox?.enabled === true) {
+        sandboxHome = path.join(SANDBOX_HOME_ROOT, job.id);
+        fs.rmSync(sandboxHome, { recursive: true, force: true });
+        fs.mkdirSync(sandboxHome, { recursive: true, mode: 0o700 });
+        staged.push(sandboxHome);
+      }
       const ctx: JobContext = {
         job,
         project,
         ...((job.type === "build" || job.type === "revise") && "dir" in proofFrom ? { proofDir: proofFrom.dir } : {}),
+        ...(sandboxHome ? { sandboxHome } : {}),
         allowedDomains: [...new Set([...shipyard.allowedDomains, ...(project.sandbox?.allowedDomains ?? [])])],
         ...(secrets.length > 0 ? { secrets } : {}),
         policy: this.loadPolicy(project.id),
@@ -8013,6 +8023,11 @@ const RESERVED_SECRET_NAMES = new Set([
   "HOME",
   "NODE_OPTIONS",
   "NPM_CONFIG_CACHE",
+  // The scratch home's variables (`homeVars` in `src/worker/sandbox.ts`).
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "GIT_CONFIG_GLOBAL",
 ]);
 
 const SANDBOX_DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
@@ -8022,20 +8037,32 @@ const SHIPYARD_FILE = "shipyard.yaml";
 
 /**
  * The sandbox setting: enabled, hosts that are exact names or a leading wildcard (no scheme, path,
- * port or bare `*`), and localSockets as a boolean when given. Missing means off.
+ * port or bare `*`), localSockets as a boolean when given, and readPaths as folders that
+ * `readPathRefusal` accepts against the real home and `yard`, kept as given (trimmed, without
+ * duplicates; an empty list is no value). Missing means off.
  */
-function checkSandbox(sandbox: unknown): SandboxSettings {
-  const entry = sandbox as { enabled?: unknown; allowedDomains?: unknown; localSockets?: unknown } | null;
+function checkSandbox(sandbox: unknown, yard: string): SandboxSettings {
+  const entry = sandbox as { enabled?: unknown; allowedDomains?: unknown; localSockets?: unknown; readPaths?: unknown } | null;
   if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") {
     throw new ShipyardError("invalid", "The sandbox setting needs enabled (true or false) and allowedDomains.");
   }
   if (entry.localSockets !== undefined && typeof entry.localSockets !== "boolean") {
     throw new ShipyardError("invalid", "The sandbox's localSockets must be true or false.");
   }
+  const readPaths = entry.readPaths ?? [];
+  if (!Array.isArray(readPaths) || !readPaths.every((item) => typeof item === "string")) {
+    throw new ShipyardError("invalid", "The sandbox's readPaths must be a list of folders.");
+  }
+  const folders = [...new Set((readPaths as string[]).map((item) => item.trim()).filter(Boolean))];
+  for (const folder of folders) {
+    const checked = readPathRefusal(folder, os.homedir(), yard);
+    if ("reason" in checked) throw new ShipyardError("invalid", `${checked.reason} It cannot be one of the sandbox's readPaths.`);
+  }
   return {
     enabled: entry.enabled,
     allowedDomains: checkDomains(entry.allowedDomains),
     ...(entry.localSockets !== undefined ? { localSockets: entry.localSockets } : {}),
+    ...(folders.length > 0 ? { readPaths: folders } : {}),
   };
 }
 
@@ -8316,6 +8343,9 @@ function imageFile(link: string, type: ImageType): string {
 function proofPath(projectId: string, workItemId: string, jobId: string): string[] {
   return [".state", "proof", projectId, workItemId, jobId];
 }
+
+/** The jobs that run sandboxed commands (an agent's shell, or the project's setup and checks), and so get a scratch home. */
+const SANDBOX_HOME_JOBS = new Set(["build", "revise", "merge", "adopt"]);
 
 /** The root of every job's proof folder: under `/tmp`, which the sandboxed shell may write, outside every checkout. */
 export const PROOF_ROOT = "/tmp/shipyard-proof";

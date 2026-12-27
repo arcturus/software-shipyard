@@ -162,6 +162,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const [sandboxOn, setSandboxOn] = useState(project.sandbox?.enabled ?? false);
   const [sandboxDomains, setSandboxDomains] = useState((project.sandbox?.allowedDomains ?? []).join("\n"));
   const [localSockets, setLocalSockets] = useState(project.sandbox?.localSockets ?? false);
+  const [readPathsText, setReadPathsText] = useState((project.sandbox?.readPaths ?? []).join("\n"));
   const shipyard = useAsync(() => api.getShipyardSettings(), []);
   const [scheduleOn, setScheduleOn] = useState(project.schedule?.intake?.enabled ?? false);
   const [scheduleMinutes, setScheduleMinutes] = useState(
@@ -239,9 +240,13 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const sandboxError = badDomains.length
     ? `Not a host name: ${badDomains.join(", ")}. Give names such as registry.npmjs.org or *.npmjs.org, without a scheme, path or port.`
     : undefined;
+  const readPathList = readPathsText.split("\n").map((line) => line.trim()).filter(Boolean);
+  const badReadPaths = readPathList.filter((line) => !line.startsWith("/") && line !== "~" && !line.startsWith("~/"));
+  const readPathsError = badReadPaths.length ? `Not an absolute folder: ${badReadPaths.join(", ")}. Start each with / or ~/.` : undefined;
   const sandboxChanged =
     sandboxOn !== (project.sandbox?.enabled ?? false) ||
     localSockets !== (project.sandbox?.localSockets ?? false) ||
+    readPathList.join("\n") !== (project.sandbox?.readPaths ?? []).join("\n") ||
     domainList.join("\n") !== (project.sandbox?.allowedDomains ?? []).join("\n");
 
   const scheduleEvery = parseMinutes(scheduleMinutes);
@@ -277,7 +282,8 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     !autoShapeError &&
     !autoLearnError &&
     !scheduleError &&
-    !sandboxError;
+    !sandboxError &&
+    !readPathsError;
 
   function setSignal(i: number, patch: Partial<SignalRow>) {
     setSignals(signals.map((s, j) => (j === i ? { ...s, ...patch } : s)));
@@ -314,7 +320,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     if (automationChanged) input.automation = nextAutomation;
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
     if (scheduleChanged) input.schedule = { intake: nextIntakeSchedule };
-    if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets };
+    if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets, readPaths: readPathList };
     if (gettingStartedHidden !== (project.gettingStartedHidden ?? false)) input.gettingStartedHidden = gettingStartedHidden;
     setBusy(true);
     setError(undefined);
@@ -336,7 +342,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const attention: Record<EditTab, boolean> = {
     general: !!(nameError || ownerError || pathError || !signalsValid || scheduleError),
     agents: !!(needsConfirm || needsTierConfirmTick || autoBuildError || autoShapeError || autoLearnError),
-    build: !!(buildError || sandboxError),
+    build: !!(buildError || sandboxError || readPathsError),
     guides: false,
     secrets: false,
     checkout: false,
@@ -1011,10 +1017,33 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
               sockets are hidden from them.</>}
             my="sm"
           />
+          <Textarea
+            label="Extra folders the sandbox may read (optional)"
+            description={<>One absolute folder per line, for a toolchain installed under your home folder, such as{" "}
+              <code>~/flutter</code> or <code>~/.cargo</code>. <code>~/</code> means your home folder. Read only: commands
+              can never write there. Refused: the home folder itself and any folder above it, the yard, and the places
+              that hold credentials (<code>~/.ssh</code>, <code>~/.aws</code>, <code>~/.gnupg</code>,{" "}
+              <code>~/.config/gh</code>, <code>~/.claude</code>, keychains, browser profiles and the like), and any
+              folder that contains one.</>}
+            error={show(readPathsError)}
+            rows={Math.max(2, readPathList.length + 1)}
+            value={readPathsText}
+            onChange={(e) => setReadPathsText(e.target.value)}
+            placeholder="~/flutter"
+            spellCheck={false}
+          />
+          {readPathList.length ? (
+            <Note tone="warn">
+              Everything in these folders becomes readable to the agents' commands and to the project's setup and check
+              commands, which run code written by agents. List only folders that hold no keys, tokens or private files.
+            </Note>
+          ) : null}
           <Note tone="info">
             <p>
               <strong>What the commands can reach.</strong> They can write only in the build's worktree and in{" "}
-              <code>/tmp</code>. They can read the worktree, the Node installation and the system folders, but not the
+              <code>/tmp</code>. Their <code>HOME</code> is an empty scratch folder under <code>/tmp</code>, made for the
+              job, shared by its commands and removed when it ends; nothing from your home folder is copied there. They
+              can read the worktree, the Node installation, the extra folders above and the system folders, but not the
               rest of your home folder: not <code>~/.ssh</code>, <code>~/.claude</code>, the yard or other projects'
               checkouts. Their environment has no GitHub token, Claude credential or owner token. They reach only the
               shipyard's hosts and the hosts listed here.

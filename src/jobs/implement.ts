@@ -29,7 +29,7 @@ export interface RunnerDeps {
  * whose results are marked `sandboxed`. With it off: `deps.runner`.
  */
 export function runnerFor(ctx: JobContext, deps: RunnerDeps): CommandRunner {
-  const settings = sandboxOf(ctx.project, ctx.allowedDomains);
+  const settings = sandboxOf(ctx.project, ctx.allowedDomains, [], ctx.sandboxHome);
   if (!settings) return deps.runner;
   const reason = (deps.sandboxUnavailable ?? sandboxUnavailable)();
   if (reason) throw new Error(reason);

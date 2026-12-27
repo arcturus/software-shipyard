@@ -1199,6 +1199,19 @@ function createApi(state: MockState) {
         if (typeof input.sandbox.enabled !== "boolean" || (ls !== undefined && typeof ls !== "boolean")) {
           throw new HttpError(400, "invalid", "The sandbox setting needs enabled, allowedDomains and, if given, localSockets as true or false.");
         }
+        // The real core also follows links and refuses the yard and the places that hold credentials.
+        const rp = (input.sandbox as { readPaths?: unknown }).readPaths;
+        if (rp !== undefined && (!Array.isArray(rp) || !rp.every((entry) => typeof entry === "string"))) {
+          throw new HttpError(400, "invalid", "The sandbox's readPaths must be a list of folders.");
+        }
+        const folders = ((rp ?? []) as string[]).map((entry) => entry.trim()).filter(Boolean);
+        for (const folder of folders) {
+          if (["~", "~/", "/", "/home", "/Users"].includes(folder.replace(/\/+$/, "") || "/") || /^~\/\.(ssh|aws|gnupg|claude|config\/gh)(\/|$)/.test(folder)) {
+            throw new HttpError(400, "invalid", `"${folder}" cannot be one of the sandbox's readPaths: it is the home folder, above it, or holds credentials.`);
+          }
+        }
+        input.sandbox = { ...input.sandbox, ...(folders.length ? { readPaths: [...new Set(folders)] } : {}) };
+        if (!folders.length) delete (input.sandbox as { readPaths?: unknown }).readPaths;
       }
       for (const key of ["name", "description", "owner", "people", "repo", "signals", "build", "sandbox", "schedule"] as const) {
         if (input[key] !== undefined && JSON.stringify(input[key]) !== JSON.stringify(p[key] ?? "")) {

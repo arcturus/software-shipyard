@@ -113,8 +113,8 @@ export interface BuildConfig {
 /**
  * When `enabled`, build and revise agents get a shell (Bash) whose commands run inside the sandbox
  * runtime of the Claude Agent SDK (bubblewrap and socat on Linux). The commands can write only to
- * the worktree and `/tmp`, cannot read the home folder (except the worktree and a Node installation
- * under it), get no secrets in their environment, and reach only `allowedDomains`: exact host names
+ * the worktree and `/tmp`, cannot read the home folder (except the worktree, a Node installation
+ * under it and `readPaths`), get a scratch home as `HOME`, get no secrets in their environment, and reach only `allowedDomains`: exact host names
  * (`registry.npmjs.org`) or a leading wildcard (`*.npmjs.org`). Empty means no network. A job whose
  * sandbox cannot start fails; commands never run unsandboxed.
  */
@@ -127,6 +127,17 @@ export interface SandboxSettings {
    * Absent means off.
    */
   localSockets?: boolean;
+  /**
+   * Extra folders sandboxed commands may read, for toolchains installed under the home folder.
+   * Absolute, or starting with `~/` for the real home. Read only, never writable. The home folder,
+   * folders above it, the yard and the usual places of credentials are refused. Absent means none.
+   */
+  readPaths?: string[];
+  /**
+   * Never stored on a project: set at runtime to the job's scratch home (`JobContext.sandboxHome`),
+   * the `HOME` of the sandboxed commands.
+   */
+  home?: string;
   /**
    * Never stored on a project: set by the build and revise jobs only, to the project's secrets
    * (`ProjectSecret`), as extra variables of the sandboxed commands' environment.
@@ -2180,6 +2191,13 @@ export interface JobContext {
    * both on; removed when the job ends.
    */
   proofDir?: string;
+  /**
+   * The job's scratch home, `/tmp/shipyard-home/<jobId>/`: the `HOME` of its sandboxed commands
+   * (the setup and check commands and the agent's shell), shared by them and by no other job. Set,
+   * and created empty, only for build, revise, merge and adopt jobs of a project whose sandbox is on;
+   * removed when the job ends.
+   */
+  sandboxHome?: string;
   /**
    * For review: copies the screenshots taken at the change's head commit into a new folder under the
    * system's temporary folder, for the agent to Read, as `stageImages` does. Empty when there are none.

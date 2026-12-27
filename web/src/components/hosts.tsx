@@ -15,6 +15,9 @@ export function parseDomains(text: string): string[] {
 const HOST_PRESETS: { label: string; hosts: string[] }[] = [
   { label: "GitHub, public pages", hosts: ["github.com", "api.github.com", "raw.githubusercontent.com"] },
   { label: "npm registry", hosts: ["registry.npmjs.org"] },
+  // pub.dev: pub's default PUB_HOSTED_URL (dart-lang/site-www, tools/pub/environment-variables.md). storage.googleapis.com:
+  // Flutter's default FLUTTER_STORAGE_BASE_URL, where a first `flutter` run gets its tools (flutter/website, community/china).
+  { label: "Flutter and Dart", hosts: ["pub.dev", "storage.googleapis.com"] },
 ];
 
 /** The field's text with `hosts` added at the end, one per line, skipping those already in it. */

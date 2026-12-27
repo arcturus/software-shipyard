@@ -9,6 +9,7 @@ import { runWorkerTask } from "../src/jobs/common.js";
 import type { Issue, IssueSource } from "../src/jobs/github.js";
 import { createIntakeHandler } from "../src/jobs/intake.js";
 import { createGhIssueReader, issueViewArgs } from "../src/jobs/issue-reader.js";
+import { runnerFor } from "../src/jobs/implement.js";
 import { createAdoptHandler } from "../src/jobs/pipeline.js";
 import { incidentReviewHandler } from "../src/jobs/incident.js";
 import { relearnMapHandler } from "../src/jobs/relearn-map.js";
@@ -65,6 +66,7 @@ import { proofIssueComment, pullRequestBody } from "../src/core/core.js";
 import { classifyPaths, tierZeroDetail, writeRefusal } from "../src/core/paths.js";
 import { firstReadJobId, isNoCodePath, startingTierAreaIds, type Policy } from "../src/core/types.js";
 import { skillRefs } from "../src/core/skills.js";
+import { REFUSED_HOME_PLACES, SANDBOX_HOME_ROOT } from "../src/worker/sandbox.js";
 
 const owner: Actor = { kind: "human", id: "owner", via: "web" };
 const agent: Actor = { kind: "agent", id: "local-agent", via: "mcp" };
@@ -1267,6 +1269,46 @@ describe("updating a project", () => {
     expect((await core.getProject("demo")).sandbox?.localSockets).toBeUndefined();
   });
 
+  it("only the owner sets sandbox.readPaths; the home folder, a parent, the yard and each credential place are refused with the reason", async () => {
+    const on = { enabled: true, allowedDomains: [], readPaths: ["~/flutter-sdk"] };
+    await expectCode(core.updateProject("demo", { sandbox: on }, agent), "forbidden");
+    await expectCode(core.updateProject("demo", { sandbox: on }, system), "forbidden");
+    const refusal = async (folder: string): Promise<string> => {
+      const error = await core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [], readPaths: [folder] } }, owner).then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+      expect(error).toBeInstanceOf(ShipyardError);
+      expect((error as ShipyardError).code).toBe("invalid");
+      return (error as ShipyardError).message;
+    };
+    expect(await refusal("~")).toMatch(/home folder or a folder above it/);
+    expect(await refusal(os.homedir())).toMatch(/home folder or a folder above it/);
+    expect(await refusal(path.dirname(os.homedir()))).toMatch(/home folder or a folder above it/);
+    expect(await refusal("/")).toMatch(/home folder or a folder above it/);
+    expect(await refusal(yardPath)).toMatch(/overlaps the yard/);
+    expect(await refusal(path.join(yardPath, ".state"))).toMatch(/overlaps the yard/);
+    expect(await refusal("relative/dir")).toMatch(/not an absolute folder/);
+    for (const place of REFUSED_HOME_PLACES) expect(await refusal(`~/${place.path}`)).toContain(`overlaps ~/${place.path}: ${place.reason}.`);
+    expect(await refusal("~/.config")).toContain("overlaps ~/.config/gh");
+    for (const bad of ["~/x", [1], {}]) {
+      await expectCode(core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [], readPaths: bad as never } }, owner), "invalid");
+    }
+    expect((await core.getProject("demo")).sandbox).toBeUndefined();
+
+    // Kept as given, trimmed and without duplicates; an empty list is no value.
+    const saved = await core.updateProject("demo", { sandbox: { ...on, readPaths: [" ~/flutter-sdk ", "/opt/dart", "~/flutter-sdk", ""] } }, owner);
+    expect(saved.sandbox).toEqual({ enabled: true, allowedDomains: [], readPaths: ["~/flutter-sdk", "/opt/dart"] });
+    expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).toContain("~/flutter-sdk");
+    expect((await core.updateProject("demo", { sandbox: { ...on, readPaths: [] } }, owner)).sandbox).toEqual({ enabled: true, allowedDomains: [] });
+  });
+
+  it("the scratch home's variables are reserved secret names", async () => {
+    for (const name of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "GIT_CONFIG_GLOBAL", "NPM_CONFIG_CACHE"]) {
+      await expectCode(core.setSecret("demo", { name, value: "x" }, owner), "invalid");
+    }
+  });
+
   it("tier changes are not blocked in observe mode", async () => {
     const area = await core.propose("demo", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["b"], description: "" } }, system);
     await core.decideQueueItem("demo", area.id, { decision: "accept" }, owner);
@@ -2327,6 +2369,53 @@ describe("automation", () => {
       "invalid",
     );
     expect(await core.listProjects()).toHaveLength(3);
+  });
+
+  it("a build job's scratch home exists while it runs, is shared by its runner calls, and is removed when it ends", async () => {
+    await core.updateProject("demo", { mode: { access: "act" }, sandbox: { enabled: true, allowedDomains: [] } }, owner);
+    const homes: (string | undefined)[] = [];
+    let during: string[] = [];
+    run = async (ctx) => {
+      const home = ctx.sandboxHome;
+      homes.push(home);
+      expect(home && fs.statSync(home).isDirectory()).toBe(true);
+      expect(fs.readdirSync(home!)).toEqual([]);
+      const runner = runnerFor(ctx, {
+        runner: { run: async () => Promise.reject(new Error("the host runner must not run")) },
+        sandboxUnavailable: () => undefined,
+        sandboxedRunner: (settings) => ({
+          run: async (command) => {
+            homes.push(settings.home);
+            // Each call leaves a file where the next one looks.
+            fs.writeFileSync(path.join(settings.home!, `${command}.txt`), command);
+            return { command, ok: true, exitCode: 0, durationMs: 1, outputTail: fs.readdirSync(settings.home!).join(",") };
+          },
+        }),
+      });
+      const signal = new AbortController().signal;
+      await runner.run("setup", repoPath, { timeoutMs: 1000, signal });
+      during = (await runner.run("check", repoPath, { timeoutMs: 1000, signal })).outputTail.split(",");
+      return { summary: "built" };
+    };
+    const { workId, itemId } = await specFor();
+    await core.decideQueueItem("demo", itemId, { decision: "accept" }, owner);
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "build", budgetUsd: 1, params: { workItemId: workId } }, owner)).id);
+    expect(job.status).toBe("succeeded");
+    expect(homes).toEqual([path.join(SANDBOX_HOME_ROOT, job.id), path.join(SANDBOX_HOME_ROOT, job.id), path.join(SANDBOX_HOME_ROOT, job.id)]);
+    expect(during.sort()).toEqual(["check.txt", "setup.txt"]);
+    expect(fs.existsSync(homes[0]!)).toBe(false);
+
+    // With the sandbox off there is none.
+    await core.updateProject("demo", { sandbox: { enabled: false, allowedDomains: [] } }, owner);
+    const seen: (string | undefined)[] = [];
+    run = async (ctx) => {
+      seen.push(ctx.sandboxHome);
+      return { summary: "built" };
+    };
+    const other = await specFor("Another");
+    await core.decideQueueItem("demo", other.itemId, { decision: "accept" }, owner);
+    await waitForJob((await startWhenFree({ projectId: "demo", type: "build", budgetUsd: 1, params: { workItemId: other.workId } })).id);
+    expect(seen).toEqual([undefined]);
   });
 
   it("a project.yaml without automation has both switches off and starts nothing by itself", async () => {

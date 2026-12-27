@@ -19,10 +19,21 @@ import {
 import { reviewInstructions, reviewJsonSchema, reviewOutputSchema } from "../src/jobs/review.js";
 import { reviseJsonSchema, reviseOutputSchema } from "../src/jobs/revise.js";
 import { TEXT_LIMITS, countWords, reviewPassed, type ReviewRound } from "../src/core/types.js";
-import { createSandboxedRunner, createShellRunner, runtimeConfig } from "../src/jobs/runner.js";
+import { createSandboxedRunner, createShellRunner, runtimeConfig, toolchainHint } from "../src/jobs/runner.js";
 import { WorkerError, type WorkerTask } from "../src/core/types.js";
 import { findBrowser } from "../src/worker/browser.js";
-import { SANDBOX_NPM_CACHE, SOCKET_DENY_READ, nodeReadPaths, sandboxEnv, sandboxSettings, sandboxUnavailable } from "../src/worker/sandbox.js";
+import {
+  REFUSED_HOME_PLACES,
+  SANDBOX_NPM_CACHE,
+  SOCKET_DENY_READ,
+  homeExports,
+  nodeReadPaths,
+  readPathRefusal,
+  sandboxEnv,
+  sandboxSettings,
+  sandboxUnavailable,
+} from "../src/worker/sandbox.js";
+import { SANDBOX_CHECK_COMMAND, runSetupChecks, type SandboxProbe } from "../src/server/setup.js";
 
 /** When set, the SDK's `query` yields these messages instead of starting a model. */
 const sdk = vi.hoisted(() => ({ messages: undefined as unknown[] | undefined }));
@@ -894,6 +905,118 @@ describe("sandboxed shell: options and gate", () => {
       DB_PASSWORD: "i",
     });
     expect(env).toEqual({ PATH: "/usr/bin", HOME: "/home/u", LANG: "C.UTF-8", npm_config_cache: SANDBOX_NPM_CACHE });
+  });
+
+  it("with a scratch home, points HOME, the XDG folders and npm's cache under it, and git at no global config", () => {
+    const home = "/tmp/shipyard-home/job-1";
+    const env = sandboxEnv({ PATH: "/usr/bin", HOME: "/home/u", XDG_CONFIG_HOME: "/home/u/.config", GH_TOKEN: "a" }, home);
+    expect(env).toEqual({
+      PATH: "/usr/bin",
+      HOME: home,
+      XDG_CONFIG_HOME: `${home}/.config`,
+      XDG_CACHE_HOME: `${home}/.cache`,
+      XDG_DATA_HOME: `${home}/.local/share`,
+      npm_config_cache: `${home}/.npm`,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+    });
+    // Without one (the Claude Code process, which signs in from the real home), only npm's cache moves.
+    expect(sandboxEnv({ PATH: "/usr/bin", HOME: "/home/u" })).toEqual({ PATH: "/usr/bin", HOME: "/home/u", npm_config_cache: SANDBOX_NPM_CACHE });
+  });
+
+  it("puts the scratch home's exports in front of every Bash command, never the real home, while Claude Code keeps it", async () => {
+    const home = "/tmp/shipyard-home/job-2";
+    const options = claudeOptions(task({ cwd: root, access: "write", sandbox: { ...on, home } }), root, new AbortController());
+    const real = homedir();
+    for (const command of ["ls", "git status && npm test", "export HOME=/elsewhere; cd ~", "echo 'it''s'"]) {
+      const result = (await options.canUseTool!("Bash", { command, description: "x" }, { signal: new AbortController().signal } as never))!;
+      expect(result.behavior).toBe("allow");
+      const given = String((result as { updatedInput: Record<string, unknown> }).updatedInput["command"]);
+      expect(given).toBe(`${homeExports(home)}\n${command}`);
+      expect((result as { updatedInput: Record<string, unknown> }).updatedInput["description"]).toBe("x");
+      // Run the exports as the shell would: HOME and the rest are the scratch home's, whatever the real home is.
+      const vars = execFileSync("sh", ["-c", `${homeExports(home)}\necho "$HOME|$XDG_CONFIG_HOME|$XDG_CACHE_HOME|$XDG_DATA_HOME|$npm_config_cache|$GIT_CONFIG_GLOBAL"`], { encoding: "utf8" }).trim();
+      expect(vars).toBe(`${home}|${home}/.config|${home}/.cache|${home}/.local/share|${home}/.npm|/dev/null`);
+      expect(given).not.toContain(`HOME='${real}'`);
+    }
+    expect((options as { env?: Record<string, string> }).env?.["HOME"]).toBe(process.env["HOME"]);
+    // A quote in the folder name stays inside the value.
+    expect(execFileSync("sh", ["-c", `${homeExports("/tmp/a'b")}\nprintf %s "$HOME"`], { encoding: "utf8" })).toBe("/tmp/a'b");
+  });
+
+  it("adds accepted readPaths to allowRead only, never to allowWrite, and drops refused ones", () => {
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-home-")));
+    mkdirSync(path.join(home, "flutter"));
+    mkdirSync(path.join(home, ".ssh"));
+    const settings = sandboxSettings(root, { ...on, readPaths: ["~/flutter", path.join(home, ".ssh"), "~", "relative"] }, home);
+    expect(settings.filesystem.allowRead).toEqual([path.join(home, "flutter")]);
+    expect(settings.filesystem.allowWrite).toEqual([root, "/tmp"]);
+    expect(settings.filesystem.denyRead).toEqual([home]);
+    expect(runtimeConfig(settings).filesystem.allowWrite).toEqual([root, "/tmp"]);
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("refuses as readPaths the home folder, folders above it, the yard and every credential place, with links followed", () => {
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-home-")));
+    const yard = path.join(home, "yard");
+    mkdirSync(path.join(yard, ".state"), { recursive: true });
+    mkdirSync(path.join(home, ".config", "gh"), { recursive: true });
+    symlinkSync(path.join(home, ".config", "gh"), path.join(home, "gh-link"));
+    const refused = (entry: string) => {
+      const result = readPathRefusal(entry, home, yard);
+      return "reason" in result ? result.reason : undefined;
+    };
+    expect(refused("~")).toMatch(/home folder or a folder above it/);
+    expect(refused(home)).toMatch(/home folder or a folder above it/);
+    expect(refused(path.dirname(home))).toMatch(/home folder or a folder above it/);
+    expect(refused("/")).toMatch(/home folder or a folder above it/);
+    expect(refused("relative/dir")).toMatch(/not an absolute folder/);
+    expect(refused(yard)).toMatch(/overlaps the yard/);
+    expect(refused(path.join(yard, ".state"))).toMatch(/overlaps the yard/);
+    for (const place of REFUSED_HOME_PLACES) {
+      expect(refused(`~/${place.path}`)).toBe(`"~/${place.path}" overlaps ~/${place.path}: ${place.reason}.`);
+      expect(refused(`~/${place.path}/inside`)).toContain(place.reason);
+    }
+    expect(refused("~/.config")).toMatch(/overlaps ~\/\.config\/gh/);
+    expect(refused("~/gh-link")).toMatch(/overlaps ~\/\.config\/gh/);
+    expect(refused("~/.SSH")).toMatch(/overlaps ~\/\.ssh/);
+    expect(readPathRefusal("~/flutter", home, yard)).toEqual({ path: path.join(home, "flutter") });
+    expect(readPathRefusal("/opt/flutter", home, yard)).toEqual({ path: "/opt/flutter" });
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("hints at the readPaths setting when a command is not found or denied under the real home, and only then", () => {
+    expect(toolchainHint(127, "sh: 1: flutter: not found\n", "/home/ana")).toContain("sandbox.readPaths");
+    expect(toolchainHint(1, "bash: cargo: command not found\n", "/home/ana")).toContain("Extra folders the sandbox may read");
+    expect(toolchainHint(128, "fatal: unable to access '/Users/ana/.gitconfig': Operation not permitted\n", "/Users/ana")).toContain("sandbox.readPaths");
+    expect(toolchainHint(1, "open /home/ana/go/pkg: permission denied\n", "/home/ana")).toContain("sandbox.readPaths");
+    expect(toolchainHint(1, "open /srv/data: permission denied\n", "/home/ana")).toBeUndefined();
+    expect(toolchainHint(1, "1 test failed\n", "/home/ana")).toBeUndefined();
+  });
+
+  it("the setup check's sandbox line is ok only when git and the home write succeed, else shows the command's error", async () => {
+    const base = { env: { PATH: "" }, workerName: "fake", githubWrite: false, projects: [], exec: async () => ({ code: 0, stdout: "", stderr: "" }), platform: "darwin" as const };
+    const line = async (probe: SandboxProbe) => (await runSetupChecks({ ...base, sandboxProbe: probe })).find((check) => check.name === "Sandbox tools")!;
+    const seen: { command: string; home: string; timeoutMs: number }[] = [];
+    const ok = await line(async (command, home, timeoutMs) => {
+      seen.push({ command, home, timeoutMs });
+      expect(existsSync(home)).toBe(true);
+      return { command, ok: true, exitCode: 0, durationMs: 5, outputTail: "git version 2.43.0\nok\n", sandboxed: true };
+    });
+    expect(ok.state).toBe("ok");
+    expect(seen[0]!.command).toBe(SANDBOX_CHECK_COMMAND);
+    expect(seen[0]!.command).toContain("git --version");
+    expect(seen[0]!.command).toContain("$HOME");
+    expect(seen[0]!.timeoutMs).toBeLessThanOrEqual(15_000);
+    expect(existsSync(seen[0]!.home)).toBe(false);
+
+    const noGit = await line(async (command) => ({ command, ok: false, exitCode: 128, durationMs: 5, outputTail: "fatal: unable to access '/Users/ana/.gitconfig': Operation not permitted\n" }));
+    expect(noGit.state).toBe("missing");
+    expect(noGit.found).toContain("exit code 128");
+    expect(noGit.found).toContain("Operation not permitted");
+    const noWrite = await line(async (command) => ({ command, ok: false, exitCode: 1, durationMs: 5, outputTail: "git version 2.43.0\nsh: 1: cannot create /tmp/shipyard-home/x/.shipyard-check: Read-only file system\n" }));
+    expect(noWrite).toMatchObject({ state: "missing", found: expect.stringContaining("Read-only file system") });
+    const thrown = await line(async () => Promise.reject(new Error("bwrap: setting up uid map: Permission denied")));
+    expect(thrown).toMatchObject({ state: "missing", found: expect.stringContaining("bwrap: setting up uid map") });
   });
 
   it("with local sockets absent or off, returns the same settings as before", () => {
@@ -1925,6 +2048,50 @@ describe.skipIf(!process.env["SHIPYARD_SANDBOX_SMOKE"])("sandboxed runner: setup
         rmSync(homeFile, { force: true });
         rmSync(outsideFile, { force: true });
         rmSync(`/tmp/shipyard-runner-probe-${stamp}`, { force: true });
+      }
+    },
+    300_000,
+  );
+
+  it(
+    "gives commands a scratch home: git runs without the real home's config, a file written there is read by a later command",
+    async () => {
+      const home = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-runner-home-")));
+      const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-runner-cwd-")));
+      const runner = createSandboxedRunner({ enabled: true, allowedDomains: [], home });
+      try {
+        const vars = await runner.run('printf "%s|%s|%s" "$HOME" "$XDG_CONFIG_HOME" "$GIT_CONFIG_GLOBAL"', dir, opts());
+        expect(vars.outputTail).toBe(`${home}|${home}/.config|/dev/null`);
+        expect(vars.outputTail).not.toContain(homedir());
+        expect((await runner.run("git --version", dir, opts())).ok).toBe(true);
+        const global = await runner.run("git config --global --list; test $? -le 1", dir, opts());
+        expect(global.outputTail).not.toMatch(/fatal|Operation not permitted|Permission denied/);
+        expect(global.ok).toBe(true);
+        expect((await runner.run('echo kept > "$HOME/note.txt"', dir, opts())).ok).toBe(true);
+        expect((await runner.run('cat "$HOME/note.txt"', dir, opts())).outputTail).toBe("kept\n");
+        expect((await runner.run(`ls ${homedir()}/.ssh`, dir, opts())).ok).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    300_000,
+  );
+
+  it(
+    "an extra folder under the home folder is readable and not writable",
+    async () => {
+      const base = realpathSync(mkdtempSync(path.join(homedir(), ".shipyard-runner-tool-")));
+      writeFileSync(path.join(base, "tool.txt"), "tool\n");
+      const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-runner-cwd-")));
+      const runner = createSandboxedRunner({ enabled: true, allowedDomains: [], readPaths: [base] });
+      try {
+        expect((await runner.run(`cat ${path.join(base, "tool.txt")}`, dir, opts())).outputTail).toBe("tool\n");
+        await runner.run(`echo x > ${path.join(base, "planted.txt")}`, dir, opts());
+        expect(existsSync(path.join(base, "planted.txt"))).toBe(false);
+      } finally {
+        rmSync(base, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
       }
     },
     300_000,

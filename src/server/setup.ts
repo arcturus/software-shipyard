@@ -1,12 +1,13 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Project } from "../core/types.js";
+import type { CheckResult, Project } from "../core/types.js";
 import { ATTACH_FLAG } from "../host/github.js";
+import { createSandboxedRunner } from "../jobs/runner.js";
 import { findBrowser } from "../worker/browser.js";
-import { sandboxUnavailable } from "../worker/sandbox.js";
+import { SANDBOX_HOME_ROOT, sandboxUnavailable } from "../worker/sandbox.js";
 
 /**
  * The setup check: whether this machine has what the shipyard needs (tools, the gh login, the
@@ -58,13 +59,36 @@ export const execSetupCommand: SetupExec = (file, args) =>
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+/**
+ * Runs `command` in the sandbox with no hosts, `home` as its working folder and scratch home, within
+ * `timeoutMs`. Injected into the setup check so tests use a stand-in.
+ */
+export type SandboxProbe = (command: string, home: string, timeoutMs: number) => Promise<CheckResult>;
+
+/** The "Sandbox tools" check's own limit: long enough for the sandbox to start, short enough never to hold up the start. */
+export const SANDBOX_CHECK_TIMEOUT_MS = 15_000;
+
+/** What "Sandbox tools" runs in the sandbox: git, and a file written to and read back from the scratch home. */
+export const SANDBOX_CHECK_COMMAND = 'git --version && echo ok > "$HOME/.shipyard-check" && cat "$HOME/.shipyard-check"';
+
+/** The real probe: the sandboxed runner the jobs use, cancelled when the time is up. */
+export const probeSandbox: SandboxProbe = async (command, home, timeoutMs) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await createSandboxedRunner({ enabled: true, allowedDomains: [], home }).run(command, home, { timeoutMs, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 /** Runs one check with the time limit; a check that throws or times out is `missing` with the reason. */
-async function timed(name: string, required: boolean, run: () => Promise<Omit<SetupCheck, "name" | "required">>): Promise<SetupCheck> {
+async function timed(name: string, required: boolean, run: () => Promise<Omit<SetupCheck, "name" | "required">>, limitMs: number = CHECK_TIMEOUT_MS): Promise<SetupCheck> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<Omit<SetupCheck, "name" | "required">>((resolve) => {
     timer = setTimeout(
-      () => resolve({ state: "missing", found: `The check timed out: it did not finish in ${CHECK_TIMEOUT_MS / 1000} seconds.`, todo: "Run the check again; if it keeps timing out, run the command by hand to see why." }),
-      CHECK_TIMEOUT_MS,
+      () => resolve({ state: "missing", found: `The check timed out: it did not finish in ${limitMs / 1000} seconds.`, todo: "Run the check again; if it keeps timing out, run the command by hand to see why." }),
+      limitMs,
     );
   });
   try {
@@ -121,8 +145,10 @@ export interface SetupInput {
   exec: SetupExec;
   /** The Claude Code to ask; defaults to the SDK's own (`sdkClaudePath`). */
   claudePath?: string;
-  /** The platform whose browser places and advice apply; defaults to `process.platform`. */
+  /** The platform whose sandbox, browser places and advice apply; defaults to `process.platform`. */
   platform?: NodeJS.Platform;
+  /** Runs the "Sandbox tools" command in the sandbox; defaults to `probeSandbox`. */
+  sandboxProbe?: SandboxProbe;
   /** Whether a file is a program that can be run, for the browser check; defaults to a real file test. */
   isExecutable?: (file: string) => boolean;
   /** The home folder, for the browser check; defaults to the real one. */
@@ -211,11 +237,30 @@ export async function runSetupChecks(input: SetupInput): Promise<SetupCheck[]> {
       return { state: "missing", found: "Claude Code is not signed in.", todo: login };
     }),
 
-    timed("Sandbox tools", projects.some((p) => p.sandbox?.enabled === true), async () => {
-      const unavailable = sandboxUnavailable(process.platform, pathEnv);
-      if (!unavailable) return { state: "ok", found: "The sandbox for agents' commands can start on this machine." };
-      return { state: "missing", found: "The sandbox for agents' commands cannot start on this machine.", todo: unavailable };
-    }),
+    timed(
+      "Sandbox tools",
+      projects.some((p) => p.sandbox?.enabled === true),
+      async () => {
+        const unavailable = sandboxUnavailable(input.platform ?? process.platform, pathEnv);
+        if (unavailable) return { state: "missing", found: "The sandbox for agents' commands cannot start on this machine.", todo: unavailable };
+        // A scratch home like a job's, under /tmp (which the sandbox may write), removed afterwards.
+        mkdirSync(SANDBOX_HOME_ROOT, { recursive: true });
+        const home = mkdtempSync(path.join(SANDBOX_HOME_ROOT, "setup-check-"));
+        try {
+          const result = await (input.sandboxProbe ?? probeSandbox)(SANDBOX_CHECK_COMMAND, home, SANDBOX_CHECK_TIMEOUT_MS - 1000);
+          if (result.ok) return { state: "ok", found: "The sandbox for agents' commands started on this machine, ran git and wrote to its scratch home." };
+          const output = result.outputTail.trim().split("\n").slice(-5).join(" ").slice(-600);
+          return {
+            state: "missing",
+            found: `The sandbox could not run git and write to its scratch home${result.exitCode !== null ? ` (exit code ${result.exitCode})` : ""}: ${output || "no output"}`,
+            todo: "Run the check again; if it still fails, fix what the error names (git must be installed outside the home folder), or turn the projects' sandbox off.",
+          };
+        } finally {
+          rmSync(home, { recursive: true, force: true });
+        }
+      },
+      SANDBOX_CHECK_TIMEOUT_MS,
+    ),
 
     timed("Browser for screenshots", false, async () => {
       const platform = input.platform ?? process.platform;

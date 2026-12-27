@@ -481,7 +481,7 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
       // The revising agent is a build agent: it gets the build guides, after the shipyard's own instructions.
       instructions = withGuides(instructions, ctx.guides, "build");
       const writeGuard = writeGuardFor(ctx, workspace, deps.isIgnored);
-      const sandbox = sandboxOf(ctx.project, ctx.allowedDomains, ctx.secrets);
+      const sandbox = sandboxOf(ctx.project, ctx.allowedDomains, ctx.secrets, ctx.sandboxHome);
       if (sandbox?.env) ctx.log(`The agent's commands get the project's secrets: ${Object.keys(sandbox.env).join(", ")}`);
 
       const runAgent = async (text: string, repairRound?: number): Promise<ReviseOutput> => {
