@@ -57,6 +57,7 @@ import {
   type WorkerResult,
   type WorkerTask,
 } from "../src/core/index.js";
+import type { Yard } from "../src/core/store.js";
 import { createApp } from "../src/server/app.js";
 import { computeMetrics, loadMetricsRecords } from "../src/server/metrics.js";
 import { OWNER_TOKEN, TOKENS } from "./server.stub.js";
@@ -2209,6 +2210,7 @@ describe("automation", () => {
     fs.writeFileSync(path.join(repoPath, "readme.md"), "# Readme\n");
     repoGit(["add", "-A"]);
     repoGit(["commit", "-q", "-m", "first"]);
+    await shutdownCore(core);
     core = await createCore({ yardPath, worker: fakeWorker, handlers: [handler, shapeHandler, policyHandler, intakeHandler, buildHandler] });
     await makeProject();
   });
@@ -6231,12 +6233,58 @@ describe("the project's chat", () => {
     await makeProject();
     const started = await core.sendChat("demo", "Still there?", owner);
 
-    await reopen(createFakeWorker());
+    // The stopped core still holds its turn, so it is shut down only once the turn is let go.
+    const stopped = core;
+    core = await createCore({ yardPath, worker: createFakeWorker(), handlers: [handler, shapeHandler, policyHandler, intakeHandler] });
+    try {
+      expect(await core.listChat("demo")).toEqual([
+        expect.objectContaining({ id: started.id, status: "failed", error: "The server restarted", finishedAt: expect.any(String) }),
+      ]);
+      expect((await chat("Hello again")).turn.status).toBe("succeeded");
+    } finally {
+      held.release();
+      await shutdownCore(stopped);
+    }
+  });
 
-    expect(await core.listChat("demo")).toEqual([
-      expect.objectContaining({ id: started.id, status: "failed", error: "The server restarted", finishedAt: expect.any(String) }),
-    ]);
-    expect((await chat("Hello again")).turn.status).toBe("succeeded");
+  it("is shut down only once its running jobs, its chat turns and the yard's queued writes have settled", async () => {
+    const held = heldWorker();
+    await reopen(held.worker);
+    await makeProject();
+    /** Starts a shutdown, checks it is still waiting, lets the held work go and waits for the shutdown. */
+    const shutsDownAfter = async (release: () => void) => {
+      let settled = false;
+      const shutdown = shutdownCore(core).then(() => (settled = true));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(settled).toBe(false);
+      release();
+      await shutdown;
+    };
+
+    let releaseMap!: () => void;
+    const mapHeld = new Promise<void>((resolve) => (releaseMap = resolve));
+    run = async (ctx) => {
+      if (ctx.job.type === "relearn-map") await mapHeld;
+      return { summary: "done" };
+    };
+    const map = await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner);
+    await shutsDownAfter(releaseMap);
+    expect((await core.getJob(map.id)).status).toBe("succeeded");
+
+    const turn = await core.sendChat("demo", "Still there?", owner);
+    for (let i = 0; i < 100 && held.tasks.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    await shutsDownAfter(held.release);
+    expect((await core.listChat("demo")).find((stored) => stored.id === turn.id)).toMatchObject({ status: "succeeded" });
+
+    let releaseWrite!: () => void;
+    const writeHeld = new Promise<void>((resolve) => (releaseWrite = resolve));
+    let written = false;
+    void (core as unknown as { yard: Yard }).yard.exclusive(async () => {
+      await writeHeld;
+      written = true;
+    });
+    await shutsDownAfter(releaseWrite);
+    expect(written).toBe(true);
   });
 
   it("lists old chat jobs with the turns, oldest first, and resumes the newest session any of them was kept in", async () => {

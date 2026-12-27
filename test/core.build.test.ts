@@ -185,6 +185,7 @@ class FakeHost implements ChangeHost {
 async function withHost(): Promise<FakeHost> {
   host = new FakeHost();
   host.remote.set("main", git(["rev-parse", "main"]));
+  await shutdownCore(core);
   core = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers, changeHost: host });
   await core.updateProject("ship", { repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" } }, owner);
   return host;
@@ -344,7 +345,8 @@ beforeEach(async () => {
   await area("rules", ["src/policy"], 3);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await shutdownCore(core);
   fs.rmSync(path.dirname(yardPath), { recursive: true, force: true });
   fs.rmSync(repoPath, { recursive: true, force: true });
 });
@@ -1048,19 +1050,28 @@ describe("builds that end without a change", () => {
     const workItemId = await readyWork();
     let opened: () => void = () => undefined;
     const isOpen = new Promise<void>((resolve) => (opened = resolve));
+    let revive!: () => void;
+    const dead = new Promise<void>((resolve) => (revive = resolve));
     run = async (ctx) => {
       await ctx.openWorkspace(workItemId);
       opened();
-      await new Promise(() => undefined); // never returns: the process "dies"
+      await dead; // does not return while the test runs: the process "dies"
       return { summary: "" };
     };
     await core.startJob({ projectId: "ship", type: "build", budgetUsd: 1, params: { workItemId } }, owner);
     await isOpen;
     expect(await status(workItemId)).toBe("building");
+    const dying = core;
     core = await createCore({ yardPath, worker: fakeWorker, handlers: [buildHandler] });
-    expect(await status(workItemId)).toBe("ready");
-    expect(branches()).toBe("");
-    expect(fs.existsSync(worktreeOf(workItemId))).toBe(false);
+    try {
+      expect(await status(workItemId)).toBe("ready");
+      expect(branches()).toBe("");
+      expect(fs.existsSync(worktreeOf(workItemId))).toBe(false);
+    } finally {
+      // The "dead" core's build is still held: let it end, so its shutdown can settle.
+      revive();
+      await shutdownCore(dying);
+    }
   });
 });
 
@@ -1368,6 +1379,7 @@ describe("the change's budget and held tasks", () => {
       await gate;
       return usual(ctx);
     };
+    let reopened: ShipyardCore | undefined;
     try {
       run = async (ctx) => {
         const workspace = await ctx.openWorkspace(workItemId);
@@ -1383,12 +1395,13 @@ describe("the change's budget and held tasks", () => {
         if (review && review.spentUsd > 0) break;
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      const reopened = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers });
+      reopened = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers });
       const change = (await reopened.getWorkItem("ship", workItemId)).change!;
       expect(change.next).toBe("review");
       expect(change.held).toMatch(/interrupted by a restart/);
       expect(change.spentUsd).toBeCloseTo(0.2);
     } finally {
+      if (reopened) await shutdownCore(reopened);
       release();
       reviewHandler.run = usual;
       await settle().catch(() => undefined);
@@ -2007,6 +2020,7 @@ describe("guides in the chain", () => {
         return latest[file] ?? A;
       },
     };
+    await shutdownCore(core);
     core = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers, guideSource: source });
     const ids: Record<string, string> = {};
     for (const role of ["build", "review"] as const) {
