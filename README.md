@@ -251,6 +251,7 @@ Two opt-in test runs make real agent calls:
 > - In a project with the sandbox off, the setup and check commands run code an agent wrote, on your machine and with your rights, before you have reviewed it. Turn the sandbox on to confine them. Only the owner can set them.
 > - An agent running as the same operating-system user can read the owner's token.
 > - Secrets are hidden only as exact values. An encoded value or a screenshot is not caught, and a command can send a value to any allowed host. Use test accounts and keys with a spending limit.
+> - [`SECURITY.md`](SECURITY.md) lists what is protected, what is not, and how to report a security problem.
 
 Not built yet:
 
@@ -264,6 +265,7 @@ Not built yet:
 
 - [`docs/spec.md`](docs/spec.md): the intended product: what the shipyard is and how it is meant to work. It marks the parts that are not built or only partly built.
 - [`docs/contract.md`](docs/contract.md): the yard's file layout, the HTTP API, the MCP tools and every rule the core enforces. This is the most precise description of the current behaviour.
+- [`SECURITY.md`](SECURITY.md): what the shipyard protects, what it does not, and how to report a security problem.
 - [`docs/learning.md`](docs/learning.md): how the shipyard learns from merged work, bugs and incidents, with screenshots.
 - [`docs/first-run.md`](docs/first-run.md): a record of how the first version was built.
 - [`src/core/types.ts`](src/core/types.ts): the shared types every part is written against.
