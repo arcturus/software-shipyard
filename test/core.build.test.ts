@@ -430,6 +430,7 @@ describe("the workspace", () => {
   it("classifies every path, reports tier 0 files as blocked and ignored files as ignored", async () => {
     const workItemId = await readyWork();
     let change: Awaited<ReturnType<JobContext["commitWorkspace"]>> | undefined;
+    let refused: unknown;
     run = async (ctx) => {
       const workspace = await ctx.openWorkspace(workItemId);
       write(workspace.path, "src/app.ts", "export const app = 2;\n");
@@ -444,9 +445,15 @@ describe("the workspace", () => {
       await expect(
         ctx.propose({ kind: "change", title: "t", body: "b", payload: { workItemId, checks: passed } }),
       ).rejects.toMatchObject({ code: "forbidden" });
+      refused = await ctx.submitChange(workItemId, { account: "Done.", checks: passed }).catch((error: unknown) => error);
       return { summary: "x" };
     };
     await waitForJob((await core.startJob({ projectId: "ship", type: "build", budgetUsd: 1, params: { workItemId } }, owner)).id);
+    // vault was accepted and never given a tier: the refusal names it and points to the policy pass.
+    expect(refused).toMatchObject({
+      code: "forbidden",
+      message: expect.stringMatching(/"vault": secrets\/key\.txt\. "vault" is still at the starting tier 0[\s\S]*policy pass/),
+    });
     const byPath = Object.fromEntries(change!.files.map((file) => [file.path, file]));
     expect(byPath["src/app.ts"]).toMatchObject({ status: "modified", areaId: "app", tier: 2 });
     expect(byPath["src/policy/rule.ts"]).toMatchObject({ status: "added", areaId: "rules", tier: 3 });

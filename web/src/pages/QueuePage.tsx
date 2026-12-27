@@ -82,6 +82,7 @@ import {
   unmappedExisting,
 } from "../lib/model";
 import { splitAttempts } from "../components/pipeline";
+import { NoAreaNote } from "../components/getting-started";
 import { useAsync } from "../lib/useAsync";
 
 type StatusFilter = QueueStatus | "all";
@@ -133,6 +134,8 @@ export function QueuePage() {
   const kindFilter = (REVIEW_KINDS as readonly string[]).includes(kindParam) ? (kindParam as ReviewKind) : "";
 
   const [flash, setFlash] = useState<string | undefined>(undefined);
+  // Set when the owner accepted the last pending code area: the policy pass is the next step.
+  const [offerPolicy, setOfferPolicy] = useState(false);
 
   const projects = useAsync(() => api.listProjects(), []);
   // Incidents waiting for their review are not queue items, but are decided by you all the same.
@@ -183,6 +186,11 @@ export function QueuePage() {
     window.dispatchEvent(new Event(PENDING_CHANGED_EVENT));
     const verb = decided.status === "accepted" ? "Accepted" : decided.status === "replaced" ? "Replaced" : "Rejected";
     setFlash(`${verb}: ${decided.title}`);
+    const lastArea =
+      decided.kind === "area" && decided.status === "accepted"
+        ? await api.listQueue({ projectId: decided.projectId, kind: "area", status: "pending" }).then((left) => left.length === 0, () => false)
+        : false;
+    setOfferPolicy(lastArea);
     // A decision that started a job goes to that job.
     const startedJobId = decided.decision?.startedJobId;
     if (startedJobId) {
@@ -259,6 +267,7 @@ export function QueuePage() {
               {flash}
             </Note>
           ) : null}
+          {flash && offerPolicy ? <PolicyPassOffer projectId={selectedProject} /> : null}
           {filtered ? (
             <Empty title="Nothing matches these filters">
               <p>
@@ -326,6 +335,7 @@ export function QueuePage() {
                 {flash}
               </Note>
             ) : null}
+            {flash && offerPolicy ? <PolicyPassOffer projectId={selectedProject} /> : null}
             {selectedProject && selectedItem ? (
               <ItemReview
                 key={`${selectedProject}/${selectedItem}`}
@@ -342,6 +352,21 @@ export function QueuePage() {
     </div>
   );
 }
+
+/** After the last pending code area is accepted: the areas start at tier 0, and the policy pass proposes their tiers. */
+function PolicyPassOffer({ projectId }: { projectId: string }) {
+  return (
+    <Note tone="info" title="Next: propose tiers">
+      <p>{STARTING_TIER_LINE} Until then agents cannot change the files in them.</p>
+      <Button component={Link} to={`/projects/${projectId}?tab=relearn`} size="xs">
+        Go to the policy pass
+      </Button>{" "}
+      <Link to={`/projects/${projectId}/edit?tab=agents#area-tiers`}>Or set the tiers by hand</Link>
+    </Note>
+  );
+}
+
+const STARTING_TIER_LINE = "An accepted code area starts at tier 0. Tiers are proposed by the policy pass, or set by you under Code area tiers in Edit project.";
 
 function ItemReview({
   projectId,
@@ -603,6 +628,7 @@ function ItemReviewLoaded({
           ) : null}
         </Note>
       ) : null}
+      {(spec || isChange) && codeAreas?.length === 0 ? <NoAreaNote about={spec ? "spec" : "change"} /> : null}
       {card ? <DecisionCardView card={card} overruns={overruns} /> : null}
       {skillLines.map(([phase, line]) => (
         <p key={phase} className="muted">
@@ -743,6 +769,7 @@ function ItemReviewLoaded({
               </div>
             </dl>
           )}
+          <p className="muted">{STARTING_TIER_LINE} The map pass proposes no tiers.</p>
         </section>
       ) : null}
 

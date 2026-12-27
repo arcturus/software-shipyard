@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { checkIncidentActions, incidentMemoryBody, withDraft, withEdit } from "./incident.js";
-import { classifyPaths, matchArea } from "./paths.js";
+import { classifyPaths, matchArea, tierZeroDetail } from "./paths.js";
 import { SKILL_NAME, copySkill, findSkills, hashSkill, skillBody } from "./skills.js";
 import { Yard, trimEnd } from "./store.js";
 import { chatInstructions } from "../jobs/chat.js";
@@ -59,6 +59,7 @@ import {
   countWords,
   guideRoleOf,
   isLoosening,
+  startingTierAreaIds,
   lengthCeiling,
   overrunExcess,
   reviewPassed,
@@ -684,6 +685,9 @@ export class Core implements ShipyardCore {
     const concurrency = input.concurrency !== undefined ? checkConcurrency(input.concurrency) : undefined;
     const schedule = input.schedule !== undefined ? checkSchedule(input.schedule) : undefined;
     const sandbox = input.sandbox !== undefined ? checkSandbox(input.sandbox) : undefined;
+    if (input.gettingStartedHidden !== undefined && typeof input.gettingStartedHidden !== "boolean") {
+      throw new ShipyardError("invalid", "gettingStartedHidden must be true or false.");
+    }
 
     // A project that already has a checkout is never cloned again.
     const cloned = next.repo !== undefined && !this.loadProject(projectId).repo.path ? await this.cloneFor(projectId, next.repo) : undefined;
@@ -714,6 +718,8 @@ export class Core implements ShipyardCore {
         set("schedule", Object.keys(merged).length > 0 ? merged : undefined);
       }
       if (sandbox !== undefined) set("sandbox", sandbox);
+      // Shown is the default, so it is stored as no value.
+      if (input.gettingStartedHidden !== undefined) set("gettingStartedHidden", input.gettingStartedHidden || undefined);
       if (input.mode !== undefined) {
         if (!input.mode || typeof input.mode !== "object") throw new ShipyardError("invalid", "The mode must be an object.");
         set("mode", checkMode({ ...project.mode, ...clean({ storage: input.mode.storage, access: input.mode.access }) }));
@@ -898,7 +904,8 @@ export class Core implements ShipyardCore {
       const target: TierTarget = { type: "code", areaId };
       const area = this.findTarget(policy, target) as CodeArea;
       const from: Tier = area.tierInEffect;
-      if (from === to) return policy;
+      // A chosen 0 on an area still at its starting tier 0 is recorded, so it stops counting as starting.
+      if (from === to && !(to === 0 && startingTierAreaIds(policy, this.allItems(projectId)).includes(areaId))) return policy;
 
       const at = this.iso();
       const reason = isText(note) ? note.trim() : undefined;
@@ -906,7 +913,7 @@ export class Core implements ShipyardCore {
         id: this.newId("q", (id) => this.yard.exists("projects", projectId, "queue", `${id}.md`)),
         projectId,
         kind: "tier",
-        title: `${area.name}: tier ${from} to ${to}`,
+        title: from === to ? `${area.name}: kept at tier ${to}` : `${area.name}: tier ${from} to ${to}`,
         body: reason ?? "Set by the owner on the Edit project page.",
         areaId,
         anchor: { date: at.slice(0, 10) },
@@ -2093,7 +2100,7 @@ export class Core implements ShipyardCore {
     if (files.length === 0) throw new ShipyardError("conflict", `Nothing on ${change.branch} differs from ${baseCommit.slice(0, 12)}, so there is no change left to look at.`);
     const blocked = files.filter((file) => file.tier === 0);
     if (blocked.length > 0) {
-      throw new ShipyardError("forbidden", `The branch touches paths in tier 0 (observe only) areas: ${blocked.map((file) => file.path).join(", ")}.`);
+      throw new ShipyardError("forbidden", `The branch touches paths in tier 0 (observe only) areas: ${this.tierZeroText(project.id, blocked)}`);
     }
     const marked = files.filter((file) => file.status !== "deleted" && hasConflictMarkers(path.join(wt, file.path))).map((file) => file.path);
     if (marked.length > 0) {
@@ -3622,7 +3629,7 @@ export class Core implements ShipyardCore {
       if (blocked.length > 0) {
         throw new ShipyardError(
           "forbidden",
-          `The change touches paths in tier 0 (observe only) areas: ${blocked.map((file) => file.path).join(", ")}.`,
+          `The change touches paths in tier 0 (observe only) areas: ${this.tierZeroText(project.id, blocked, policy)}`,
         );
       }
       const outsideSpec = this.outsideSpec(project.id, work.id, files);
@@ -5061,7 +5068,7 @@ export class Core implements ShipyardCore {
         const why =
           head !== hand.tip
             ? `The worktree moved to ${head.slice(0, 12)} while the checks ran on ${tip}.`
-            : `The branch touches paths that are now in tier 0 (observe only) areas: ${blocked.map((file) => file.path).join(", ")}.`;
+            : `The branch touches paths that are now in tier 0 (observe only) areas: ${this.tierZeroText(project.id, blocked)}`;
         await this.handBackHandResolution(project.id, change, job, why, checked, actor);
         await this.yard.commit(`change.hand-resolution-failed ${project.id}/${work.id}`);
         return change;
@@ -6485,6 +6492,7 @@ export class Core implements ShipyardCore {
         allowedDomains: [...new Set([...shipyard.allowedDomains, ...(project.sandbox?.allowedDomains ?? [])])],
         ...(secrets.length > 0 ? { secrets } : {}),
         policy: this.loadPolicy(project.id),
+        startingTierAreaIds: () => startingTierAreaIds(this.loadPolicy(project.id), this.allItems(project.id)),
         worker: this.worker,
         actor,
         remainingBudgetUsd: () => Math.max(0, job.budgetUsd - job.spentUsd),
@@ -7095,6 +7103,11 @@ export class Core implements ShipyardCore {
     }
 
     return undefined; // drift: nothing beyond the status yet. budget: decideQueueItem starts the new job.
+  }
+
+  /** The areas and paths of a change refused for tier 0 paths, pointing to the policy pass for areas at their starting tier. */
+  private tierZeroText(projectId: string, blocked: ChangedFile[], policy: Policy = this.loadPolicy(projectId)): string {
+    return tierZeroDetail(policy, blocked, startingTierAreaIds(policy, this.allItems(projectId)));
   }
 
   private savePolicy(policy: Policy, at: string): void {

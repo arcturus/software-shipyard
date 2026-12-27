@@ -166,11 +166,16 @@ Then it runs the setup check in the background and prints one line per check: No
 
 ### Your first project
 
-1. Open the printed address and register a project with its GitHub repository. With a GitHub remote, the form offers the repository as a GitHub signal; keep it to have its open issues read. With a GitHub signal, the form also offers a scheduled check, on by default every 5 minutes, and one check runs as soon as the project is added. If that check fails, the project is still added and its page says why.
-2. Run the Relearn map pass, then review the proposed code areas in the queue.
-3. Run the policy pass and accept or change the tier proposed for each area.
-4. Add the project's check commands and switch it from `observe` to `act`.
-5. Open issues become work items at each check, or when you choose **Check GitHub**. Shape one.
+1. Open the printed address and register a project with its GitHub repository. With a GitHub remote, the form offers the repository as a GitHub signal; keep it to have its open issues read. With a GitHub signal, the form also offers a scheduled check, on by default every 5 minutes, and one check runs as soon as the project is added. With a checkout path or a remote, the form also offers **Map the project after registering**, not ticked by default, with a budget (default $3): ticked, the map pass starts once the project is added. If a step after registering fails, the project is still added and its page says why.
+
+The project page then shows a **Getting started** list with the same steps as below, each marked to do, running, waiting for you or done, with a button or link for the next one. Paid steps start only when you press their button. The list goes away once every step is done; you can hide it, and bring it back, under **Edit project**.
+
+2. **Map the project**: run the Relearn map pass. A checkout holding only a README, a licence, `.gitignore` or `.gitattributes` has nothing to map yet, and the step says so. Until an area is confirmed, every file is in no area, so every change is treated as tier 3 and waits for you.
+3. **Review the proposed code areas** in the queue. An accepted area starts at tier 0: agents cannot change its files. The map pass proposes no tiers.
+4. **Propose tiers**: run the policy pass.
+5. **Review the proposed tiers**: accept or change each, or set them by hand under **Code area tiers** in Edit project. Until then the project page counts the areas still at their starting tier 0, and a build that touches one of their files is refused with a pointer to the policy pass. To keep an area at tier 0 on purpose, tick **Keep it at tier 0 on purpose** there.
+6. **Let agents work**: add the project's check commands, consider the sandbox, and switch it from `observe` to `act`.
+7. **Read issues** (with a GitHub signal): open issues become work items at each check, or when you choose **Check GitHub**. Shape one.
 
 Only GitHub signals are read. Jira, Sentry and other signals are recorded only.
 

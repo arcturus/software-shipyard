@@ -198,6 +198,9 @@ describe("relearn-map handler", () => {
     expect(areas[0]?.evidence).toEqual(["src/api/server.ts"]);
     expect(job.spentUsd).toBeCloseTo(0.01);
     expect(summary).toContain("Mapped 2 areas");
+    // The map pass proposes no tiers: the area and the summary say where they come from.
+    expect(areas[0]?.body).toContain("An accepted area starts at tier 0");
+    expect(summary).toContain("Tiers are proposed by the policy pass");
   });
 
   it("marks its task in the transcript and passes every worker message to it", async () => {

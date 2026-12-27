@@ -1,14 +1,12 @@
 import { Button, Group, Select, Table, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import type { CodeArea, Job, JobType, MemoryKind, PendingAutoStart, Policy, Project } from "../../../src/core/types";
+import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
+import { startingTierAreaIds, type CodeArea, type Job, type JobType, type MemoryKind, type PendingAutoStart, type Policy, type Project } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api } from "../api";
 import {
-  BudgetInput,
   Empty,
   ErrorNote,
-  isBudget,
   JobStatusBadge,
   Loading,
   Note,
@@ -17,6 +15,8 @@ import {
   TierLegend,
 } from "../components/ui";
 import { ActivityTable } from "../components/activity";
+import { GettingStarted, MapCostNotes, MAP_PASS_DEFAULT_BUDGET, StartJob } from "../components/getting-started";
+import { gettingStartedSteps, hasNoCode } from "../lib/getting-started";
 import { MetricsPanel } from "../components/metrics";
 import { ProjectChat } from "../components/chat";
 import { WorkTable } from "../components/work";
@@ -54,6 +54,17 @@ export function ProjectPage() {
   const chat = useAsync(() => api.listChat(projectId), [projectId]);
   const work = useAsync(() => api.listWork(projectId), [projectId]);
   const activity = useAsync(() => api.listActivity({ projectId, limit: 10, hideQuiet: true }), [projectId]);
+  // For Getting started and the starting-tier line: every tier item, and the areas waiting for review.
+  const policyItems = useAsync(async () => {
+    const [tiers, areas] = await Promise.all([
+      api.listQueue({ projectId, kind: "tier" }),
+      api.listQueue({ projectId, kind: "area", status: "pending" }),
+    ]);
+    return [...tiers, ...areas];
+  }, [projectId]);
+  // With no code area every tracked file is in no area, so this list tells whether there is code to map.
+  const readCheckout = !!detail.data && detail.data.policy.codeAreas.length === 0 && !!detail.data.project.repo.path;
+  const unmapped = useAsync(async () => (readCheckout ? await api.unmappedFiles(projectId) : undefined), [projectId, readCheckout]);
 
   // While a job runs it adds review items, and it may change the policy and memory.
   // Reload them as its proposals arrive and once more when it finishes.
@@ -63,6 +74,7 @@ export function ProjectPage() {
   const reloadMemory = memory.reload;
   const reloadWork = work.reload;
   const reloadActivity = activity.reload;
+  const reloadPolicyItems = policyItems.reload;
   useEffect(() => {
     if (jobs.data === undefined) return;
     const seen = seenSignature.current;
@@ -73,9 +85,10 @@ export function ProjectPage() {
     void reloadMemory();
     void reloadWork();
     void reloadActivity();
+    void reloadPolicyItems();
     // The sidebar's pending and open-work counts may have changed too.
     window.dispatchEvent(new Event(PENDING_CHANGED_EVENT));
-  }, [projectId, jobSignature, jobs.data, reloadDetail, reloadMemory, reloadWork, reloadActivity]);
+  }, [projectId, jobSignature, jobs.data, reloadDetail, reloadMemory, reloadWork, reloadActivity, reloadPolicyItems]);
 
   if (detail.error) {
     return (
@@ -107,6 +120,12 @@ export function ProjectPage() {
   const closedWork = (work.data ?? []).length - openWork.length;
   const githubSignals = project.signals.filter((sig) => sig.kind === "github");
   const pendingTierAreas = policy.codeAreas.length;
+  const startingCount = policyItems.data ? startingTierAreaIds(policy, policyItems.data).length : 0;
+  const steps =
+    policyItems.data && jobs.data && (!readCheckout || unmapped.data || unmapped.error)
+      ? gettingStartedSteps({ project, policy, jobs: jobs.data, items: policyItems.data, noCode: hasNoCode(unmapped.data) })
+      : undefined;
+  const showSteps = !project.gettingStartedHidden && steps !== undefined && steps.some((step) => step.state !== "done");
 
   return (
     <div className="page">
@@ -146,6 +165,22 @@ export function ProjectPage() {
           </Button>
         </div>
       </div>
+
+      {policyItems.data ? <MapCostNotes project={project} areaCount={policy.codeAreas.length} startingCount={startingCount} /> : null}
+      {showSteps ? (
+        <GettingStarted
+          project={project}
+          areaCount={policy.codeAreas.length}
+          steps={steps}
+          activeJobs={activeJobs}
+          blockerOf={blockerOf}
+          onStarted={() => void jobs.reload()}
+          onHide={async () => {
+            await api.updateProject(project.id, { gettingStartedHidden: true });
+            await detail.reload();
+          }}
+        />
+      ) : null}
 
       <Tabs value={tab} onChange={(value) => setTab(value ?? "work")} mt="xl">
         <Tabs.List mb="md">
@@ -258,7 +293,7 @@ export function ProjectPage() {
               title="Map pass"
               help="Proposes the code areas and one system map entry per area."
               button="Start the map pass"
-              defaultBudget="3"
+              defaultBudget={MAP_PASS_DEFAULT_BUDGET}
               disabledReason={blockerOf("relearn-map") ? "A map pass is already running." : undefined}
               onStarted={() => void jobs.reload()}
             />
@@ -660,70 +695,6 @@ function Definition({ project }: { project: Project }) {
         <dd>{formatDateTime(project.createdAt)}</dd>
       </div>
     </dl>
-  );
-}
-
-function StartJob({
-  project,
-  type,
-  title,
-  help,
-  button,
-  defaultBudget,
-  disabledReason,
-  onStarted,
-}: {
-  project: Project;
-  type: JobType;
-  title: string;
-  help: string;
-  button: string;
-  defaultBudget: string;
-  /** When set, the pass can't run yet and this explains why. */
-  disabledReason?: string;
-  onStarted: () => void;
-}) {
-  const navigate = useNavigate();
-  const [budget, setBudget] = useState(defaultBudget);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<Error | undefined>(undefined);
-
-  const amount = Number(budget);
-  const valid = isBudget(budget);
-
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    if (!valid || disabledReason) return;
-    setBusy(true);
-    setError(undefined);
-    try {
-      const job = await api.startJob(project.id, { type, budgetUsd: amount });
-      onStarted();
-      navigate(`/projects/${project.id}/jobs/${job.id}`);
-    } catch (e) {
-      setError(e instanceof Error ? e : new Error(String(e)));
-      setBusy(false);
-    }
-  }
-
-  return (
-    <form className="start-job" onSubmit={submit}>
-      <div className="start-job-text">
-        <strong>{title}</strong>
-        <span className="field-hint">{help}</span>
-        {disabledReason ? <span className="start-job-blocked">{disabledReason}</span> : null}
-      </div>
-      <BudgetInput
-        value={budget}
-        onChange={setBudget}
-        disabled={!!disabledReason}
-        title="The job stops when it reaches this amount and asks you whether to continue."
-      />
-      <Button type="submit" disabled={busy || !valid || !!disabledReason}>
-        {busy ? "Starting…" : button}
-      </Button>
-      {error ? <ErrorNote error={error} /> : null}
-    </form>
   );
 }
 

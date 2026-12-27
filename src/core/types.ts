@@ -89,6 +89,8 @@ export interface Project {
   guides?: ProjectGuides;
   /** A sandboxed shell for build and revise agents. Owner only. Absent means off. */
   sandbox?: SandboxSettings;
+  /** The owner hid the project page's Getting started list. Owner only. Absent means shown. */
+  gettingStartedHidden?: boolean;
   /** How the project entered: shape (new) or relearn (existing). */
   entry: "shape" | "relearn";
   createdAt: string;
@@ -373,6 +375,8 @@ export interface UpdateProjectInput {
   schedule?: ScheduleSettings;
   /** Replaces the stored sandbox setting. */
   sandbox?: SandboxSettings;
+  /** Hides (true) or shows (false) the Getting started list. */
+  gettingStartedHidden?: boolean;
 }
 
 /** The range of `Project.concurrency`. */
@@ -446,6 +450,32 @@ export const OWNER_ONLY_KINDS: readonly ReviewKind[] = ["area", "tier", "spec", 
 
 export type KnowledgeKind = MemoryKind | "drift";
 export type KnowledgeTier = 1 | 2 | 3;
+
+/**
+ * The code areas still at their starting tier 0: at tier 0, with no accepted `tier` item targeting
+ * them. An owner who keeps such an area at tier 0 on purpose records one through `setAreaTier`, so a
+ * chosen 0 does not count.
+ */
+export function startingTierAreaIds(policy: Policy, items: readonly QueueItem[]): string[] {
+  const decided = new Set<string>();
+  for (const item of items) {
+    if (item.kind !== "tier" || item.status !== "accepted") continue;
+    const target = (item.payload as Partial<TierPayload> | undefined)?.target;
+    if (target?.type === "code") decided.add(target.areaId);
+  }
+  return policy.codeAreas.filter((area) => area.tierInEffect === 0 && !decided.has(area.id)).map((area) => area.id);
+}
+
+/**
+ * The "no code" rule of the Getting started list: a tracked file at the repository root matching
+ * `README*`, `LICENSE*`, `LICENCE*` or `COPYING*` (case as written), `.gitignore` or `.gitattributes`,
+ * or anything under `.git/`. A checkout whose tracked files all match has nothing to map.
+ */
+export function isNoCodePath(repoPath: string): boolean {
+  if (repoPath.startsWith(".git/")) return true;
+  if (repoPath.includes("/")) return false;
+  return /^(README|LICENSE|LICENCE|COPYING)/.test(repoPath) || repoPath === ".gitignore" || repoPath === ".gitattributes";
+}
 
 export interface CodeArea {
   id: string;
@@ -2087,6 +2117,8 @@ export interface JobContext {
    */
   allowedDomains: string[];
   policy: Policy;
+  /** The code areas still at their starting tier 0 (see `startingTierAreaIds`), read when called. */
+  startingTierAreaIds?(): string[];
   worker: Worker;
   /** Actor to use for anything the job proposes. */
   actor: Actor;
