@@ -145,6 +145,17 @@ async function waitForJob(jobId: string): Promise<Job> {
   throw new Error("job did not finish");
 }
 
+/** Waits until no job of the project holds its slot: a job frees it only after its status is saved and its chain continued. */
+async function slotFree(core: ShipyardCore, projectId: string, limitMs = 15_000): Promise<void> {
+  const active = (core as unknown as { active: Map<string, { job: Job }> }).active;
+  const holders = () => [...active.values()].filter((running) => running.job.projectId === projectId).map((running) => running.job.id);
+  const start = Date.now();
+  while (holders().length > 0) {
+    if (Date.now() - start > limitMs) throw new Error(`project ${projectId} still holds a job slot (${holders().join(", ")}) after ${limitMs} ms`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 beforeEach(async () => {
   yardPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-yard-")), "yard");
   repoPath = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-repo-"));
@@ -3699,8 +3710,7 @@ describe("a change whose target moved after it reached a person", () => {
     await core.startJob({ projectId: "ship", type: "build", budgetUsd: 5, params: { workItemId: work.id } }, owner);
     const change = await stopped(work.id);
     expect(change.next).toBe("decision");
-    // The ended merge job gives up the project's slot just after the change reaches a person.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await slotFree(core, "ship");
     return { workItemId: work.id, itemId: change.itemId!, head: change.headCommit };
   }
 
@@ -3925,8 +3935,7 @@ describe("the branch state of a change waiting for a decision", () => {
     await core.startJob({ projectId: "ship", type: "build", budgetUsd: 5, params: { workItemId: work.id } }, owner);
     const change = await stopped(work.id);
     expect(change.next).toBe("decision");
-    // The ended merge job gives up the project's slot just after the change reaches a person.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await slotFree(core, "ship");
     return { workItemId: work.id, itemId: change.itemId!, head: change.headCommit, branch: change.branch };
   }
 
@@ -4301,8 +4310,7 @@ describe("I resolved it by hand", () => {
     await core.startJob({ projectId: "ship", type: "build", budgetUsd: 5, params: { workItemId: work.id } }, owner);
     const change = await stopped(work.id);
     expect(change.next).toBe("decision");
-    // The ended merge job gives up the project's slot just after the change reaches a person.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await slotFree(core, "ship");
     return { workItemId: work.id, itemId: change.itemId!, head: change.headCommit, worktree: path.join(yard(), ".state", "worktrees", "ship", work.id) };
   }
 
@@ -4525,6 +4533,28 @@ describe("I resolved it by hand", () => {
     expect(git(["rev-parse", "HEAD"], worktree)).toBe(local);
     expect(await changeOf(workItemId)).toEqual(before);
     expect((await core.getQueueItem("ship", itemId)).status).toBe("pending");
+  }, 30_000);
+
+  it("waits for the last job to give up the project's slot, even when it lets go 500 ms after the change reaches a person", async () => {
+    await useHost();
+    // The last job of the chain keeps the project's slot 500 ms after the change reaches a person, as on a slow runner.
+    // Earlier jobs are not delayed: the next task cannot start while the one before still holds the work item.
+    const late = core as unknown as { afterChainJob: (job: Job, project: Project) => Promise<void> };
+    const original = late.afterChainJob.bind(core);
+    vi.spyOn(late, "afterChainJob").mockImplementation(async (job, project) => {
+      await original(job, project);
+      if ((await changeOf(String(job.params?.workItemId))).next === "decision") await new Promise((resolve) => setTimeout(resolve, 500));
+    });
+    const { workItemId, itemId, head, worktree } = await pending();
+    const local = commitByHand(worktree, "docs/local.md", "local\n", "Local fix");
+
+    const ahead = await refusal(core.resolvedByHand("ship", itemId, owner));
+    expect(ahead.code).toBe("conflict");
+    expect(ahead.message).not.toMatch(/already has a job/);
+    expect(ahead.message).toMatch(/ahead of GitHub/);
+    expect(ahead.message).toContain(local.slice(0, 12));
+    expect(ahead.message).toContain(head.slice(0, 12));
+    expect((await changeOf(workItemId)).next).toBe("decision");
   }, 30_000);
 
   it("reads the branch state from GitHub: changed outside when the pull request's branch has a commit made there, unknown when GitHub cannot be read", async () => {
@@ -6156,8 +6186,7 @@ describe("why a change whose files are all tier 1 waits", () => {
     };
     const { change, item } = await built();
     expect(reasonsOf(item)!.map((reason) => reason.code)).toEqual(["not-reviewed"]);
-    // The ended merge job gives up the project's slot just after the change reaches a person.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await slotFree(core, "ship");
     return { workItemId: change.workItemId, itemId: item.id, worktree: path.join(yard(), ".state", "worktrees", "ship", change.workItemId) };
   }
 
