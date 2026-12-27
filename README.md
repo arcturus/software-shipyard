@@ -139,6 +139,7 @@ Tightening a tier needs no approval and applies at once. Loosening one always ne
 ### Prerequisites
 
 - [Node.js](https://nodejs.org) 22 or later
+- Linux x64 (tried). macOS (x64, ARM64) and Linux ARM64 are expected to work but have not been tried. Windows is not supported.
 - A working [Claude Code](https://claude.com/claude-code) login (the worker uses the Claude Agent SDK)
 - The [GitHub CLI](https://cli.github.com) (`gh`), logged in, to read issues and open pull requests
 - For the sandbox, on Linux: `sudo apt install bubblewrap socat ripgrep`

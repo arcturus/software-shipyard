@@ -1,5 +1,5 @@
 # The kit only: the yard and its tokens live on the /data volume, never in the image.
-# Only linux/amd64 is built and tested (package.json pins an x64 rolldown binding).
+# Only linux/amd64 is built and tested.
 
 FROM node:22 AS build
 WORKDIR /app
