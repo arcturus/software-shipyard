@@ -44,7 +44,6 @@ import { ProjectPage } from "./pages/ProjectPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { ProjectEditPage } from "./pages/ProjectEditPage";
 import { QueuePage } from "./pages/QueuePage";
-import { SetupPage } from "./pages/SetupPage";
 import { ShipyardSettingsPage } from "./pages/ShipyardSettingsPage";
 import { WorkItemPage } from "./pages/WorkItemPage";
 import { WorkNewPage } from "./pages/WorkNewPage";
@@ -88,7 +87,7 @@ export function App() {
         <Route path="/guides" element={<GuidesPage />} />
         <Route path="/guides/items/:itemId" element={<GuideItemPage />} />
         <Route path="/settings" element={<ShipyardSettingsPage />} />
-        <Route path="/setup" element={<SetupPage />} />
+        <Route path="/setup" element={<Navigate to="/settings?tab=setup" replace />} />
         {/* Paths from before the app was split by project. */}
         <Route path="/queue" element={<OldPathRedirect page="queue" />} />
         <Route path="/queue/:projectId/:itemId" element={<OldPathRedirect page="queue" />} />
@@ -290,7 +289,6 @@ function SidebarFrame({ label, onSignOut, children }: { label: string; onSignOut
       </AppShell.Section>
       <AppShell.Section grow>{children}</AppShell.Section>
       <AppShell.Section className="sidebar-foot">
-        <SideLink to="/setup" label="Setup" />
         <SideLink to="/settings" label="Settings" left={<GearIcon />} />
         <Stack mt="xs" gap={6} align="flex-start">
           <ColorSchemeSwitch />

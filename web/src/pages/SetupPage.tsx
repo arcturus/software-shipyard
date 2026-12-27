@@ -1,13 +1,14 @@
-import { Button } from "@mantine/core";
+import { Button, Group } from "@mantine/core";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api";
 import { SETUP_CHANGED_EVENT, SetupList } from "../components/setup";
-import { Empty, ErrorNote, Loading, PageHeader } from "../components/ui";
+import { Empty, ErrorNote, Loading } from "../components/ui";
 import { formatDateTime } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 
-export function SetupPage() {
+/** The Setup tab of the settings page. */
+export function SetupPanel() {
   const setup = useAsync(() => api.getSetup(), []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
@@ -28,17 +29,16 @@ export function SetupPage() {
 
   const report = setup.data;
   return (
-    <div className="page narrow">
-      <PageHeader
-        crumbs={[<Link to="/">Projects</Link>]}
-        title="Setup"
-        lead="Whether this machine has what the shipyard needs: the tools, the GitHub login and the Claude login. The results are kept in the server's memory only."
-        actions={
-          <Button onClick={() => void checkAgain()} loading={busy}>
-            Check again
-          </Button>
-        }
-      />
+    <div>
+      <p className="field-hint">
+        Whether this machine has what the shipyard needs: the tools, the GitHub login and the Claude login. The results are
+        kept in the server's memory only.
+      </p>
+      <Group mb="md">
+        <Button onClick={() => void checkAgain()} loading={busy}>
+          Check again
+        </Button>
+      </Group>
       {setup.error ? <ErrorNote error={setup.error} onRetry={() => void setup.reload()} /> : null}
       {error ? <ErrorNote error={error} /> : null}
       {!report && !setup.error ? <Loading what="Loading the setup check" /> : null}

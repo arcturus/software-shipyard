@@ -50,7 +50,7 @@ export function SetupBanner() {
   return (
     <Note tone="warn" role="status" className="setup-banner" title="The shipyard is not fully set up">
       <p>
-        Missing: {missing.map((c) => c.name).join(", ")}. <Link to="/setup">Open the Setup page</Link> to see what to do.
+        Missing: {missing.map((c) => c.name).join(", ")}. <Link to="/settings?tab=setup">Open Settings → Setup</Link> to see what to do.
       </p>
     </Note>
   );
