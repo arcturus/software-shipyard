@@ -185,6 +185,7 @@ class FakeHost implements ChangeHost {
 async function withHost(): Promise<FakeHost> {
   host = new FakeHost();
   host.remote.set("main", git(["rev-parse", "main"]));
+  await shutdownCore(core);
   core = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers, changeHost: host });
   await core.updateProject("ship", { repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" } }, owner);
   return host;
@@ -1378,6 +1379,7 @@ describe("the change's budget and held tasks", () => {
       await gate;
       return usual(ctx);
     };
+    let reopened: ShipyardCore | undefined;
     try {
       run = async (ctx) => {
         const workspace = await ctx.openWorkspace(workItemId);
@@ -1393,13 +1395,13 @@ describe("the change's budget and held tasks", () => {
         if (review && review.spentUsd > 0) break;
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      const reopened = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers });
+      reopened = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers });
       const change = (await reopened.getWorkItem("ship", workItemId)).change!;
       expect(change.next).toBe("review");
       expect(change.held).toMatch(/interrupted by a restart/);
       expect(change.spentUsd).toBeCloseTo(0.2);
-      await shutdownCore(reopened);
     } finally {
+      if (reopened) await shutdownCore(reopened);
       release();
       reviewHandler.run = usual;
       await settle().catch(() => undefined);

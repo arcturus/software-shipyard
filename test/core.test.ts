@@ -2210,6 +2210,7 @@ describe("automation", () => {
     fs.writeFileSync(path.join(repoPath, "readme.md"), "# Readme\n");
     repoGit(["add", "-A"]);
     repoGit(["commit", "-q", "-m", "first"]);
+    await shutdownCore(core);
     core = await createCore({ yardPath, worker: fakeWorker, handlers: [handler, shapeHandler, policyHandler, intakeHandler, buildHandler] });
     await makeProject();
   });
