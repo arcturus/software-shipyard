@@ -785,6 +785,15 @@ export function createStubCore(): StubCore {
       job.status = "cancelled";
       return job;
     },
+    async cancelChain(jobId, actor) {
+      record("cancelChain", jobId, actor);
+      ownerOnly(actor);
+      const job = jobs.find((j) => j.id === jobId);
+      if (!job) throw new ShipyardError("not_found", `Job "${jobId}" not found.`);
+      if (job.chain?.state !== "pending" && job.chain?.state !== "due") throw new ShipyardError("conflict", `Job ${jobId} has no pending policy chain.`);
+      job.chain = { ...job.chain, state: "cancelled" };
+      return job;
+    },
     async sendChat(projectId, message, actor, onEvent) {
       record("sendChat", projectId, message, actor);
       ownerOnly(actor);

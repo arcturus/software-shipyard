@@ -567,6 +567,7 @@ export function createApp(options: AppOptions): Hono {
   });
 
   api.post("/jobs/:jobId/cancel", async (c) => c.json({ job: await core.cancelJob(c.req.param("jobId"), OWNER) }));
+  api.post("/jobs/:jobId/cancel-chain", async (c) => c.json({ job: await core.cancelChain(c.req.param("jobId"), OWNER) }));
 
   api.get("/activity", async (c) => {
     const filter = parse(activityQuerySchema, query(c, "projectId", "limit", "hideQuiet", "offset"));

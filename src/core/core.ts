@@ -131,6 +131,7 @@ import {
   type OutsideCommit,
   type PendingAutoStart,
   type Permission,
+  type PolicyChain,
   type Policy,
   type UnmappedFiles,
   type Project,
@@ -433,6 +434,10 @@ export class Core implements ShipyardCore {
       for (const turn of this.storedTurns(file.slice(0, -6))) {
         if (turn.status === "running") this.saveTurn({ ...turn, status: "failed", error: "The server restarted", finishedAt: this.iso() });
       }
+    }
+    // A policy chain that was due when the server stopped starts once its project is free.
+    for (const file of this.yard.list(".state", "chains")) {
+      if (file.endsWith(".json")) await this.startPending(file.slice(0, -5));
     }
     this.startScheduleTimer();
   }
@@ -1456,6 +1461,7 @@ export class Core implements ShipyardCore {
             }
           }
         }
+        if (item.kind === "area" && item.jobId) await this.advanceChain(projectId, item.jobId);
         return item;
       }
 
@@ -1589,6 +1595,7 @@ export class Core implements ShipyardCore {
           started = await this.requestAutoStart(project, "build", (accepted.payload as SpecPayload).workItemId, "buildOnSpecAccepted");
         }
       }
+      if (accepted.kind === "area" && accepted.jobId) await this.advanceChain(projectId, accepted.jobId);
       if (started && accepted.decision) {
         // Bookkeeping only: lets the front ends go to the job this decision started.
         accepted.decision = { ...accepted.decision, startedJobId: started.id };
@@ -5322,9 +5329,16 @@ export class Core implements ShipyardCore {
   async startJob(input: StartJobInput, actor: Actor): Promise<Job> {
     // Adopting commits no shipyard agent wrote is the owner's call: no agent starts it, through MCP or otherwise.
     if (input && typeof input === "object" && input.type === "adopt") ownerOnly(actor, "start the adopt task");
-    const { project, handler, input: checked } = this.checkJobInput(input);
-    const job = await this.yard.exclusive(() => this.createJob(project, checked, actor));
-    const snapshot = structuredClone(job);
+    const { project, handler, input: checked, thenPolicy } = this.checkJobInput(input, { ownerChain: actor.kind === "human" && actor.via === "web" });
+    const job = await this.yard.exclusive(async () => {
+      const created = await this.createJob(project, checked, actor, thenPolicy ? { detail: `then the policy pass, budget $${thenPolicy.budgetUsd}` } : {});
+      if (thenPolicy) {
+        const chain: PolicyChain = { mapJobId: created.id, projectId: project.id, budgetUsd: thenPolicy.budgetUsd, state: "pending", requestedAt: created.createdAt };
+        this.saveChains(project.id, [...this.loadChains(project.id), chain]);
+      }
+      return created;
+    });
+    const snapshot = this.withChain(structuredClone(job));
     this.schedule(job, project, handler);
     return snapshot;
   }
@@ -5333,12 +5347,13 @@ export class Core implements ShipyardCore {
    * Validates a job request without starting anything, and settles its budget. `shapeFrom` is the
    * status a shape job's work item must be in: `new`, except for a redraft, which checks it while
    * the item is still in `spec-review` and moves it to `new` itself. `ownerReshape` allows a shape
-   * job's `params.reshape`, which only the owner may write.
+   * job's `params.reshape`, which only the owner may write. `ownerChain` allows a map pass's
+   * `params.thenPolicy`, which only the owner may write: it is returned apart, not in `params`.
    */
   private checkJobInput(
     input: StartJobInput,
-    options: { shapeFrom?: WorkStatus; ownerReshape?: boolean } = {},
-  ): { project: Project; handler: JobHandler; input: CheckedJobInput } {
+    options: { shapeFrom?: WorkStatus; ownerReshape?: boolean; ownerChain?: boolean } = {},
+  ): { project: Project; handler: JobHandler; input: CheckedJobInput; thenPolicy?: { budgetUsd: number } } {
     if (!input || typeof input !== "object") throw new ShipyardError("invalid", "A job definition is required.");
     const project = this.loadProject(input.projectId);
     const handler = this.handlers.get(input.type);
@@ -5414,7 +5429,26 @@ export class Core implements ShipyardCore {
         throw new ShipyardError("conflict", `The ${input.type} task cannot run now for work item ${workItemId}. What comes next is ${next}.`);
       }
     }
-    return { project, handler, input: clean({ projectId: project.id, type: input.type, budgetUsd, params: input.params }) };
+    let params = input.params;
+    let thenPolicy: { budgetUsd: number } | undefined;
+    if (params?.thenPolicy !== undefined) {
+      if (input.type !== "relearn-map") throw new ShipyardError("invalid", "Only a relearn-map job can take params.thenPolicy.");
+      // A second paid job starts only on the owner's own choice: nothing an agent starts may chain one.
+      if (!options.ownerChain) throw new ShipyardError("forbidden", "Only the owner can have the policy pass follow the map pass, in the web app.");
+      const budget = (params.thenPolicy as { budgetUsd?: unknown } | null)?.budgetUsd;
+      if (typeof budget !== "number" || !Number.isFinite(budget) || budget <= 0) {
+        throw new ShipyardError("invalid", "params.thenPolicy.budgetUsd must be a number of US dollars greater than 0.");
+      }
+      thenPolicy = { budgetUsd: budget };
+      const { thenPolicy: _chain, ...rest } = params;
+      params = Object.keys(rest).length > 0 ? rest : undefined;
+    }
+    return {
+      project,
+      handler,
+      input: clean({ projectId: project.id, type: input.type, budgetUsd, params }),
+      ...(thenPolicy ? { thenPolicy } : {}),
+    };
   }
 
   /**
@@ -5597,6 +5631,12 @@ export class Core implements ShipyardCore {
           }
         }
         this.savePending(projectId, kept);
+        for (const chain of this.loadChains(projectId)) {
+          if (chain.state !== "due") continue;
+          if (this.projectBusy(projectId)) break;
+          const start = await this.startChain(chain);
+          if (start) starts.push(start);
+        }
       });
       for (const start of starts) this.schedule(start.job, start.project, start.handler);
     } catch (error) {
@@ -5643,6 +5683,141 @@ export class Core implements ShipyardCore {
   private savePending(projectId: string, list: PendingAutoStart[]): void {
     if (list.length === 0) this.yard.remove(".state", "automation", `${projectId}.json`);
     else this.yard.writeJson(list, ".state", "automation", `${projectId}.json`);
+  }
+
+  // ----------------------------------------------------------- policy chain
+
+  /**
+   * Moves a map pass's policy chain on, after one of its areas was decided or it ended. Acts only
+   * on a pending chain of a finished map pass whose areas are all decided. Call only while holding
+   * the yard's lock, after the action that triggered it was committed. Never throws: that action
+   * stands whatever happens here.
+   */
+  private async advanceChain(projectId: string, mapJobId: string): Promise<void> {
+    try {
+      const chain = this.loadChains(projectId).find((one) => one.mapJobId === mapJobId);
+      if (!chain || chain.state !== "pending") return;
+      const job = await this.getJob(mapJobId);
+      if (!TERMINAL.includes(job.status)) return;
+      if (job.status === "failed" || job.status === "cancelled") {
+        await this.skipChain(chain, `the map pass ${job.status === "failed" ? "failed" : "was cancelled"}`);
+        return;
+      }
+      const areas = job.itemIds.flatMap((id) => {
+        if (!this.yard.exists("projects", projectId, "queue", `${id}.md`)) return [];
+        const item = this.readItem(projectId, id);
+        return item.kind === "area" ? [item] : [];
+      });
+      if (areas.length === 0) {
+        await this.skipChain(chain, "the map pass proposed no code area");
+        return;
+      }
+      if (areas.some((item) => item.status === "pending")) return;
+      if (this.loadPolicy(projectId).codeAreas.length === 0) {
+        await this.skipChain(chain, "every code area the map pass proposed was rejected, and the project has no confirmed code area");
+        return;
+      }
+      chain.state = "due";
+      this.saveChain(chain);
+      const start = await this.startChain(chain, true);
+      if (start) this.schedule(start.job, start.project, start.handler);
+    } catch (error) {
+      console.warn(`shipyard: could not move on the policy chain of ${mapJobId}: ${errorText(error)}`);
+    }
+  }
+
+  /**
+   * Starts the policy pass of a due chain when the project has a free slot; otherwise it stays due
+   * (logged as waiting when `announceWait`). A policy pass already running, or a start that cannot
+   * run, skips it. Returns the job to schedule. Call only while holding the yard's lock. Never throws.
+   */
+  private async startChain(chain: PolicyChain, announceWait = false): Promise<{ job: Job; project: Project; handler: JobHandler } | undefined> {
+    const { projectId, mapJobId } = chain;
+    try {
+      const running = [...this.active.values()].find(
+        (one) => one.job.projectId === projectId && one.job.type === "relearn-policy" && !TERMINAL.includes(one.job.status),
+      );
+      if (running) {
+        await this.skipChain(chain, `a policy pass is already running (${running.job.id})`);
+        return undefined;
+      }
+      const checked = this.checkJobInput({ projectId, type: "relearn-policy", budgetUsd: chain.budgetUsd, params: { followsJobId: mapJobId } });
+      if (this.projectBusy(projectId, checked.input)) {
+        if (announceWait) {
+          this.record({
+            actor: AUTOMATION_ACTOR,
+            projectId,
+            action: "automation.waiting",
+            subject: mapJobId,
+            ref: { type: "job", id: mapJobId },
+            detail: `relearn-policy waits for the project to be free (after the map pass ${mapJobId}, budget $${chain.budgetUsd})`,
+          });
+          await this.yard.commit(`automation.waiting ${projectId}/${mapJobId} relearn-policy`);
+        }
+        return undefined;
+      }
+      const job = await this.createJob(checked.project, checked.input, AUTOMATION_ACTOR, {
+        detail: `started on the owner's choice when starting the map pass ${mapJobId}`,
+      });
+      chain.state = "started";
+      chain.policyJobId = job.id;
+      this.saveChain(chain);
+      return { job, project: checked.project, handler: checked.handler };
+    } catch (error) {
+      await this.skipChain(chain, errorText(error));
+      return undefined;
+    }
+  }
+
+  /** Marks the chain skipped and logs why. Call only while holding the yard's lock. Never throws. */
+  private async skipChain(chain: PolicyChain, reason: string): Promise<void> {
+    try {
+      chain.state = "skipped";
+      chain.reason = reason;
+      this.saveChain(chain);
+      this.record({
+        actor: AUTOMATION_ACTOR,
+        projectId: chain.projectId,
+        action: "automation.skipped",
+        subject: chain.mapJobId,
+        ref: { type: "job", id: chain.mapJobId },
+        detail: `relearn-policy was not started after the map pass ${chain.mapJobId}: ${reason}`,
+      });
+      await this.yard.commit(`automation.skipped ${chain.projectId}/${chain.mapJobId} relearn-policy`);
+    } catch (error) {
+      console.warn(`shipyard: could not skip the policy chain of ${chain.mapJobId}: ${errorText(error)}`);
+    }
+  }
+
+  /** The project's policy chains, oldest first. Job state, kept under `.state/`. */
+  private loadChains(projectId: string): PolicyChain[] {
+    if (!this.yard.exists(".state", "chains", `${projectId}.json`)) return [];
+    try {
+      const list = this.yard.readJson<PolicyChain[]>(".state", "chains", `${projectId}.json`);
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private saveChains(projectId: string, list: PolicyChain[]): void {
+    if (list.length === 0) this.yard.remove(".state", "chains", `${projectId}.json`);
+    else this.yard.writeJson(list, ".state", "chains", `${projectId}.json`);
+  }
+
+  private saveChain(chain: PolicyChain): void {
+    this.saveChains(
+      chain.projectId,
+      this.loadChains(chain.projectId).map((one) => (one.mapJobId === chain.mapJobId ? chain : one)),
+    );
+  }
+
+  /** The job with its policy chain shown, if it has one. `chains` are its project's, when already loaded. */
+  private withChain(job: Job, chains?: PolicyChain[]): Job {
+    if (job.type !== "relearn-map") return job;
+    const chain = (chains ?? this.loadChains(job.projectId)).find((one) => one.mapJobId === job.id);
+    if (!chain) return job;
+    return { ...job, chain: clean({ budgetUsd: chain.budgetUsd, state: chain.state, policyJobId: chain.policyJobId, reason: chain.reason }) };
   }
 
   /** Stores a queued job and takes the project's slot. Call only while holding the yard's lock. */
@@ -5722,22 +5897,24 @@ export class Core implements ShipyardCore {
 
   async getJob(jobId: string): Promise<Job> {
     const running = this.active.get(jobId);
-    if (running) return structuredClone(running.job);
+    if (running) return this.withChain(structuredClone(running.job));
     if (!/^[a-z0-9-]+$/.test(jobId) || !this.yard.exists(".state", "jobs", `${jobId}.json`)) {
       throw new ShipyardError("not_found", `No job "${jobId}".`);
     }
-    return this.yard.readJson<Job>(".state", "jobs", `${jobId}.json`);
+    return this.withChain(this.yard.readJson<Job>(".state", "jobs", `${jobId}.json`));
   }
 
   async listJobs(filter: { projectId?: string } = {}): Promise<Job[]> {
     const jobs: Job[] = [];
+    const chains = new Map<string, PolicyChain[]>();
     for (const file of this.yard.list(".state", "jobs")) {
       if (!file.endsWith(".json")) continue;
       const id = file.slice(0, -5);
       const running = this.active.get(id);
       const job = running ? structuredClone(running.job) : this.yard.readJson<Job>(".state", "jobs", file);
       if (filter.projectId && job.projectId !== filter.projectId) continue;
-      jobs.push(job);
+      if (job.type === "relearn-map" && !chains.has(job.projectId)) chains.set(job.projectId, this.loadChains(job.projectId));
+      jobs.push(job.type === "relearn-map" ? this.withChain(job, chains.get(job.projectId)) : job);
     }
     return jobs.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
   }
@@ -5789,6 +5966,30 @@ export class Core implements ShipyardCore {
       this.record({ actor, projectId: job.projectId, action: "job.cancelled", subject: job.id, ref: { type: "job", id: job.id } });
       await this.yard.commit(`job.cancelled ${job.projectId}/${job.id} by ${describe(actor)}`);
       return structuredClone(job);
+    });
+  }
+
+  async cancelChain(jobId: string, actor: Actor): Promise<Job> {
+    ownerOnly(actor, "cancel the policy pass that follows a map pass");
+    const existing = await this.getJob(jobId);
+    return this.yard.exclusive(async () => {
+      const chain = this.loadChains(existing.projectId).find((one) => one.mapJobId === jobId);
+      if (!chain) throw new ShipyardError("conflict", `Job ${jobId} starts no policy pass after it.`);
+      if (chain.state !== "pending" && chain.state !== "due") {
+        throw new ShipyardError("conflict", `The policy pass after job ${jobId} was already ${chain.state}.`);
+      }
+      chain.state = "cancelled";
+      this.saveChain(chain);
+      this.record({
+        actor,
+        projectId: chain.projectId,
+        action: "automation.cancelled",
+        subject: jobId,
+        ref: { type: "job", id: jobId },
+        detail: `relearn-policy will not start after the map pass ${jobId}`,
+      });
+      await this.yard.commit(`automation.cancelled ${chain.projectId}/${jobId} relearn-policy by ${describe(actor)}`);
+      return this.getJob(jobId);
     });
   }
 
@@ -6688,6 +6889,10 @@ export class Core implements ShipyardCore {
         }
       }
       await this.finishJob(job, outcome.status, outcome);
+      if (job.type === "relearn-map") {
+        // Its slot is still taken here: a due chain starts from startPending below.
+        await this.yard.exclusive(() => this.advanceChain(job.projectId, job.id));
+      }
       if (CHAIN_TYPES.includes(job.type)) {
         try {
           await this.afterChainJob(job, project);

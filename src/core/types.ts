@@ -235,6 +235,30 @@ export interface PendingAutoStart {
   workCreatedAt: string;
 }
 
+/**
+ * The owner's choice, made in the web app when starting a map pass (`params.thenPolicy`), to start
+ * the policy pass by itself once every `area` item the map pass proposed is decided and the
+ * project has at least one code area. Kept as job state in `.state/chains/<projectId>.json`, not
+ * in the job record; `getJob` and `listJobs` show it on the map pass as `Job.chain`.
+ * - pending: the map pass still runs, or some of its areas are still pending.
+ * - due: the policy pass should start, and waits for a free slot of the project.
+ * - started: `policyJobId` was started, by `{ kind: "system", id: "automation", via: "job" }`.
+ * - skipped: nothing was started, and `reason` says why (also in the activity list).
+ * - cancelled: the owner cancelled it before it started.
+ */
+export interface PolicyChain {
+  mapJobId: string;
+  projectId: string;
+  /** The policy pass's budget, chosen by the owner when the map pass was started. */
+  budgetUsd: number;
+  state: PolicyChainState;
+  policyJobId?: string;
+  reason?: string;
+  requestedAt: string;
+}
+
+export type PolicyChainState = "pending" | "due" | "started" | "skipped" | "cancelled";
+
 export interface CreateProjectInput {
   id: string;
   name: string;
@@ -1567,8 +1591,11 @@ export interface IssueReread {
 // -------------------------------------------------------------------- jobs
 
 /**
- * relearn-map: propose code areas and a system map (worker, needs a checkout).
- * relearn-policy: propose a tier for each confirmed code area (worker, needs a checkout).
+ * relearn-map: propose code areas and a system map (worker, needs a checkout). params:
+ *   { thenPolicy?: { budgetUsd } } starts the policy pass by itself after its areas are decided
+ *   (see `PolicyChain`); only the owner in the web app may set it, and it is not kept in `params`.
+ * relearn-policy: propose a tier for each confirmed code area (worker, needs a checkout). Started
+ *   by a policy chain, params: { followsJobId } names the map pass it follows.
  * intake: turn open issues from the project's github signals into work items (no worker, no cost).
  * shape: draft a spec for one work item; params: { workItemId, redraftOf?, reshape? } (worker, needs a checkout).
  *   `redraftOf` names a `replaced` spec item whose settled questions and replaced assumptions the
@@ -1647,6 +1674,8 @@ export interface Job {
   skills?: StagedSkillRecord[];
   /** A past chat job that succeeded: the agent's reply, and the Claude Code session it was kept in. */
   chat?: ChatResult;
+  /** A map pass started with `params.thenPolicy`: its policy chain. Shown when the job is read, not stored with it. */
+  chain?: Pick<PolicyChain, "budgetUsd" | "state" | "policyJobId" | "reason">;
 }
 
 export interface ChatResult {
@@ -2571,6 +2600,8 @@ export interface ShipyardCore {
   getJob(jobId: string): Promise<Job>;
   listJobs(filter?: { projectId?: string }): Promise<Job[]>;
   cancelJob(jobId: string, actor: Actor): Promise<Job>;
+  /** Stops a map pass's policy chain while it is pending or due. Owner only, in the web app. */
+  cancelChain(jobId: string, actor: Actor): Promise<Job>;
   /**
    * One page of a job's transcript, oldest line first. `limit` defaults to `DEFAULT_TRANSCRIPT_PAGE`
    * and is capped at `MAX_TRANSCRIPT_PAGE`. Owner only: not exposed through MCP.

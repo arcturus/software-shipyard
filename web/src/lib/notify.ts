@@ -3,7 +3,7 @@ import { api } from "../api";
 
 /**
  * Browser notifications for what needs the owner: new specs, changes and budget items in the
- * queue, and failed, budget-stopped or agent-moved work in the activity log. Runs from the
+ * queue, and failed, budget-stopped or agent-moved work and a policy pass started by itself in the activity log. Runs from the
  * sidebar's refresh while a Shipyard tab is open; clicks are handled by the service worker (sw.ts).
  */
 
@@ -41,6 +41,10 @@ export function activityNotes(entries: Activity[]): Note[] {
     if (a.action === "job.failed" || a.action === "job.stopped-budget") {
       const title = a.action === "job.failed" ? "A job failed" : "A job stopped at its budget";
       return [{ key, title, body: `${where}${a.detail ?? id}`, url: `/jobs/${enc(id)}` }];
+    }
+    // The policy pass a map pass started by itself, on the owner's earlier choice.
+    if (a.action === "job.started" && a.actor.kind === "system" && a.actor.id === "automation" && a.detail?.startsWith("relearn-policy")) {
+      return [{ key, title: "The policy pass started by itself", body: `${where}${a.detail}`, url: `/jobs/${enc(id)}` }];
     }
     // The owner's own moves are not news to them.
     if (a.action === "work.status" && a.actor.kind !== "human" && a.projectId) {

@@ -73,6 +73,7 @@ import {
   formatDateTime,
   firstTierReason,
   formatUsd,
+  isJobActive,
   reviewFamilyOf,
   shortCommit,
   skillsUsedLine,
@@ -82,7 +83,7 @@ import {
   unmappedExisting,
 } from "../lib/model";
 import { splitAttempts } from "../components/pipeline";
-import { NoAreaNote } from "../components/getting-started";
+import { NoAreaNote, PolicyChainNotes } from "../components/getting-started";
 import { useAsync } from "../lib/useAsync";
 
 type StatusFilter = QueueStatus | "all";
@@ -140,6 +141,15 @@ export function QueuePage() {
   const projects = useAsync(() => api.listProjects(), []);
   // Incidents waiting for their review are not queue items, but are decided by you all the same.
   const incidents = useAsync(() => api.listWork(selectedProject, { status: "incident-review" }), [selectedProject]);
+  // For the line about a policy pass that starts by itself after a map pass's areas.
+  const jobs = useAsync(() => api.listJobs(selectedProject), [selectedProject]);
+  // A policy pass that starts, or just started, by itself replaces the offer to run it.
+  const chainPending = (jobs.data ?? []).some((job) => {
+    const chain = job.chain;
+    if (chain?.state === "pending" || chain?.state === "due") return true;
+    const started = chain?.state === "started" ? jobs.data?.find((one) => one.id === chain.policyJobId) : undefined;
+    return started !== undefined && isJobActive(started.status);
+  });
   const queue = useAsync(async () => {
     const list = await api.listQueue({
       status: status === "all" ? undefined : status,
@@ -191,6 +201,7 @@ export function QueuePage() {
         ? await api.listQueue({ projectId: decided.projectId, kind: "area", status: "pending" }).then((left) => left.length === 0, () => false)
         : false;
     setOfferPolicy(lastArea);
+    void jobs.reload();
     // A decision that started a job goes to that job.
     const startedJobId = decided.decision?.startedJobId;
     if (startedJobId) {
@@ -258,6 +269,7 @@ export function QueuePage() {
       ) : null}
 
       {queue.error ? <ErrorNote error={queue.error} onRetry={() => void queue.reload()} /> : null}
+      {jobs.data ? <PolicyChainNotes projectId={selectedProject} jobs={jobs.data} /> : null}
       {queue.loading && !items ? <Loading what="Loading the queue" /> : null}
 
       {items && items.length === 0 && !selectedItem ? (
@@ -267,7 +279,7 @@ export function QueuePage() {
               {flash}
             </Note>
           ) : null}
-          {flash && offerPolicy ? <PolicyPassOffer projectId={selectedProject} /> : null}
+          {flash && offerPolicy && !chainPending ? <PolicyPassOffer projectId={selectedProject} /> : null}
           {filtered ? (
             <Empty title="Nothing matches these filters">
               <p>
@@ -335,7 +347,7 @@ export function QueuePage() {
                 {flash}
               </Note>
             ) : null}
-            {flash && offerPolicy ? <PolicyPassOffer projectId={selectedProject} /> : null}
+            {flash && offerPolicy && !chainPending ? <PolicyPassOffer projectId={selectedProject} /> : null}
             {selectedProject && selectedItem ? (
               <ItemReview
                 key={`${selectedProject}/${selectedItem}`}

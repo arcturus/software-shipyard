@@ -466,6 +466,15 @@ describe("jobs", () => {
     expect((await res.json()).job.status).toBe("cancelled");
     expect(lastCall("cancelJob")!.args[1]).toEqual(OWNER);
   });
+
+  it("cancels a map pass's policy chain as the owner", async () => {
+    core.jobs.find((j) => j.id === "job-demo")!.chain = { budgetUsd: 5, state: "pending" };
+    const res = await call("POST", "/api/jobs/job-demo/cancel-chain");
+    expect((await res.json()).job.chain).toEqual({ budgetUsd: 5, state: "cancelled" });
+    expect(lastCall("cancelChain")!.args[1]).toEqual(OWNER);
+    expect((await call("POST", "/api/jobs/job-demo/cancel-chain")).status).toBe(409);
+    expect((await call("POST", "/api/jobs/job-demo/cancel-chain", undefined, MANAGER_TOKEN)).status).toBe(401);
+  });
 });
 
 describe("a project's chat", () => {

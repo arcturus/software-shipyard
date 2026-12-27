@@ -1003,6 +1003,11 @@ details summary:hover {
   align-self: center;
   padding-top: 0.5rem;
 }
+.start-job-chain {
+  flex: 1 1 100%;
+  display: grid;
+  gap: 0.5rem;
+}
 .start-job-blocked {
   color: var(--warn);
   font-size: var(--t-small);
