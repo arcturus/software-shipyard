@@ -61,7 +61,7 @@ The sandbox is a project setting. With it on, it confines the shell commands of 
 
 - **To Claude:** prompts, and the code and memory the agents read, through the Claude login. [`src/worker/claude.ts`]
 - **To GitHub**, for a project with a GitHub repository, with `gh` and git: pushed `shipyard/` branches, pull requests, comments, screenshots posted in comments, merges, and comments on and closing of issues. `SHIPYARD_GITHUB_WRITE=off` turns writing off; issues and guides are still read. [`src/host/github.ts`, `src/server/main.ts`, `docs/contract.md`]
-- **To allowed hosts:** page fetches by agents that may fetch, and whatever sandboxed commands send. With the sandbox off, setup and check commands can reach any host.
+- **To allowed hosts:** page fetches by agents that may fetch, and whatever sandboxed commands send. With the sandbox off, setup and check commands can reach any host. [`src/worker/fetch.ts`, `src/worker/sandbox.ts`, `src/jobs/implement.ts`]
 
 The shipyard itself sends nothing else.
 
