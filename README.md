@@ -166,11 +166,13 @@ Then it runs the setup check in the background and prints one line per check: No
 
 ### Your first project
 
-1. Open the printed address and register a project with its GitHub repository.
+1. Open the printed address and register a project with its GitHub repository. With a GitHub remote, the form offers the repository as a GitHub signal; keep it to have its open issues read. With a GitHub signal, the form also offers a scheduled check, on by default every 5 minutes, and one check runs as soon as the project is added. If that check fails, the project is still added and its page says why.
 2. Run the Relearn map pass, then review the proposed code areas in the queue.
 3. Run the policy pass and accept or change the tier proposed for each area.
 4. Add the project's check commands and switch it from `observe` to `act`.
-5. Choose **Check GitHub** to turn open issues into work items, then shape one.
+5. Open issues become work items at each check, or when you choose **Check GitHub**. Shape one.
+
+Only GitHub signals are read. Jira, Sentry and other signals are recorded only.
 
 A project starts in `observe` mode, where agents read and record but never write to it.
 

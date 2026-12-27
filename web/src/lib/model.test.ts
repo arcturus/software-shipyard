@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatTurn, Job } from "../../../src/core/types";
-import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, isIncidentItem, formatDuration, reviewFamilyOf, skillRefNotes, skillsUsedLine, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
+import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, isIncidentItem, formatDuration, issuesLastReadAt, latestFinishedJob, reviewFamilyOf, skillRefNotes, skillsUsedLine, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
 
 describe("reviewFamilyOf", () => {
   it("puts the six knowledge kinds in the memory family", () => {
@@ -183,5 +183,40 @@ describe("formatDuration", () => {
     expect(formatDuration(3 * 3_600_000 + 20 * 60_000)).toBe("3 h 20 min");
     expect(formatDuration(24 * 3_600_000)).toBe("1 day");
     expect(formatDuration(2.4 * 86_400_000)).toBe("2.4 days");
+  });
+});
+
+const intake = (id: string, status: Job["status"], finishedAt?: string, type: Job["type"] = "intake") =>
+  ({ id, type, status, finishedAt }) as Job;
+
+describe("latestFinishedJob", () => {
+  it("is the finished job of the type with the latest finish time, whatever its outcome", () => {
+    const jobs = [
+      intake("a", "succeeded", "2026-12-27T10:00:00.000Z"),
+      intake("b", "failed", "2026-12-27T11:00:00.000Z"),
+      intake("c", "running"),
+      intake("d", "succeeded", "2026-12-27T12:00:00.000Z", "shape"),
+    ];
+    expect(latestFinishedJob(jobs, "intake")?.id).toBe("b");
+  });
+
+  it("is undefined when no job of the type has finished", () => {
+    expect(latestFinishedJob([intake("c", "queued")], "intake")).toBeUndefined();
+    expect(latestFinishedJob([], "intake")).toBeUndefined();
+  });
+});
+
+describe("issuesLastReadAt", () => {
+  it("is the finish time of the latest intake job that succeeded, ignoring a later failure", () => {
+    const jobs = [
+      intake("a", "succeeded", "2026-12-27T10:00:00.000Z"),
+      intake("b", "failed", "2026-12-27T11:00:00.000Z"),
+      intake("e", "succeeded", "2026-12-27T09:00:00.000Z"),
+    ];
+    expect(issuesLastReadAt(jobs)).toBe("2026-12-27T10:00:00.000Z");
+  });
+
+  it("is undefined when no intake job has succeeded", () => {
+    expect(issuesLastReadAt([intake("b", "failed", "2026-12-27T11:00:00.000Z")])).toBeUndefined();
   });
 });

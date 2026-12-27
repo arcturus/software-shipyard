@@ -1,6 +1,6 @@
 import { Button, Checkbox, Fieldset, Radio, Select, Stack, Tabs, Textarea, TextInput } from "@mantine/core";
-import { useState, type FormEvent } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useEffect, useState, type FormEvent } from "react";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { AutomationSettings, CodeArea, Policy, Project, Signal, Tier, UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
 import { ProjectGuidesSection } from "../components/guides";
@@ -17,6 +17,7 @@ import {
   nextScheduledTurn,
 } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
+import { RECORDED_ONLY_HINT } from "./ProjectNewPage";
 import { ACCESS_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
 type Person = { name: string; role: string };
@@ -122,6 +123,11 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
       : "general";
   const setTab = (value: string) => setSearch(value === "general" ? {} : { tab: value }, { replace: true });
   const formTab = tab === "general" || tab === "agents" || tab === "build";
+  // A link such as the project page's "turn the schedule on" names a section by its id.
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (hash) document.getElementById(hash.slice(1))?.scrollIntoView();
+  }, [hash]);
   const [name, setName] = useState(project.name);
   const [description, setDescription] = useState(project.description ?? "");
   const [ownerName, setOwnerName] = useState(project.owner.name);
@@ -455,6 +461,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
                   Remove
                 </Button>
               </div>
+              {signal.kind !== "github" ? <span className="field-hint">{RECORDED_ONLY_HINT}</span> : null}
               {signalError(signal) ? (
                 <span className="field-error" role="alert">
                   {signalError(signal)}
@@ -486,7 +493,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           </Button>
         </Fieldset>
 
-        <Fieldset className="schedule" legend="Scheduled check">
+        <Fieldset id="schedule" className="schedule" legend="Scheduled check">
           <p className="field-hint">
             Without a schedule, GitHub is only checked when you press Check GitHub on the project page. With one, the
             shipyard runs that same check by itself at the interval you set. The check costs nothing and writes nothing

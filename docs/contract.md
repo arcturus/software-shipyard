@@ -618,7 +618,9 @@ The shipyard can run the `intake` job ("Check GitHub") by itself, on a timer, fo
 ### Web
 
 - **Edit project**: a "Scheduled check" section with a switch and the interval in minutes, saying that the check is free, that each project has its own minute, that a busy turn is skipped, and when the next check would be due. With "Shape new work items as they arrive" on, it warns that a scheduled check can spend money.
-- **Project page**: the definition says whether the scheduled check is on, its interval, and when the next check is due.
+- **Add a project**: GitHub is the first signal kind and the kind of a new row; Jira, Sentry and Other rows say they are recorded only. With a GitHub remote and no signal row, the form shows a GitHub row prefilled with the remote's `owner/repo`; once removed, it is not offered again. While a GitHub row has a reference, the form shows the scheduled check, on by default at `MIN_SCHEDULE_MINUTES`, with the same validation as Edit project. On submit the web app calls `createProject` (which still refuses `schedule`); then, with a GitHub signal, it `PATCH`es `schedule.intake = { enabled: true, everyMinutes }` only when the switch is on (off stores nothing), and always starts one `intake` job. Registration is not atomic: when either later step fails the project stays, and the project page shows the error, passed in router state. MCP `create_project` is unchanged: it sets no schedule and starts no job.
+- **Edit project**: Jira, Sentry and Other rows say they are recorded only. The "Scheduled check" section has the id `schedule`, so `/projects/:id/edit#schedule` opens at it.
+- **Project page**: the definition says whether the scheduled check is on, its interval, and when the next check is due. With a GitHub signal, the work list says when issues were last read (the latest succeeded `intake` job) and, with the schedule on, when the next check is due; with it off, one line says so and links to the schedule in Edit project. When the latest finished `intake` job did not succeed, its `Job.error` is shown.
 
 ## The owner sets a code area's tier
 

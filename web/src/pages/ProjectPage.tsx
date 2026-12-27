@@ -1,6 +1,6 @@
 import { Button, Group, Select, Table, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { CodeArea, Job, JobType, MemoryKind, PendingAutoStart, Policy, Project } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api } from "../api";
@@ -31,14 +31,17 @@ import {
   MEMORY_KINDS,
   formatDateTime,
   formatUsd,
-  isJobActive, githubRepoOf, nextScheduledTurn, totalSpentUsd } from "../lib/model";
+  isJobActive, githubRepoOf, issuesLastReadAt, latestFinishedJob, nextScheduledTurn, totalSpentUsd } from "../lib/model";
 import { canAddExactly, groupByFolder, pathsToSend, unmappedState } from "../lib/unmapped";
 import { useAsync } from "../lib/useAsync";
+import type { RegistrationState } from "./ProjectNewPage";
 import { ACCESS_LABEL, ENTRY_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
 export function ProjectPage() {
   const { projectId = "" } = useParams();
   const [search, setSearch] = useSearchParams();
+  // Set by the registration form when a step after adding the project failed.
+  const afterRegistration = (useLocation().state as RegistrationState | null)?.afterRegistration;
   const tabParam = search.get("tab");
   const tab = OVERVIEW_TABS.some((t) => t.value === tabParam) ? tabParam! : "work";
   const setTab = (value: string) => setSearch(value === "work" ? {} : { tab: value }, { replace: true });
@@ -175,6 +178,11 @@ export function ProjectPage() {
           Each work item is one piece of work, from intent to merged change. Shape drafts a spec for it, and
           nothing is built until you accept that spec.
         </p>
+        {afterRegistration ? (
+          <Note tone="error">
+            The project was added, but not everything after it went through. {afterRegistration.join(" ")}
+          </Note>
+        ) : null}
         <Intake
           project={project}
           githubRepos={githubSignals.map((sig) => sig.ref)}
@@ -752,6 +760,9 @@ function Intake({
   }
 
   const mine = startedId ? jobs.find((j) => j.id === startedId) : undefined;
+  const latest = latestFinishedJob(jobs, "intake");
+  const lastRead = issuesLastReadAt(jobs);
+  const schedule = project.schedule?.intake?.enabled ? project.schedule.intake : undefined;
   const running = busy || (mine !== undefined && isJobActive(mine.status));
 
   async function check() {
@@ -800,6 +811,28 @@ function Intake({
           The check costs nothing and itself writes nothing to GitHub.
         </span>
       </div>
+      {githubRepos.length > 0 ? (
+        <p className="muted">
+          {lastRead ? `Issues last read ${formatDateTime(lastRead)}.` : "Issues have not been read yet."}{" "}
+          {schedule
+            ? `Checked by itself every ${schedule.everyMinutes} minutes; the next check is due about ${formatDateTime(
+                nextScheduledTurn(project.id, schedule.everyMinutes, new Date()).toISOString(),
+              )}.`
+            : null}
+        </p>
+      ) : null}
+      {githubRepos.length > 0 && !schedule ? (
+        <p className="muted">
+          The schedule is off: new issues are read only when you press Check GitHub.{" "}
+          <Link to={`/projects/${project.id}/edit#schedule`}>Turn it on in Edit project</Link>.
+        </p>
+      ) : null}
+      {!mine && latest && latest.status !== "succeeded" ? (
+        <Note tone="error" role="status">
+          The last check did not finish: {latest.error ?? latest.status}.{" "}
+          <Link to={`/projects/${latest.projectId}/jobs/${latest.id}`}>Details</Link>
+        </Note>
+      ) : null}
       {activeJob && activeJob.id !== startedId ? (
         <p className="muted">
           Another job is running for this project. <Link to={`/projects/${activeJob.projectId}/jobs/${activeJob.id}`}>Follow it</Link>.

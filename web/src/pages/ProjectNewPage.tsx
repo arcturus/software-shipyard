@@ -1,22 +1,34 @@
-import { Button, Fieldset, Radio, Select, Stack, Textarea, TextInput } from "@mantine/core";
+import { Button, Checkbox, Fieldset, Radio, Select, Stack, Textarea, TextInput } from "@mantine/core";
 import { useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { CreateProjectInput, Project } from "../../../src/core/types";
 import { ApiError, api } from "../api";
 import { ErrorNote, Note, PageHeader } from "../components/ui";
-import { PROJECT_ID_PATTERN, slugify } from "../lib/model";
+import { MIN_SCHEDULE_MINUTES, PROJECT_ID_PATTERN, githubRepoOf, slugify } from "../lib/model";
 import { ACCESS_LABEL, ENTRY_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
 type Person = { name: string; role: string };
 type Signal = { kind: Project["signals"][number]["kind"]; ref: string; note: string };
 
-const SIGNAL_KINDS: Signal["kind"][] = ["jira", "sentry", "github", "other"];
+const SIGNAL_KINDS: Signal["kind"][] = ["github", "jira", "sentry", "other"];
 const SIGNAL_LABEL: Record<Signal["kind"], string> = {
   jira: "Jira",
   sentry: "Sentry",
   github: "GitHub",
   other: "Other",
 };
+
+/** Shown under a row whose kind the shipyard does not read. */
+export const RECORDED_ONLY_HINT = "Recorded only: the shipyard does not read it.";
+
+/** A schedule interval: a whole number of minutes, at least the minimum, or undefined when the text is not one. */
+function parseMinutes(text: string): number | undefined {
+  const value = Number(text.trim());
+  return text.trim() !== "" && Number.isSafeInteger(value) && value >= MIN_SCHEDULE_MINUTES ? value : undefined;
+}
+
+/** What the project page shows when a step after registration failed. */
+export type RegistrationState = { afterRegistration?: string[] };
 
 export function ProjectNewPage() {
   const navigate = useNavigate();
@@ -31,7 +43,10 @@ export function ProjectNewPage() {
   const [repoPath, setRepoPath] = useState("");
   const [repoRemote, setRepoRemote] = useState("");
   const [repoBranch, setRepoBranch] = useState("");
-  const [signals, setSignals] = useState<Signal[]>([]);
+  const [storedSignals, setSignals] = useState<Signal[]>([]);
+  const [suggestionRemoved, setSuggestionRemoved] = useState(false);
+  const [scheduleOn, setScheduleOn] = useState(true);
+  const [scheduleMinutes, setScheduleMinutes] = useState(String(MIN_SCHEDULE_MINUTES));
   const [storage, setStorage] = useState<Project["mode"]["storage"]>("overlay");
   const [access, setAccess] = useState<Project["mode"]["access"]>("observe");
   const [submitted, setSubmitted] = useState(false);
@@ -48,7 +63,20 @@ export function ProjectNewPage() {
   const ownerError = ownerName.trim() ? undefined : "Every project needs one accountable person.";
   const pathError =
     repoPath.trim() && !repoPath.trim().startsWith("/") ? "Use an absolute path, starting with /." : undefined;
-  const valid = !idError && !nameError && !ownerError && !pathError;
+  // A GitHub remote is offered as a signal until the owner adds one or removes the offer. Editing the
+  // offered row stores it.
+  const suggestedRepo = githubRepoOf(repoRemote);
+  const signals: Signal[] =
+    storedSignals.length === 0 && !suggestionRemoved && suggestedRepo
+      ? [{ kind: "github", ref: suggestedRepo, note: "" }]
+      : storedSignals;
+  const hasGithub = signals.some((s) => s.kind === "github" && s.ref.trim());
+  const scheduleEvery = parseMinutes(scheduleMinutes);
+  const scheduleError =
+    hasGithub && scheduleOn && scheduleEvery === undefined
+      ? `Give a whole number of minutes, at least ${MIN_SCHEDULE_MINUTES}.`
+      : undefined;
+  const valid = !idError && !nameError && !ownerError && !pathError && !scheduleError;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -81,7 +109,24 @@ export function ProjectNewPage() {
     setError(undefined);
     try {
       const project = await api.createProject(input);
-      navigate(`/projects/${project.id}`);
+      // The project exists now. What follows may fail without undoing it; the project page says why.
+      const failed: string[] = [];
+      if (hasGithub) {
+        if (scheduleOn && scheduleEvery !== undefined) {
+          try {
+            await api.updateProject(project.id, { schedule: { intake: { enabled: true, everyMinutes: scheduleEvery } } });
+          } catch (e) {
+            failed.push(`The schedule was not saved: ${e instanceof Error ? e.message : String(e)}`);
+          }
+        }
+        try {
+          await api.startJob(project.id, { type: "intake" });
+        } catch (e) {
+          failed.push(`The first check did not start: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      const state: RegistrationState | undefined = failed.length ? { afterRegistration: failed } : undefined;
+      navigate(`/projects/${project.id}`, { state });
     } catch (e) {
       setError(
         e instanceof ApiError && e.code === "conflict"
@@ -207,40 +252,79 @@ export function ProjectNewPage() {
         </Fieldset>
 
         <Fieldset legend="Signals">
-          <p className="field-hint">Where bugs, incidents and errors come from. This can stay empty for now.</p>
+          <p className="field-hint">
+            Where work and problems come from. Open issues in a GitHub repository become work items. This can stay
+            empty for now.
+          </p>
           {signals.map((signal, i) => (
-            <div className="form-row repeat" key={i}>
-              <Select
-                aria-label={`Signal ${i + 1} source`}
-                value={signal.kind}
-                onChange={(value) =>
-                  setSignals(signals.map((s, j) => (j === i ? { ...s, kind: value as Signal["kind"] } : s)))
-                }
-                data={SIGNAL_KINDS.map((k) => ({ value: k, label: SIGNAL_LABEL[k] }))}
-                allowDeselect={false}
-              />
-              <TextInput
-                aria-label={`Signal ${i + 1} reference`}
-                placeholder="Reference, e.g. a project key or URL"
-                value={signal.ref}
-                onChange={(e) => setSignals(signals.map((s, j) => (j === i ? { ...s, ref: e.target.value } : s)))}
-              />
-              <TextInput
-                aria-label={`Signal ${i + 1} note`}
-                placeholder="Note"
-                value={signal.note}
-                onChange={(e) => setSignals(signals.map((s, j) => (j === i ? { ...s, note: e.target.value } : s)))}
-              />
-              <Button variant="subtle" size="compact-sm" onClick={() => setSignals(signals.filter((_, j) => j !== i))}>
-                Remove
-              </Button>
+            <div className="signal-row" key={i}>
+              <div className="form-row repeat">
+                <Select
+                  aria-label={`Signal ${i + 1} source`}
+                  value={signal.kind}
+                  onChange={(value) =>
+                    setSignals(signals.map((s, j) => (j === i ? { ...s, kind: value as Signal["kind"] } : s)))
+                  }
+                  data={SIGNAL_KINDS.map((k) => ({ value: k, label: SIGNAL_LABEL[k] }))}
+                  allowDeselect={false}
+                />
+                <TextInput
+                  aria-label={`Signal ${i + 1} reference`}
+                  classNames={{ input: signal.kind === "github" ? "mono" : undefined }}
+                  placeholder={signal.kind === "github" ? "owner/repo" : "Reference, e.g. a project key or URL"}
+                  spellCheck={false}
+                  value={signal.ref}
+                  onChange={(e) => setSignals(signals.map((s, j) => (j === i ? { ...s, ref: e.target.value } : s)))}
+                />
+                <TextInput
+                  aria-label={`Signal ${i + 1} note`}
+                  placeholder="Note"
+                  value={signal.note}
+                  onChange={(e) => setSignals(signals.map((s, j) => (j === i ? { ...s, note: e.target.value } : s)))}
+                />
+                <Button
+                  variant="subtle"
+                  size="compact-sm"
+                  onClick={() => {
+                    setSuggestionRemoved(true);
+                    setSignals(signals.filter((_, j) => j !== i));
+                  }}
+                >
+                  Remove
+                </Button>
+              </div>
+              {signal.kind !== "github" ? <span className="field-hint">{RECORDED_ONLY_HINT}</span> : null}
             </div>
           ))}
           <Button variant="default"
-            onClick={() => setSignals([...signals, { kind: "jira", ref: "", note: "" }])}
+            onClick={() => setSignals([...signals, { kind: "github", ref: "", note: "" }])}
           >
             Add a signal
           </Button>
+          {hasGithub ? (
+            <>
+              <Checkbox
+                checked={scheduleOn}
+                onChange={(e) => setScheduleOn(e.currentTarget.checked)}
+                label={<strong>Check GitHub on a schedule</strong>}
+                description="New open issues become work items by themselves. Reading costs nothing and writes nothing to GitHub. Either way, one check runs as soon as the project is added."
+                mt="md"
+              />
+              {scheduleOn ? (
+                <TextInput
+                  label="Check every, in minutes"
+                  description={`A whole number, at least ${MIN_SCHEDULE_MINUTES}.`}
+                  error={show(scheduleError)}
+                  type="number"
+                  min={MIN_SCHEDULE_MINUTES}
+                  step="1"
+                  value={scheduleMinutes}
+                  onChange={(e) => setScheduleMinutes(e.target.value)}
+                  mt="sm"
+                />
+              ) : null}
+            </>
+          ) : null}
         </Fieldset>
 
         <Fieldset legend="Mode">
