@@ -24,6 +24,7 @@ import {
   buildOutputSchema,
   cardInstruction,
   findingLine,
+  jobBrowser,
   list,
   memoryBlock,
   memoryForSpec,
@@ -100,6 +101,8 @@ export function reviseInstructions(input: {
   proofDir?: string;
   /** The names of the secrets the agent's commands get (`JobContext.secrets`). */
   secretNames?: readonly string[];
+  /** The browser's program (`findBrowser`), when one was found. */
+  browserPath?: string;
   marker?: string;
 }): string {
   const { project, item, spec, areas, review } = input;
@@ -180,7 +183,7 @@ export function reviseInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...checksSection(sandboxOf(project, input.allowedDomains), checks, input.proofDir, input.secretNames),
+    ...checksSection(sandboxOf(project, input.allowedDomains), checks, input.proofDir, input.secretNames, input.browserPath),
     "",
     "## What to return",
     "",
@@ -200,9 +203,9 @@ export function reviseInstructions(input: {
 }
 
 /** The "Checks" section of a revision: the shell when the sandbox is on, then the commands the shipyard runs. */
-function checksSection(sandbox: SandboxSettings | undefined, checks: string[], proofDir?: string, secretNames?: readonly string[]): string[] {
+function checksSection(sandbox: SandboxSettings | undefined, checks: string[], proofDir?: string, secretNames?: readonly string[], browserPath?: string): string[] {
   return [
-    ...(sandbox ? sandboxLines(sandbox, proofFolder(sandbox, proofDir), secretNames) : []),
+    ...(sandbox ? sandboxLines(sandbox, proofFolder(sandbox, proofDir), secretNames, browserPath) : []),
     ...(checks.length
       ? [
           sandbox
@@ -243,6 +246,8 @@ export function updateReviseInstructions(input: {
   proofDir?: string;
   /** The names of the secrets the agent's commands get (`JobContext.secrets`). */
   secretNames?: readonly string[];
+  /** The browser's program (`findBrowser`), when one was found. */
+  browserPath?: string;
   marker?: string;
 }): string {
   const { project, item, spec, areas, sentBack } = input;
@@ -343,7 +348,7 @@ export function updateReviseInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...checksSection(sandboxOf(project, input.allowedDomains), checks, input.proofDir, input.secretNames),
+    ...checksSection(sandboxOf(project, input.allowedDomains), checks, input.proofDir, input.secretNames, input.browserPath),
     "",
     "## What to return",
     "",
@@ -456,6 +461,7 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
       const extra = {
         ...(ctx.proofDir ? { proofDir: ctx.proofDir } : {}),
         ...(ctx.secrets?.length ? { secretNames: ctx.secrets.map((secret) => secret.name) } : {}),
+        ...jobBrowser(ctx),
       };
       let instructions: string;
       if (sentBack) {

@@ -38,6 +38,7 @@ import {
 } from "./common.js";
 import { implementAndCheck, writeGuardFor, type ImplementDeps } from "./implement.js";
 import { createShellRunner } from "./runner.js";
+import { findBrowser } from "../worker/browser.js";
 import { wrapUntrusted } from "./shape.js";
 
 // ------------------------------------------------------------------ output
@@ -174,6 +175,8 @@ export function buildInstructions(input: {
   proofDir?: string;
   /** The names of the secrets the agent's commands get (`JobContext.secrets`). */
   secretNames?: readonly string[];
+  /** The browser's program (`findBrowser`), when one was found. */
+  browserPath?: string;
   marker?: string;
 }): string {
   const { project, item, spec, areas, cited, decisions, rejected } = input;
@@ -321,7 +324,7 @@ export function buildInstructions(input: {
       : []),
     "## Checks",
     "",
-    ...(sandbox ? sandboxLines(sandbox, proofDir, input.secretNames) : []),
+    ...(sandbox ? sandboxLines(sandbox, proofDir, input.secretNames, input.browserPath) : []),
     ...(checks.length
       ? [
           sandbox
@@ -383,7 +386,7 @@ export function proofFolder(sandbox: SandboxSettings | undefined, proofDir: stri
   return sandbox?.localSockets === true ? proofDir : undefined;
 }
 
-/** Told next to `HOST_BROWSER` when the job has a proof folder: what to put there and how to list it. */
+/** Told next to `hostBrowser` when the job has a proof folder: what to put there and how to list it. */
 export function proofLines(proofDir: string): string[] {
   return [
     `Proof of work: the shipyard keeps the screenshots you put in \`${proofDir}\` and list in \`proof\`, and shows them with the change to the reviewing agent and to the owner. The folder is outside the working copy, so nothing in it is committed. For each acceptance criterion a person would check by looking at the running application, take one or more screenshots there after your last code change. List each with its file name in that folder, the criterion's position in the list of acceptance criteria (the first is 1), a caption of one sentence saying what the picture shows, and the address and window size it was taken at. At most ${PROOF_LIMITS.files} are kept, each a PNG, JPEG or WebP file of at most ${PROOF_LIMITS.bytes / (1024 * 1024)} MB; anything else is skipped. Screenshots from an earlier job are not carried over. When you list none, say why in \`proofNote\`, in one sentence.`,
@@ -396,7 +399,7 @@ export const PROOF_RETURN =
   "- `proof`: the screenshots in the proof folder, as described under \"Checks\". `proofNote`: one sentence saying why, required when `proof` is empty.";
 
 /** What a build or revise agent with the sandboxed shell is told under "Checks", in place of "you cannot run anything". */
-export function sandboxLines(sandbox: SandboxSettings, proofDir?: string, secretNames: readonly string[] = []): string[] {
+export function sandboxLines(sandbox: SandboxSettings, proofDir?: string, secretNames: readonly string[] = [], browserPath?: string): string[] {
   const hosts = sandbox.allowedDomains.length
     ? `only these hosts: ${sandbox.allowedDomains.map((domain) => `\`${domain}\``).join(", ")}`
     : "no host at all";
@@ -407,7 +410,7 @@ export function sandboxLines(sandbox: SandboxSettings, proofDir?: string, secret
     "",
     ...(secretNames.length ? [secretsLine(secretNames), ""] : []),
     ...(sandbox.localSockets === true ? [] : [LOCAL_SOCKETS_OFF, ""]),
-    HOST_BROWSER,
+    hostBrowser(browserPath),
     "",
     ...(sandbox.localSockets === true ? [] : [BROWSER_NEEDS_SOCKETS, ""]),
     ...(proofDir ? proofLines(proofDir) : []),
@@ -427,14 +430,33 @@ export function secretsLine(names: readonly string[]): string {
 export const LOCAL_SOCKETS_OFF =
   "Commands cannot create local sockets. A tool that fails with `EPERM` on a `.pipe` or `.sock` path needs the project's \"local sockets\" setting, which only the owner can turn on: say so in `notes` instead of treating the tests as failing.";
 
-/**
- * Told to every agent with the sandboxed shell. HOME moves to /tmp because the browser cannot start
- * with an unwritable home folder; `--no-sandbox` because Chromium's own sandbox needs user namespaces.
- */
-export const HOST_BROWSER =
-  "A browser installed on the host (`chromium`, `chromium-browser` or `google-chrome`) may be used headless, for example for screenshots. Start and stop it within one foreground command, together with any local server it needs, for example `HOME=/tmp/browser-home chromium --headless --no-sandbox --screenshot=/tmp/shot.png http://127.0.0.1:4173/`. Write screenshots under `/tmp`; they are not kept after the job. A project's own Playwright cannot read its browsers in the home folder: launch it with `executablePath` set to the host browser, or install its browsers under `/tmp` with `PLAYWRIGHT_BROWSERS_PATH` when its download host is on the hosts you can reach. If no browser is installed, say so in `notes` and carry on: that does not fail the work.";
+/** The browser for this job's instructions, found on this host once per job; a problem or warning goes to the job's log. */
+export function jobBrowser(ctx: Pick<JobContext, "log">): { browserPath?: string } {
+  const browser = findBrowser({ env: process.env, platform: process.platform });
+  if (browser.problem) ctx.log(browser.problem);
+  if (browser.warning) ctx.log(browser.warning);
+  return browser.path ? { browserPath: browser.path } : {};
+}
 
-/** Told with `HOST_BROWSER` while local sockets are off: the browser aborts on its first socket. */
+/** A path for a POSIX shell: single quotes, with each `'` written as `'\''`. */
+export function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Told to every agent with the sandboxed shell: the browser `findBrowser` found, or that there is none.
+ * HOME moves to /tmp because the browser cannot start with an unwritable home folder; `--no-sandbox`
+ * because Chromium's own sandbox needs user namespaces.
+ */
+export function hostBrowser(browserPath?: string): string {
+  if (!browserPath) {
+    return "No browser for screenshots was found on the host. A project's own Playwright cannot read its browsers in the home folder: it may install them under `/tmp` with `PLAYWRIGHT_BROWSERS_PATH` when its download host is on the hosts you can reach. If you have no browser, say so in `notes` and carry on: that does not fail the work.";
+  }
+  const quoted = shellQuote(browserPath);
+  return `The host's browser, \`${quoted}\`, may be used headless, for example for screenshots. Start and stop it within one foreground command, together with any local server it needs, for example \`HOME=/tmp/browser-home ${quoted} --headless --no-sandbox --screenshot=/tmp/shot.png http://127.0.0.1:4173/\`. Write screenshots under \`/tmp\`; they are not kept after the job. A project's own Playwright cannot read its browsers in the home folder: launch it with \`executablePath\` set to that path, or install its browsers under \`/tmp\` with \`PLAYWRIGHT_BROWSERS_PATH\` when its download host is on the hosts you can reach. If the browser does not start, say so in \`notes\` and carry on: that does not fail the work.`;
+}
+
+/** Told with `hostBrowser` while local sockets are off: the browser aborts on its first socket. */
 export const BROWSER_NEEDS_SOCKETS =
   "A browser also needs local sockets, so here it will abort with `socket() failed: Operation not permitted`: say so in `notes` instead of retrying.";
 
@@ -560,6 +582,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
           allowedDomains: ctx.allowedDomains,
           ...(ctx.proofDir ? { proofDir: ctx.proofDir } : {}),
           ...(ctx.secrets?.length ? { secretNames: ctx.secrets.map((secret) => secret.name) } : {}),
+          ...jobBrowser(ctx),
         }),
         ctx.guides,
         "build",

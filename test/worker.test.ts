@@ -21,6 +21,7 @@ import { reviseJsonSchema, reviseOutputSchema } from "../src/jobs/revise.js";
 import { TEXT_LIMITS, countWords, reviewPassed, type ReviewRound } from "../src/core/types.js";
 import { createSandboxedRunner, createShellRunner, runtimeConfig } from "../src/jobs/runner.js";
 import { WorkerError, type WorkerTask } from "../src/core/types.js";
+import { findBrowser } from "../src/worker/browser.js";
 import { SANDBOX_NPM_CACHE, SOCKET_DENY_READ, nodeReadPaths, sandboxEnv, sandboxSettings, sandboxUnavailable } from "../src/worker/sandbox.js";
 
 /** When set, the SDK's `query` yields these messages instead of starting a model. */
@@ -742,6 +743,60 @@ describe("claude worker", () => {
   );
 });
 
+describe("finding the browser for screenshots", () => {
+  /** A fake file system: only the listed files are programs that can be run. */
+  const files = (...paths: string[]) => (file: string) => paths.includes(file);
+  const home = "/Users/ana";
+  const chrome = "Google Chrome.app/Contents/MacOS/Google Chrome";
+
+  it("finds Chrome on macOS in /Applications, then in the home folder's Applications, with the full program path", () => {
+    expect(findBrowser({ env: { PATH: "/usr/bin" }, platform: "darwin", home, isExecutable: files(`/Applications/${chrome}`, `${home}/Applications/${chrome}`) })).toEqual({
+      name: "Google Chrome",
+      path: `/Applications/${chrome}`,
+    });
+    const own = findBrowser({ env: { PATH: "/usr/bin" }, platform: "darwin", home, isExecutable: files(`${home}/Applications/${chrome}`) });
+    expect(own).toMatchObject({ name: "Google Chrome", path: `${home}/Applications/${chrome}` });
+    // Found, with a warning: the sandbox cannot read the home folder.
+    expect(own.warning).toMatch(/under the home folder/);
+  });
+
+  it("checks Google Chrome, then Chromium, then Microsoft Edge on macOS, and no app bundle on Linux", () => {
+    const edge = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge";
+    const chromium = "/Applications/Chromium.app/Contents/MacOS/Chromium";
+    expect(findBrowser({ env: {}, platform: "darwin", home, isExecutable: files(edge, chromium) }).path).toBe(chromium);
+    expect(findBrowser({ env: {}, platform: "darwin", home, isExecutable: files(edge) }).path).toBe(edge);
+    expect(findBrowser({ env: {}, platform: "linux", home, isExecutable: files(edge, `/Applications/${chrome}`) })).toEqual({});
+  });
+
+  it("finds chromium, chromium-browser or google-chrome on the PATH, in that order, before any app", () => {
+    const isExecutable = files("/opt/bin/google-chrome", "/usr/bin/chromium-browser", `/Applications/${chrome}`);
+    expect(findBrowser({ env: { PATH: "/usr/bin:/opt/bin" }, platform: "darwin", home, isExecutable })).toEqual({ name: "chromium-browser", path: "/usr/bin/chromium-browser" });
+    expect(findBrowser({ env: { PATH: "/usr/bin" }, platform: "linux", home: "/home/ana", isExecutable: files("/usr/bin/chromium") })).toEqual({ name: "chromium", path: "/usr/bin/chromium" });
+  });
+
+  it("takes a runnable SHIPYARD_BROWSER over the PATH and the apps, and a missing one finds nothing, naming its path", () => {
+    const set = "/opt/my browser/chrome";
+    const isExecutable = files(set, "/usr/bin/chromium", `/Applications/${chrome}`);
+    expect(findBrowser({ env: { PATH: "/usr/bin", SHIPYARD_BROWSER: set }, platform: "darwin", home, isExecutable })).toEqual({ name: "chrome", path: set });
+    const missing = findBrowser({ env: { PATH: "/usr/bin", SHIPYARD_BROWSER: "/nowhere/chrome" }, platform: "darwin", home, isExecutable });
+    expect(missing.path).toBeUndefined();
+    expect(missing.problem).toContain("/nowhere/chrome");
+  });
+
+  it("tests real files the way onPath does: a regular file that can be run", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "shipyard-browser-"));
+    try {
+      mkdirSync(path.join(dir, "chromium"));
+      writeFileSync(path.join(dir, "google-chrome"), "#!/bin/sh\n", { mode: 0o644 });
+      expect(findBrowser({ env: { PATH: dir }, platform: "linux", home: "/nonexistent" })).toEqual({});
+      writeFileSync(path.join(dir, "chromium-browser"), "#!/bin/sh\n", { mode: 0o755 });
+      expect(findBrowser({ env: { PATH: dir }, platform: "linux", home: "/nonexistent" }).path).toBe(path.join(dir, "chromium-browser"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("sandboxed shell: options and gate", () => {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-sandbox-opts-")));
   const ask = async (options: ReturnType<typeof claudeOptions>, tool: string, input: Record<string, unknown>) =>
@@ -1093,7 +1148,7 @@ describe.skipIf(!process.env["SHIPYARD_SANDBOX_SMOKE"])("sandboxed shell: real c
     900_000,
   );
 
-  // The command the build and revise instructions suggest (HOST_BROWSER), against a page served in the same command.
+  // The command the build and revise instructions suggest (hostBrowser), against a page served in the same command.
   const browser = ["chromium", "chromium-browser", "google-chrome"].find((name) =>
     (process.env["PATH"] ?? "").split(path.delimiter).some((dir) => dir && existsSync(path.join(dir, name))),
   );
