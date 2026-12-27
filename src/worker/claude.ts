@@ -5,7 +5,7 @@ import { z } from "zod";
 import { SKILLS_PLUGIN, WorkerError, type SandboxSettings, type Worker, type WorkerResult, type WorkerTask } from "../core/types.js";
 import { createUrlFetcher } from "./fetch.js";
 import { checkReadPath, checkWritePath, deleteFile, realish, type WriteGuard } from "./paths.js";
-import { sandboxEnv, sandboxSettings, sandboxUnavailable } from "./sandbox.js";
+import { homeExports, sandboxEnv, sandboxSettings, sandboxUnavailable } from "./sandbox.js";
 
 /** What Claude Code says when it has no valid login. Matched on its wording, which may change. */
 const CLAUDE_SIGNED_OUT = /not logged in|please run \/login|invalid api key|oauth token has expired|authentication_error/i;
@@ -258,6 +258,8 @@ const WRITE_FIELDS: Record<string, readonly string[]> = {
  * allowed too, except a command that asks to leave the sandbox (`dangerouslyDisableSandbox`) or
  * to keep running in the background. `readRoots` and `skills` reach the reads as in `readOnlyGate`:
  * a task's staged skills folder is read there, and its skills are allowed. Every other tool is refused.
+ * With `home` (the job's scratch home), each allowed command gets `homeExports(home)` in front of it,
+ * so its `HOME` is never the real home, which the Claude Code process keeps for its login.
  */
 export function writeGate(
   root: string,
@@ -266,6 +268,7 @@ export function writeGate(
   readFiles: readonly string[] = [],
   readRoots: readonly string[] = [],
   skills: readonly string[] = [],
+  home?: string,
 ): CanUseTool {
   const readGate = readOnlyGate(root, readFiles, readRoots, false, skills);
   return async (toolName, input, options) => {
@@ -280,7 +283,7 @@ export function writeGate(
       if (input["run_in_background"] !== undefined && input["run_in_background"] !== false) {
         return { behavior: "deny", message: "Commands cannot run in the background here. Run them in the foreground." };
       }
-      return { behavior: "allow", updatedInput: input };
+      return { behavior: "allow", updatedInput: home ? { ...input, command: `${homeExports(home)}\n${command}` } : input };
     }
     if (!Object.hasOwn(WRITE_FIELDS, toolName)) {
       if ((READ_TOOLS as readonly string[]).includes(toolName) || (toolName === SKILL_TOOL && skills.length)) return readGate(toolName, input, options);
@@ -422,7 +425,7 @@ export function claudeOptions(task: WorkerTask, root: string, abortController: A
     // before every file write and every tool server call, so no write or deletion happens without passing `writeGate`.
     permissionMode: "default",
     canUseTool: writing
-      ? writeGate(root, task.writeGuard, sandbox !== undefined, task.readFiles, skillRoots, skillNames)
+      ? writeGate(root, task.writeGuard, sandbox !== undefined, task.readFiles, skillRoots, skillNames, sandbox?.home)
       : readOnlyGate(root, task.readFiles, [...(task.readRoots ?? []), ...skillRoots], fetch !== undefined, skillNames),
     // The shell's commands run in the SDK's sandbox (see `sandboxSettings`), with no secrets in their environment
     // except the project's own (`sandbox.env`), which only build and revise jobs set.
