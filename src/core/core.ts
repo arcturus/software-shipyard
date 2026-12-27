@@ -18,6 +18,8 @@ import {
   BUDGETLESS_AUTOMATION_SETTINGS,
   BudgetStop,
   WorkerError,
+  BUG_SIGNAL_DEFAULTS,
+  bugWeight,
   CHANGE_TASKS,
   DEFAULT_KNOWLEDGE_AREAS,
   DEFAULT_TRANSCRIPT_PAGE,
@@ -158,6 +160,8 @@ import {
   type StartJobInput,
   type SubmitOptions,
   type Tier,
+  type BugEvidence,
+  type BugSignalSettings,
   type TierPayload,
   type TierReason,
   type TranscriptLine,
@@ -274,6 +278,9 @@ const BUILD_GIT = [
 const NO_MAPPED_AREA = "no-mapped";
 /** Who starts a job when an automation setting does, not a person. */
 const AUTOMATION_ACTOR: Actor = { kind: "system", id: "automation", via: "job" };
+/** Who proposes the bug signal's `tier` and `hotspot` items. Marks a `tier` item as the bug signal's. */
+const BUG_SIGNAL_ACTOR: Actor = { kind: "system", id: "bug-signal", via: "job" };
+const DAY_MS = 24 * 60 * 60 * 1000;
 /** Who starts a job when a project's schedule does, not a person. */
 const SCHEDULER_ACTOR: Actor = { kind: "system", id: "scheduler", via: "job" };
 /** How often the schedule's timer looks for projects whose turn has come. Turns fall on whole minutes. */
@@ -4158,6 +4165,7 @@ export class Core implements ShipyardCore {
         detail: `${where} (${change.files.length} file(s), tier ${accepted.tier})`,
       });
       this.mapNewFiles(project.id, policy, change);
+      this.checkBugSignal(project.id);
     } catch (error) {
       await undo?.();
       throw error;
@@ -4204,6 +4212,116 @@ export class Core implements ShipyardCore {
       });
     }
     this.savePolicy(policy, this.iso());
+  }
+
+  /**
+   * After a merge: for each tier 1 or 2 code area whose merged bugs reach the threshold, proposes one
+   * owner-only `tier` item raising it by one, and a `hotspot` entry. Counts are read from the yard's
+   * records each time (see `mergedBugs`). Only bugs merged after the area's latest decided bug-signal
+   * item count, none is made while one is pending, nor within `quietDays` of a rejection. Never throws:
+   * it runs inside the merge, which a failure here must not undo. Writes and logs; the caller commits.
+   * Hold the lock.
+   */
+  private checkBugSignal(projectId: string): void {
+    try {
+      const { windowDays, threshold, quietDays } = this.readShipyardSettings().bugSignal;
+      const now = this.now().getTime();
+      const policy = this.loadPolicy(projectId);
+      const queue = this.allItems(projectId);
+      const bugs = this.mergedBugs(projectId, queue);
+      for (const area of policy.codeAreas) {
+        // Tier 3 cannot go higher; raising tier 0 by one would loosen it.
+        if (area.tierInEffect !== 1 && area.tierInEffect !== 2) continue;
+        const signals = queue.filter((item) => isBugSignalItem(item) && item.areaId === area.id);
+        if (signals.some((item) => item.status === "pending")) continue;
+        const decided = signals.flatMap((item) => (item.decision ? [{ at: Date.parse(item.decision.at), rejected: item.status === "rejected" }] : []));
+        const lastRejected = Math.max(...decided.filter((d) => d.rejected).map((d) => d.at));
+        if (now - lastRejected < quietDays * DAY_MS) continue;
+        const since = Math.max(now - windowDays * DAY_MS, ...decided.map((d) => d.at));
+        const counted = bugs.filter((bug) => bug.areas.includes(area.id) && bug.at > since && bug.at <= now).map((bug) => bug.evidence);
+        const count = counted.reduce((total, bug) => total + bug.weight, 0);
+        if (count < threshold) continue;
+        this.proposeBugSignal(policy, area, counted, count, windowDays);
+      }
+    } catch (error) {
+      console.warn(`shipyard: the bug signal of ${projectId} failed: ${errorText(error)}`);
+    }
+  }
+
+  /** Done work items from a `bug` or `incident` issue whose change item was decided, with the areas their change touched. */
+  private mergedBugs(projectId: string, queue: QueueItem[]): { at: number; areas: string[]; evidence: BugEvidence }[] {
+    const decidedAt = new Map(queue.flatMap((item) => (item.kind === "change" && item.decision ? [[item.id, item.decision.at] as const] : [])));
+    return this.allWork(projectId).flatMap((work) => {
+      const weight = bugWeight(work);
+      const mergedAt = work.changeItemId ? decidedAt.get(work.changeItemId) : undefined;
+      if (work.status !== "done" || weight === 0 || mergedAt === undefined) return [];
+      const areas = [...new Set((this.changeOf(projectId, work.id)?.files ?? []).flatMap((file) => (file.areaId ? [file.areaId] : [])))];
+      const evidence: BugEvidence = clean({
+        workItemId: work.id,
+        title: work.title,
+        issueUrl: work.source.type === "github-issue" ? work.source.url : undefined,
+        mergeCommit: work.mergeCommit,
+        mergedAt,
+        weight,
+      });
+      return [{ at: Date.parse(mergedAt), areas, evidence }];
+    });
+  }
+
+  /** Writes the bug signal's `tier` item for `area`, and its `hotspot` item at the knowledge policy's tier. */
+  private proposeBugSignal(policy: Policy, area: CodeArea, bugs: BugEvidence[], count: number, windowDays: number): void {
+    const projectId = policy.projectId;
+    const at = this.iso();
+    const from = area.tierInEffect;
+    const to = (from + 1) as Tier;
+    const lines = bugs.map(
+      (bug) =>
+        `- ${bug.title} (work item ${bug.workItemId}${bug.issueUrl ? `, ${bug.issueUrl}` : ""}), merged${bug.mergeCommit ? ` as ${bug.mergeCommit.slice(0, 12)}` : ""} on ${bug.mergedAt.slice(0, 10)}${bug.weight === 2 ? " (incident, counts 2)" : ""}`,
+    );
+    const counted = `${count} bug${count === 1 ? " was" : "s were"} merged in ${area.name} (${area.id}) in the last ${windowDays} days`;
+    const evidence = bugs.map((bug) => bug.issueUrl ?? `work item ${bug.workItemId}`);
+    const newId = (taken?: string) => this.newId("q", (id) => id === taken || this.yard.exists("projects", projectId, "queue", `${id}.md`));
+    const tierItem: QueueItem = {
+      id: newId(),
+      projectId,
+      kind: "tier",
+      title: `${area.name}: tier ${from} to ${to} after ${count} bugs`,
+      body: `${counted}:\n\n${lines.join("\n")}\n\nAccepting raises the area to tier ${to}. Rejecting changes nothing.`,
+      areaId: area.id,
+      anchor: { date: at.slice(0, 10) },
+      evidence,
+      payload: { target: { type: "code", areaId: area.id }, from, to, bugs },
+      status: "pending",
+      tier: tierFor(policy, "tier"),
+      proposedBy: BUG_SIGNAL_ACTOR,
+      createdAt: at,
+    };
+    const hotspot: QueueItem = {
+      id: newId(tierItem.id),
+      projectId,
+      kind: "hotspot",
+      title: `${area.name}: ${count} bugs in ${windowDays} days`,
+      body: `${counted}:\n\n${lines.join("\n")}`,
+      areaId: area.id,
+      anchor: { date: at.slice(0, 10) },
+      evidence,
+      status: "pending",
+      tier: tierFor(policy, "hotspot"),
+      proposedBy: BUG_SIGNAL_ACTOR,
+      createdAt: at,
+    };
+    for (const item of [tierItem, hotspot]) {
+      const ref = { type: "item" as const, id: item.id };
+      this.record({ actor: BUG_SIGNAL_ACTOR, projectId, action: "item.proposed", subject: item.id, ref, detail: `${item.kind}: ${item.title}` });
+      if (item.tier === 1) {
+        // As `proposeItem` does: a kind at tier 1 is accepted at once.
+        item.status = "accepted";
+        item.decision = { by: BUG_SIGNAL_ACTOR, at, edited: false, mode: "auto", note: "Accepted automatically: this kind is at tier 1." };
+        this.applyAccepted(policy, item);
+        this.record({ actor: BUG_SIGNAL_ACTOR, projectId, action: "item.accepted", subject: item.id, ref, detail: `auto: ${item.title}` });
+      }
+      this.saveItem(item);
+    }
   }
 
   /** After a merge on GitHub: fast-forwards the local default branch when that is safe. Returns why not, if not. */
@@ -4320,6 +4438,7 @@ export class Core implements ShipyardCore {
             detail: `${change.pr.url} was merged on GitHub as ${mergeCommit.slice(0, 12)}${note ? `; ${note}` : ""}`,
           });
           this.mapNewFiles(projectId, this.loadPolicy(projectId), change);
+          this.checkBugSignal(projectId);
           await this.yard.commit(`change.merged-outside ${projectId}/${work.id}`);
           await this.removeWorkspace(project, work.id);
           if (kept) {
@@ -5803,15 +5922,30 @@ export class Core implements ShipyardCore {
   }
 
   async getShipyardSettings(): Promise<ShipyardSettings> {
-    if (!this.yard.exists(SHIPYARD_FILE)) return { allowedDomains: [], skills: [] };
-    const settings = this.yard.readYaml<{ allowedDomains?: unknown; skills?: unknown } | null>(SHIPYARD_FILE);
-    // A hand-edited file gets the same checks as the owner's input: a bad entry fails the job, never widens the sandbox.
-    return { allowedDomains: checkDomains(settings?.allowedDomains), skills: checkSkills(settings?.skills) };
+    return this.readShipyardSettings();
   }
 
-  /** Writes `shipyard.yaml`, leaving `skills` out while there are none, as files written before it had them. */
+  private readShipyardSettings(): ShipyardSettings {
+    if (!this.yard.exists(SHIPYARD_FILE)) return { allowedDomains: [], skills: [], bugSignal: { ...BUG_SIGNAL_DEFAULTS } };
+    const settings = this.yard.readYaml<{ allowedDomains?: unknown; skills?: unknown; bugSignal?: unknown } | null>(SHIPYARD_FILE);
+    // A hand-edited file gets the same checks as the owner's input: a bad entry fails the job, never widens the sandbox.
+    return { allowedDomains: checkDomains(settings?.allowedDomains), skills: checkSkills(settings?.skills), bugSignal: bugSignalSettings(settings?.bugSignal) };
+  }
+
+  /**
+   * Writes `shipyard.yaml`, leaving `skills` out while there are none, as files written before it had them.
+   * `bugSignal` is kept as the file has it: it is only ever set by hand.
+   */
   private writeShipyardSettings(settings: ShipyardSettings): void {
-    this.yard.writeYaml({ allowedDomains: settings.allowedDomains, ...(settings.skills.length ? { skills: settings.skills } : {}) }, SHIPYARD_FILE);
+    const bugSignal = this.yard.exists(SHIPYARD_FILE) ? this.yard.readYaml<{ bugSignal?: unknown } | null>(SHIPYARD_FILE)?.bugSignal : undefined;
+    this.yard.writeYaml(
+      {
+        allowedDomains: settings.allowedDomains,
+        ...(settings.skills.length ? { skills: settings.skills } : {}),
+        ...(bugSignal !== undefined ? { bugSignal } : {}),
+      },
+      SHIPYARD_FILE,
+    );
   }
 
   async setShipyardHosts(domains: string[], actor: Actor): Promise<ShipyardSettings> {
@@ -6336,6 +6470,14 @@ export class Core implements ShipyardCore {
     return { ...meta, intent: body };
   }
 
+  /** Every queue item of a project, in no particular order. */
+  private allItems(projectId: string): QueueItem[] {
+    return this.yard
+      .list("projects", projectId, "queue")
+      .filter((file) => file.endsWith(".md"))
+      .map((file) => this.readItem(projectId, file.slice(0, -3)));
+  }
+
   /** Every work item of a project. A yard from before work items existed simply has none. */
   private allWork(projectId: string): WorkItem[] {
     return this.yard
@@ -6595,6 +6737,10 @@ export class Core implements ShipyardCore {
 }
 
 // ------------------------------------------------------------ free helpers
+
+function isBugSignalItem(item: QueueItem): boolean {
+  return item.kind === "tier" && item.proposedBy.kind === "system" && item.proposedBy.id === BUG_SIGNAL_ACTOR.id;
+}
 
 function tierFor(policy: Policy, kind: ReviewKind): Tier {
   if (OWNER_ONLY_KINDS.includes(kind)) return 3;
@@ -7414,6 +7560,22 @@ function checkSandbox(sandbox: unknown): SandboxSettings {
     allowedDomains: checkDomains(entry.allowedDomains),
     ...(entry.localSockets !== undefined ? { localSockets: entry.localSockets } : {}),
   };
+}
+
+/** `bugSignal` of `shipyard.yaml`, with `BUG_SIGNAL_DEFAULTS` for what it leaves out. Each number must be a positive whole number. */
+function bugSignalSettings(value: unknown): BugSignalSettings {
+  if (value === undefined || value === null) return { ...BUG_SIGNAL_DEFAULTS };
+  if (typeof value !== "object" || Array.isArray(value)) throw new ShipyardError("invalid", "bugSignal in shipyard.yaml must be a mapping.");
+  const out = { ...BUG_SIGNAL_DEFAULTS };
+  for (const key of ["windowDays", "threshold", "quietDays"] as const) {
+    const given = (value as Record<string, unknown>)[key];
+    if (given === undefined || given === null) continue;
+    if (typeof given !== "number" || !Number.isInteger(given) || given <= 0) {
+      throw new ShipyardError("invalid", `bugSignal.${key} in shipyard.yaml must be a positive whole number.`);
+    }
+    out[key] = given;
+  }
+  return out;
 }
 
 /** Allowed hosts, a project's or the shipyard's: trimmed, lower case, without duplicates. Missing means none. */

@@ -1,9 +1,12 @@
 import {
+  bugWeight,
   roundsUsed,
   type Activity,
+  type CodeArea,
   type Job,
   type QueueItem,
   type ShipyardCore,
+  type Tier,
   type TierReasonCode,
   type WorkChange,
   type WorkItem,
@@ -83,6 +86,17 @@ export interface ProjectMetrics {
   sendBacks: { reviewFindings: number; conflict: number; checks: number; githubChecks: number };
   /** Calendar weeks (Monday to Sunday, UTC) of the period, newest first, at most 13. */
   weeks: WeekRow[];
+  /** The bug signal's count per code area for the period, highest first. Only areas with a bug. */
+  bugsByArea: BugAreaRow[];
+}
+
+/** Merged fixes of `bug` (1) and `incident` (2) issues whose change touched the area. */
+export interface BugAreaRow {
+  areaId: string;
+  name: string;
+  count: number;
+  /** The area's tier in effect now; null when the area is no longer in the policy. */
+  tier: Tier | null;
 }
 
 export interface WorkRecord {
@@ -96,6 +110,8 @@ export interface MetricsRecords {
   queue: QueueItem[];
   jobs: Job[];
   activity: Activity[];
+  /** The policy's code areas, for the names and tiers of `bugsByArea`. */
+  areas?: CodeArea[];
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -243,6 +259,22 @@ function sendBacksOf(finished: Finished[]): ProjectMetrics["sendBacks"] {
   return out;
 }
 
+function bugsByAreaOf(finished: Finished[], areas: CodeArea[]): BugAreaRow[] {
+  const counts = new Map<string, number>();
+  for (const { record, merged } of finished) {
+    const weight = bugWeight(record.item);
+    if (!merged || weight === 0) continue;
+    const touched = new Set((record.change?.files ?? []).flatMap((file) => (file.areaId ? [file.areaId] : [])));
+    for (const id of touched) counts.set(id, (counts.get(id) ?? 0) + weight);
+  }
+  return [...counts.entries()]
+    .map(([areaId, count]) => {
+      const area = areas.find((candidate) => candidate.id === areaId);
+      return { areaId, name: area?.name ?? areaId, count, tier: area ? area.tierInEffect : null };
+    })
+    .sort((a, b) => b.count - a.count || a.areaId.localeCompare(b.areaId));
+}
+
 /** Monday 00:00 UTC of the week holding `t`. */
 function weekStartOf(t: number): number {
   const d = new Date(t);
@@ -324,16 +356,18 @@ export function computeMetrics(records: MetricsRecords, days: MetricsDays, now: 
     specWaits: specWaitsOf(current),
     sendBacks: sendBacksOf(current),
     weeks: current.length === 0 ? [] : weeksOf(current, facts, weeksFrom, to),
+    bugsByArea: bugsByAreaOf(current, records.areas ?? []),
   };
 }
 
 /** Reads every record the metrics need through the core. Details are read for finished work items only. */
 export async function loadMetricsRecords(core: ShipyardCore, projectId: string): Promise<MetricsRecords> {
-  const [items, queue, jobs, activity] = await Promise.all([
+  const [items, queue, jobs, activity, policy] = await Promise.all([
     core.listWorkItems(projectId),
     core.listQueue({ projectId }),
     core.listJobs({ projectId }),
     core.listActivity({ projectId, limit: Number.MAX_SAFE_INTEGER }),
+    core.getPolicy(projectId),
   ]);
   const finished = items.filter((item) => item.status === "done" || item.status === "dropped");
   const work = await Promise.all(
@@ -342,5 +376,5 @@ export async function loadMetricsRecords(core: ShipyardCore, projectId: string):
       return { item, ...(spec ? { spec } : {}), ...(change ? { change } : {}) };
     }),
   );
-  return { work, queue, jobs, activity: activity.filter((a) => a.action === "work.dropped") };
+  return { work, queue, jobs, activity: activity.filter((a) => a.action === "work.dropped"), areas: policy.codeAreas };
 }

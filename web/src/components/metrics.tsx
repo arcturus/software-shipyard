@@ -189,6 +189,37 @@ function MetricsBody({ projectId, m }: { projectId: string; m: ProjectMetrics })
         target: {m.sendBacks.checks}. Checks failed on GitHub: {m.sendBacks.githubChecks}.
       </p>
 
+      <h3>Bugs by area</h3>
+      {m.bugsByArea.length === 0 ? (
+        <p className="muted">No fix of a bug or incident issue was merged in this period.</p>
+      ) : (
+        <>
+          <p className="muted">
+            Merged fixes of issues labelled bug, counted once in each area the change touched. An incident counts as two.
+          </p>
+          <div className="table-wrap">
+            <Table>
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th>Area</Table.Th>
+                  <Table.Th>Bugs</Table.Th>
+                  <Table.Th>Tier now</Table.Th>
+                </Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>
+                {m.bugsByArea.map((row) => (
+                  <Table.Tr key={row.areaId}>
+                    <Table.Td>{row.name}</Table.Td>
+                    <Table.Td>{row.count}</Table.Td>
+                    <Table.Td>{row.tier === null ? "no longer in the policy" : `Tier ${row.tier}`}</Table.Td>
+                  </Table.Tr>
+                ))}
+              </Table.Tbody>
+            </Table>
+          </div>
+        </>
+      )}
+
       <h3>By week</h3>
       <div className="table-wrap">
         <Table>

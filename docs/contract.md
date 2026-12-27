@@ -52,7 +52,7 @@ The yard is a git repository. The core creates it (and runs `git init`) if it do
     jobs/<jobId>.transcript.jsonl # the job's agent transcript, one TranscriptLine per line (see "Job transcripts")
     chat/<projectId>.jsonl       # the project's chat turns, one ChatTurn per change (see "The project's chat")
   activity.jsonl                 # one Activity per line, append-only
-  shipyard.yaml                  # ShipyardSettings, optional (see "The shipyard's hosts" and "Skills")
+  shipyard.yaml                  # ShipyardSettings, optional (see "The shipyard's hosts", "Skills" and "Bug signal")
   projects/<projectId>/
     project.yaml                 # Project
     policy.yaml                  # Policy
@@ -912,7 +912,7 @@ These override anything above that disagrees, in particular "no shell, no git an
 
 ### The shipyard's hosts
 
-- `shipyard.yaml` at the root of the yard holds the shipyard-wide settings (`ShipyardSettings`): `allowedDomains: string[]`, with the same rules and the same `invalid` messages as a project's entries (`checkDomains`), and `skills` (see "Skills"). A missing file means `{ allowedDomains: [], skills: [] }`, so a yard without it behaves as if only project hosts existed.
+- `shipyard.yaml` at the root of the yard holds the shipyard-wide settings (`ShipyardSettings`): `allowedDomains: string[]`, with the same rules and the same `invalid` messages as a project's entries (`checkDomains`), and `skills` (see "Skills"). A missing file means `{ allowedDomains: [], skills: [] }` (with `bugSignal` at its defaults, see "Bug signal"), so a yard without it behaves as if only project hosts existed.
 - A project's **effective hosts** are the shipyard's hosts, then the project's own `sandbox.allowedDomains`, without duplicates. `runJob` reads `shipyard.yaml` afresh when each job starts and sets `JobContext.allowedDomains`, so a change reaches the next job without a restart. Jobs read hosts only there, never from the project file. A bad entry in a hand-edited file fails the job; it never widens the list.
 - Nothing in the project file removes a shipyard host, and the shipyard's hosts are never written into `project.yaml`. A host on both lists stays on both and is used once. `sandbox.enabled` stays per project: with it off, build and revise get no shell whatever the shipyard lists.
 - `getShipyardSettings()` returns the file's settings. `setShipyardHosts(domains, actor)` is for a `human` via `web` only (`forbidden` for agents, the system and MCP). It checks every entry before writing; then, under the yard's lock, writes `shipyard.yaml`, logs `shipyard.hosts-updated` (no `projectId`; `detail` names the hosts added and removed) and commits. Nothing is written when the list is unchanged.
@@ -1210,6 +1210,7 @@ These override anything above that disagrees about when a tier 1 change merges o
 | Why changes waited | Changes of items finished in the period, one row per `tierReasons` code, each change counted once per code, most frequent first, with the three most recently finished items. An `escalated` change with no `escalated` reason counts in one `escalated-other` row ("Escalated for another reason"). The core records `escalated` only for a change whose files are all tier 1, so an escalated change above tier 1 lands in that row too. A change with no `tierReasons` field has no reasons (the core leaves it out when the list is empty) and still counts in the total. |
 | Specs that waited | Specs of items finished in the period whose `acceptance.mode` is not `auto`; of those, how many had open questions and how many had a `tier` other than 1. |
 | Send-backs | For changes of items finished in the period: failed agent reviews (review findings) and `sendBacks` by reason (`conflict`, `checks`, `github-checks`). |
+| Bugs by area | Per code area, the bug signal's weight (see "Bug signal") of the items merged in the period whose change touched it, highest first, with the area's `tierInEffect` now (`null` for an area no longer in the policy). Only areas with a bug. Unlike the signal, it is not reset by a decided proposal. |
 | By week | One row per calendar week, Monday to Sunday in UTC, that overlaps the period, newest first, at most 13: merged, untouched, median time to merge, total cost. |
 
 - Every number carries `of` and `total`: it covers `of` of the `total` items it is about. A record that lacks a field a number needs is left out of that number, not counted as zero: a decided queue item with no `mode` (waiting, untouched, decisions), a work item with no job (cost), a spec with no `acceptance.mode` (specs that waited).
@@ -1218,7 +1219,29 @@ These override anything above that disagrees about when a tier 1 change merges o
 
 ### Web
 
-- The project page has a **Metrics** tab (`?tab=metrics`) with a period selector (7 days, 30 days, 90 days, all time), the headline numbers beside the previous period's, the reasons table with links to the work items, the specs line, the send-backs, the weekly table and the empty state. A number that covers fewer items than it is about shows "(11 of 14)". Durations read in minutes, hours or days; money as elsewhere in the app. The labels for each reason code are `TIER_REASON_LABELS` in `web/src/lib/model.ts`.
+- The project page has a **Metrics** tab (`?tab=metrics`) with a period selector (7 days, 30 days, 90 days, all time), the headline numbers beside the previous period's, the reasons table with links to the work items, the specs line, the send-backs, the bugs by area with each area's tier, the weekly table and the empty state. A number that covers fewer items than it is about shows "(11 of 14)". Durations read in minutes, hours or days; money as elsewhere in the app. The labels for each reason code are `TIER_REASON_LABELS` in `web/src/lib/model.ts`.
+
+## Bug signal
+
+A bug says the area it was fixed in was less safe than its tier assumed. The core counts merged bugs per code area and, when an area has too many, proposes to the owner that its tier goes up by one. It never changes a tier by itself and never proposes lowering one.
+
+### Count
+
+- A work item is a **bug** when its `source` is a GitHub issue whose `labels` contain `bug` (weight 1) or `incident` (weight 2), compared without case. The labels are the ones intake stored. Other sources are never bugs.
+- It counts once its status is `done`, at the `decision.at` of its `changeItemId` item (the merge time the flow metrics use), once for each distinct non-null `areaId` in its change's `files`, as the change recorded them. Files in no area count nowhere. Dropped items, and items whose change was rejected or not yet merged, count nowhere.
+- Nothing new is stored for the counts: they are read from the work items, changes and queue items in the yard each time, so a restart loses nothing.
+
+### Proposal (core)
+
+- `checkBugSignal(projectId)` runs right after `mapNewFiles` in both merge paths (the shipyard's merge, and `syncPullRequests` for a pull request merged on GitHub). For each code area at tier 1 or 2 (tier 3 cannot go higher; tier 0 plus one would loosen it), it sums the weights of the bugs merged in `(now - windowDays, now]` and after the `decision.at` of the area's latest decided bug-signal item.
+- It skips an area that has a pending bug-signal item, or whose latest bug-signal item was rejected less than `quietDays` ago.
+- When the sum reaches `threshold`, it writes one pending `tier` item, proposed by `{ kind: "system", id: "bug-signal", via: "job" }` (that actor marks the item as the signal's), at tier 3 like every policy item: payload `{ target: { type: "code", areaId }, from, to: from + 1, bugs }`, where each of `bugs` is `{ workItemId, title, issueUrl?, mergeCommit?, mergedAt, weight }`. The body lists the same evidence. Only the owner, in the web app, decides it; an agent or MCP is refused (`forbidden`). Accepting applies it like any `tier` item (`policy.tier-changed`); rejecting changes nothing.
+- With it, it proposes a `hotspot` item for the area naming the count and the bugs, at the tier the knowledge policy gives hotspots (accepted at once at tier 1, as for any proposal). It stands on its own, whatever is decided on the tier item.
+- Both are logged as `item.proposed` and committed with the merge. A failure of the signal is written to the server's log (`console.warn`) and never throws, so it can never undo a merge.
+
+### Settings
+
+- `ShipyardSettings.bugSignal: { windowDays, threshold, quietDays }`, set by hand in `shipyard.yaml`; each is optional and defaults to 30, 3 and 30. `getShipyardSettings` returns them filled in. A value that is not a positive whole number is `invalid`, like a bad host in the same file. Writing hosts or skills keeps `bugSignal` as the file has it. No web page or MCP tool sets it. The labels are fixed.
 
 ## Proof of work: the building agent's screenshots
 

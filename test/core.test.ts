@@ -56,6 +56,7 @@ import {
   type WorkerTask,
 } from "../src/core/index.js";
 import { createApp } from "../src/server/app.js";
+import { computeMetrics, loadMetricsRecords } from "../src/server/metrics.js";
 import { OWNER_TOKEN, TOKENS } from "./server.stub.js";
 import { proofIssueComment, pullRequestBody } from "../src/core/core.js";
 import { classifyPaths } from "../src/core/paths.js";
@@ -4643,6 +4644,230 @@ describe("mapping new files after a merge", () => {
     expect((await areaOf("docs"))!.paths).toEqual(["docs", "fresh/new.ts", "guide/new.md"]);
   }, 30_000);
 
+  describe("the bug signal", () => {
+    let clock: number;
+    let issue: number;
+    const DAY = 24 * 60 * 60 * 1000;
+    const openCore = () => createCore({ yardPath: yard(), worker: fakeWorker, handlers: chain, now: () => new Date(clock) });
+    const signals = async () => (await core.listQueue({ projectId: "ship" })).filter((item) => item.kind === "tier" && item.proposedBy.id === "bug-signal");
+    const counts = async () => computeMetrics(await loadMetricsRecords(core, "ship"), 30, new Date(clock)).bugsByArea;
+    const setBugSignal = (bugSignal: Record<string, number>) => fs.writeFileSync(path.join(yard(), "shipyard.yaml"), stringifyYaml({ allowedDomains: [], bugSignal }));
+
+    async function addArea(id: string, tier: 0 | 1 | 2 | 3): Promise<void> {
+      const item = await core.propose("ship", { kind: "area", title: id, body: "", payload: { id, name: id, paths: [id], description: id } }, agent);
+      await core.decideQueueItem("ship", item.id, { decision: "accept" }, owner);
+      await core.setAreaTier("ship", id, tier, undefined, owner);
+    }
+
+    /** Waits for every job of the project to finish. */
+    async function idle(): Promise<void> {
+      for (let i = 0; i < 1500 && (await core.listJobs({ projectId: "ship" })).some((job) => ["queued", "running"].includes(job.status)); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+
+    /** Starts a job once the project's single slot is free: a finished job holds it until its cleanup ends. */
+    async function start(input: Parameters<ShipyardCore["startJob"]>[0]): Promise<void> {
+      await idle();
+      for (let i = 0; ; i++) {
+        try {
+          await core.startJob(input, owner);
+          return;
+        } catch (error) {
+          if (i >= 200 || !(error instanceof ShipyardError) || !error.message.includes("already has a job")) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      }
+    }
+
+    /** A work item from an issue with `labels`, built to touch one new file in each of `areaIds`, up to its decision. */
+    async function built(labels: string[], areaIds: string[]): Promise<{ workItemId: string; change: WorkChange }> {
+      const n = ++issue;
+      files = Object.fromEntries(areaIds.map((id) => [`${id}/fix-${n}.md`, `${n}\n`]));
+      const source = { type: "github-issue", repo: "acme/ship", number: n, url: `https://github.com/acme/ship/issues/${n}`, labels } as const;
+      const work = await core.createWorkItem("ship", { title: `Fix ${n}`, intent: "x", source }, owner);
+      const spec = await core.propose(
+        "ship",
+        { kind: "spec", title: `Spec ${n}`, body: "b", payload: { workItemId: work.id, acceptanceCriteria: ["It works"], areaIds, tier: 2, openQuestions: [], outOfScope: [], memoryRefs: [] } },
+        agent,
+      );
+      await core.decideQueueItem("ship", spec.id, { decision: "accept" }, owner);
+      await start({ projectId: "ship", type: "build", budgetUsd: 5, params: { workItemId: work.id } });
+      const change = await stopped(work.id);
+      return { workItemId: work.id, change };
+    }
+
+    /** As `built`, then merged: by the owner unless it merged on its own. One day passes after it. */
+    async function fixed(labels: string[], areaIds: string[]): Promise<string> {
+      const { workItemId, change } = await built(labels, areaIds);
+      if ((await core.getWorkItem("ship", workItemId)).item.status !== "done") {
+        await core.decideQueueItem("ship", change.itemId!, { decision: "accept" }, owner);
+      }
+      expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("done");
+      clock += DAY;
+      return workItemId;
+    }
+
+    beforeEach(async () => {
+      await shutdownCore(core);
+      clock = Date.parse("2026-12-01T00:00:00.000Z");
+      issue = 0;
+      core = await openCore();
+      await addArea("web", 1);
+      await addArea("api", 1);
+    });
+
+    it("proposes one owner-only tier item raising a tier 1 area to 2 after three bug fixes in 30 days, listing them", async () => {
+      const ids = [await fixed(["bug"], ["web"]), await fixed(["bug"], ["web"])];
+      expect(await signals()).toEqual([]);
+      ids.push(await fixed(["bug", "ui"], ["web"]));
+      const [item] = await signals();
+      expect(await signals()).toHaveLength(1);
+      expect(item).toMatchObject({ status: "pending", tier: 3, areaId: "web", payload: { target: { type: "code", areaId: "web" }, from: 1, to: 2 } });
+      const bugs = (item!.payload as { bugs: { workItemId: string; issueUrl: string; mergeCommit: string; mergedAt: string }[] }).bugs;
+      expect(bugs.map((bug) => bug.workItemId).sort()).toEqual([...ids].sort());
+      for (const bug of bugs) {
+        expect(bug.issueUrl).toMatch(/^https:\/\/github\.com\/acme\/ship\/issues\/\d$/);
+        expect(bug.mergeCommit).toMatch(/^[0-9a-f]{40}$/);
+        expect(item!.body).toContain(bug.workItemId);
+        expect(item!.body).toContain(bug.issueUrl);
+      }
+      // The hotspot goes through the knowledge policy: hotspots start at tier 2, so it waits.
+      const hotspot = (await core.listQueue({ projectId: "ship" })).find((entry) => entry.kind === "hotspot");
+      expect(hotspot).toMatchObject({ status: "pending", tier: 2, areaId: "web" });
+      expect(hotspot!.body).toContain("3 bugs");
+      // A fourth bug while it is pending makes no second proposal; the area's tier is unchanged.
+      await fixed(["bug"], ["web"]);
+      expect(await signals()).toHaveLength(1);
+      expect((await areaOf("web"))!.tierInEffect).toBe(1);
+    }, 60_000);
+
+    it("counts a fix once in each area it touched, and an incident as two", async () => {
+      await fixed(["bug"], ["web", "api"]);
+      expect(await counts()).toEqual([
+        { areaId: "api", name: "api", count: 1, tier: 1 },
+        { areaId: "web", name: "web", count: 1, tier: 1 },
+      ]);
+      expect(await signals()).toEqual([]);
+      await fixed(["incident"], ["api"]);
+      expect((await counts()).find((row) => row.areaId === "api")!.count).toBe(3);
+      expect((await signals()).map((item) => item.areaId)).toEqual(["api"]);
+    }, 60_000);
+
+    it("counts nothing for a bug that was dropped, rejected or never merged", async () => {
+      // docs is at tier 2, so these wait for the owner instead of merging on their own.
+      const droppedBug = await built(["bug"], ["docs"]);
+      await core.dropWorkItem("ship", droppedBug.workItemId, { reason: "Not now" }, owner);
+      const rejected = await built(["bug"], ["docs"]);
+      await core.decideQueueItem("ship", rejected.change.itemId!, { decision: "reject", note: "No" }, owner);
+      await built(["incident"], ["docs"]); // left waiting for its decision
+      await fixed([], ["web"]); // a merge that is no bug runs the signal again
+      expect(await counts()).toEqual([]);
+      expect(await signals()).toEqual([]);
+    }, 60_000);
+
+    it("makes no proposal for a tier 3 or tier 0 area", async () => {
+      await addArea("vault", 3);
+      await addArea("seen", 1);
+      setBugSignal({ threshold: 100 });
+      for (let i = 0; i < 3; i++) await fixed(["bug"], ["vault", "seen", "web"]);
+      await core.setAreaTier("ship", "seen", 0, undefined, owner);
+      setBugSignal({ threshold: 3 });
+      await fixed([], ["api"]);
+      expect((await counts()).map((row) => [row.areaId, row.count, row.tier])).toEqual([
+        ["seen", 3, 0],
+        ["vault", 3, 3],
+        ["web", 3, 1],
+      ]);
+      expect((await signals()).map((item) => item.areaId)).toEqual(["web"]);
+    }, 90_000);
+
+    it("waits the quiet period after a rejection, and counts only bugs merged after it", async () => {
+      setBugSignal({ windowDays: 60, quietDays: 30 });
+      for (let i = 0; i < 3; i++) await fixed(["bug"], ["web"]);
+      const [first] = await signals();
+      await core.decideQueueItem("ship", first!.id, { decision: "reject", note: "Not yet" }, owner);
+      expect((await areaOf("web"))!.tierInEffect).toBe(1);
+      clock += DAY;
+      const pendingSignals = async () => (await signals()).filter((item) => item.status === "pending");
+      // Two more bugs within the quiet period: five in the window, but no proposal.
+      await fixed(["bug"], ["web"]);
+      await fixed(["bug"], ["web"]);
+      expect(await pendingSignals()).toEqual([]);
+      clock += 30 * DAY;
+      // After it, the bugs counted before the rejection do not count again: two are not enough...
+      await fixed([], ["web"]);
+      expect(await pendingSignals()).toEqual([]);
+      // ...and a third reaches the threshold anew.
+      await fixed(["bug"], ["web"]);
+      expect(await pendingSignals()).toHaveLength(1);
+      expect(((await pendingSignals())[0]!.payload as { bugs: unknown[] }).bugs).toHaveLength(3);
+    }, 90_000);
+
+    it("refuses an agent's decision, and the owner's acceptance in the web app raises the tier", async () => {
+      for (let i = 0; i < 3; i++) await fixed(["bug"], ["web"]);
+      const [item] = await signals();
+      await expectCode(core.decideQueueItem("ship", item!.id, { decision: "accept" }, agent), "forbidden");
+      await expectCode(core.decideQueueItem("ship", item!.id, { decision: "reject" }, agent), "forbidden");
+      expect((await areaOf("web"))!.tierInEffect).toBe(1);
+      await core.decideQueueItem("ship", item!.id, { decision: "accept" }, owner);
+      expect((await areaOf("web"))!.tierInEffect).toBe(2);
+      // The same bugs do not propose again at once.
+      await fixed([], ["web"]);
+      expect(await signals()).toHaveLength(1);
+    }, 60_000);
+
+    it("reports the same counts from a new core on the same yard", async () => {
+      await fixed(["bug"], ["web"]);
+      await fixed(["incident"], ["api", "web"]);
+      const before = await counts();
+      expect(before).toEqual([
+        { areaId: "web", name: "web", count: 3, tier: 1 },
+        { areaId: "api", name: "api", count: 2, tier: 1 },
+      ]);
+      await shutdownCore(core);
+      core = await openCore();
+      expect(await counts()).toEqual(before);
+    }, 60_000);
+
+    it("counts a pull request merged on GitHub as well", async () => {
+      await shutdownCore(core);
+      core = await createCore({ yardPath: yard(), worker: fakeWorker, handlers: chain, changeHost: host, now: () => new Date(clock) });
+      await core.updateProject("ship", { repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" } }, owner);
+      await core.setAreaTier("ship", "web", 2, undefined, owner);
+      await fixed(["bug"], ["web"]);
+      await fixed(["bug"], ["web"]);
+      prState = "open";
+      const { workItemId } = await built(["bug"], ["web"]);
+      prState = "merged";
+      await start({ projectId: "ship", type: "intake" });
+      await idle();
+      expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("done");
+      expect(await signals()).toHaveLength(1);
+      expect((await signals())[0]!.payload).toMatchObject({ from: 2, to: 3 });
+    }, 60_000);
+
+    it("never fails the merge when the signal fails", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.spyOn(core as unknown as { mergedBugs: () => never }, "mergedBugs").mockImplementation(() => {
+        throw new Error("boom");
+      });
+      await fixed(["bug"], ["web"]);
+      expect(warn.mock.calls.some(([text]) => String(text).includes("the bug signal of ship failed: boom"))).toBe(true);
+      warn.mockRestore();
+    }, 60_000);
+
+    it("reads its numbers from shipyard.yaml, with defaults for what is missing, and keeps them when the hosts change", async () => {
+      expect((await core.getShipyardSettings()).bugSignal).toEqual({ windowDays: 30, threshold: 3, quietDays: 30 });
+      setBugSignal({ threshold: 5 });
+      expect((await core.getShipyardSettings()).bugSignal).toEqual({ windowDays: 30, threshold: 5, quietDays: 30 });
+      await core.setShipyardHosts(["github.com"], owner);
+      expect(parseYaml(fs.readFileSync(path.join(yard(), "shipyard.yaml"), "utf8")).bugSignal).toEqual({ threshold: 5 });
+      setBugSignal({ threshold: 0 });
+      await expectCode(core.getShipyardSettings(), "invalid");
+    });
+  });
+
   describe("the owner's remap", () => {
     it("replaces an area's paths, saves policy.yaml and logs policy.area-updated", async () => {
       const policy = await core.setAreaPaths("ship", "docs", ["docs/**", " guide/start.md "], owner);
@@ -4694,7 +4919,7 @@ describe("the shipyard's hosts", () => {
 
   it("are none without shipyard.yaml, so a job gets exactly the project's own hosts", async () => {
     await makeProject();
-    expect(await core.getShipyardSettings()).toEqual({ allowedDomains: [], skills: [] });
+    expect(await core.getShipyardSettings()).toEqual({ allowedDomains: [], skills: [], bugSignal: { windowDays: 30, threshold: 3, quietDays: 30 } });
     expect(await hostsOfNextJob()).toEqual([]);
     await core.updateProject("demo", { sandbox: { enabled: false, allowedDomains: ["registry.npmjs.org", "*.npmjs.org"] } }, owner);
     expect(await hostsOfNextJob()).toEqual(["registry.npmjs.org", "*.npmjs.org"]);
@@ -4739,7 +4964,7 @@ describe("the shipyard's hosts", () => {
   it("are set by the owner in the web app: shipyard.yaml is written, committed and logged with the hosts added and removed", async () => {
     const commits = commitCount();
     const saved = await core.setShipyardHosts([" GitHub.com ", "api.github.com", "github.com", ""], owner);
-    expect(saved).toEqual({ allowedDomains: ["github.com", "api.github.com"], skills: [] });
+    expect(saved).toEqual({ allowedDomains: ["github.com", "api.github.com"], skills: [], bugSignal: { windowDays: 30, threshold: 3, quietDays: 30 } });
     expect(parseYaml(fs.readFileSync(shipyardFile(), "utf8"))).toEqual({ allowedDomains: ["github.com", "api.github.com"] });
     expect(await core.getShipyardSettings()).toEqual(saved);
     expect(commitCount()).toBe(commits + 1);
@@ -4887,7 +5112,7 @@ describe("the shipyard's skills", () => {
   it("are none without shipyard.yaml or without skills in it, and are set by the owner, logged and committed", async () => {
     expect((await core.getShipyardSettings()).skills).toEqual([]);
     fs.writeFileSync(path.join(yardPath, "shipyard.yaml"), stringifyYaml({ allowedDomains: ["github.com"] }));
-    expect(await core.getShipyardSettings()).toEqual({ allowedDomains: ["github.com"], skills: [] });
+    expect(await core.getShipyardSettings()).toEqual({ allowedDomains: ["github.com"], skills: [], bugSignal: { windowDays: 30, threshold: 3, quietDays: 30 } });
 
     const commits = commitCount();
     const saved = await core.setShipyardSkills(

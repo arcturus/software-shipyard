@@ -268,6 +268,27 @@ export interface ShipyardSettings {
   allowedDomains: string[];
   /** The installed Claude skills workers get, per role. Missing in the file means none. */
   skills: EnabledSkill[];
+  /** The bug signal's numbers. Optional in the file; `getShipyardSettings` fills in `BUG_SIGNAL_DEFAULTS`. */
+  bugSignal: BugSignalSettings;
+}
+
+/**
+ * The bug signal: when the bugs merged in a code area within `windowDays` weigh `threshold` or more,
+ * the core proposes raising its tier by one. After the owner rejects that, none for `quietDays`.
+ */
+export interface BugSignalSettings {
+  windowDays: number;
+  threshold: number;
+  quietDays: number;
+}
+
+export const BUG_SIGNAL_DEFAULTS: BugSignalSettings = { windowDays: 30, threshold: 3, quietDays: 30 };
+
+/** What a work item weighs in the bug signal: 2 for an `incident` issue, 1 for a `bug` issue, else 0. */
+export function bugWeight(item: WorkItem): 0 | 1 | 2 {
+  if (item.source.type !== "github-issue") return 0;
+  const labels = item.source.labels.map((label) => label.toLowerCase());
+  return labels.includes("incident") ? 2 : labels.includes("bug") ? 1 : 0;
 }
 
 /** The kinds of work a skill can be given to: shaping, build (and revise), and review. */
@@ -1170,6 +1191,19 @@ export interface TierPayload {
   target: { type: "code"; areaId: string } | { type: "knowledge"; kind: KnowledgeKind };
   from: Tier;
   to: Tier;
+  /** Bug signal only: the bugs that reached the threshold. */
+  bugs?: BugEvidence[];
+}
+
+/** One bug counted by the bug signal. `mergedAt` is the decision time of its change item. */
+export interface BugEvidence {
+  workItemId: string;
+  title: string;
+  issueUrl?: string;
+  mergeCommit?: string;
+  mergedAt: string;
+  /** 2 for an incident, 1 for a bug. */
+  weight: 1 | 2;
 }
 
 export interface QueueItem {

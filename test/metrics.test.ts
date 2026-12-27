@@ -284,4 +284,36 @@ describe("computeMetrics", () => {
     expect(merged("all")).toEqual([5, undefined]);
     expect(computeMetrics(records, "all", NOW).weeks).toHaveLength(13);
   });
+
+  it("counts merged bugs per area in the period, an incident as two, with each area's tier now", () => {
+    const issue = (labels: string[]) => ({ type: "github-issue", repo: "a/b", number: 1, url: "u", labels }) as const;
+    const files = (...areaIds: (string | null)[]) => change({ files: areaIds.map((areaId, i) => ({ path: `f${i}`, status: "modified", areaId, tier: 1 })) });
+    const merged = (id: string, labels: string[], daysAgo: number, c: WorkChange) => ({
+      record: { item: work(id, "done", "2026-01-01T00:00:00.000Z", { changeItemId: `c${id}`, source: issue(labels) }), change: c },
+      queue: queue(`c${id}`, "change", { workItemId: id }, "2026-01-01T00:00:00.000Z", new Date(NOW.getTime() - daysAgo * DAY).toISOString(), "auto"),
+    });
+    const all = [
+      merged("B1", ["bug"], 1, files("web", "web", "api", null)),
+      merged("I1", ["incident"], 2, files("web")),
+      merged("F1", ["feature"], 2, files("web")),
+      merged("B2", ["Bug"], 3, files("gone")),
+      merged("OLD", ["bug"], 40, files("web")),
+    ];
+    const records: MetricsRecords = {
+      work: [...all.map((m) => m.record), { item: work("D", "dropped", "2026-01-01T00:00:00.000Z", { source: issue(["bug"]) }), change: files("web") }],
+      queue: all.map((m) => m.queue),
+      jobs: [],
+      activity: [dropped("D", new Date(NOW.getTime() - DAY).toISOString())],
+      areas: [
+        { id: "web", name: "Web app", paths: ["web"], description: "", tierInEffect: 1 },
+        { id: "api", name: "API", paths: ["api"], description: "", tierInEffect: 2 },
+      ],
+    };
+    expect(computeMetrics(records, 30, NOW).bugsByArea).toEqual([
+      { areaId: "web", name: "Web app", count: 3, tier: 1 },
+      { areaId: "api", name: "API", count: 1, tier: 2 },
+      { areaId: "gone", name: "gone", count: 1, tier: null },
+    ]);
+    expect(computeMetrics(example(), 30, NOW).bugsByArea).toEqual([]);
+  });
 });

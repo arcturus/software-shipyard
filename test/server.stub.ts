@@ -1,4 +1,5 @@
 import {
+  BUG_SIGNAL_DEFAULTS,
   DEFAULT_KNOWLEDGE_AREAS,
   OWNER_ONLY_KINDS,
   ShipyardError,
@@ -864,19 +865,19 @@ export function createStubCore(): StubCore {
     },
     async getShipyardSettings() {
       record("getShipyardSettings");
-      return { allowedDomains: [...shipyardHosts], skills: [...shipyardSkills] };
+      return { allowedDomains: [...shipyardHosts], skills: [...shipyardSkills], bugSignal: { ...BUG_SIGNAL_DEFAULTS } };
     },
     async setShipyardHosts(domains, actor) {
       record("setShipyardHosts", domains, actor);
       ownerOnly(actor);
       shipyardHosts.splice(0, shipyardHosts.length, ...domains);
-      return { allowedDomains: [...shipyardHosts], skills: [...shipyardSkills] };
+      return { allowedDomains: [...shipyardHosts], skills: [...shipyardSkills], bugSignal: { ...BUG_SIGNAL_DEFAULTS } };
     },
     async setShipyardSkills(skills, actor) {
       record("setShipyardSkills", skills, actor);
       ownerOnly(actor);
       shipyardSkills.splice(0, shipyardSkills.length, ...skills);
-      return { allowedDomains: [...shipyardHosts], skills: [...shipyardSkills] };
+      return { allowedDomains: [...shipyardHosts], skills: [...shipyardSkills], bugSignal: { ...BUG_SIGNAL_DEFAULTS } };
     },
     async listSecrets(projectId, actor) {
       record("listSecrets", projectId, actor);

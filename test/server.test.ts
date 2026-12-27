@@ -1602,11 +1602,11 @@ describe("shipyard settings", () => {
   it("reads and replaces the shipyard's hosts as the owner, and refuses a bad body before calling the core", async () => {
     const empty = await call("GET", "/api/shipyard/settings");
     expect(empty.status).toBe(200);
-    expect((await empty.json()).settings).toEqual({ allowedDomains: [], skills: [] });
+    expect((await empty.json()).settings).toEqual({ allowedDomains: [], skills: [], bugSignal: { windowDays: 30, threshold: 3, quietDays: 30 } });
 
     const set = await call("PUT", "/api/shipyard/settings", { allowedDomains: ["github.com"] });
     expect(set.status).toBe(200);
-    expect((await set.json()).settings).toEqual({ allowedDomains: ["github.com"], skills: [] });
+    expect((await set.json()).settings).toEqual({ allowedDomains: ["github.com"], skills: [], bugSignal: { windowDays: 30, threshold: 3, quietDays: 30 } });
     expect(lastCall("setShipyardHosts")!.args).toEqual([["github.com"], OWNER]);
 
     const before = core.calls.length;
@@ -1620,7 +1620,7 @@ describe("shipyard settings", () => {
     const skills = [{ name: "pdf", source: "user", roles: ["build", "review"], always: true }];
     const set = await call("PUT", "/api/shipyard/settings", { allowedDomains: [], skills });
     expect(set.status).toBe(200);
-    expect((await set.json()).settings).toEqual({ allowedDomains: [], skills });
+    expect((await set.json()).settings).toEqual({ allowedDomains: [], skills, bugSignal: { windowDays: 30, threshold: 3, quietDays: 30 } });
     expect(lastCall("setShipyardSkills")!.args).toEqual([skills, OWNER]);
     expect((await (await call("GET", "/api/shipyard/settings")).json()).settings.skills).toEqual(skills);
 
