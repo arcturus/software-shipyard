@@ -25,23 +25,49 @@ This repository is the **kit**: the software and the file formats. Your project 
 
 ## How it works
 
+### From an issue to a merge
+
 ```mermaid
-flowchart LR
-  I[GitHub issue] --> S[Shape<br/>draft a spec]
-  S --> A{Spec accepted}
-  A --> B[Build<br/>on a branch]
+flowchart TD
+  I[GitHub issue] --> S["Shape<br/>draft a spec, ask open questions"]
+  S --> A{"Spec accepted<br/>by the owner, or automatically<br/>when it stays in tier 1 areas"}
+  A --> B["Build on a branch<br/>project checks, screenshots"]
   B --> P[Pull request]
-  P --> R[Review<br/>by a second agent]
+  P --> R["Review<br/>by a second agent"]
   R -- findings --> V[Revise]
   V --> R
-  R -- passed --> C[Checks on GitHub]
+  R -- passed --> T{"Tier of the change<br/>areas touched, plus the rules that raise it"}
+  T -- tier 1 --> C[Checks on GitHub]
   C -- failed --> V
-  C -- passed --> M{Tier}
-  M -- tier 1 --> G[Merge]
-  M -- tier 2 or 3 --> O[Owner decides]
-  O --> G
-  G --> L[Learn<br/>propose memory]
+  C -- passed --> G[Merge]
+  T -- "tier 2 or 3" --> O[Owner decides]
+  R -- "three rounds used up" --> O
+  C -- "three rounds used up" --> O
+  O -- accept --> G
+  O -- "reject, with a note" --> B
 ```
+
+Every agent in this path reads the project's memory. A change that touches a tier 0 path is refused: nobody can accept it.
+
+### Learning from what was merged
+
+```mermaid
+flowchart LR
+  G[Merged change] --> L["Learn<br/>from what the owner said"]
+  G -- "issue labelled bug or incident" --> N[Bug count per area]
+  G -- "issue labelled incident" --> W["Incident review<br/>five whys, the owner validates"]
+  RL["Relearn<br/>an existing code base"] --> Q
+  L --> Q{"Review queue<br/>each item decided at its tier"}
+  N -- "threshold reached" --> Q
+  W -- "tier action" --> Q
+  W -- accepted --> K
+  Q --> K[("Memory<br/>system map, decisions,<br/>hotspots, incidents")]
+  Q --> Y["Policy<br/>areas and their tiers"]
+  K --> S[Read by the next Shape, Build and Review]
+  Y --> T[Tier of the next change]
+```
+
+Nothing reaches the memory or the policy without a decision. Learn runs when its switch is on and the owner said something while settling the work. [`docs/learning.md`](docs/learning.md) has the details.
 
 The tier of a change comes from the code areas it touches. The highest tier wins.
 
@@ -54,7 +80,7 @@ The tier of a change comes from the code areas it touches. The highest tier wins
 
 Some facts raise a tier 1 change to the owner whatever its paths say: a new or changed dependency, a change that goes beyond its accepted spec, a criterion only a person can verify, or a review that still fails after three rounds. The shipyard says which rule applied and why.
 
-Tightening a tier is automatic. Loosening one always needs the owner.
+Tightening a tier needs no approval and applies at once. Loosening one always needs the owner. The bug signal and the incident review only propose a higher tier.
 
 ## Features
 
