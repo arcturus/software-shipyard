@@ -1,23 +1,46 @@
-import { Button, Group, Switch, Textarea } from "@mantine/core";
+import { Button, Group, Switch, Tabs, Textarea } from "@mantine/core";
 import { useState, type FormEvent } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import type { EnabledSkill, InstalledSkill, ShipyardSettings, SkillRole } from "../../../src/core/types";
 import { api } from "../api";
 import { HostHelpers, SANDBOX_DOMAIN, parseDomains } from "../components/hosts";
 import { ErrorNote, Loading, Note, PageHeader, Tag } from "../components/ui";
 import { MAX_ALWAYS_SKILL_CHARS, skillRefNotes } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
+import { SetupPanel } from "./SetupPage";
+
+/** The settings page's tabs; each saves on its own. */
+const SETTINGS_TABS = [
+  { value: "setup", label: "Setup" },
+  { value: "hosts", label: "Allowed hosts" },
+  { value: "skills", label: "Skills" },
+] as const;
+type SettingsTab = (typeof SETTINGS_TABS)[number]["value"];
 
 export function ShipyardSettingsPage() {
   const settings = useAsync(() => api.getShipyardSettings(), []);
+  const [search, setSearch] = useSearchParams();
+  const tabParam = search.get("tab");
+  const tab: SettingsTab = SETTINGS_TABS.some((t) => t.value === tabParam) ? (tabParam as SettingsTab) : "setup";
+  const setTab = (value: string) => setSearch({ tab: value }, { replace: true });
 
   return (
     <div className="page narrow">
       <PageHeader crumbs={[<Link to="/">Projects</Link>]} title="Shipyard settings" lead="Settings for the whole shipyard, which every project gets." />
-      {settings.error ? <ErrorNote error={settings.error} onRetry={() => void settings.reload()} /> : null}
-      {!settings.data && !settings.error ? <Loading what="Loading the settings" /> : null}
-      {settings.data ? <HostsForm saved={settings.data} onSaved={() => void settings.reload()} /> : null}
-      {settings.data ? <SkillsForm saved={settings.data} onSaved={() => void settings.reload()} /> : null}
+      <Tabs value={tab} onChange={(value) => setTab(value ?? "setup")}>
+        <Tabs.List mb="md">
+          {SETTINGS_TABS.map((t) => (
+            <Tabs.Tab key={t.value} value={t.value}>
+              {t.label}
+            </Tabs.Tab>
+          ))}
+        </Tabs.List>
+        <Tabs.Panel value="setup">{tab === "setup" ? <SetupPanel /> : null}</Tabs.Panel>
+        {tab !== "setup" && settings.error ? <ErrorNote error={settings.error} onRetry={() => void settings.reload()} /> : null}
+        {tab !== "setup" && !settings.data && !settings.error ? <Loading what="Loading the settings" /> : null}
+        <Tabs.Panel value="hosts">{settings.data ? <HostsForm saved={settings.data} onSaved={() => void settings.reload()} /> : null}</Tabs.Panel>
+        <Tabs.Panel value="skills">{settings.data ? <SkillsForm saved={settings.data} onSaved={() => void settings.reload()} /> : null}</Tabs.Panel>
+      </Tabs>
     </div>
   );
 }
