@@ -171,6 +171,8 @@ Then it runs the setup check in the background and prints one line per check: No
 
 1. Open the printed address and register a project with its GitHub repository. With a GitHub remote, the form offers the repository as a GitHub signal; keep it to have its open issues read. With a GitHub signal, the form also offers a scheduled check, on by default every 5 minutes, and one check runs as soon as the project is added. With a checkout path or a remote, the form also offers **Map the project after registering**, not ticked by default, with a budget (default $3): ticked, the map pass starts once the project is added. If a step after registering fails, the project is still added and its page says why.
 
+   The form also asks **What runs by itself**, with three levels: **By hand** (the default: every step waits for your click and nothing is spent without one), **Assisted** (new work items are shaped and learning runs after a merge, each job within a budget) and **Hands-off for tier 1** (all five automatic steps, including building and accepting specs that stay in tier 1 areas). A level only sets the switches; the project page shows the current level, and you change it later under **Automatic steps** in **Edit project**. Issues already open at the first read of GitHub are never shaped by themselves; the project page offers to shape them. See [`docs/automation.md`](docs/automation.md).
+
 The project page then shows a **Getting started** list with the same steps as below, each marked to do, running, waiting for you or done, with a button or link for the next one. Paid steps start only when you press their button. The list goes away once every step is done; you can hide it, and bring it back, under **Edit project**.
 
 2. **Map the project**: run the Relearn map pass. A checkout holding only a README, a licence, `.gitignore` or `.gitattributes` has nothing to map yet, and the step says so. Until an area is confirmed, every file is in no area, so every change is treated as tier 3 and waits for you.
@@ -278,6 +280,7 @@ Not built yet:
 - [`docs/spec.md`](docs/spec.md): the intended product: what the shipyard is and how it is meant to work. It marks the parts that are not built or only partly built.
 - [`docs/contract.md`](docs/contract.md): the yard's file layout, the HTTP API, the MCP tools and every rule the core enforces. This is the most precise description of the current behaviour.
 - [`SECURITY.md`](SECURITY.md): what the shipyard protects, what it does not, and how to report a security problem.
+- [`docs/automation.md`](docs/automation.md): what runs by itself: the five automatic steps, the three levels, what they cost and who can change them.
 - [`docs/learning.md`](docs/learning.md): how the shipyard learns from merged work, bugs and incidents, with screenshots.
 - [`docs/first-run.md`](docs/first-run.md): a record of how the first version was built.
 - [`src/core/types.ts`](src/core/types.ts): the shared types every part is written against.

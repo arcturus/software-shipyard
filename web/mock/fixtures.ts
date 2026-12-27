@@ -1019,7 +1019,7 @@ export function seed(empty: boolean): MockState {
       source: { type: "github-issue", repo: REPO, number: 41, url: issueUrl(41), labels: ["enhancement"], author: "teammate-one" },
       status: "new",
       createdAt: "2026-12-03T15:00:00.000Z",
-      createdBy: { kind: "system", id: "intake", via: "job" },
+      createdBy: { kind: "system", id: "intake", via: "job", jobId: "job-20261201-intk01" },
       updatedAt: "2026-12-03T15:00:00.000Z",
     },
     {
@@ -1031,7 +1031,7 @@ export function seed(empty: boolean): MockState {
       status: "ready",
       specItemId: "q-20261202-spec00",
       createdAt: "2026-12-02T09:00:00.000Z",
-      createdBy: { kind: "system", id: "intake", via: "job" },
+      createdBy: { kind: "system", id: "intake", via: "job", jobId: "job-20261201-intk01" },
       updatedAt: "2026-12-02T14:00:00.000Z",
     },
     {
@@ -1043,7 +1043,7 @@ export function seed(empty: boolean): MockState {
       status: "dropped",
       dropReason: "Too large and not tied to a customer problem. Raise specific issues instead.",
       createdAt: "2026-12-01T12:00:00.000Z",
-      createdBy: { kind: "system", id: "intake", via: "job" },
+      createdBy: { kind: "system", id: "intake", via: "job", jobId: "job-20261201-intk01" },
       updatedAt: "2026-12-01T13:00:00.000Z",
     },
   ];

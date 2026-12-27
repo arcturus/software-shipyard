@@ -678,6 +678,25 @@ export function createStubCore(): StubCore {
       jobs.push(job);
       return { item, job };
     },
+    async shapeFirstRead(projectId, input, actor) {
+      record("shapeFirstRead", projectId, input, actor);
+      ownerOnly(actor);
+      const started: Job[] = [];
+      const waiting: string[] = [];
+      for (const workItemId of input.workItemIds) {
+        const item = needWork(projectId, workItemId);
+        if (item.status !== "new") throw new ShipyardError("conflict", `This work item is ${item.status}.`);
+        // Like a project with one slot: the first starts, the others wait.
+        if (started.length > 0) {
+          waiting.push(workItemId);
+          continue;
+        }
+        const job: Job = { ...makeJob(projectId, `job-${jobs.length + 1}`), type: "shape", budgetUsd: input.budgetUsd, params: { workItemId }, startedBy: actor };
+        jobs.push(job);
+        started.push(job);
+      }
+      return { started, waiting };
+    },
     async getWorkImage(projectId, workItemId, file) {
       record("getWorkImage", projectId, workItemId, file);
       const image = needWork(projectId, workItemId).images?.find((entry) => entry.file === file);

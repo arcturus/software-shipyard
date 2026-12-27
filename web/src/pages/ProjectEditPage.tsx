@@ -1,4 +1,4 @@
-import { Button, Checkbox, Fieldset, Radio, Select, Stack, Tabs, Textarea, TextInput } from "@mantine/core";
+import { Button, Checkbox, Fieldset, Group, Radio, Select, Stack, Tabs, Textarea, TextInput } from "@mantine/core";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { startingTierAreaIds, type AutomationSettings, type CodeArea, type Policy, type Project, type Signal, type Tier, type UpdateProjectInput } from "../../../src/core/types";
@@ -16,6 +16,7 @@ import {
   githubRepoOf,
   nextScheduledTurn,
 } from "../lib/model";
+import { AUTOMATION_DOCS_URL, DEFAULT_AUTOMATION_BUDGET, LEVELS, levelOf, levelPreset, type Level } from "../lib/automation";
 import { useAsync } from "../lib/useAsync";
 import { RECORDED_ONLY_HINT } from "./ProjectNewPage";
 import { ACCESS_LABEL, STORAGE_LABEL } from "./ProjectsPage";
@@ -212,6 +213,19 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     acceptTier1Specs: { enabled: autoAccept, budgetUsd: 0 },
     assumeInTier1: { enabled: autoAssume, budgetUsd: 0 },
     learnAfterMerge: { enabled: autoLearn, budgetUsd: autoLearnUsd ?? 0 },
+  };
+  const level = levelOf(nextAutomation);
+  /** Fills the switches from a level, keeping a budget already given; nothing is saved until Save. */
+  const applyLevel = (chosen: Level) => {
+    const preset = levelPreset(chosen);
+    setAutoShape(preset.shapeOnArrival!.enabled);
+    setAutoBuild(preset.buildOnSpecAccepted!.enabled);
+    setAutoAccept(preset.acceptTier1Specs!.enabled);
+    setAutoAssume(preset.assumeInTier1!.enabled);
+    setAutoLearn(preset.learnAfterMerge!.enabled);
+    if (preset.shapeOnArrival!.enabled && autoShapeUsd === undefined) setAutoShapeBudget(String(DEFAULT_AUTOMATION_BUDGET.shapeOnArrival));
+    if (preset.buildOnSpecAccepted!.enabled && autoBuildUsd === undefined) setAutoBuildBudget(String(DEFAULT_AUTOMATION_BUDGET.buildOnSpecAccepted));
+    if (preset.learnAfterMerge!.enabled && autoLearnUsd === undefined) setAutoLearnBudget(String(DEFAULT_AUTOMATION_BUDGET.learnAfterMerge));
   };
   const automationChanged = (
     ["buildOnSpecAccepted", "shapeOnArrival", "acceptTier1Specs", "assumeInTier1", "learnAfterMerge"] as const
@@ -715,11 +729,29 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
             job started this way is recorded as started by the system, and the activity log names the switch. The
             project runs {concurrency === 1 ? "one job" : `up to ${concurrency} jobs`} at a time (see Jobs at a time
             below): when it is full, an automatic start waits its turn, oldest work item first. A failed or cancelled
-            automatic job is not retried; you decide what happens next.
+            automatic job is not retried; you decide what happens next.{" "}
+            <a href={AUTOMATION_DOCS_URL} target="_blank" rel="noreferrer">
+              What each step does and costs
+            </a>
           </p>
+          <p className="automation-level">
+            Level: <strong>{level}</strong>
+            {level === "Custom" ? " (the switches match none of the three levels)" : null}
+          </p>
+          <Group gap="xs" mb="sm">
+            {LEVELS.map((choice) => (
+              <Button key={choice} variant={choice === level ? "light" : "default"} size="compact-sm" onClick={() => applyLevel(choice)}>
+                {choice}
+              </Button>
+            ))}
+          </Group>
+          <p className="field-hint">A level only fills the switches below. Nothing changes until you save.</p>
           <Checkbox
  checked={autoShape}
- onChange={(e) => setAutoShape(e.currentTarget.checked)}
+ onChange={(e) => {
+   setAutoShape(e.currentTarget.checked);
+   if (e.currentTarget.checked && !autoShapeBudget.trim()) setAutoShapeBudget(String(DEFAULT_AUTOMATION_BUDGET.shapeOnArrival));
+ }}
  label={<strong>Shape new work items as they arrive</strong>}
  description={<>When a work item is created (from a GitHub issue when you check GitHub, by you here, or by an agent),
                 an agent drafts its spec for you to review. Shaping only reads the project.</>}
@@ -733,7 +765,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
                   step="0.5"
                   value={autoShapeBudget}
                   onChange={(e) => setAutoShapeBudget(e.target.value)}
-                  placeholder="2"
+                  placeholder={String(DEFAULT_AUTOMATION_BUDGET.shapeOnArrival)}
 />
               <Note tone="warn">
                 <p>
@@ -747,7 +779,10 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           ) : null}
           <Checkbox
  checked={autoBuild}
- onChange={(e) => setAutoBuild(e.currentTarget.checked)}
+ onChange={(e) => {
+   setAutoBuild(e.currentTarget.checked);
+   if (e.currentTarget.checked && !autoBuildBudget.trim()) setAutoBuildBudget(String(DEFAULT_AUTOMATION_BUDGET.buildOnSpecAccepted));
+ }}
  label={<strong>Build when a spec is accepted</strong>}
  description={<>When you accept a spec, an agent starts building the change at once, on its own branch, and the change
                 then goes through review as usual. Accepting a spec is still yours alone, unless the switch below
@@ -765,7 +800,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
                   step="0.5"
                   value={autoBuildBudget}
                   onChange={(e) => setAutoBuildBudget(e.target.value)}
-                  placeholder="5"
+                  placeholder={String(DEFAULT_AUTOMATION_BUDGET.buildOnSpecAccepted)}
 />
               {access !== "act" ? (
                 <Note tone="info">
@@ -815,7 +850,10 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           ) : null}
           <Checkbox
  checked={autoLearn}
- onChange={(e) => setAutoLearn(e.currentTarget.checked)}
+ onChange={(e) => {
+   setAutoLearn(e.currentTarget.checked);
+   if (e.currentTarget.checked && !autoLearnBudget.trim()) setAutoLearnBudget(String(DEFAULT_AUTOMATION_BUDGET.learnAfterMerge));
+ }}
  label={<strong>Learn from answers after a merge</strong>}
  description={<>When a work item's change is merged, an agent reads how you settled its spec (the questions you
                 answered or discarded, the assumptions you replaced, your notes on rejected drafts and changes) and
@@ -831,7 +869,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
                 step="0.5"
                 value={autoLearnBudget}
                 onChange={(e) => setAutoLearnBudget(e.target.value)}
-                placeholder="1"
+                placeholder={String(DEFAULT_AUTOMATION_BUDGET.learnAfterMerge)}
 />
           ) : null}
         </Fieldset>

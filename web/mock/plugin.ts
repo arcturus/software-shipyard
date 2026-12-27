@@ -1128,6 +1128,7 @@ function createApi(state: MockState) {
           repo: input.repo ?? {},
           signals: input.signals ?? [],
           mode: { storage: input.mode?.storage ?? "overlay", access: input.mode?.access ?? "observe" },
+          ...(input.automation ? { automation: input.automation } : {}),
           entry: input.entry,
           createdAt: now(),
           createdBy: OWNER,
@@ -1373,6 +1374,14 @@ function createApi(state: MockState) {
         state.work.unshift(w);
         log({ actor: OWNER, projectId: b, action: "work.created", subject: w.id, detail: w.title, ref: { type: "work", id: w.id } });
         return [201, { item: w }];
+      }
+      if (d === "shape-first-read" && !e && method === "POST") {
+        const input = (body ?? {}) as { workItemIds?: string[]; budgetUsd?: number };
+        if (!input.workItemIds?.length) throw new HttpError(400, "invalid", "List the work items to shape.");
+        // Like a project with one slot: the first starts, the others wait.
+        const [first, ...rest] = input.workItemIds;
+        const started = [startJob(b, "shape", input.budgetUsd, { workItemId: first })];
+        return [202, { started, waiting: rest }];
       }
       if (d) {
         const w = workItem(b, d);

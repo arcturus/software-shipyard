@@ -58,6 +58,7 @@ import {
   assumptionQuestion,
   changeTier,
   countWords,
+  firstReadJobId,
   guideRoleOf,
   isLoosening,
   startingTierAreaIds,
@@ -603,6 +604,10 @@ export class Core implements ShipyardCore {
     const people = checkPeople(input.people ?? []);
     // Only the owner, in the web app, can let agents write to a project. `build` is never taken here.
     const isOwnerOnWeb = actor.kind === "human" && actor.via === "web";
+    if (input.automation !== undefined && !isOwnerOnWeb) {
+      throw new ShipyardError("forbidden", "Only the owner can choose what runs by itself, in the web app.");
+    }
+    const automation = input.automation !== undefined ? checkAutomation(input.automation) : undefined;
     const mode = checkMode({
       storage: input.mode?.storage ?? "overlay",
       access: isOwnerOnWeb ? (input.mode?.access ?? "observe") : "observe",
@@ -629,6 +634,7 @@ export class Core implements ShipyardCore {
         signals,
         mode,
         entry: input.entry,
+        ...(automation ? { automation } : {}),
         createdAt: at,
         createdBy: actor,
       };
@@ -2298,6 +2304,13 @@ export class Core implements ShipyardCore {
           throw new ShipyardError("conflict", `Issue ${source.repo}#${source.number} is already work item ${existing.id}.`);
         }
       }
+      // Issues already open at the first read of the project's issues are not shaped on arrival.
+      let firstRead = false;
+      if (actor.kind === "system" && actor.id === "intake" && actor.jobId !== undefined) {
+        const items = this.allWork(projectId);
+        const earlier = firstReadJobId(items);
+        firstRead = earlier === actor.jobId || !items.some((item) => item.createdBy.kind === "system" && item.createdBy.id === "intake");
+      }
       const at = this.iso();
       const item: WorkItem = {
         id: this.newId("w", (id) => this.yard.exists("projects", projectId, "work", id)),
@@ -2322,7 +2335,7 @@ export class Core implements ShipyardCore {
         detail: source.type === "github-issue" ? `${item.title} (${source.repo}#${source.number})${skipped}` : item.title,
       });
       await this.yard.commit(`work.created ${projectId}/${item.id} by ${describe(actor)}`);
-      await this.requestAutoStart(this.loadProject(projectId), "shape", item.id, "shapeOnArrival");
+      if (!firstRead) await this.requestAutoStart(this.loadProject(projectId), "shape", item.id, "shapeOnArrival");
       return item;
     });
   }
@@ -2384,6 +2397,47 @@ export class Core implements ShipyardCore {
     const snapshot = structuredClone(started.job);
     this.schedule(started.job, started.project, started.handler);
     return { item: started.item, job: snapshot };
+  }
+
+  async shapeFirstRead(
+    projectId: string,
+    input: { workItemIds: string[]; budgetUsd: number },
+    actor: Actor,
+  ): Promise<{ started: Job[]; waiting: string[] }> {
+    ownerOnly(actor, "shape the issues of the first read");
+    this.loadProject(projectId);
+    if (!input || !Array.isArray(input.workItemIds) || input.workItemIds.length === 0 || !input.workItemIds.every((id) => typeof id === "string")) {
+      throw new ShipyardError("invalid", "List the work items to shape.");
+    }
+    const ids = [...new Set(input.workItemIds)];
+    const starts = await this.yard.exclusive(async () => {
+      const items = this.allWork(projectId);
+      const firstJob = firstReadJobId(items);
+      // Every item is checked before any starts.
+      const checked = ids.map((id) => {
+        const item = items.find((candidate) => candidate.id === id);
+        if (!item || firstJob === undefined || item.createdBy.kind !== "system" || item.createdBy.jobId !== firstJob) {
+          throw new ShipyardError("invalid", `Work item ${id} did not arrive at the first read of the project's issues.`);
+        }
+        return this.checkJobInput({ projectId, type: "shape", budgetUsd: input.budgetUsd, params: { workItemId: id } });
+      });
+      const started: { job: Job; project: Project; handler: JobHandler }[] = [];
+      const waiting: string[] = [];
+      for (const one of checked) {
+        const workItemId = one.input.params!.workItemId as string;
+        if (this.projectBusy(projectId, one.input)) {
+          await this.waitToStart(projectId, "shape", workItemId, "shapeOnArrival", one.input.budgetUsd, actor);
+          waiting.push(workItemId);
+        } else {
+          const job = await this.createJob(one.project, one.input, actor, { detail: "an issue open at the first read" });
+          started.push({ job, project: one.project, handler: one.handler });
+        }
+      }
+      return { started, waiting };
+    });
+    const snapshots = starts.started.map((start) => structuredClone(start.job));
+    for (const start of starts.started) this.schedule(start.job, start.project, start.handler);
+    return { started: snapshots, waiting: starts.waiting };
   }
 
   async dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem> {
@@ -5523,32 +5577,10 @@ export class Core implements ShipyardCore {
   ): Promise<Job | undefined> {
     const automation = project.automation?.[setting];
     if (!automation?.enabled) return undefined;
-    const ref = { type: "work" as const, id: workItemId };
     try {
       const checked = this.checkJobInput({ projectId: project.id, type, budgetUsd: automation.budgetUsd, params: { workItemId } });
       if (this.projectBusy(project.id, checked.input)) {
-        const pending = this.loadPending(project.id);
-        if (pending.some((entry) => entry.workItemId === workItemId && entry.type === type)) return undefined;
-        const work = this.readWork(project.id, workItemId);
-        pending.push({
-          projectId: project.id,
-          workItemId,
-          type,
-          setting,
-          budgetUsd: automation.budgetUsd,
-          requestedAt: this.iso(),
-          workCreatedAt: work.createdAt,
-        });
-        this.savePending(project.id, pending);
-        this.record({
-          actor: AUTOMATION_ACTOR,
-          projectId: project.id,
-          action: "automation.waiting",
-          subject: workItemId,
-          ref,
-          detail: `${type} waits for the project to be free (${AUTOMATION_LABELS[setting]}, budget $${automation.budgetUsd})`,
-        });
-        await this.yard.commit(`automation.waiting ${project.id}/${workItemId} ${type}`);
+        await this.waitToStart(project.id, type, workItemId, setting, automation.budgetUsd, AUTOMATION_ACTOR);
         return undefined;
       }
       const job = await this.createJob(checked.project, checked.input, AUTOMATION_ACTOR, { detail: automaticDetail(setting) });
@@ -5558,6 +5590,34 @@ export class Core implements ShipyardCore {
       await this.recordSkipped(project.id, workItemId, type, setting, error);
       return undefined;
     }
+  }
+
+  /**
+   * Puts a start in the project's pending list, unless the same start already waits there; it
+   * runs when the project is free (see `startPending`). Call only while holding the yard's lock.
+   */
+  private async waitToStart(
+    projectId: string,
+    type: PendingAutoStart["type"],
+    workItemId: string,
+    setting: AutomationSetting,
+    budgetUsd: number,
+    actor: Actor,
+  ): Promise<void> {
+    const pending = this.loadPending(projectId);
+    if (pending.some((entry) => entry.workItemId === workItemId && entry.type === type)) return;
+    const work = this.readWork(projectId, workItemId);
+    pending.push({ projectId, workItemId, type, setting, budgetUsd, requestedAt: this.iso(), workCreatedAt: work.createdAt });
+    this.savePending(projectId, pending);
+    this.record({
+      actor,
+      projectId,
+      action: "automation.waiting",
+      subject: workItemId,
+      ref: { type: "work", id: workItemId },
+      detail: `${type} waits for the project to be free (${AUTOMATION_LABELS[setting]}, budget $${budgetUsd})`,
+    });
+    await this.yard.commit(`automation.waiting ${projectId}/${workItemId} ${type}`);
   }
 
   /**

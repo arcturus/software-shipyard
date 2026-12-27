@@ -407,6 +407,9 @@ code {
   gap: 0.75rem;
   flex-wrap: wrap;
 }
+.stats + .automation-level {
+  margin-top: 1rem;
+}
 .stat {
   background: var(--surface);
   border: 1px solid var(--border);
