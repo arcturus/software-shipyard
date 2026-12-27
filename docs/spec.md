@@ -111,8 +111,6 @@ During Relearn or Shape the system proposes the areas and a tier for each, with 
 ### Earned, and asymmetric
 
 - **Loosening always needs the owner.** The system can propose it, for example after many proposals of a kind were accepted unchanged. Only the owner, in the web app, can accept it. One exception, chosen by the owner: after a merge, each new file is added by its exact path to the area it inherited, or to the tier 1 area "no mapped", so it is not left at tier 3.
-
-  **Not built:** the system never proposes loosening. Only the owner loosens, by hand.
 - **Tightening is automatic.** After an agent-caused incident, or when an automatically accepted entry turns out to be wrong, the tier is tightened at once and the owner is told.
 
   **Partly built:** tightening happens only when an automatically accepted memory entry is retired ([Changes after the first run](contract.md#changes-after-the-first-run)). An agent-caused incident tightens nothing: the [bug signal](contract.md#bug-signal) and the [incident review](contract.md#incident-review) can only propose a higher tier, which the owner decides.
@@ -124,8 +122,6 @@ The system can therefore never grant itself more freedom.
 - Changes to the policy and to ownership are always tier 3, for every project, including the shipyard itself.
 - Decisions and incidents record why something happened, which only people can confirm. They can never go looser than tier 2.
 - System map entries, hotspots, open questions and drift findings can be checked against the code, so they can reach tier 1.
-
-**Partly built:** no job produces drift findings; see Areas above.
 
 ## The software
 
