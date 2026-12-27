@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import type { CheckResult, SandboxSettings } from "../core/types.js";
@@ -96,9 +97,10 @@ let sandboxTurn: Promise<unknown> = Promise.resolve();
 
 /**
  * Like `createShellRunner`, but each command runs inside the sandbox an agent's commands get
- * (`sandboxSettings` for `cwd`, with `settings`' hosts and local sockets) and with `sandboxEnv()` as
- * its environment. `settings.env` (secrets) is never passed. Hosts the sandbox refused are added to
- * the output when it reports them. A sandbox that cannot start is a failed result; the command is
+ * (`sandboxSettings` for `cwd`, with `settings`' hosts, local sockets and extra readable folders) and
+ * with `sandboxEnv(process.env, settings.home)` as its environment, so `HOME` is the job's scratch
+ * home. `settings.env` (secrets) is never passed. Hosts the sandbox refused are added to the output
+ * when it reports them, and a failure that looks like a missing toolchain gets `toolchainHint`. A sandbox that cannot start is a failed result; the command is
  * never run without it. Every result has `sandboxed: true`.
  */
 export function createSandboxedRunner(settings: SandboxSettings): CommandRunner {
@@ -129,10 +131,12 @@ async function runSandboxed(
       commandId,
       commandText: command,
     });
-    const result = await runProcess(command, wrapped, cwd, options, sandboxEnv(), (output) =>
+    const result = await runProcess(command, wrapped, cwd, options, sandboxEnv(process.env, settings.home), (output) =>
       SandboxManager.annotateStderrWithSandboxFailures(commandId, output),
     );
-    return { ...result, sandboxed: true };
+    const hint = result.ok ? undefined : toolchainHint(result.exitCode, result.outputTail);
+    const outputTail = hint ? `${result.outputTail}${result.outputTail && !result.outputTail.endsWith("\n") ? "\n" : ""}${hint}\n`.slice(-OUTPUT_TAIL_CHARS) : result.outputTail;
+    return { ...result, outputTail, sandboxed: true };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return {
@@ -146,6 +150,20 @@ async function runSandboxed(
   } finally {
     await SandboxManager.reset().catch(() => undefined);
   }
+}
+
+/**
+ * The hint added to a failed sandboxed command's output when it looks like a toolchain the sandbox
+ * cannot read: "command not found" (exit 127), or a permission error naming a path under the real
+ * home folder `home`. Undefined otherwise. It only names the setting; nothing is added automatically.
+ */
+export function toolchainHint(exitCode: number | null, output: string, home: string = os.homedir()): string | undefined {
+  const notFound = exitCode === 127 || /command not found/i.test(output);
+  const denied = output
+    .split("\n")
+    .some((line) => /permission denied|operation not permitted|EACCES|EPERM/i.test(line) && line.includes(`${home.replace(/\/+$/, "")}/`));
+  if (!notFound && !denied) return undefined;
+  return `Hint: sandboxed commands cannot read the home folder. If this tool is installed there, the owner can list its folder in the project's "Extra folders the sandbox may read" (sandbox.readPaths) in Edit project.`;
 }
 
 /** Where the runtime keeps the helpers it runs inside the sandbox (`apply-seccomp`, a Java proxy agent). */

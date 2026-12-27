@@ -26,19 +26,110 @@ export interface WorkerSandbox {
 /** Host sockets that lead out of the sandbox (session bus, systemd, containers, agents), hidden when local sockets are on. */
 export const SOCKET_DENY_READ = ["/run/user", "/run/dbus", "/var/run/dbus", "/run/docker.sock", "/var/run/docker.sock", "/run/podman", "/run/containerd"];
 
-/** Where npm keeps its cache for sandboxed commands: the home folder's cache is neither readable nor writable there. */
+/**
+ * Where npm keeps its cache for sandboxed commands given no scratch home (the Claude Code process
+ * itself): the home folder's cache is neither readable nor writable there.
+ */
 export const SANDBOX_NPM_CACHE = "/tmp/shipyard-npm-cache";
+
+/** Where the core makes each sandboxed job's scratch home, `<root>/<jobId>`, removed when the job ends. */
+export const SANDBOX_HOME_ROOT = "/tmp/shipyard-home";
+
+/**
+ * The variables that point sandboxed commands at `home`, a job's scratch home, instead of the real
+ * home folder: the home itself, the XDG folders under it, npm's cache under it, and no global git
+ * config. Nothing from the real home is copied there.
+ */
+export function homeVars(home: string): Record<string, string> {
+  return {
+    HOME: home,
+    XDG_CONFIG_HOME: path.join(home, ".config"),
+    XDG_CACHE_HOME: path.join(home, ".cache"),
+    XDG_DATA_HOME: path.join(home, ".local", "share"),
+    npm_config_cache: path.join(home, ".npm"),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+  };
+}
+
+/** `homeVars` as one shell line of exports, put in front of each command of an agent's shell. */
+export function homeExports(home: string): string {
+  return `export ${Object.entries(homeVars(home))
+    .map(([name, value]) => `${name}='${value.replaceAll("'", "'\\''")}'`)
+    .join(" ")}`;
+}
+
+/**
+ * Places under the home folder that hold credentials, refused in `readPaths`, together with any
+ * folder that contains one or sits inside one.
+ */
+export const REFUSED_HOME_PLACES: readonly { path: string; reason: string }[] = [
+  { path: ".ssh", reason: "it holds SSH keys" },
+  { path: ".gnupg", reason: "it holds GnuPG keys" },
+  { path: ".aws", reason: "it holds AWS credentials" },
+  { path: ".config/gh", reason: "it holds the GitHub CLI's token" },
+  { path: ".claude", reason: "it holds Claude Code's login" },
+  { path: ".claude.json", reason: "it holds Claude Code's settings and account" },
+  { path: ".docker", reason: "it holds Docker registry credentials" },
+  { path: ".kube", reason: "it holds Kubernetes credentials" },
+  { path: ".netrc", reason: "it holds login passwords" },
+  { path: ".git-credentials", reason: "it holds git credentials" },
+  { path: ".npmrc", reason: "it may hold npm tokens" },
+  { path: ".local/share/keyrings", reason: "it holds the keyring" },
+  { path: "Library/Keychains", reason: "it holds the keychains" },
+  { path: ".config/google-chrome", reason: "it holds a browser profile" },
+  { path: ".config/chromium", reason: "it holds a browser profile" },
+  { path: ".config/BraveSoftware", reason: "it holds a browser profile" },
+  { path: ".mozilla", reason: "it holds a browser profile" },
+  { path: "snap/chromium", reason: "it holds a browser profile" },
+  { path: "snap/firefox", reason: "it holds a browser profile" },
+  { path: "Library/Application Support/Google/Chrome", reason: "it holds a browser profile" },
+  { path: "Library/Application Support/Chromium", reason: "it holds a browser profile" },
+  { path: "Library/Application Support/BraveSoftware", reason: "it holds a browser profile" },
+  { path: "Library/Application Support/Firefox", reason: "it holds a browser profile" },
+  { path: "Library/Safari", reason: "it holds a browser profile" },
+];
+
+/**
+ * One entry of `sandbox.readPaths` checked: `~` or `~/` at the start means the real home. The
+ * result is the absolute path with links followed, or why it is refused: not absolute, the home
+ * folder or a folder above it, or a folder that is, contains or sits inside the yard (`yard`, which
+ * holds the shipyard's state and token files) or one of `REFUSED_HOME_PLACES`. Compared without
+ * regard to case, as macOS does.
+ */
+export function readPathRefusal(entry: string, home: string = os.homedir(), yard?: string): { path: string } | { reason: string } {
+  const given = entry.trim();
+  const expanded = given === "~" ? home : given.startsWith("~/") ? path.join(home, given.slice(2)) : given;
+  if (!path.isAbsolute(expanded)) return { reason: `"${given}" is not an absolute folder. Give a path starting with / or ~/.` };
+  const real = realish(path.resolve(expanded));
+  const realHome = realish(path.resolve(home));
+  const overlaps = (place: string) => isUnder(place.toLowerCase(), real.toLowerCase()) || isUnder(real.toLowerCase(), place.toLowerCase());
+  if (isUnder(real.toLowerCase(), realHome.toLowerCase())) {
+    return { reason: `"${given}" is the home folder or a folder above it, which would make the whole home folder readable.` };
+  }
+  if (yard !== undefined && overlaps(realish(path.resolve(yard)))) {
+    return { reason: `"${given}" overlaps the yard, which holds the shipyard's memory, state and tokens.` };
+  }
+  for (const place of REFUSED_HOME_PLACES) {
+    if (overlaps(realish(path.join(realHome, place.path)))) return { reason: `"${given}" overlaps ~/${place.path}: ${place.reason}.` };
+  }
+  return { path: real };
+}
 
 /**
  * The sandbox for a task whose working directory is `root` (a real path). Writable: `root` and
- * `/tmp`, except `root`'s git data. Unreadable: the home folder, with `root` and the Node
- * installation added back when they sit under it. Reachable: `allowedDomains` only. With
+ * `/tmp`, except `root`'s git data. Unreadable: the home folder, with `root`, the Node
+ * installation and the owner's `readPaths` (read only, checked again by `readPathRefusal`) added
+ * back when they sit under it. Reachable: `allowedDomains` only. With
  * `localSockets` on, commands may also use Unix sockets, and the host's sockets that lead out of the
  * sandbox are hidden: `SOCKET_DENY_READ` and every `ssh-*` entry in `tmp` at call time.
  */
 export function sandboxSettings(root: string, settings: SandboxSettings, home: string = os.homedir(), tmp: string = "/tmp"): WorkerSandbox {
   const realHome = realish(path.resolve(home));
-  const readable = [root, ...nodeReadPaths(realHome)].filter((entry) => isUnder(realHome, entry));
+  const extra = (settings.readPaths ?? []).flatMap((entry) => {
+    const checked = readPathRefusal(entry, realHome);
+    return "path" in checked ? [checked.path] : [];
+  });
+  const readable = [root, ...nodeReadPaths(realHome), ...extra].filter((entry) => isUnder(realHome, entry));
   const base: WorkerSandbox = {
     enabled: true,
     failIfUnavailable: true,
@@ -102,15 +193,18 @@ const PRIVATE_PREFIX = /^(SHIPYARD_|GH_|GITHUB_)/i;
 /**
  * The environment of the Claude Code process, and so of every sandboxed command: the worker's own,
  * without anything that looks like a secret (no GitHub token, no Claude credential, no owner token)
- * or points at a host socket (`SOCKET_VARS`), and with npm's cache moved to `/tmp`. Claude Code then signs in from its login on disk.
+ * or points at a host socket (`SOCKET_VARS`). With `home`, a job's scratch home, the variables of
+ * `homeVars` point under it (the setup and check commands); without it (the Claude Code process,
+ * which signs in from its login on disk and so keeps the real `HOME`) npm's cache moves to `/tmp`.
  */
-export function sandboxEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+export function sandboxEnv(env: NodeJS.ProcessEnv = process.env, home?: string): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [name, value] of Object.entries(env)) {
     if (value === undefined || SECRET_NAME.test(name) || PRIVATE_PREFIX.test(name) || SOCKET_VARS.has(name)) continue;
     result[name] = value;
   }
-  result["npm_config_cache"] = SANDBOX_NPM_CACHE;
+  if (home === undefined) result["npm_config_cache"] = SANDBOX_NPM_CACHE;
+  else Object.assign(result, homeVars(home));
   return result;
 }
 

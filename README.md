@@ -110,6 +110,9 @@ Tightening a tier needs no approval and applies at once. Loosening one always ne
 
 - An optional sandbox gives build and revise agents a shell that writes only in the worktree and `/tmp`, hides the rest of your home folder, and reaches only the hosts you allow.
 - With the sandbox on, the project's setup and check commands run in it too, with the same limits and no secrets, in every build, repair round, revision, merge and adopt. Each check result says whether it ran in the sandbox or on the host. If the sandbox cannot start, the job fails; it never falls back to the host.
+- Sandboxed commands get an empty scratch folder under `/tmp` as their `HOME`, made for each job, shared by its commands and removed when it ends; git reads no global config. Nothing from your home folder is copied there.
+- For a toolchain installed under your home folder (Flutter, Rust, Go and the like), the owner can list its folder under "Extra folders the sandbox may read" in Edit project. Those folders are read-only, but everything in them becomes readable to the commands; the home folder itself and the usual places of credentials are refused (see [SECURITY.md](SECURITY.md)). A command that fails with "command not found" or a permission error under the home folder says so.
+- Tried so far: Node and npm, git, and the scratch home and an extra folder with plain commands, on Linux. Nothing has been run in the sandbox on macOS yet, and no Flutter, Dart, Rust, Go or Python toolchain: do not count on them.
 - Project secrets are given only to those sandboxed commands, and are hidden in logs and in text sent to GitHub.
 - **Proof of work:** the build agent takes screenshots of the running application. They are shown with the change in the web app and posted in a comment on the pull request.
 
@@ -159,7 +162,7 @@ On start the server prints:
 - the web app's address, which carries your owner token;
 - the MCP endpoint, with the command to add it to Claude Code.
 
-Then it runs the setup check in the background and prints one line per check: Node, `git`, `gh` and its login, whether `gh` can upload pictures, the Claude login of the Claude Code the worker runs, the sandbox tools, a browser for screenshots and the built web app. Under each check that is not ok it says what to run, such as `gh auth login`. The **Setup** page of the web app shows the same list, with a **Check again** button and each project's GitHub read and push access, and every page shows a banner while a required check is missing. No check can stop the server from starting, and none prints or keeps an email address, a token or a key.
+Then it runs the setup check in the background and prints one line per check: Node, `git`, `gh` and its login, whether `gh` can upload pictures, the Claude login of the Claude Code the worker runs, the sandbox tools (a real `git --version` and a write to the scratch home inside the sandbox), a browser for screenshots and the built web app. Under each check that is not ok it says what to run, such as `gh auth login`. The **Setup** page of the web app shows the same list, with a **Check again** button and each project's GitHub read and push access, and every page shows a banner while a required check is missing. No check can stop the server from starting, and none prints or keeps an email address, a token or a key.
 
 > [!TIP]
 > Set `SHIPYARD_WORKER=fake` to try the whole flow without spending anything on agents.

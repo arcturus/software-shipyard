@@ -99,8 +99,8 @@ export const updateProjectSchema = z
     concurrency: z.number().int().min(MIN_CONCURRENCY).max(MAX_CONCURRENCY).optional(),
     /** When the shipyard checks the project's signals by itself. */
     schedule: scheduleSchema.optional(),
-    /** The sandboxed shell of build and revise agents. Form only; the core checks the hosts and decides who may set it. */
-    sandbox: z.strictObject({ enabled: z.boolean(), allowedDomains: z.array(z.string()), localSockets: z.boolean().optional() }).optional(),
+    /** The sandboxed shell of build and revise agents. Form only; the core checks the hosts and folders and decides who may set it. */
+    sandbox: z.strictObject({ enabled: z.boolean(), allowedDomains: z.array(z.string()), localSockets: z.boolean().optional(), readPaths: z.array(z.string()).optional() }).optional(),
   })
   .refine((value) => Object.values(value).some((v) => v !== undefined), "give at least one field to change");
 

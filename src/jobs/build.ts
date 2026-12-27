@@ -364,19 +364,23 @@ export function buildInstructions(input: {
 // ----------------------------------------------------------------- helpers
 
 /**
- * The sandbox with the effective hosts when the project's sandbox is on; undefined when it is absent or off.
- * `secrets` (`JobContext.secrets`) become variables of the sandboxed commands' environment.
+ * The sandbox with the effective hosts and the owner's extra readable folders when the project's
+ * sandbox is on; undefined when it is absent or off. `secrets` (`JobContext.secrets`) become
+ * variables of the sandboxed commands' environment; `home` (`JobContext.sandboxHome`) is their `HOME`.
  */
 export function sandboxOf(
   project: Project,
   allowedDomains: readonly string[],
   secrets: readonly { name: string; value: string }[] = [],
+  home?: string,
 ): SandboxSettings | undefined {
   if (project.sandbox?.enabled !== true) return undefined;
   return {
     enabled: true,
     allowedDomains: [...allowedDomains],
     ...(project.sandbox.localSockets === true ? { localSockets: true } : {}),
+    ...(project.sandbox.readPaths?.length ? { readPaths: [...project.sandbox.readPaths] } : {}),
+    ...(home ? { home } : {}),
     ...(secrets.length ? { env: Object.fromEntries(secrets.map((secret) => [secret.name, secret.value])) } : {}),
   };
 }
@@ -589,7 +593,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
       );
 
       const writeGuard = writeGuardFor(ctx, workspace, deps.isIgnored);
-      const sandbox = sandboxOf(ctx.project, ctx.allowedDomains, ctx.secrets);
+      const sandbox = sandboxOf(ctx.project, ctx.allowedDomains, ctx.secrets, ctx.sandboxHome);
       if (sandbox?.env) ctx.log(`The agent's commands get the project's secrets: ${Object.keys(sandbox.env).join(", ")}`);
 
       const runAgent = async (instructions: string, repairRound?: number): Promise<BuildOutput> => {
