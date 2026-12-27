@@ -143,7 +143,7 @@ Tightening a tier needs no approval and applies at once. Loosening one always ne
 - A working [Claude Code](https://claude.com/claude-code) login (the worker uses the Claude Agent SDK)
 - The [GitHub CLI](https://cli.github.com) (`gh`), logged in, to read issues and open pull requests
 - For the sandbox, on Linux: `sudo apt install bubblewrap socat ripgrep`
-- For screenshots: a `chromium` or `google-chrome` on the machine
+- For screenshots: a `chromium`, `chromium-browser` or `google-chrome` on the path, or on macOS Google Chrome, Chromium or Microsoft Edge in `/Applications` (or `~/Applications`), or the path set in `SHIPYARD_BROWSER`. On macOS the shipyard finds the browser, but headless screenshots inside the macOS sandbox for agents' commands were not tried: do not count on them yet. A browser under the home folder is found but cannot run in the sandbox, which hides the home folder
 
 ### Install and run
 
@@ -206,6 +206,7 @@ Environment variables, read when the server starts:
 | `SHIPYARD_GITHUB_WRITE` | `on` | `off` stops all writes to GitHub; changes are then merged locally |
 | `SHIPYARD_WORKER` | `claude` | `claude`, or `fake` for a free stand-in |
 | `SHIPYARD_MODEL` | the Claude Code default | Model the worker uses |
+| `SHIPYARD_BROWSER` | unset | Full path of the browser program agents use for screenshots, such as `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. When set, it is the only browser tried; if it cannot be run, none is used. Unset, the shipyard looks on the path and, on macOS, in the Applications folders |
 
 Everything else is set in the web app by the owner:
 

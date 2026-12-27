@@ -5,7 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Project } from "../core/types.js";
 import { ATTACH_FLAG } from "../host/github.js";
-import { onPath, sandboxUnavailable } from "../worker/sandbox.js";
+import { findBrowser } from "../worker/browser.js";
+import { sandboxUnavailable } from "../worker/sandbox.js";
 
 /**
  * The setup check: whether this machine has what the shipyard needs (tools, the gh login, the
@@ -120,6 +121,12 @@ export interface SetupInput {
   exec: SetupExec;
   /** The Claude Code to ask; defaults to the SDK's own (`sdkClaudePath`). */
   claudePath?: string;
+  /** The platform whose browser places and advice apply; defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
+  /** Whether a file is a program that can be run, for the browser check; defaults to a real file test. */
+  isExecutable?: (file: string) => boolean;
+  /** The home folder, for the browser check; defaults to the real one. */
+  home?: string;
 }
 
 export async function runSetupChecks(input: SetupInput): Promise<SetupCheck[]> {
@@ -211,9 +218,25 @@ export async function runSetupChecks(input: SetupInput): Promise<SetupCheck[]> {
     }),
 
     timed("Browser for screenshots", false, async () => {
-      const browser = ["chromium", "chromium-browser", "google-chrome"].find((name) => onPath(name, pathEnv));
-      if (browser) return { state: "ok", found: `${browser} is on the path.` };
-      return { state: "missing", found: "No chromium, chromium-browser or google-chrome is on the path, so agents cannot take screenshots.", todo: "Install Chromium (on Debian: sudo apt install chromium)." };
+      const platform = input.platform ?? process.platform;
+      const browser = findBrowser({
+        env,
+        platform,
+        ...(input.home !== undefined ? { home: input.home } : {}),
+        ...(input.isExecutable ? { isExecutable: input.isExecutable } : {}),
+      });
+      if (browser.path) {
+        const found = `${browser.name} is at ${browser.path}.`;
+        return browser.warning
+          ? { state: "missing", found: `${found} ${browser.warning}`, todo: "Install the browser outside the home folder (for example in /Applications), or set SHIPYARD_BROWSER to one there." }
+          : { state: "ok", found };
+      }
+      const todo = platform === "darwin" ? "Install Google Chrome or set `SHIPYARD_BROWSER` to the full path of a browser's program." : "Install Chromium (on Debian: sudo apt install chromium), or set `SHIPYARD_BROWSER` to the full path of a browser's program.";
+      return {
+        state: "missing",
+        found: browser.problem ?? `No browser was found${platform === "darwin" ? " on the path or in Applications" : " on the path (chromium, chromium-browser or google-chrome)"}, so agents cannot take screenshots.`,
+        todo,
+      };
     }),
 
     timed("Web app built", false, async () => {

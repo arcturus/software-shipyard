@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   BudgetStop,
   SHORTEN_ROUNDS,
@@ -13,6 +13,7 @@ import {
   type CheckResult,
   type QueueItem,
   type SandboxSettings,
+  type SentBack,
   type WorkSpec,
   type Worker,
   type WorkerTask,
@@ -26,10 +27,10 @@ import {
   fixInstructions,
   gitIgnores,
   LOCAL_SOCKETS_OFF,
-  HOST_BROWSER,
+  hostBrowser,
   BROWSER_NEEDS_SOCKETS,
 } from "../src/jobs/build.js";
-import { reviseInstructions } from "../src/jobs/revise.js";
+import { reviseInstructions, updateReviseInstructions } from "../src/jobs/revise.js";
 import { findSecretInPatch } from "../src/jobs/implement.js";
 import { handlers } from "../src/jobs/index.js";
 import type { CommandRunner } from "../src/jobs/runner.js";
@@ -694,41 +695,83 @@ describe("the sandboxed shell", () => {
       await handler(fakeRunner().runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], off), { project, shipyardHosts }).ctx);
       expect(off[0]!.sandbox).toBeUndefined();
       expect(off[0]!.instructions).not.toContain("Bash");
-      expect(off[0]!.instructions).not.toContain(HOST_BROWSER);
+      expect(off[0]!.instructions).not.toContain("headless");
     }
   });
 
   it("tells the agent about local sockets only while the setting is off, and about the host browser, in build and revise instructions", async () => {
-    for (const localSockets of [undefined, false, true]) {
-      const project = { sandbox: { ...sandbox, ...(localSockets === undefined ? {} : { localSockets }) } };
-      const seen: WorkerTask[] = [];
-      await handler(fakeRunner().runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], seen), { project }).ctx);
-      expect(seen[0]!.sandbox?.localSockets).toBe(localSockets === true ? true : undefined);
-      expect(seen[0]!.instructions.includes(LOCAL_SOCKETS_OFF)).toBe(localSockets !== true);
-      expect(seen[0]!.instructions).toContain(HOST_BROWSER);
-      expect(seen[0]!.instructions.includes(BROWSER_NEEDS_SOCKETS)).toBe(localSockets !== true);
-      const stub = setup(createFakeWorker(), { project });
-      const revise = reviseInstructions({
-        project: stub.project,
-        item: workItem("w-1"),
-        spec: spec(),
-        areas: [],
-        review: { round: 1, jobId: "j-1", at: "2026-12-20T00:00:00Z", headCommit: "abc", passed: false, summary: "Fix it.", findings: [], criteria: [] },
-        cited: [],
-        decisions: [],
-        allowedDomains: stub.ctx.allowedDomains,
-      });
-      expect(revise).toContain("You have a shell, the Bash tool.");
-      expect(revise.includes(LOCAL_SOCKETS_OFF)).toBe(localSockets !== true);
-      expect(revise).toContain(HOST_BROWSER);
-      expect(revise.includes(BROWSER_NEEDS_SOCKETS)).toBe(localSockets !== true);
+    // SHIPYARD_BROWSER makes the browser the handler finds the same on every host.
+    const dir = mkdtempSync(path.join(tmpdir(), "shipyard-browser-"));
+    const browser = path.join(dir, "Google Chrome");
+    writeFileSync(browser, "#!/bin/sh\n");
+    chmodSync(browser, 0o755);
+    vi.stubEnv("SHIPYARD_BROWSER", browser);
+    try {
+      for (const localSockets of [undefined, false, true]) {
+        const project = { sandbox: { ...sandbox, ...(localSockets === undefined ? {} : { localSockets }) } };
+        const seen: WorkerTask[] = [];
+        await handler(fakeRunner().runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], seen), { project }).ctx);
+        expect(seen[0]!.sandbox?.localSockets).toBe(localSockets === true ? true : undefined);
+        expect(seen[0]!.instructions.includes(LOCAL_SOCKETS_OFF)).toBe(localSockets !== true);
+        expect(seen[0]!.instructions).toContain(hostBrowser(browser));
+        expect(seen[0]!.instructions).toContain(`HOME=/tmp/browser-home '${browser}' --headless`);
+        expect(seen[0]!.instructions.includes(BROWSER_NEEDS_SOCKETS)).toBe(localSockets !== true);
+        const stub = setup(createFakeWorker(), { project });
+        const revise = reviseInstructions({
+          project: stub.project,
+          item: workItem("w-1"),
+          spec: spec(),
+          areas: [],
+          review: { round: 1, jobId: "j-1", at: "2026-12-20T00:00:00Z", headCommit: "abc", passed: false, summary: "Fix it.", findings: [], criteria: [] },
+          cited: [],
+          decisions: [],
+          allowedDomains: stub.ctx.allowedDomains,
+          browserPath: browser,
+        });
+        expect(revise).toContain("You have a shell, the Bash tool.");
+        expect(revise.includes(LOCAL_SOCKETS_OFF)).toBe(localSockets !== true);
+        expect(revise).toContain(hostBrowser(browser));
+        expect(revise.includes(BROWSER_NEEDS_SOCKETS)).toBe(localSockets !== true);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
     }
     expect(LOCAL_SOCKETS_OFF).toContain("cannot create local sockets");
-    expect(HOST_BROWSER).toMatch(/headless/);
-    expect(HOST_BROWSER).toMatch(/under `\/tmp`/);
-    expect(HOST_BROWSER).toMatch(/one foreground command/);
-    expect(HOST_BROWSER).toMatch(/Playwright.*`executablePath`.*`PLAYWRIGHT_BROWSERS_PATH`/);
-    expect(HOST_BROWSER).toMatch(/If no browser is installed, say so in `notes`/);
+    const text = hostBrowser("/usr/bin/chromium");
+    expect(text).toMatch(/headless/);
+    expect(text).toMatch(/under `\/tmp`/);
+    expect(text).toMatch(/one foreground command/);
+    expect(text).toMatch(/Playwright.*`executablePath`.*`PLAYWRIGHT_BROWSERS_PATH`/);
+    expect(text).toMatch(/say so in `notes`/);
+  });
+
+  it("names the found browser's path single-quoted in build and revise instructions, in place of the three command names", () => {
+    const project = { sandbox: { ...sandbox, localSockets: true } };
+    const stub = setup(createFakeWorker(), { project });
+    const common = { project: stub.project, item: workItem("w-1"), spec: spec(), areas: [], cited: [], decisions: [], allowedDomains: stub.ctx.allowedDomains };
+    const review = { round: 1, jobId: "j-1", at: "2026-12-20T00:00:00Z", headCommit: "abc", passed: false, summary: "Fix it.", findings: [], criteria: [] };
+    const sentBack: SentBack = { reason: "checks", target: "main", targetCommit: "def", files: [], checks: [], at: "2026-12-20T00:00:00Z" };
+    for (const [browserPath, quoted] of [
+      ["/usr/bin/chromium", "'/usr/bin/chromium'"],
+      ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'"],
+      ["/opt/it's/chrome", "'/opt/it'\\''s/chrome'"],
+    ] as const) {
+      const texts = [
+        buildInstructions({ ...common, rejected: [], browserPath }),
+        reviseInstructions({ ...common, review, browserPath }),
+        updateReviseInstructions({ ...common, sentBack, browserPath }),
+      ];
+      for (const text of texts) {
+        expect(text).toContain(`HOME=/tmp/browser-home ${quoted} --headless --no-sandbox`);
+        expect(text).not.toContain("`chromium-browser`");
+        expect(text).not.toContain("`google-chrome`");
+      }
+    }
+    // With no browser found, the instructions say so and name no command.
+    const none = buildInstructions({ ...common, rejected: [] });
+    expect(none).toContain("No browser for screenshots was found on the host.");
+    expect(none).not.toContain("--headless");
   });
 
   it("names the proof folder in build and revise instructions only with the sandbox and local sockets on, and hands the proof to the core", async () => {

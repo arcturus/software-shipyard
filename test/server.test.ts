@@ -1857,6 +1857,31 @@ describe("setup check", () => {
     expect(byName(await runSetupChecks({ ...base, githubWrite: false, projects: [signal] }), "gh signed in").required).toBe(true);
   });
 
+  it("names the browser and its path when found, and gives advice that fits the platform when not", async () => {
+    const browser = (checks: SetupCheck[]) => byName(checks, "Browser for screenshots");
+    const linux = { ...base, env: { PATH: "/usr/bin" }, platform: "linux" as const, home: "/home/ana" };
+    const found = browser(await runSetupChecks({ ...linux, isExecutable: (file) => file === "/usr/bin/chromium" }));
+    expect(found).toMatchObject({ state: "ok", required: false, found: "chromium is at /usr/bin/chromium." });
+
+    const none = () => false;
+    const onLinux = browser(await runSetupChecks({ ...linux, isExecutable: none }));
+    expect(onLinux.state).toBe("missing");
+    expect(onLinux.todo).toContain("apt install chromium");
+    const onMac = browser(await runSetupChecks({ ...base, platform: "darwin", home: "/Users/ana", isExecutable: none }));
+    expect(onMac.state).toBe("missing");
+    expect(onMac.todo).toContain("Install Google Chrome or set `SHIPYARD_BROWSER`");
+    expect(onMac.todo).not.toContain("apt");
+
+    const unset = browser(await runSetupChecks({ ...linux, env: { PATH: "/usr/bin", SHIPYARD_BROWSER: "/nowhere/chrome" }, isExecutable: (file) => file === "/usr/bin/chromium" }));
+    expect(unset).toMatchObject({ state: "missing", found: expect.stringContaining("/nowhere/chrome") });
+
+    // Found under the home folder: named, with a warning that the sandbox cannot start it.
+    const app = "/Users/ana/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    const inHome = browser(await runSetupChecks({ ...base, platform: "darwin", home: "/Users/ana", isExecutable: (file) => file === app }));
+    expect(inHome.found).toContain(app);
+    expect(inHome.found).toMatch(/under the home folder/);
+  });
+
   it("reports a check whose command never returns as missing after 10 seconds", async () => {
     vi.useFakeTimers();
     try {
