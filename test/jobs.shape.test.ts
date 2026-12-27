@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BudgetStop, SHORTEN_ROUNDS, TooLongError, WorkerError, type QueueItem, type SpecPayload, type WorkSpec, type WorkerTask } from "../src/core/types.js";
-import { handlers } from "../src/jobs/index.js";
+import { createBuildHandler, createReviseHandler, handlers, type CommandRunner } from "../src/jobs/index.js";
 import {
   ALWAYS_OPEN_QUESTIONS,
   MEMORY_CHAR_LIMIT,
@@ -782,6 +782,11 @@ describe("shape with the project's yard directory and allowed hosts", () => {
       findings: [{ severity: "blocking" as const, title: "Zero is refused", detail: "The check uses <= 0." }],
       criteria: [{ criterion: "It is done.", met: false, evidence: "No." }],
     };
+    // Build and revise check the machine for the sandbox's tools first: stand-ins keep this test independent of the machine.
+    const runner: CommandRunner = { run: async (command) => ({ command, ok: true, exitCode: 0, durationMs: 0, outputTail: "" }) };
+    const standIns = { runner, sandboxedRunner: () => runner, sandboxUnavailable: () => undefined };
+    const handlerOf = (type: string) =>
+      type === "build" ? createBuildHandler(standIns) : type === "revise" ? createReviseHandler(standIns) : handlers.find((candidate) => candidate.type === type)!;
     const reached: string[] = [];
     for (const type of ["review", "build", "revise", "learn", "relearn-map", "relearn-policy"] as const) {
       const tasks: WorkerTask[] = [];
@@ -804,8 +809,7 @@ describe("shape with the project's yard directory and allowed hosts", () => {
         projectYardDir: "/yard/projects/demo",
         project: { mode: { storage: "overlay", access: "act" }, sandbox: { enabled: true, allowedDomains: ["github.com"] } },
       });
-      const handler = handlers.find((candidate) => candidate.type === type)!;
-      await handler.run(ctx).catch(() => undefined);
+      await handlerOf(type).run(ctx).catch(() => undefined);
       cleanup();
       if (tasks.length) reached.push(type);
       for (const seen of tasks) {

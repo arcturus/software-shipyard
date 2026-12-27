@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   ShipyardError,
   createCore,
+  shutdownCore,
   type Actor,
   type CheckResult,
   type Job,
@@ -225,7 +226,8 @@ beforeEach(async () => {
   await core.decideQueueItem("ship", tier.id, { decision: "accept" }, owner);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await shutdownCore(core);
   fs.rmSync(path.dirname(yardPath), { recursive: true, force: true });
   fs.rmSync(repoPath, { recursive: true, force: true });
 });

@@ -328,6 +328,8 @@ export class Core implements ShipyardCore {
   private readonly handlers: Map<string, JobHandler>;
   private readonly now: () => Date;
   private readonly active = new Map<string, { job: Job; controller: AbortController }>();
+  /** Each scheduled job's run, from `schedule` until it has ended. `shutdown` waits for them. */
+  private readonly running = new Set<Promise<void>>();
   /** The running chat turn of each project, by project id: one at a time, as each continues the same session. */
   private readonly chats = new Map<string, { turn: ChatTurn; controller: AbortController; ended: Promise<ChatTurn> }>();
   private readonly changeHost: ChangeHost | undefined;
@@ -435,7 +437,9 @@ export class Core implements ShipyardCore {
 
   /**
    * Stops the schedule: clears its timer and waits for a turn under way to finish, so no
-   * scheduled job starts afterwards. Jobs already running are left to finish.
+   * scheduled job starts afterwards. Then waits, without cancelling anything, until every
+   * running job (and any task its chain starts), every chat turn and the yard's queue of
+   * writes have settled, so nothing writes in the yard once it resolves.
    */
   async shutdown(): Promise<void> {
     if (this.scheduleTimer !== undefined) {
@@ -443,6 +447,17 @@ export class Core implements ShipyardCore {
       this.scheduleTimer = undefined;
     }
     await this.scheduleChain;
+    // A job that ends can start the next task of its chain, and both write through the yard's queue: loop until all are quiet.
+    for (;;) {
+      const pending = [...this.running, ...[...this.chats.values()].map((chat) => chat.ended)];
+      if (pending.length > 0) {
+        await Promise.allSettled(pending);
+        continue;
+      }
+      const writes = this.yard.idle();
+      await writes;
+      if (this.running.size === 0 && this.chats.size === 0 && writes === this.yard.idle()) return;
+    }
   }
 
   // --------------------------------------------------------------- schedule
@@ -5684,12 +5699,14 @@ export class Core implements ShipyardCore {
 
   /** Runs the job on a later tick. runJob never rejects; the catch is a last line of defence. */
   private schedule(job: Job, project: Project, handler: JobHandler): void {
-    setImmediate(() => {
-      this.runJob(job, project, handler).catch((error: unknown) => {
+    const run = new Promise<void>((resolve) => setImmediate(resolve))
+      .then(() => this.runJob(job, project, handler))
+      .catch((error: unknown) => {
         console.warn(`shipyard: job ${job.id} ended unexpectedly: ${errorText(error)}`);
         this.active.delete(job.id);
-      });
-    });
+      })
+      .finally(() => this.running.delete(run));
+    this.running.add(run);
   }
 
   async getJob(jobId: string): Promise<Job> {

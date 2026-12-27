@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   ShipyardError,
   createCore,
+  shutdownCore,
   type Actor,
   type CheckResult,
   type Job,
@@ -40,7 +41,6 @@ const fail: ReviewInput = {
   findings: [{ severity: "blocking", title: "Wrong", detail: "No." }],
   criteria: [{ criterion: "It greets", met: false, evidence: "No." }],
 };
-const never = new Promise<void>(() => undefined);
 
 let yardPath: string;
 let repoPath: string;
@@ -251,7 +251,8 @@ beforeEach(async () => {
   await area("app", ["src"], 2);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await shutdownCore(core);
   fs.rmSync(path.dirname(yardPath), { recursive: true, force: true });
   fs.rmSync(repoPath, { recursive: true, force: true });
 });
@@ -531,31 +532,40 @@ describe("a restart with several jobs running", () => {
     const first = await readyWork("First", { "docs/readme.md": "# Readme\nfirst\n" });
     const second = await readyWork("Second", { "docs/guide.md": "# Guide\n" });
     reviewCost = 0.2;
-    reviewGate = () => never; // the process "dies" during both reviews
+    let revive!: () => void;
+    const dead = new Promise<void>((resolve) => (revive = resolve));
+    reviewGate = () => dead; // the process "dies" during both reviews
     await buildTogether(first, second);
     await waitFor("both reviews to run", async () => {
       const reviews = (await running()).filter((job) => job.type === "review" && job.spentUsd > 0);
       return reviews.length === 2;
     });
 
+    const dying = core;
     core = await createCore({ yardPath, worker: fakeWorker, handlers });
-    for (const workItemId of [first, second]) {
-      const change = await changeOf(workItemId);
-      expect(change.next).toBe("review");
-      expect(change.held).toMatch(/interrupted by a restart/);
-      expect(change.spentUsd).toBeCloseTo(0.2);
-      expect(await status(workItemId)).toBe("in-review");
-    }
-    expect(await running()).toEqual([]);
+    try {
+      for (const workItemId of [first, second]) {
+        const change = await changeOf(workItemId);
+        expect(change.next).toBe("review");
+        expect(change.held).toMatch(/interrupted by a restart/);
+        expect(change.spentUsd).toBeCloseTo(0.2);
+        expect(await status(workItemId)).toBe("in-review");
+      }
+      expect(await running()).toEqual([]);
 
-    reviewGate = async () => undefined;
-    reviewCost = 0;
-    for (const workItemId of [first, second]) {
-      await core.startJob({ projectId: "ship", type: "review", budgetUsd: 1, params: { workItemId } }, owner);
+      reviewGate = async () => undefined;
+      reviewCost = 0;
+      for (const workItemId of [first, second]) {
+        await core.startJob({ projectId: "ship", type: "review", budgetUsd: 1, params: { workItemId } }, owner);
+      }
+      await stopped(first);
+      await stopped(second);
+      expect(await status(first)).toBe("done");
+      expect(await status(second)).toBe("done");
+    } finally {
+      // The "dead" core's reviews are still held: let them end, so its shutdown can settle.
+      revive();
+      await shutdownCore(dying);
     }
-    await stopped(first);
-    await stopped(second);
-    expect(await status(first)).toBe("done");
-    expect(await status(second)).toBe("done");
   });
 });

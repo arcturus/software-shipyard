@@ -13,8 +13,9 @@ export async function createCore(options: CoreOptions): Promise<ShipyardCore> {
 
 /**
  * Shuts a core down: clears the timer of the projects' schedules and waits for a scheduled turn
- * under way to finish, so no scheduled job starts afterwards. Jobs already running are left to
- * finish. Does nothing for a core not made by `createCore`.
+ * under way to finish, so no scheduled job starts afterwards. Then waits, cancelling nothing,
+ * for the jobs already running (and the tasks their chains start), the chat turns and the yard's
+ * queued writes to settle. Does nothing for a core not made by `createCore`.
  */
 export async function shutdownCore(core: ShipyardCore): Promise<void> {
   if (core instanceof Core) await core.shutdown();

@@ -77,6 +77,11 @@ export class Yard {
     return run;
   }
 
+  /** Settles once every mutation queued so far has run. Never rejects. */
+  idle(): Promise<unknown> {
+    return this.chain;
+  }
+
   /** Commits everything that changed. A git failure is reported, never thrown: the files are already written. */
   async commit(commitMessage: string): Promise<void> {
     try {

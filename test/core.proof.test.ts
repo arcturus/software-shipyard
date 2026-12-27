@@ -7,6 +7,7 @@ import {
   NoAttachError,
   PROOF_LIMITS,
   createCore,
+  shutdownCore,
   proofByCriterion,
   type Actor,
   type ChangeHost,
@@ -169,7 +170,8 @@ beforeEach(async () => {
   await sockets(true);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await shutdownCore(core);
   fs.rmSync(path.dirname(yardPath), { recursive: true, force: true });
   fs.rmSync(repoPath, { recursive: true, force: true });
 });
@@ -482,6 +484,7 @@ describe("proof of work on the pull request", () => {
 
   beforeEach(async () => {
     host = new FakeHost();
+    await shutdownCore(core);
     core = await createCore({ yardPath, worker: fakeWorker, handlers, changeHost: host });
     await core.updateProject("ship", { repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" } }, owner);
     reviewOf = () => fail; // stop before the merge
