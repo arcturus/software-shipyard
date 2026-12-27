@@ -1357,7 +1357,22 @@ function createApi(state: MockState) {
           const jobs = state.jobs
             .filter((j) => j.projectId === b && j.params?.workItemId === w.id)
             .sort((x, y) => x.createdAt.localeCompare(y.createdAt));
-          return [200, { item: w, spec: state.specs[w.id], specItem, changeItem, change: state.changes[w.id], jobs }];
+          return [200, { item: w, spec: state.specs[w.id], specItem, changeItem, change: state.changes[w.id], jobs, incidentReview: state.incidentReviews[w.id] }];
+        }
+        if (e === "incident" && method === "POST") {
+          // A rough stand-in: the real rules (who answered each why, what accepting creates) live in the core.
+          const step = parts[5];
+          const review = state.incidentReviews[w.id] ?? { projectId: b, workItemId: w.id, state: "waiting" as const, summary: "", whys: [], factors: [], actions: [], limitation: "", startedAt: now(), startedBy: OWNER };
+          const input = (body ?? {}) as { summary?: string; factors?: string[]; reason?: string };
+          if (step === "start") w.status = "incident-review";
+          if (step === "edit") Object.assign(review, { state: "draft", summary: input.summary ?? review.summary, factors: input.factors ?? review.factors, edited: { by: OWNER, at: now() } });
+          if (step === "skip" && !input.reason?.trim()) throw new HttpError(400, "invalid", "Say why the incident review is skipped.");
+          if (step === "accept" || step === "skip") {
+            Object.assign(review, { state: step === "accept" ? "accepted" : "skipped", decision: { by: OWNER, at: now(), outcome: step === "accept" ? "accepted" : "skipped", ...(input.reason ? { reason: input.reason } : {}) } });
+            w.status = "done";
+          }
+          state.incidentReviews[w.id] = review;
+          return [200, { review }];
         }
         if (e === "diff" && method === "GET") {
           const change = state.changes[w.id];

@@ -202,6 +202,12 @@ export function issueCommentArgs(repo: string, issue: number): string[] {
   return ["issue", "comment", String(issue), "--repo", repo, "--body-file", "-"];
 }
 
+/** Closes an issue; its comment is posted first, through standard input, with `issueCommentArgs`. */
+export function closeIssueArgs(repo: string, issue: number): string[] {
+  issueCommentArgs(repo, issue);
+  return ["issue", "close", String(issue), "--repo", repo];
+}
+
 export function mergeArgs(pr: PullRequestRef, title: string): string[] {
   assertPr(pr);
   return [
@@ -427,6 +433,16 @@ export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
         await gh(args, body);
       } catch (error) {
         throw refused(`comment on issue #${issue} of ${repo}`, error);
+      }
+    },
+
+    async closeIssue(repo, issue, comment) {
+      const args = closeIssueArgs(repo, issue);
+      try {
+        if (comment.trim()) await gh(issueCommentArgs(repo, issue), comment);
+        await gh(args);
+      } catch (error) {
+        throw refused(`close issue #${issue} of ${repo}`, error);
       }
     },
 

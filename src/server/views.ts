@@ -35,10 +35,10 @@ export async function jobsForWorkItem(core: ShipyardCore, projectId: string, wor
 /**
  * A work item with its accepted spec, the state of its change (from the end of
  * the build to the merge), the review items holding its latest drafted spec and
- * its change, and the jobs that worked on it.
+ * its change, its incident review if it has one, and the jobs that worked on it.
  */
 export async function workItemView(core: ShipyardCore, projectId: string, workItemId: string) {
-  const { item, spec, change } = await core.getWorkItem(projectId, workItemId);
+  const { item, spec, change, incidentReview } = await core.getWorkItem(projectId, workItemId);
   const linked = async (itemId: string | undefined): Promise<QueueItem | undefined> => {
     if (itemId === undefined) return undefined;
     try {
@@ -59,6 +59,7 @@ export async function workItemView(core: ShipyardCore, projectId: string, workIt
     ...(change !== undefined ? { change } : {}),
     ...(specItem !== undefined ? { specItem } : {}),
     ...(changeItem !== undefined ? { changeItem } : {}),
+    ...(incidentReview !== undefined ? { incidentReview } : {}),
     jobs,
   };
 }

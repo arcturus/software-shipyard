@@ -12,6 +12,8 @@ import type {
   ErrorCode,
   Guide,
   GuideRole,
+  IncidentEdit,
+  IncidentReview,
   InstalledSkill,
   IssueReread,
   Job,
@@ -205,6 +207,8 @@ export interface WorkDetail {
   jobs?: Job[];
   /** An automatic start of this item waiting for a free slot, if any. */
   autoStart?: PendingAutoStart;
+  /** The incident review of an incident in (or past) review. */
+  incidentReview?: IncidentReview;
 }
 /** The unified diff of a change item. `available` is false once its commits are gone. */
 export interface ChangeDiff {
@@ -225,6 +229,12 @@ export interface GuidesOverview {
   pending: QueueItem[];
   /** The projects that use each guide, by guide id. */
   usage: Record<string, GuideUse[]>;
+}
+
+function incident(projectId: string, workItemId: string, step: string, body?: unknown): Promise<IncidentReview> {
+  return request<{ review: IncidentReview }>("POST", `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/incident/${step}`, body).then(
+    (r) => r.review,
+  );
 }
 
 export const api = {
@@ -291,6 +301,11 @@ export const api = {
       `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/reshape`,
       input,
     ),
+  /** Owner only: incident reviews. Each answers with the review as stored. */
+  startIncidentReview: (projectId: string, workItemId: string) => incident(projectId, workItemId, "start"),
+  editIncidentReview: (projectId: string, workItemId: string, input: IncidentEdit) => incident(projectId, workItemId, "edit", input),
+  acceptIncidentReview: (projectId: string, workItemId: string, actions: number[]) => incident(projectId, workItemId, "accept", { actions }),
+  skipIncidentReview: (projectId: string, workItemId: string, reason: string) => incident(projectId, workItemId, "skip", { reason }),
   /** Owner only: reads a GitHub issue work item's issue again and updates its title, text and labels. */
   rereadIssue: (projectId: string, workItemId: string) =>
     request<IssueReread>("POST", `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/reread`),

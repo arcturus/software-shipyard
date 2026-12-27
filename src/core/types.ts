@@ -291,6 +291,11 @@ export function bugWeight(item: WorkItem): 0 | 1 | 2 {
   return labels.includes("incident") ? 2 : labels.includes("bug") ? 1 : 0;
 }
 
+/** True for a work item from an issue labelled `incident` (case and surrounding spaces ignored, as intake compares labels). */
+export function isIncident(item: WorkItem): boolean {
+  return item.source.type === "github-issue" && item.source.labels.some((label) => label.trim().toLowerCase() === "incident");
+}
+
 /** The kinds of work a skill can be given to: shaping, build (and revise), and review. */
 export const SKILL_ROLES = ["shape", "build", "review"] as const;
 export type SkillRole = (typeof SKILL_ROLES)[number];
@@ -1541,6 +1546,10 @@ export interface IssueReread {
  *   `mergeCommit` and something the owner said: an answered or discarded open question or a
  *   replaced assumption of its accepted spec, or a note on a rejected spec or change of it.
  *   Every proposal goes through the review queue; the job never writes memory itself.
+ *   A merged incident in `incident-review` can be learned from too.
+ * incident-review: drafts the five whys of an incident in `incident-review`; params: { workItemId }
+ *   (worker, read-only, needs a checkout). A redraft gets the owner's edits and answers. It stores
+ *   the draft on the review and decides nothing.
  * chat: no longer started. Turns of the project's chat were chat jobs before they became
  *   `ChatTurn`s; the type stays so those records can still be read, and no handler runs it.
  */
@@ -1557,6 +1566,7 @@ export const JOB_TYPES = [
   "learn",
   "adopt",
   "chat",
+  "incident-review",
 ] as const;
 export type JobType = (typeof JOB_TYPES)[number];
 
@@ -1666,6 +1676,8 @@ export interface StartJobInput {
  * new -> shaping -> spec-review -> ready -> building -> in-review -> change-review -> done; or dropped.
  * in-review: built, and going through pull request, agent review and revisions.
  * change-review: waiting for a person to accept or reject the change.
+ * incident-review: an incident (see `isIncident`) whose change merged, or whose review the owner
+ *   started without a change: it stays open until the owner accepts or skips its review, then `done`.
  * A failed or rejected build returns the item to `ready`.
  */
 export const WORK_STATUSES = [
@@ -1676,6 +1688,7 @@ export const WORK_STATUSES = [
   "building",
   "in-review",
   "change-review",
+  "incident-review",
   "done",
   "dropped",
 ] as const;
@@ -1761,6 +1774,106 @@ export interface WorkSpec extends SpecPayload {
    * and the reviewer as the owner's answer; a kept one as the shaping agent's assumption.
    */
   assumptionRecords?: SpecAssumptionRecord[];
+}
+
+// ---------------------------------------------------------- incident review
+
+/** The longest chain of whys a review may hold. */
+export const MAX_INCIDENT_WHYS = 7;
+
+/** Said by every draft, and kept with it: what the drafting agent could not see. */
+export const INCIDENT_LIMITATION =
+  "This review was drafted by an agent that sees only the code, its history and the issue. It does not see production logs or monitoring.";
+
+/**
+ * What an accepted review may create, each at its usual tier: a work item (a missing test or check),
+ * a `tier` item for a code area (pending; a review never changes a tier itself), a `guide` item for
+ * a file of a public repository, or a memory proposal of another kind.
+ */
+export const INCIDENT_ACTION_KINDS = ["work", "tier", "guide", "memory"] as const;
+export type IncidentActionKind = (typeof INCIDENT_ACTION_KINDS)[number];
+
+export interface IncidentAction {
+  kind: IncidentActionKind;
+  title: string;
+  /** Markdown: what to do and why. */
+  body: string;
+  /** tier: the code area, and the tier proposed for it. */
+  areaId?: string;
+  to?: Tier;
+  /** memory: the kind of entry proposed (not `incident`). */
+  memoryKind?: MemoryKind;
+  /** guide: the public GitHub repository (`owner/repo`), the file, and the role. */
+  repo?: string;
+  path?: string;
+  role?: GuideRole;
+}
+
+/**
+ * One why of the chain. `answeredBy`: `agent` as drafted, `confirmed` when the owner confirmed the
+ * agent's answer, `owner` when the owner wrote, edited or replaced it. An agent's answer without
+ * evidence is a `guess` and carries `ownerQuestion`, a question for the owner.
+ */
+export interface IncidentWhy {
+  id: string;
+  question: string;
+  answer: string;
+  /** A commit, a file and line, a pull request, or a quote from the issue. */
+  evidence: string[];
+  guess?: boolean;
+  ownerQuestion?: string;
+  answeredBy: "agent" | "confirmed" | "owner";
+}
+
+/**
+ * The incident review of a work item, `work/<id>/incident-review.md`: `summary` (what happened) is
+ * the body; the rest is front matter. `waiting` has no draft yet; `draft` can be edited, redrafted,
+ * accepted or skipped; `accepted` and `skipped` are final. Only the owner, in the web app, edits,
+ * accepts or skips it, whatever the incident knowledge tier is.
+ */
+export interface IncidentReview {
+  projectId: string;
+  workItemId: string;
+  state: "waiting" | "draft" | "accepted" | "skipped";
+  summary: string;
+  whys: IncidentWhy[];
+  factors: string[];
+  actions: IncidentAction[];
+  limitation: string;
+  startedAt: string;
+  /** Who started the review: the system when the change merged, or the owner. */
+  startedBy: Actor;
+  /** The latest draft: the job that wrote it. */
+  drafted?: { jobId: string; at: string; by: Actor; round: number };
+  /** The owner's latest saved edits. */
+  edited?: { by: Actor; at: string };
+  decision?: {
+    by: Actor;
+    at: string;
+    outcome: "accepted" | "skipped";
+    /** skipped: the owner's reason. */
+    reason?: string;
+    /** accepted: the indexes of `actions` the owner chose, and what each created. */
+    chosen?: number[];
+    created?: { action: number; type: "work" | "item" | "guide-item"; id: string }[];
+    memoryEntryId?: string;
+  };
+}
+
+/** What a draft job hands the core. */
+export interface IncidentDraft {
+  summary: string;
+  whys: { question: string; answer: string; evidence: string[]; guess?: boolean; ownerQuestion?: string }[];
+  factors: string[];
+  actions: IncidentAction[];
+}
+
+/** The owner's edits. A why with the `id` of a stored why keeps its provenance unless its text changed. */
+export interface IncidentEdit {
+  summary: string;
+  whys: { id?: string; question: string; answer: string; evidence: string[]; confirmed?: boolean }[];
+  factors: string[];
+  actions: IncidentAction[];
 }
 
 export interface CreateWorkItemInput {
@@ -2000,7 +2113,12 @@ export interface JobContext {
   /** This project's review items, so a job can avoid proposing something twice. */
   listQueue(filter?: { status?: QueueStatus; kind?: ReviewKind }): Promise<QueueItem[]>;
   listWorkItems(filter?: { status?: WorkStatus }): Promise<WorkItem[]>;
-  getWorkItem(workItemId: string): Promise<{ item: WorkItem; spec?: WorkSpec }>;
+  getWorkItem(workItemId: string): Promise<{ item: WorkItem; spec?: WorkSpec; incidentReview?: IncidentReview }>;
+  /**
+   * For the incident-review job: stores its draft on the work item's review, which must be in
+   * `incident-review`. The core sets each why's provenance and the limitation sentence.
+   */
+  saveIncidentDraft?(workItemId: string, draft: IncidentDraft): Promise<IncidentReview>;
   /**
    * Copies the work item's stored images into a new folder under the system's temporary folder,
    * outside every checkout and worktree, for this job's agents to Read. The folder is removed
@@ -2153,6 +2271,8 @@ export interface ChangeHost {
   commentWithImages?(pr: PullRequestRef, body: string, images: { path: string; alt: string }[]): Promise<void>;
   /** Posts a comment on an issue. A host without it posts nothing on issues. */
   commentOnIssue?(repo: string, issue: number, body: string): Promise<void>;
+  /** Closes an issue with a comment. A host without it closes no issues. */
+  closeIssue?(repo: string, issue: number, comment: string): Promise<void>;
   getState(pr: PullRequestRef): Promise<{ state: "open" | "merged" | "closed"; mergeCommit?: string }>;
   /** Merges with a merge commit and deletes the remote branch. */
   merge(pr: PullRequestRef, input: { title: string; body: string }): Promise<{ mergeCommit: string }>;
@@ -2331,7 +2451,26 @@ export interface ShipyardCore {
   getWorkItem(
     projectId: string,
     workItemId: string,
-  ): Promise<{ item: WorkItem; spec?: WorkSpec; change?: WorkChange; autoStart?: PendingAutoStart }>;
+  ): Promise<{ item: WorkItem; spec?: WorkSpec; change?: WorkChange; autoStart?: PendingAutoStart; incidentReview?: IncidentReview }>;
+  /**
+   * Owner in the web app only. Starts the incident review of an incident (`isIncident`) that is not
+   * done, dropped or already in review, without waiting for a change: anything in flight goes as
+   * when the work item is dropped. Moves it to `incident-review` with an empty review. No MCP tool.
+   */
+  startIncidentReview(projectId: string, workItemId: string, actor: Actor): Promise<IncidentReview>;
+  /** Owner in the web app only. Saves the owner's edits of a drafted review. No MCP tool. */
+  editIncidentReview(projectId: string, workItemId: string, input: IncidentEdit, actor: Actor): Promise<IncidentReview>;
+  /**
+   * Owner in the web app only. Accepts a drafted review: writes one `incident` memory entry reviewed
+   * by the owner, creates the actions at the indexes in `actions`, makes the work item `done` and
+   * closes its issue. One yard commit. No MCP tool.
+   */
+  acceptIncidentReview(projectId: string, workItemId: string, input: { actions: number[] }, actor: Actor): Promise<IncidentReview>;
+  /**
+   * Owner in the web app only. Skips the review with a reason (logged), writes no memory, makes the
+   * work item `done` and closes its issue. One yard commit. No MCP tool.
+   */
+  skipIncidentReview(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<IncidentReview>;
   /** A human in the web app or an agent through MCP. */
   createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem>;
   /** Owner in the web app only. Not allowed once the item is done. */

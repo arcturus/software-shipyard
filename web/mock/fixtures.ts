@@ -1,4 +1,5 @@
 import type {
+  IncidentReview,
   Activity,
   Actor,
   ChangePayload,
@@ -44,6 +45,8 @@ export interface MockState {
   changes: Record<string, WorkChange>;
   /** Change items whose first accept is refused because the pretend checkout has uncommitted changes. */
   dirtyCheckoutFor: string[];
+  /** Incident reviews, keyed by work item id. */
+  incidentReviews: Record<string, IncidentReview>;
 }
 
 const OWNER: Actor = { kind: "human", id: "owner", via: "web" };
@@ -279,7 +282,7 @@ export function setupProjectChecks(project: Project, signedIn: boolean): SetupCh
 
 export function seed(empty: boolean): MockState {
   if (empty) {
-    return { projects: [], policies: {}, queue: [], memory: {}, jobs: [], activity: [], work: [], specs: {}, issues: [], diffs: {}, changes: {}, dirtyCheckoutFor: [] };
+    return { projects: [], policies: {}, queue: [], memory: {}, jobs: [], activity: [], work: [], specs: {}, issues: [], diffs: {}, changes: {}, dirtyCheckoutFor: [], incidentReviews: {} };
   }
 
   const projects: Project[] = [
@@ -984,6 +987,18 @@ export function seed(empty: boolean): MockState {
   };
 
   const work: WorkItem[] = [
+    {
+      id: "w-20261206-inc001",
+      projectId: "paperboat",
+      title: "Checkout showed a blank page for an hour",
+      intent: "From 14:05 to 15:10 the checkout page was blank. Customers could not pay.",
+      source: { type: "github-issue", repo: REPO, number: 52, url: issueUrl(52), labels: ["incident"], author: "teammate-one" },
+      status: "incident-review",
+      mergeCommit: COMMIT,
+      createdAt: "2026-12-06T15:20:00.000Z",
+      createdBy: { kind: "system", id: "intake", via: "job" },
+      updatedAt: "2026-12-06T18:00:00.000Z",
+    },
     {
       id: "w-20261204-csv001",
       projectId: "paperboat",
@@ -1782,5 +1797,28 @@ export function seed(empty: boolean): MockState {
   );
   activity.sort((x, y) => y.at.localeCompare(x.at));
 
-  return { projects, policies, queue, memory, jobs, activity, work, specs, issues, diffs, changes, dirtyCheckoutFor: ["q-20261205-chg002"] };
+  return { projects, policies, queue, memory, jobs, activity, work, specs, issues, diffs, changes, dirtyCheckoutFor: ["q-20261205-chg002"], incidentReviews: {
+    "w-20261206-inc001": {
+      projectId: "paperboat",
+      workItemId: "w-20261206-inc001",
+      state: "draft",
+      summary: "After the release at 14:00 the checkout page loaded no script and stayed blank until the fix merged at 15:10. This review was drafted by an agent that sees only the code, its history and the issue. It does not see production logs or monitoring.",
+      whys: [
+        { id: "y1", question: "Why was the checkout blank?", answer: "Its script bundle failed to load.", evidence: ["Issue: \"the console says 404 for checkout.js\""], answeredBy: "confirmed" },
+        { id: "y2", question: "Why did the bundle fail to load?", answer: "The bundle was renamed to checkout.[hash].js and the page still linked the old name.", evidence: ["commit 4be7a90c1f2d", "app/checkout/page.html:12"], answeredBy: "agent" },
+        { id: "y3", question: "Why did no check catch it?", answer: "No check loads the built page.", evidence: [], guess: true, ownerQuestion: "Does CI open the checkout page after the build?", answeredBy: "agent" },
+      ],
+      factors: ["The release went out late on a Friday."],
+      actions: [
+        { kind: "work", title: "Add a smoke test that loads the checkout page", body: "Open /checkout after the build and fail on a missing script." },
+        { kind: "tier", title: "Raise Checkout to tier 3", body: "Two incidents in a month.", areaId: "checkout", to: 3 },
+        { kind: "memory", title: "Releases load the checkout page once", body: "A release is not done until the checkout page loads.", memoryKind: "decision" },
+      ],
+      limitation: "This review was drafted by an agent that sees only the code, its history and the issue. It does not see production logs or monitoring.",
+      startedAt: "2026-12-06T16:00:00.000Z",
+      startedBy: { kind: "system", id: "github", via: "job" },
+      drafted: { jobId: "job-20261206-inc001", at: "2026-12-06T16:10:00.000Z", by: { kind: "system", id: "incident-review", via: "job" }, round: 1 },
+      edited: { by: OWNER, at: "2026-12-06T18:00:00.000Z" },
+    },
+  } };
 }

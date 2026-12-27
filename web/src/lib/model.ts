@@ -227,6 +227,7 @@ export const JOB_TYPE_LABEL: Record<JobType, string> = {
   learn: "Learn: propose memory from your answers",
   adopt: "Check a branch you resolved by hand",
   chat: "Chat: one turn with the project's agent",
+  "incident-review": "Incident review: draft the five whys",
 };
 
 /** Jobs that call no agent and so cost nothing. */
@@ -299,6 +300,7 @@ export const WORK_STATUS_LABEL: Record<WorkStatus, string> = {
   building: "Building",
   "in-review": "In review",
   "change-review": "Change review",
+  "incident-review": "Incident review",
   done: "Done",
   dropped: "Dropped",
 };
@@ -324,9 +326,16 @@ export const WORK_STATUS_HELP: Record<WorkStatus, string> = {
   "in-review":
     "The change is built and is going through its pull request, a second agent's review and any revisions.",
   "change-review": "A built change is waiting in the review queue for a person. Accepting it merges it.",
+  "incident-review":
+    "An incident waits for its review: an agent drafts the five whys, and you confirm or correct them, then accept or skip the review. Its issue stays open until then.",
   done: "The change was merged into the default branch.",
   dropped: "This work was dropped and will not be done.",
 };
+
+/** As the core decides: a work item from an issue labelled `incident`, case and surrounding spaces ignored. */
+export function isIncidentItem(item: Pick<WorkItem, "source">): boolean {
+  return item.source.type === "github-issue" && item.source.labels.some((label) => label.trim().toLowerCase() === "incident");
+}
 
 export function isWorkOpen(status: WorkStatus): boolean {
   return status !== "done" && status !== "dropped";

@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { checkIncidentActions, incidentMemoryBody, withDraft, withEdit } from "./incident.js";
 import { classifyPaths, matchArea } from "./paths.js";
 import { SKILL_NAME, copySkill, findSkills, hashSkill, skillBody } from "./skills.js";
 import { Yard, trimEnd } from "./store.js";
@@ -20,6 +21,8 @@ import {
   WorkerError,
   BUG_SIGNAL_DEFAULTS,
   bugWeight,
+  INCIDENT_LIMITATION,
+  isIncident,
   CHANGE_TASKS,
   DEFAULT_KNOWLEDGE_AREAS,
   DEFAULT_TRANSCRIPT_PAGE,
@@ -100,6 +103,10 @@ import {
   type GuideVersion,
   type HandResolution,
   type ImageType,
+  type IncidentAction,
+  type IncidentDraft,
+  type IncidentEdit,
+  type IncidentReview,
   type InstalledSkill,
   type IssueFields,
   type IssueImages,
@@ -2236,7 +2243,8 @@ export class Core implements ShipyardCore {
     const spec = this.specOf(projectId, workItemId);
     const change = this.changeOf(projectId, workItemId);
     const autoStart = this.loadPending(projectId).find((entry) => entry.workItemId === workItemId);
-    return { item, ...(spec ? { spec } : {}), ...(change ? { change } : {}), ...(autoStart ? { autoStart } : {}) };
+    const incidentReview = this.incidentReviewOf(projectId, workItemId);
+    return { item, ...(spec ? { spec } : {}), ...(change ? { change } : {}), ...(autoStart ? { autoStart } : {}), ...(incidentReview ? { incidentReview } : {}) };
   }
 
   async createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem> {
@@ -2363,64 +2371,15 @@ export class Core implements ShipyardCore {
     return this.yard.exclusive(async () => {
       const item = this.loadWork(projectId, workItemId);
       if (item.status === "done") throw new ShipyardError("conflict", `Work item ${workItemId} is done and cannot be dropped.`);
+      if (item.status === "incident-review") throw new ShipyardError("conflict", `Work item ${workItemId} is in incident review; skip the review instead.`);
       if (item.status === "dropped") throw new ShipyardError("conflict", `Work item ${workItemId} was already dropped.`);
 
-      // A spec still waiting for review has nothing left to authorise.
-      if (item.specItemId && this.yard.exists("projects", projectId, "queue", `${item.specItemId}.md`)) {
-        const spec = this.readItem(projectId, item.specItemId);
-        if (spec.status === "pending") {
-          const at = this.iso();
-          spec.status = "rejected";
-          spec.decision = { by: actor, at, note: "work item dropped", edited: false, mode: "human-web" };
-          this.saveItem(spec);
-          this.record({ actor, projectId, action: "item.rejected", subject: spec.id, ref: { type: "item", id: spec.id }, detail: `${spec.title}: work item dropped` });
-        }
-      }
-      // A build under way, a change in review, or one waiting for a decision goes with it.
-      const live = this.changeOf(projectId, item.id);
-      const inFlight = item.status === "building" || item.status === "in-review" || item.status === "change-review";
-      if (inFlight) this.stopJobsOf(projectId, item.id, actor, `the work item was dropped by ${describe(actor)}`);
-      // A branch the owner kept goes too: locally, its worktree, and on GitHub.
-      const keptBranch = item.keptBranch;
-      let remoteGone = false;
-      if (inFlight && live && live.next !== null) {
-        // The pull request goes too. If GitHub refuses, the drop still stands and the log says so.
-        try {
-          await this.closePr(live, `The work item was dropped in the Software Shipyard: ${reason}`);
-          remoteGone = true;
-        } catch (error) {
-          this.record({ actor, projectId, action: "change.held", subject: item.id, ref: { type: "work", id: item.id }, detail: errorText(error) });
-        }
-        live.next = null;
-        delete live.held;
-        this.saveChange(projectId, live);
-      }
-      if (item.changeItemId && this.yard.exists("projects", projectId, "queue", `${item.changeItemId}.md`)) {
-        const change = this.readItem(projectId, item.changeItemId);
-        if (change.status === "pending") {
-          change.status = "rejected";
-          change.decision = { by: actor, at: this.iso(), note: "work item dropped", edited: false, mode: "human-web" };
-          this.saveItem(change);
-          this.record({ actor, projectId, action: "item.rejected", subject: change.id, ref: { type: "item", id: change.id }, detail: `${change.title}: work item dropped` });
-        }
-      }
-      // Anything waiting to start for this item goes with it.
-      const waiting = this.loadPending(projectId);
-      const kept = waiting.filter((entry) => entry.workItemId !== item.id);
-      if (kept.length !== waiting.length) {
-        this.savePending(projectId, kept);
-        for (const entry of waiting.filter((candidate) => candidate.workItemId === item.id)) {
-          this.record({
-            actor,
-            projectId,
-            action: "automation.cancelled",
-            subject: item.id,
-            ref: { type: "work", id: item.id },
-            detail: `${entry.type} no longer waits to start (${AUTOMATION_LABELS[entry.setting]}): the work item was dropped`,
-          });
-        }
-      }
-      const hadWorkspace = inFlight || keptBranch !== undefined;
+      const leftovers = await this.releaseWork(projectId, item, actor, {
+        note: "work item dropped",
+        why: `the work item was dropped by ${describe(actor)}`,
+        prComment: `The work item was dropped in the Software Shipyard: ${reason}`,
+        event: "the work item was dropped",
+      });
       const from = item.status;
       item.status = "dropped";
       item.dropReason = reason;
@@ -2435,24 +2394,423 @@ export class Core implements ShipyardCore {
         detail: `${from} -> dropped: ${reason}`,
       });
       await this.yard.commit(`work.dropped ${projectId}/${item.id} by ${describe(actor)}`);
-      if (hadWorkspace) await this.removeWorkspace(this.loadProject(projectId), item.id);
-      if (keptBranch) {
-        // The local branch and worktree went above; then the remote branch, unless closing the pull request took it.
-        if (!remoteGone) await this.deleteKeptRemote(this.loadProject(projectId), item.id, keptBranch, actor);
-        delete item.keptBranch;
-        this.saveWork(item);
+      await this.removeLeftovers(projectId, item, leftovers, actor, "the work item was dropped");
+      return item;
+    });
+  }
+
+  /**
+   * Lets go of what a work item has in flight, as dropping it does: a pending spec or change is
+   * rejected with `note`, the jobs of its change stop, its pull request closes, and jobs waiting to
+   * start for it are cancelled. Returns what `removeLeftovers` removes after the caller's commit.
+   * Call only while holding the yard's lock.
+   */
+  private async releaseWork(
+    projectId: string,
+    item: WorkItem,
+    actor: Actor,
+    text: { note: string; why: string; prComment: string; event: string },
+  ): Promise<{ hadWorkspace: boolean; keptBranch?: KeptBranch; remoteGone: boolean }> {
+    // A spec still waiting for review has nothing left to authorise.
+    if (item.specItemId && this.yard.exists("projects", projectId, "queue", `${item.specItemId}.md`)) {
+      const spec = this.readItem(projectId, item.specItemId);
+      if (spec.status === "pending") {
+        const at = this.iso();
+        spec.status = "rejected";
+        spec.decision = { by: actor, at, note: text.note, edited: false, mode: "human-web" };
+        this.saveItem(spec);
+        this.record({ actor, projectId, action: "item.rejected", subject: spec.id, ref: { type: "item", id: spec.id }, detail: `${spec.title}: ${text.note}` });
+      }
+    }
+    // A build under way, a change in review, or one waiting for a decision goes with it.
+    const live = this.changeOf(projectId, item.id);
+    const inFlight = item.status === "building" || item.status === "in-review" || item.status === "change-review";
+    if (inFlight) this.stopJobsOf(projectId, item.id, actor, text.why);
+    // A branch the owner kept goes too: locally, its worktree, and on GitHub.
+    const keptBranch = item.keptBranch;
+    let remoteGone = false;
+    if (inFlight && live && live.next !== null) {
+      // The pull request goes too. If GitHub refuses, the drop still stands and the log says so.
+      try {
+        await this.closePr(live, text.prComment);
+        remoteGone = true;
+      } catch (error) {
+        this.record({ actor, projectId, action: "change.held", subject: item.id, ref: { type: "work", id: item.id }, detail: errorText(error) });
+      }
+      live.next = null;
+      delete live.held;
+      this.saveChange(projectId, live);
+    }
+    if (item.changeItemId && this.yard.exists("projects", projectId, "queue", `${item.changeItemId}.md`)) {
+      const change = this.readItem(projectId, item.changeItemId);
+      if (change.status === "pending") {
+        change.status = "rejected";
+        change.decision = { by: actor, at: this.iso(), note: text.note, edited: false, mode: "human-web" };
+        this.saveItem(change);
+        this.record({ actor, projectId, action: "item.rejected", subject: change.id, ref: { type: "item", id: change.id }, detail: `${change.title}: ${text.note}` });
+      }
+    }
+    // Anything waiting to start for this item goes with it.
+    const waiting = this.loadPending(projectId);
+    const kept = waiting.filter((entry) => entry.workItemId !== item.id);
+    if (kept.length !== waiting.length) {
+      this.savePending(projectId, kept);
+      for (const entry of waiting.filter((candidate) => candidate.workItemId === item.id)) {
         this.record({
           actor,
           projectId,
-          action: "change.branch-removed",
+          action: "automation.cancelled",
           subject: item.id,
           ref: { type: "work", id: item.id },
-          detail: `The kept branch ${keptBranch.branch} and its worktree were removed: the work item was dropped`,
+          detail: `${entry.type} no longer waits to start (${AUTOMATION_LABELS[entry.setting]}): ${text.event}`,
         });
-        await this.yard.commit(`work.kept-branch-removed ${projectId}/${item.id}`);
       }
-      return item;
+    }
+    return { hadWorkspace: inFlight || keptBranch !== undefined, ...(keptBranch ? { keptBranch } : {}), remoteGone };
+  }
+
+  /** After the commit of `releaseWork`'s caller: removes the workspace and a kept branch, locally and on GitHub. */
+  private async removeLeftovers(
+    projectId: string,
+    item: WorkItem,
+    leftovers: { hadWorkspace: boolean; keptBranch?: KeptBranch; remoteGone: boolean },
+    actor: Actor,
+    event: string,
+  ): Promise<void> {
+    const { keptBranch } = leftovers;
+    if (leftovers.hadWorkspace) await this.removeWorkspace(this.loadProject(projectId), item.id);
+    if (!keptBranch) return;
+    // The local branch and worktree went above; then the remote branch, unless closing the pull request took it.
+    if (!leftovers.remoteGone) await this.deleteKeptRemote(this.loadProject(projectId), item.id, keptBranch, actor);
+    delete item.keptBranch;
+    this.saveWork(item);
+    this.record({
+      actor,
+      projectId,
+      action: "change.branch-removed",
+      subject: item.id,
+      ref: { type: "work", id: item.id },
+      detail: `The kept branch ${keptBranch.branch} and its worktree were removed: ${event}`,
     });
+    await this.yard.commit(`work.kept-branch-removed ${projectId}/${item.id}`);
+  }
+
+  // -------------------------------------------------------- incident review
+
+  async startIncidentReview(projectId: string, workItemId: string, actor: Actor): Promise<IncidentReview> {
+    ownerOnly(actor, "start an incident review");
+    this.loadProject(projectId);
+    return this.yard.exclusive(async () => {
+      const work = this.loadWork(projectId, workItemId);
+      if (!isIncident(work)) throw new ShipyardError("conflict", `Work item ${work.id} is not an incident: its issue has no "incident" label.`);
+      if (work.status === "done" || work.status === "dropped" || work.status === "incident-review") {
+        throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}; its incident review cannot be started.`);
+      }
+      // A shape job would go on to propose a spec; the chain's jobs are stopped below, as a drop stops them.
+      const busy = [...this.active.values()].find(
+        (running) =>
+          running.job.projectId === projectId && running.job.params?.workItemId === work.id && !CHAIN_TYPES.includes(running.job.type) && !TERMINAL.includes(running.job.status),
+      );
+      if (busy) throw new ShipyardError("conflict", `Work item ${work.id} has a ${busy.job.type} job running (${busy.job.id}); wait for it to end or cancel it first.`);
+      const event = "its incident review was started without a change";
+      const leftovers = await this.releaseWork(projectId, work, actor, {
+        note: "incident review started",
+        why: `the incident review of the work item was started by ${describe(actor)}`,
+        prComment: "The incident review of this work item was started in the Software Shipyard without this change.",
+        event,
+      });
+      const review = this.newIncidentReview(work, actor);
+      this.saveIncidentReview(review);
+      this.moveWork(work, "incident-review", actor);
+      this.record({ actor, projectId, action: "incident.started", subject: work.id, ref: { type: "work", id: work.id }, detail: `${work.title}: started by the owner` });
+      await this.yard.commit(`incident.started ${projectId}/${work.id} by ${describe(actor)}`);
+      await this.removeLeftovers(projectId, work, leftovers, actor, event);
+      return review;
+    });
+  }
+
+  async editIncidentReview(projectId: string, workItemId: string, input: IncidentEdit, actor: Actor): Promise<IncidentReview> {
+    ownerOnly(actor, "edit an incident review");
+    this.loadProject(projectId);
+    return this.yard.exclusive(async () => {
+      const { work, review } = this.openIncidentReview(projectId, workItemId);
+      Object.assign(review, withEdit(review, input), { state: "draft", edited: { by: actor, at: this.iso() } });
+      this.saveIncidentReview(review);
+      this.record({ actor, projectId, action: "incident.edited", subject: work.id, ref: { type: "work", id: work.id }, detail: `${review.whys.length} why(s)` });
+      await this.yard.commit(`incident.edited ${projectId}/${work.id} by ${describe(actor)}`);
+      return review;
+    });
+  }
+
+  async acceptIncidentReview(projectId: string, workItemId: string, input: { actions: number[] }, actor: Actor): Promise<IncidentReview> {
+    ownerOnly(actor, "accept an incident review");
+    this.loadProject(projectId);
+    const raw = input?.actions;
+    if (!Array.isArray(raw) || raw.some((index) => !Number.isInteger(index) || index < 0) || new Set(raw).size !== raw.length) {
+      throw new ShipyardError("invalid", "Say which actions to create, by their positions in the review (none is fine).");
+    }
+    const chosen = [...raw].sort((a, b) => a - b);
+    // A guide's text is read from GitHub before taking the yard's lock, as adding a guide does.
+    const fetched = new Map<number, { action: IncidentAction; text: string; commit: string; licence?: string }>();
+    for (const index of chosen) {
+      const action = this.openIncidentReview(projectId, workItemId).review.actions[index];
+      if (action?.kind !== "guide") continue;
+      const repo = checkGuideRepo(action.repo);
+      const file = checkGuidePath(action.path);
+      const source = this.requireGuideSource();
+      let commit: string;
+      try {
+        commit = await source.latestCommit(repo, file);
+      } catch (error) {
+        throw guideSourceError(error, repo, file);
+      }
+      fetched.set(index, { action, ...(await this.fetchGuide(source, repo, file, commit)) });
+    }
+
+    return this.yard.exclusive(async () => {
+      const { work, review } = this.openIncidentReview(projectId, workItemId);
+      if (review.whys.length === 0 || !review.summary) throw new ShipyardError("conflict", "This review has no draft yet: draft it, or write what happened and the whys, before accepting.");
+      const actions = checkIncidentActions(review.actions);
+      const policy = this.loadPolicy(projectId);
+      // Everything is checked before anything is written.
+      const tiers = new Map<number, TierPayload>();
+      for (const index of chosen) {
+        const action = actions[index];
+        if (!action) throw new ShipyardError("invalid", `The review has no action ${index + 1}.`);
+        if (action.kind === "tier") tiers.set(index, this.checkTierPayload(policy, { target: { type: "code", areaId: action.areaId }, to: action.to }));
+        if (action.kind === "guide") {
+          const got = fetched.get(index);
+          if (!got || got.action.repo !== action.repo || got.action.path !== action.path || got.action.role !== action.role) {
+            throw new ShipyardError("conflict", `Action ${index + 1} changed while its guide was read; accept again.`);
+          }
+          await this.refuseGuideAdd(checkGuideRepo(action.repo), checkGuidePath(action.path), checkGuideRole(action.role));
+        }
+      }
+      const at = this.iso();
+      const ref = { type: "work" as const, id: work.id };
+      const from = `From the incident review of work item \`${work.id}\` ("${work.title}").`;
+      const anchor = clean({ commit: work.mergeCommit, date: at.slice(0, 10) });
+      const evidence = [work.source.type === "github-issue" ? work.source.url : `work item ${work.id}`];
+      const created: NonNullable<NonNullable<IncidentReview["decision"]>["created"]> = [];
+      const labels = new Map<number, string>();
+      for (const index of chosen) {
+        const action = actions[index]!;
+        const body = `${action.body ? `${action.body}\n\n` : ""}${from}`;
+        if (action.kind === "work") {
+          const item: WorkItem = {
+            id: this.newId("w", (id) => this.yard.exists("projects", projectId, "work", id)),
+            projectId,
+            title: action.title,
+            intent: body,
+            source: { type: "manual" },
+            status: "new",
+            createdAt: at,
+            createdBy: actor,
+            updatedAt: at,
+          };
+          this.saveWork(item);
+          this.record({ actor, projectId, action: "work.created", subject: item.id, ref: { type: "work", id: item.id }, detail: `${item.title} (incident review of ${work.id})` });
+          created.push({ action: index, type: "work", id: item.id });
+          labels.set(index, `work item \`${item.id}\``);
+        } else if (action.kind === "guide") {
+          const got = fetched.get(index)!;
+          const item = await this.guideAddItem(checkGuideRepo(action.repo), checkGuidePath(action.path), checkGuideRole(action.role), got, actor, false);
+          created.push({ action: index, type: "guide-item", id: item.id });
+          labels.set(index, `guide item \`${item.id}\``);
+        } else {
+          const kind: ReviewKind = action.kind === "tier" ? "tier" : action.memoryKind!;
+          const tier = tiers.get(index);
+          const item = this.writeIncidentItem(policy, {
+            kind,
+            title: action.title,
+            body,
+            ...(tier ? { payload: tier, areaId: action.areaId } : {}),
+            anchor,
+            evidence,
+            actor,
+          });
+          created.push({ action: index, type: "item", id: item.id });
+          labels.set(index, `review item \`${item.id}\``);
+        }
+      }
+      const memoryEntryId = this.writeIncidentEntry(work, review, labels, actor, at);
+      review.state = "accepted";
+      review.decision = { by: actor, at, outcome: "accepted", chosen, created, memoryEntryId };
+      this.saveIncidentReview(review);
+      this.moveWork(work, "done", actor);
+      this.record({
+        actor,
+        projectId,
+        action: "incident.accepted",
+        subject: work.id,
+        ref,
+        detail: `incident memory entry ${memoryEntryId}; ${created.length} action(s) created of ${actions.length}`,
+      });
+      await this.closeIncidentIssue(work, actor, `The incident review was accepted in the Software Shipyard by ${describe(actor)}.`);
+      await this.yard.commit(`incident.accepted ${projectId}/${work.id} by ${describe(actor)}`);
+      return review;
+    });
+  }
+
+  async skipIncidentReview(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<IncidentReview> {
+    ownerOnly(actor, "skip an incident review");
+    this.loadProject(projectId);
+    if (!input || !isText(input.reason)) throw new ShipyardError("invalid", "Say why the incident review is skipped.");
+    const reason = input.reason.trim();
+    return this.yard.exclusive(async () => {
+      const { work, review } = this.openIncidentReview(projectId, workItemId);
+      const at = this.iso();
+      review.state = "skipped";
+      review.decision = { by: actor, at, outcome: "skipped", reason };
+      this.saveIncidentReview(review);
+      this.moveWork(work, "done", actor);
+      this.record({ actor, projectId, action: "incident.skipped", subject: work.id, ref: { type: "work", id: work.id }, detail: reason });
+      await this.closeIncidentIssue(work, actor, `The incident review was skipped in the Software Shipyard by ${describe(actor)}: ${reason}`);
+      await this.yard.commit(`incident.skipped ${projectId}/${work.id} by ${describe(actor)}`);
+      return review;
+    });
+  }
+
+  /** For the incident-review job: stores its draft. Refused once the review is decided, or when the owner edited it after the job started. */
+  private async saveIncidentDraft(job: Job, projectId: string, workItemId: string, draft: IncidentDraft, actor: Actor): Promise<IncidentReview> {
+    return this.yard.exclusive(async () => {
+      const { work, review } = this.openIncidentReview(projectId, workItemId);
+      if (review.edited && review.edited.at > job.createdAt) {
+        throw new ShipyardError("conflict", "The owner edited the review while this draft was written; it was not stored. Draft again to use the edits.");
+      }
+      Object.assign(review, withDraft(review, draft), {
+        state: "draft",
+        limitation: INCIDENT_LIMITATION,
+        drafted: { jobId: job.id, at: this.iso(), by: actor, round: (review.drafted?.round ?? 0) + 1 },
+      });
+      this.saveIncidentReview(review);
+      this.record({ actor, projectId, action: "incident.drafted", subject: work.id, ref: { type: "work", id: work.id }, detail: `${review.whys.length} why(s), round ${review.drafted!.round}` });
+      await this.yard.commit(`incident.drafted ${projectId}/${work.id} by ${describe(actor)}`);
+      return review;
+    });
+  }
+
+  /** After a merge: an incident goes to its review, anything else is done. Hold the lock; the caller commits. */
+  private finishMerge(work: WorkItem, actor: Actor): void {
+    if (!isIncident(work)) {
+      this.moveWork(work, "done", actor);
+      return;
+    }
+    this.moveWork(work, "incident-review", actor);
+    this.saveIncidentReview(this.newIncidentReview(work, actor));
+    this.record({
+      actor,
+      projectId: work.projectId,
+      action: "incident.started",
+      subject: work.id,
+      ref: { type: "work", id: work.id },
+      detail: `${work.title}: its change merged; the issue stays open until the review is accepted or skipped`,
+    });
+  }
+
+  private newIncidentReview(work: WorkItem, actor: Actor): IncidentReview {
+    return { projectId: work.projectId, workItemId: work.id, state: "waiting", summary: "", whys: [], factors: [], actions: [], limitation: INCIDENT_LIMITATION, startedAt: this.iso(), startedBy: actor };
+  }
+
+  private incidentReviewOf(projectId: string, workItemId: string): IncidentReview | undefined {
+    if (!this.yard.exists("projects", projectId, "work", workItemId, "incident-review.md")) return undefined;
+    const { meta, body } = this.yard.readDoc<Omit<IncidentReview, "summary">>("projects", projectId, "work", workItemId, "incident-review.md");
+    return { ...meta, summary: body.trim() };
+  }
+
+  private saveIncidentReview(review: IncidentReview): void {
+    const { summary, ...meta } = review;
+    this.yard.writeDoc(clean({ ...meta }), summary, "projects", review.projectId, "work", review.workItemId, "incident-review.md");
+  }
+
+  /** The work item in `incident-review` and its open review. */
+  private openIncidentReview(projectId: string, workItemId: string): { work: WorkItem; review: IncidentReview } {
+    const work = this.loadWork(projectId, workItemId);
+    if (work.status !== "incident-review") throw new ShipyardError("conflict", `Work item ${work.id} is ${work.status}, not in incident review.`);
+    const review = this.incidentReviewOf(projectId, work.id) ?? this.newIncidentReview(work, work.createdBy);
+    if (review.state === "accepted" || review.state === "skipped") throw new ShipyardError("conflict", `The incident review of ${work.id} was already ${review.state}.`);
+    return { work, review };
+  }
+
+  /** A queue item an accepted review creates, at its kind's tier; a kind at tier 1 is accepted at once, as `proposeItem` does. */
+  private writeIncidentItem(
+    policy: Policy,
+    input: { kind: ReviewKind; title: string; body: string; payload?: TierPayload; areaId?: string; anchor: QueueItem["anchor"]; evidence: string[]; actor: Actor },
+  ): QueueItem {
+    const projectId = policy.projectId;
+    const at = this.iso();
+    const item: QueueItem = {
+      id: this.newId("q", (id) => this.yard.exists("projects", projectId, "queue", `${id}.md`)),
+      projectId,
+      kind: input.kind,
+      title: input.title,
+      body: input.body,
+      ...(input.areaId ? { areaId: input.areaId } : {}),
+      anchor: input.anchor,
+      evidence: input.evidence,
+      ...(input.payload ? { payload: input.payload } : {}),
+      status: "pending",
+      tier: tierFor(policy, input.kind),
+      proposedBy: input.actor,
+      createdAt: at,
+    };
+    const ref = { type: "item" as const, id: item.id };
+    this.record({ actor: input.actor, projectId, action: "item.proposed", subject: item.id, ref, detail: `${item.kind}: ${item.title}` });
+    if (item.tier === 1) {
+      const system: Actor = { kind: "system", id: "policy", via: "job" };
+      item.status = "accepted";
+      item.decision = { by: system, at, edited: false, mode: "auto", note: "Accepted automatically: this kind is at tier 1." };
+      this.applyAccepted(policy, item);
+      this.record({ actor: system, projectId, action: "item.accepted", subject: item.id, ref, detail: `auto: ${item.title}` });
+    }
+    this.saveItem(item);
+    return item;
+  }
+
+  /** The one `incident` memory entry of an accepted review, reviewed by the owner in the web app. Returns its id. */
+  private writeIncidentEntry(work: WorkItem, review: IncidentReview, labels: Map<number, string>, actor: Actor, at: string): string {
+    const title = `Incident: ${work.title}`;
+    const base = slug(title);
+    let id = base;
+    for (let n = 2; this.yard.exists("projects", work.projectId, "memory", "incident", `${id}.md`); n++) id = `${base}-${n}`;
+    const change = this.changeOf(work.projectId, work.id);
+    this.saveEntry({
+      id,
+      projectId: work.projectId,
+      kind: "incident",
+      title,
+      body: incidentMemoryBody(review, work, labels),
+      anchor: clean({ commit: work.mergeCommit, date: at.slice(0, 10) }),
+      evidence: [
+        ...(work.source.type === "github-issue" ? [work.source.url] : []),
+        ...(change?.pr ? [change.pr.url] : []),
+        `Work item: ${work.id}`,
+      ],
+      acceptance: { by: actor, at, mode: "human-web", edited: review.edited !== undefined },
+      source: clean({ jobId: review.drafted?.jobId, proposedBy: review.drafted?.by ?? actor }),
+      createdAt: at,
+      updatedAt: at,
+    });
+    this.record({ actor, projectId: work.projectId, action: "memory.created", subject: id, ref: { type: "memory", id, kind: "incident" }, detail: title });
+    return id;
+  }
+
+  /** Closes an incident's issue, or logs why it stays open. Never throws: the decision stands either way. */
+  private async closeIncidentIssue(work: WorkItem, actor: Actor, comment: string): Promise<void> {
+    if (work.source.type !== "github-issue") return;
+    const { repo, number } = work.source;
+    const ref = { type: "work" as const, id: work.id };
+    const host = this.changeHost;
+    if (!host?.closeIssue) {
+      this.record({ actor, projectId: work.projectId, action: "incident.issue-left-open", subject: work.id, ref, detail: `${repo}#${number}: the shipyard has no GitHub access to close it` });
+      return;
+    }
+    try {
+      await host.closeIssue(repo, number, comment);
+      this.record({ actor, projectId: work.projectId, action: "incident.issue-closed", subject: work.id, ref, detail: `${repo}#${number}` });
+    } catch (error) {
+      this.record({ actor, projectId: work.projectId, action: "incident.issue-left-open", subject: work.id, ref, detail: `${repo}#${number}: ${errorText(error)}` });
+    }
   }
 
   async restorePreview(projectId: string, workItemId: string, actor: Actor): Promise<RestorePreview> {
@@ -4142,7 +4500,7 @@ export class Core implements ShipyardCore {
       work.changeItemId = accepted.id;
       work.mergeCommit = mergeCommit;
       delete work.keptBranch;
-      this.moveWork(work, "done", actor);
+      this.finishMerge(work, actor);
       change.itemId = accepted.id;
       change.next = null;
       delete change.held;
@@ -4254,7 +4612,7 @@ export class Core implements ShipyardCore {
     return this.allWork(projectId).flatMap((work) => {
       const weight = bugWeight(work);
       const mergedAt = work.changeItemId ? decidedAt.get(work.changeItemId) : undefined;
-      if (work.status !== "done" || weight === 0 || mergedAt === undefined) return [];
+      if ((work.status !== "done" && work.status !== "incident-review") || weight === 0 || mergedAt === undefined) return [];
       const areas = [...new Set((this.changeOf(projectId, work.id)?.files ?? []).flatMap((file) => (file.areaId ? [file.areaId] : [])))];
       const evidence: BugEvidence = clean({
         workItemId: work.id,
@@ -4422,7 +4780,7 @@ export class Core implements ShipyardCore {
           work.mergeCommit = mergeCommit;
           const kept = work.keptBranch;
           delete work.keptBranch;
-          this.moveWork(work, "done", system);
+          this.finishMerge(work, system);
           const repoPath = project.repo.path;
           let note: string | undefined;
           if (repoPath && isGitCheckout(repoPath)) {
@@ -5004,6 +5362,13 @@ export class Core implements ShipyardCore {
       const problem = this.learnProblem(project.id, this.readWork(project.id, workItemId));
       if (problem) throw new ShipyardError("conflict", problem);
     }
+    if (input.type === "incident-review") {
+      const workItemId = input.params?.workItemId;
+      if (typeof workItemId !== "string" || !this.workExists(project.id, workItemId)) {
+        throw new ShipyardError("invalid", "An incident-review job needs params.workItemId naming a work item of this project.");
+      }
+      this.openIncidentReview(project.id, workItemId);
+    }
     if ((CHANGE_TASKS as readonly string[]).includes(input.type)) {
       const workItemId = input.params?.workItemId;
       if (typeof workItemId !== "string" || !this.workExists(project.id, workItemId)) {
@@ -5032,8 +5397,9 @@ export class Core implements ShipyardCore {
    * question or a replaced assumption of the accepted spec, or a note on a rejected spec or change.
    */
   private learnProblem(projectId: string, work: WorkItem): string | undefined {
-    if (work.status !== "done" || !work.mergeCommit) {
-      return `Work item ${work.id} is ${work.status}${work.status === "done" ? " without a recorded merge" : ""}; only a work item whose change was merged can be learned from.`;
+    // An incident's review does not hold back learning from what the owner said while settling it.
+    if ((work.status !== "done" && work.status !== "incident-review") || !work.mergeCommit) {
+      return `Work item ${work.id} is ${work.status}${work.status === "done" || work.status === "incident-review" ? " without a recorded merge" : ""}; only a work item whose change was merged can be learned from.`;
     }
     const spec = this.specOf(projectId, work.id);
     if (!spec) return `Work item ${work.id} has no accepted spec to learn from.`;
@@ -5476,35 +5842,50 @@ export class Core implements ShipyardCore {
       }
     }
     const fetched = await this.fetchGuide(source, repo, file, commit);
+    return this.yard.exclusive(() => this.guideAddItem(repo, file, role, fetched, actor, true));
+  }
 
-    return this.yard.exclusive(async () => {
-      const guides = await this.listGuides();
-      const same = guides.find((guide) => sameFile(guide, repo, file) && guide.role === role);
-      if (same) {
-        throw new ShipyardError("conflict", `${repo}/${file} is already the ${role} guide "${same.id}". Check it for an update instead.`);
-      }
-      const pending = (await this.listGuideItems({ status: "pending" })).map((item) => item.payload as GuidePayload);
-      if (pending.some((payload) => payload.action === "add" && sameFile(payload, repo, file) && payload.role === role)) {
-        throw new ShipyardError("conflict", `A ${role} guide from ${repo}/${file} is already waiting for your review.`);
-      }
-      const taken = new Set([...guides.map((guide) => guide.id), ...pending.map((payload) => payload.guideId)]);
-      const title = guideTitle(fetched.text, file);
-      const base = slug(title);
-      let id = base;
-      for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
-      const payload: GuidePayload = clean({
-        action: "add" as const,
-        guideId: id,
-        title,
-        repo,
-        path: file,
-        role,
-        commit: fetched.commit,
-        licence: fetched.licence,
-        text: fetched.text,
-      });
-      return this.proposeGuideItem(payload, `Add the ${role} guide "${title}"`, fetched.text, actor);
+  /** The `guide` item adding a fetched file. Hold the lock; without `commit` the caller commits. */
+  private async guideAddItem(
+    repo: string,
+    file: string,
+    role: GuideRole,
+    fetched: { text: string; commit: string; licence?: string },
+    actor: Actor,
+    commit: boolean,
+  ): Promise<QueueItem> {
+    const { guides, pending } = await this.refuseGuideAdd(repo, file, role);
+    const taken = new Set([...guides.map((guide) => guide.id), ...pending.map((payload) => payload.guideId)]);
+    const title = guideTitle(fetched.text, file);
+    const base = slug(title);
+    let id = base;
+    for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
+    const payload: GuidePayload = clean({
+      action: "add" as const,
+      guideId: id,
+      title,
+      repo,
+      path: file,
+      role,
+      commit: fetched.commit,
+      licence: fetched.licence,
+      text: fetched.text,
     });
+    return this.proposeGuideItem(payload, `Add the ${role} guide "${title}"`, fetched.text, actor, commit);
+  }
+
+  /** Throws when the file is already a guide of this role, or waits to be added as one. Returns the guides and pending adds read. */
+  private async refuseGuideAdd(repo: string, file: string, role: GuideRole): Promise<{ guides: Guide[]; pending: GuidePayload[] }> {
+    const guides = await this.listGuides();
+    const same = guides.find((guide) => sameFile(guide, repo, file) && guide.role === role);
+    if (same) {
+      throw new ShipyardError("conflict", `${repo}/${file} is already the ${role} guide "${same.id}". Check it for an update instead.`);
+    }
+    const pending = (await this.listGuideItems({ status: "pending" })).map((item) => item.payload as GuidePayload);
+    if (pending.some((payload) => payload.action === "add" && sameFile(payload, repo, file) && payload.role === role)) {
+      throw new ShipyardError("conflict", `A ${role} guide from ${repo}/${file} is already waiting for your review.`);
+    }
+    return { guides, pending };
   }
 
   async checkGuideUpdate(guideId: string, actor: Actor): Promise<{ item?: QueueItem; message: string }> {
@@ -5775,7 +6156,7 @@ export class Core implements ShipyardCore {
   }
 
   /** Creates a pending `guide` item. Call only while holding the yard's lock. */
-  private async proposeGuideItem(payload: GuidePayload, title: string, body: string, actor: Actor): Promise<QueueItem> {
+  private async proposeGuideItem(payload: GuidePayload, title: string, body: string, actor: Actor, commit = true): Promise<QueueItem> {
     const at = this.iso();
     const item: QueueItem = {
       id: this.newId("q", (id) => this.yard.exists("guides", "queue", `${id}.md`)),
@@ -5793,7 +6174,7 @@ export class Core implements ShipyardCore {
     };
     this.saveItem(item);
     this.record({ actor, action: "item.proposed", subject: item.id, detail: `guide: ${item.title}` });
-    await this.yard.commit(`item.proposed guides/${item.id} by ${describe(actor)}`);
+    if (commit) await this.yard.commit(`item.proposed guides/${item.id} by ${describe(actor)}`);
     return item;
   }
 
@@ -6110,6 +6491,7 @@ export class Core implements ShipyardCore {
         listQueue: (filter) => this.listQueue({ ...filter, projectId: project.id }),
         listWorkItems: (filter) => this.listWorkItems(project.id, filter),
         getWorkItem: (workItemId) => this.getWorkItem(project.id, workItemId),
+        saveIncidentDraft: (workItemId, draft) => this.saveIncidentDraft(job, project.id, workItemId, draft, actor),
         stageImages: async (workItemId): Promise<StagedImage[]> => {
           const images = this.loadWork(project.id, workItemId).images ?? [];
           if (images.length === 0) return [];
@@ -6526,6 +6908,7 @@ export class Core implements ShipyardCore {
 
   private assertSpecOpen(work: WorkItem): void {
     if (work.status === "dropped") throw new ShipyardError("conflict", `Work item ${work.id} was dropped.`);
+    if (work.status === "incident-review") throw new ShipyardError("conflict", `Work item ${work.id} is in incident review; it takes no spec.`);
     if (SPEC_CLOSED.includes(work.status)) {
       throw new ShipyardError("conflict", `Work item ${work.id} is already ${work.status}; its spec was accepted.`);
     }
@@ -7094,7 +7477,8 @@ export function pullRequestBody(
 ): string {
   const lines: string[] = [];
   lines.push(`Opened by the Software Shipyard for work item \`${work.id}\`.`);
-  if (work.source.type === "github-issue" && work.source.repo.toLowerCase() === repo.toLowerCase()) {
+  // An incident's issue stays open until its review is accepted or skipped.
+  if (work.source.type === "github-issue" && work.source.repo.toLowerCase() === repo.toLowerCase() && !isIncident(work)) {
     lines.push("", `Closes #${work.source.number}`);
   }
   // The card first; the agent's full account stays in the shipyard, behind the link.

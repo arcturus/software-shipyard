@@ -881,6 +881,31 @@ describe("policy pass, work items and Shape", () => {
     expect((await call("POST", "/api/projects/demo/work/w-done/drop", { reason: "r" })).status).toBe(409);
   });
 
+  it("starts, edits, accepts and skips an incident review as the owner only", async () => {
+    const base = "/api/projects/demo/work/w-issue/incident";
+    const edit = { summary: "It broke.", whys: [{ question: "Why?", answer: "Because.", evidence: ["a.ts:1"], confirmed: true }], factors: [], actions: [] };
+    for (const token of [MANAGER_TOKEN, null]) {
+      expect((await call("POST", `${base}/start`, undefined, token)).status).toBe(401);
+      expect((await call("POST", `${base}/edit`, edit, token)).status).toBe(401);
+      expect((await call("POST", `${base}/accept`, { actions: [] }, token)).status).toBe(401);
+      expect((await call("POST", `${base}/skip`, { reason: "No" }, token)).status).toBe(401);
+    }
+    expect(lastCall("startIncidentReview")).toBeUndefined();
+
+    expect((await call("POST", `${base}/start`)).status).toBe(200);
+    expect(lastCall("startIncidentReview")!.args).toEqual(["demo", "w-issue", OWNER]);
+    expect((await call("POST", `${base}/edit`, edit)).status).toBe(200);
+    expect(lastCall("editIncidentReview")!.args).toEqual(["demo", "w-issue", edit, OWNER]);
+    expect((await call("POST", `${base}/skip`, { reason: " " })).status).toBe(400);
+    expect((await call("POST", `${base}/accept`, { actions: [-1] })).status).toBe(400);
+    const accepted = await call("POST", `${base}/accept`, { actions: [0] });
+    expect(accepted.status).toBe(200);
+    expect((await accepted.json()).review.state).toBe("accepted");
+    expect(lastCall("acceptIncidentReview")!.args).toEqual(["demo", "w-issue", { actions: [0] }, OWNER]);
+    expect((await call("POST", `${base}/skip`, { reason: "Labelled by mistake" })).status).toBe(200);
+    expect(lastCall("skipIncidentReview")!.args).toEqual(["demo", "w-issue", { reason: "Labelled by mistake" }, OWNER]);
+  });
+
   it("previews and restores a dropped work item, as the owner", async () => {
     const url = "/api/projects/demo/work/w-issue/restore";
     expect((await call("GET", url)).status).toBe(409);

@@ -201,6 +201,20 @@ describe("gh change host", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("closes an issue after posting its comment through standard input, and refuses a bad issue number", async () => {
+    const { exec, calls } = recorder();
+    const host = createGhChangeHost({ exec });
+    await host.closeIssue!("acme/demo", 12, "The incident review was accepted.");
+    expect(calls).toEqual([
+      { file: "gh", args: ["issue", "comment", "12", "--repo", "acme/demo", "--body-file", "-"], options: { cwd: tmpdir(), input: "The incident review was accepted." } },
+      { file: "gh", args: ["issue", "close", "12", "--repo", "acme/demo"], options: { cwd: tmpdir() } },
+    ]);
+    await expect(host.closeIssue!("acme/demo", 0, "B")).rejects.toBeInstanceOf(ShipyardError);
+    expect(calls).toHaveLength(2);
+    const failing = recorder(() => new Error("HTTP 404"));
+    await expect(createGhChangeHost({ exec: failing.exec }).closeIssue!("acme/demo", 3, "B")).rejects.toThrow(/close issue #3 of acme\/demo/);
+  });
+
   it("reads a pull request's state", async () => {
     const host = (answer: string) => createGhChangeHost({ exec: recorder(() => answer).exec });
     expect(await host(view("OPEN")).getState(pr)).toEqual({ state: "open" });

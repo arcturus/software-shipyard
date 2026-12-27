@@ -1,6 +1,6 @@
 import path from "node:path";
 import { z } from "zod";
-import { GUIDE_ROLES, JOB_TYPES, MAX_CONCURRENCY, MIN_CONCURRENCY, MIN_SCHEDULE_MINUTES, SKILL_ROLES, WORK_STATUSES } from "../core/types.js";
+import { GUIDE_ROLES, INCIDENT_ACTION_KINDS, JOB_TYPES, MAX_INCIDENT_WHYS, MEMORY_KINDS, MAX_CONCURRENCY, MIN_CONCURRENCY, MIN_SCHEDULE_MINUTES, SKILL_ROLES, WORK_STATUSES } from "../core/types.js";
 
 /**
  * Input shapes shared by the web API and the MCP layer. They check form only
@@ -154,6 +154,43 @@ export const questionIndexSchema = z.coerce.number().int().min(0);
 
 /** The budget of the shape job a redraft starts. The core checks it again. */
 export const redraftSpecSchema = z.strictObject({ budgetUsd: z.number().positive() });
+
+/** Form only: the core checks each action's fields again, and keeps who answered each why. */
+const incidentActionSchema = z.strictObject({
+  kind: z.enum(INCIDENT_ACTION_KINDS),
+  title: z.string().trim().min(1),
+  body: z.string(),
+  areaId: z.string().optional(),
+  to: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]).optional(),
+  memoryKind: z.enum(MEMORY_KINDS).optional(),
+  repo: z.string().optional(),
+  path: z.string().optional(),
+  role: z.enum(GUIDE_ROLES).optional(),
+});
+
+/** The owner's edits of an incident review. */
+export const incidentEditSchema = z.strictObject({
+  summary: z.string(),
+  whys: z
+    .array(
+      z.strictObject({
+        id: z.string().optional(),
+        question: z.string().trim().min(1),
+        answer: z.string().trim().min(1),
+        evidence: z.array(z.string().trim().min(1)),
+        confirmed: z.boolean().optional(),
+      }),
+    )
+    .max(MAX_INCIDENT_WHYS),
+  factors: z.array(z.string().trim().min(1)),
+  actions: z.array(incidentActionSchema),
+});
+
+/** The positions of the review's actions the owner chose to create. */
+export const incidentAcceptSchema = z.strictObject({ actions: z.array(z.number().int().min(0)) });
+
+/** Skipping a review needs a reason. */
+export const incidentSkipSchema = z.strictObject({ reason: z.string().trim().min(1) });
 
 export const workQuerySchema = z.object({ status: z.enum(WORK_STATUSES).optional() });
 

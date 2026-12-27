@@ -33,6 +33,7 @@ const WORK_TONE: Record<WorkStatus, Tone> = {
   "in-review": "neutral",
   "spec-review": "accent",
   "change-review": "accent",
+  "incident-review": "accent",
   ready: "ok",
   done: "ok",
   dropped: "neutral",
@@ -60,13 +61,15 @@ export function WorkSourceText({ source }: { source: WorkItem["source"] }) {
  * The work item's position on the path from new to done. A dropped item shows
  * the path greyed out with a note.
  */
-export function WorkPath({ status }: { status: WorkStatus }) {
-  const index = WORK_PATH.indexOf(status);
+export function WorkPath({ status, incident = false }: { status: WorkStatus; incident?: boolean }) {
+  // An incident's path has one more step before done.
+  const path = incident ? [...WORK_PATH.slice(0, -1), "incident-review" as const, "done" as const] : WORK_PATH;
+  const index = path.indexOf(status);
   const position = status === "dropped" ? -1 : index;
   return (
     <div className="work-path-wrap">
       <ol className={status === "dropped" ? "work-path dropped" : "work-path"} aria-label="Progress">
-        {WORK_PATH.map((step, i) => {
+        {path.map((step, i) => {
           // "Done" is the end of the path, so reaching it completes it rather than making it the current step.
           const state = position === i && step !== "done" ? "current" : position >= i ? "done" : "todo";
           return (

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatTurn, Job } from "../../../src/core/types";
-import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, formatDuration, reviewFamilyOf, skillRefNotes, skillsUsedLine, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
+import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, isIncidentItem, formatDuration, reviewFamilyOf, skillRefNotes, skillsUsedLine, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
 
 describe("reviewFamilyOf", () => {
   it("puts the six knowledge kinds in the memory family", () => {
@@ -48,6 +48,15 @@ describe("totalSpentUsd", () => {
     const jobs = [{ id: "job-1", spentUsd: 0.5 }, { id: "job-chat", spentUsd: 0.2 }] as Job[];
     const chat = [{ id: "job-chat", spentUsd: 0.2 }, { id: "chat-1", spentUsd: 0.04 }] as ChatTurn[];
     expect(totalSpentUsd(jobs, chat)).toBe(0.74);
+  });
+});
+
+describe("isIncidentItem", () => {
+  it("is true only for an issue labelled incident, case and spaces ignored", () => {
+    const issue = (labels: string[]) => ({ source: { type: "github-issue" as const, repo: "a/b", number: 1, url: "u", labels } });
+    expect(isIncidentItem(issue([" Incident "]))).toBe(true);
+    expect(isIncidentItem(issue(["bug", "incident-ish"]))).toBe(false);
+    expect(isIncidentItem({ source: { type: "manual" } })).toBe(false);
   });
 });
 

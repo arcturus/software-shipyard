@@ -328,8 +328,9 @@ export function computeMetrics(records: MetricsRecords, days: MetricsDays, now: 
   let unplaced = 0;
   for (const record of records.work) {
     const { item } = record;
-    if (item.status !== "done" && item.status !== "dropped") continue;
-    const merged = item.status === "done";
+    // An incident waiting for its review was merged: it counts from its change decision, as a done item does.
+    if (item.status !== "done" && item.status !== "dropped" && item.status !== "incident-review") continue;
+    const merged = item.status !== "dropped";
     const at = merged
       ? time(item.changeItemId ? queueById.get(item.changeItemId)?.decision?.at : undefined)
       : droppedAt.get(item.id);
@@ -369,7 +370,7 @@ export async function loadMetricsRecords(core: ShipyardCore, projectId: string):
     core.listActivity({ projectId, limit: Number.MAX_SAFE_INTEGER }),
     core.getPolicy(projectId),
   ]);
-  const finished = items.filter((item) => item.status === "done" || item.status === "dropped");
+  const finished = items.filter((item) => item.status === "done" || item.status === "dropped" || item.status === "incident-review");
   const work = await Promise.all(
     finished.map(async (item) => {
       const { spec, change } = await core.getWorkItem(projectId, item.id);

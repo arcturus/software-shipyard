@@ -18,6 +18,7 @@ import {
   overrunsOf,
   reviewsOf,
 } from "../components/change";
+import { IncidentPanel, StartIncidentReview } from "../components/incident";
 import { ChangePipeline } from "../components/pipeline";
 import {
   ActorText,
@@ -50,6 +51,7 @@ import {
   MAX_REVIEW_ROUNDS,
   formatDateTime,
   formatUsd,
+  isIncidentItem,
   isJobActive,
   shortCommit,
   skillsUsedLine,
@@ -68,6 +70,7 @@ export function WorkItemPage() {
       d.item.status === "shaping" ||
       d.item.status === "building" ||
       (d.item.status === "in-review" && !d.change?.held) ||
+      (d.jobs ?? []).some((j) => j.type === "incident-review" && isJobActive(j.status)) ||
       d.autoStart !== undefined,
   });
   const detail = useAsync(() => api.getProject(projectId), [projectId]);
@@ -98,7 +101,7 @@ export function WorkItemPage() {
     );
   }
 
-  const { item, spec, specItem, changeItem, change } = work.data;
+  const { item, spec, specItem, changeItem, change, incidentReview } = work.data;
   const project = detail.data?.project;
   const areas = detail.data?.policy.codeAreas;
   const activeJobs = (jobs.data ?? []).filter((j) => isJobActive(j.status));
@@ -116,7 +119,7 @@ export function WorkItemPage() {
     (jobs.data ?? [])
       .filter((j) => j.params?.workItemId === item.id)
       .sort((x, y) => x.createdAt.localeCompare(y.createdAt));
-  const inFlight = item.status === "in-review" || item.status === "change-review" || item.status === "done";
+  const inFlight = item.status === "in-review" || item.status === "change-review" || item.status === "incident-review" || item.status === "done";
   const reload = () => {
     void work.reload();
     void jobs.reload();
@@ -150,7 +153,7 @@ export function WorkItemPage() {
         <code>{item.id}</code>
       </div>
 
-      <WorkPath status={item.status} />
+      <WorkPath status={item.status} incident={isIncidentItem(item)} />
 
       <dl className="meta">
         <div>
@@ -228,6 +231,17 @@ export function WorkItemPage() {
         activeJobs={activeJobs}
         waiting={detail.data?.waiting ?? []}
       />
+
+      {item.status === "incident-review" || (incidentReview && item.status === "done") ? (
+        <IncidentPanel
+          item={item}
+          review={incidentReview ?? { projectId, workItemId: item.id, state: "waiting", summary: "", whys: [], factors: [], actions: [], limitation: "", startedAt: item.updatedAt, startedBy: item.createdBy }}
+          jobs={itemJobs}
+          onChanged={reload}
+        />
+      ) : null}
+
+      {isIncidentItem(item) && !closed && item.status !== "incident-review" ? <StartIncidentReview item={item} onStarted={reload} /> : null}
 
       {item.status === "new" ? (
         <NextStepNew
@@ -453,7 +467,7 @@ export function WorkItemPage() {
         </section>
       ) : null}
 
-      {item.status === "done" ? (
+      {item.status === "done" || item.status === "incident-review" ? (
         <LearnSection
           item={item}
           project={project}

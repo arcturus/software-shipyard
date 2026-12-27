@@ -24,6 +24,9 @@ import {
   createWorkItemSchema,
   dropWorkItemSchema,
   guideDecisionSchema,
+  incidentAcceptSchema,
+  incidentEditSchema,
+  incidentSkipSchema,
   projectGuidesSchema,
   questionIndexSchema,
   redraftSpecSchema,
@@ -346,6 +349,30 @@ export function createApp(options: AppOptions): Hono {
     const { id, workItemId } = c.req.param();
     const input = parse(dropWorkItemSchema, await jsonBody(c));
     return c.json({ item: await core.dropWorkItem(id, workItemId, input, OWNER) });
+  });
+
+  // Owner only, like the rest of /api, whatever the incident knowledge tier. No MCP tool does any of these.
+  api.post("/projects/:id/work/:workItemId/incident/start", async (c) => {
+    const { id, workItemId } = c.req.param();
+    return c.json({ review: await core.startIncidentReview(id, workItemId, OWNER) });
+  });
+
+  api.post("/projects/:id/work/:workItemId/incident/edit", async (c) => {
+    const { id, workItemId } = c.req.param();
+    const input = parse(incidentEditSchema, await jsonBody(c));
+    return c.json({ review: await core.editIncidentReview(id, workItemId, input, OWNER) });
+  });
+
+  api.post("/projects/:id/work/:workItemId/incident/accept", async (c) => {
+    const { id, workItemId } = c.req.param();
+    const input = parse(incidentAcceptSchema, await jsonBody(c));
+    return c.json({ review: await core.acceptIncidentReview(id, workItemId, input, OWNER) });
+  });
+
+  api.post("/projects/:id/work/:workItemId/incident/skip", async (c) => {
+    const { id, workItemId } = c.req.param();
+    const input = parse(incidentSkipSchema, await jsonBody(c));
+    return c.json({ review: await core.skipIncidentReview(id, workItemId, input, OWNER) });
   });
 
   api.get("/projects/:id/work/:workItemId/restore", async (c) => {
