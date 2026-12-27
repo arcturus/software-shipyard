@@ -540,6 +540,13 @@ describe("changes after the first run", () => {
   });
 });
 
+describe("incident reviews", () => {
+  it("offers no tool to start, edit, accept or skip an incident review", async () => {
+    const names = (await (await connect(MANAGER_TOKEN)).listTools()).tools.map((t) => t.name);
+    expect(names.filter((n) => /incident/.test(n))).toEqual([]);
+  });
+});
+
 describe("policy pass, work items and Shape", () => {
   it("lists and gets work items", async () => {
     const client = await connect(MANAGER_TOKEN);

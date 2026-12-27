@@ -1,6 +1,7 @@
 import {
   BUG_SIGNAL_DEFAULTS,
   DEFAULT_KNOWLEDGE_AREAS,
+  INCIDENT_LIMITATION,
   OWNER_ONLY_KINDS,
   ShipyardError,
   specAssumptions,
@@ -14,6 +15,7 @@ import {
   type EnabledSkill,
   type Guide,
   type GuidePayload,
+  type IncidentReview,
   type Job,
   type MemoryEntry,
   type MemoryKind,
@@ -194,6 +196,18 @@ export function createStubCore(): StubCore {
     if (!item) throw new ShipyardError("not_found", `Work item "${workItemId}" not found.`);
     return item;
   };
+  const stubReview = (projectId: string, workItemId: string, state: IncidentReview["state"]): IncidentReview => ({
+    projectId,
+    workItemId,
+    state,
+    summary: "",
+    whys: [],
+    factors: [],
+    actions: [],
+    limitation: INCIDENT_LIMITATION,
+    startedAt: "2026-12-27T00:00:00.000Z",
+    startedBy: { kind: "human", id: "owner", via: "web" },
+  });
   const shipyardHosts: string[] = [];
   const shipyardSkills: EnabledSkill[] = [];
   const ownerOnly = (actor: Actor): void => {
@@ -603,6 +617,33 @@ export function createStubCore(): StubCore {
       item.status = "dropped";
       item.dropReason = input.reason;
       return item;
+    },
+    async startIncidentReview(projectId, workItemId, actor) {
+      record("startIncidentReview", projectId, workItemId, actor);
+      const item = needWork(projectId, workItemId);
+      ownerOnly(actor);
+      item.status = "incident-review";
+      return stubReview(projectId, workItemId, "waiting");
+    },
+    async editIncidentReview(projectId, workItemId, input, actor) {
+      record("editIncidentReview", projectId, workItemId, input, actor);
+      needWork(projectId, workItemId);
+      ownerOnly(actor);
+      return { ...stubReview(projectId, workItemId, "draft"), summary: input.summary };
+    },
+    async acceptIncidentReview(projectId, workItemId, input, actor) {
+      record("acceptIncidentReview", projectId, workItemId, input, actor);
+      const item = needWork(projectId, workItemId);
+      ownerOnly(actor);
+      item.status = "done";
+      return stubReview(projectId, workItemId, "accepted");
+    },
+    async skipIncidentReview(projectId, workItemId, input, actor) {
+      record("skipIncidentReview", projectId, workItemId, input, actor);
+      const item = needWork(projectId, workItemId);
+      ownerOnly(actor);
+      item.status = "done";
+      return stubReview(projectId, workItemId, "skipped");
     },
     async restorePreview(projectId, workItemId, actor) {
       record("restorePreview", projectId, workItemId, actor);

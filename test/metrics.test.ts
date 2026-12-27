@@ -316,4 +316,25 @@ describe("computeMetrics", () => {
     ]);
     expect(computeMetrics(example(), 30, NOW).bugsByArea).toEqual([]);
   });
+
+  it("dates a merged incident by its change decision, not by the end of its review, while in review and once done", () => {
+    const mergedAt = "2026-12-20T12:00:00.000Z";
+    const created = "2026-12-20T00:00:00.000Z";
+    const record = (status: WorkItem["status"]) => ({
+      item: work("I", status, created, { changeItemId: "cI", updatedAt: "2026-12-24T12:00:00.000Z" }),
+      change: change(),
+    });
+    const records = (status: WorkItem["status"]): MetricsRecords => ({
+      work: [record(status)],
+      queue: [queue("cI", "change", { workItemId: "I" }, "2026-12-20T06:00:00.000Z", mergedAt)],
+      jobs: [],
+      activity: [],
+    });
+    for (const status of ["incident-review", "done"] as const) {
+      const metrics = computeMetrics(records(status), 7, NOW);
+      expect(metrics.headline.merged).toBe(1);
+      expect(metrics.headline.timeToMergeMs.median).toBe(12 * H);
+      expect(metrics.weeks.find((week) => week.merged === 1)?.weekStart).toBe("2026-12-14");
+    }
+  });
 });

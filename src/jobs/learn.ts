@@ -236,7 +236,7 @@ export const learnHandler: JobHandler = {
     const workItemId = requireWorkItemId(ctx);
     const repoPath = requireCheckout(ctx);
     const { item, spec } = await ctx.getWorkItem(workItemId);
-    if (item.status !== "done" || !item.mergeCommit) {
+    if ((item.status !== "done" && item.status !== "incident-review") || !item.mergeCommit) {
       throw new ShipyardError("conflict", `Work item ${workItemId} is ${item.status}; only a merged work item can be learned from.`);
     }
     // Every proposal is anchored to the merge: what the owner said was true as of that commit.

@@ -135,6 +135,8 @@ export function QueuePage() {
   const [flash, setFlash] = useState<string | undefined>(undefined);
 
   const projects = useAsync(() => api.listProjects(), []);
+  // Incidents waiting for their review are not queue items, but are decided by you all the same.
+  const incidents = useAsync(() => api.listWork(selectedProject, { status: "incident-review" }), [selectedProject]);
   const queue = useAsync(async () => {
     const list = await api.listQueue({
       status: status === "all" ? undefined : status,
@@ -234,6 +236,18 @@ export function QueuePage() {
           </span>
         ) : null}
       </Group>
+
+      {(incidents.data ?? []).length > 0 ? (
+        <Note tone="info" title="Incidents waiting for their review">
+          <ul className="plain-list">
+            {(incidents.data ?? []).map((work) => (
+              <li key={work.id}>
+                <Link to={`/projects/${work.projectId}/work/${work.id}`}>{work.title}</Link>
+              </li>
+            ))}
+          </ul>
+        </Note>
+      ) : null}
 
       {queue.error ? <ErrorNote error={queue.error} onRetry={() => void queue.reload()} /> : null}
       {queue.loading && !items ? <Loading what="Loading the queue" /> : null}

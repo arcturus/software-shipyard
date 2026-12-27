@@ -427,7 +427,7 @@ build -> open-pr -> review -> (revise -> review)* -> merge
 
 - **`createCore`** takes an optional `changeHost: ChangeHost`. The project's GitHub repository is read from `repo.remote` (`https://github.com/owner/repo(.git)` or `git@github.com:owner/repo(.git)`). With no host or no GitHub remote, the change has no pull request and everything else works the same, merging locally as in the previous section.
 - **`submitChange`** (job-only, for `build` and `revise`; the work item must be `building` or `in-review`, and the job's `params.workItemId` must match): recompute `files`, `tier` (with `changeTier`), `outsideSpec` from git and the current policy; refuse tier 0 (`forbidden`) and no files (`invalid`). First call: create the `WorkChange` with `budgetUsd` = the build job's budget, `reviews: []`, `next` = `"open-pr"` when there is a host and a GitHub repository, else `"review"`; work item -> `in-review`. Later calls (after `revise`): update `headCommit`, `files`, `tier`, `checks`, `account`; push the branch to the pull request and comment on it with a short note of what changed; `next` = `"review"`.
-- **`openPullRequest`**: first `fetchBranch` the default branch and require `baseCommit` to be an ancestor of it (`conflict` otherwise: the local default branch has commits that are not on GitHub, and the owner must push them first). Then `pushBranch` and `openPullRequest` (base = the default branch; title = the work item's title; body = the spec's acceptance criteria, the files grouped by area with their tiers, the governing tier and who will have to accept, the check results, the builder's account, and a line saying the Software Shipyard opened it and for which work item; for a `github-issue` source in the same repository, `Closes #<number>`, so GitHub closes the issue when the pull request merges into the default branch; an issue in another repository gets no line). Store `pr`; `next` = `"review"`.
+- **`openPullRequest`**: first `fetchBranch` the default branch and require `baseCommit` to be an ancestor of it (`conflict` otherwise: the local default branch has commits that are not on GitHub, and the owner must push them first). Then `pushBranch` and `openPullRequest` (base = the default branch; title = the work item's title; body = the spec's acceptance criteria, the files grouped by area with their tiers, the governing tier and who will have to accept, the check results, the builder's account, and a line saying the Software Shipyard opened it and for which work item; for a `github-issue` source in the same repository, `Closes #<number>`, so GitHub closes the issue when the pull request merges into the default branch; an issue in another repository gets no line, and neither does an incident, whose issue stays open until its review is decided (see "Incident review")). Store `pr`; `next` = `"review"`.
 - **`recordReview`**: `passed` = `reviewPassed(review)`. Append the `ReviewRound`. Comment on the pull request: verdict, summary, findings (blocking first, with file and line), criteria. Then `next` = `"merge"` when passed; `"revise"` when not passed and fewer than `MAX_REVIEW_ROUNDS` rounds exist; otherwise `"merge"` with `escalated` set to a sentence saying how many rounds ran and how many blocking findings remain.
 - **`finalizeChange`**: recompute the governing tier against the current policy (the stricter of stored and current; a tier 0 file now present makes it a person's decision that can only be rejected). The change merges at once, with decision mode `auto`, only when all hold: tier 1, not escalated, the last review passed and reviewed the current `headCommit`. Otherwise: create the pending `change` review item (payload = the change's `ChangePayload` part including `pr`, `reviews`, `escalated`; body = the account; tier = the governing tier, at least 2 when escalated), set `itemId`, `next` = `"decision"`, work item -> `change-review`, and comment on the pull request that it is ready for a person and who may accept it. If an automatic merge fails, do the same and set `held` to the reason.
 - **Merging** (automatic, or when a person accepts the item): with a pull request, `host.merge`, then bring the local checkout up to date (`fetchBranch`, and fast-forward the default branch when the checkout is on it and clean; when it cannot, log why and carry on: the merge on GitHub stands). Without one, the local merge of the previous section. Then remove the worktree and local branch, `next: null`, work item -> `done` with `mergeCommit`, `change.merged` activity. If the host reports the pull request was already merged, record it as merged rather than failing.
@@ -1322,3 +1322,55 @@ Both are owner only, like the rest of `/api`; an agent token is refused.
 - A `gh` failure whose text shows a missing login (`withGhLoginHint` in `src/host/github.ts`, used by `refused` and by `createGhIssueSource`) gets "gh is not signed in to GitHub: run `gh auth login` …" in front of the tool's own text.
 - A Claude worker failure whose text shows a missing login (`withClaudeLoginHint` in `src/worker/claude.ts`) gets "Claude Code is not signed in: run `claude auth login` … or set ANTHROPIC_API_KEY …" in front of the SDK's own text.
 - Both match the tools' wording, which can change.
+
+## Incident review
+
+A work item is an **incident** when its GitHub issue carries the label `incident` (exact match, case and surrounding spaces ignored, as intake compares labels; `isIncident` in `src/core/types.ts`). Its fix is shaped, built, reviewed and merged like any other work item. No other source makes an incident.
+
+### The stage
+
+- `incident-review` is a work status between `change-review` and `done`. When an incident's change merges, in the shipyard (`mergeAndRecord`) or on GitHub (`syncPullRequests`), the work item moves to `incident-review` instead of `done`, and an empty review (`state: "waiting"`) is written. It is logged as `incident.started`.
+- Its pull request has no `Closes #N` line, so GitHub leaves the issue open.
+- The owner can start the review of an incident without a change (`startIncidentReview`), from any status except `done`, `dropped` and `incident-review`. Anything in flight goes as when the work item is dropped (pending spec or change rejected with the note "incident review started", chain jobs stopped, pull request closed, waiting starts cancelled, worktree and kept branch removed). It is refused while a shape or other non-chain job of the work item runs.
+- A work item in `incident-review` cannot be dropped (skip the review instead) and takes no spec.
+- The learn job still runs after an incident's merge: it accepts a merged work item in `incident-review` as well as `done`.
+- The bug signal and the Metrics tab count a merged incident in `incident-review` as merged, dated by its change item's decision, so the time in review is not build or review time.
+- When the review is accepted or skipped the work item becomes `done` and the core calls the change host's optional `closeIssue(repo, number, comment)` (`gh issue comment` then `gh issue close`). Without a change host, or when closing fails, the issue stays open and `incident.issue-left-open` is logged with the reason; the decision stands. A successful close logs `incident.issue-closed`.
+
+### The stored review
+
+`projects/<id>/work/<workItemId>/incident-review.md`: `summary` (what happened) is the markdown body; everything else of `IncidentReview` is front matter.
+
+- `state`: `waiting` (no draft yet), `draft` (can be edited, redrafted, accepted or skipped), `accepted` or `skipped` (final).
+- `whys`: at most 7 (`MAX_INCIDENT_WHYS`). Each has an `id`, `question`, `answer`, `evidence` (commits, files and lines, pull requests, quotes from the issue) and `answeredBy`: `agent`, `confirmed` (the agent's answer, confirmed by the owner) or `owner`. An agent's answer with no evidence is a `guess` with `ownerQuestion`, a question for the owner.
+- `factors`: contributing factors. `actions`: `work` (a new work item), `tier` (`areaId`, `to`), `guide` (`repo`, `path`, `role`) or `memory` (`memoryKind`, not `incident`).
+- `limitation`: the fixed sentence `INCIDENT_LIMITATION`, stored with every draft: the agent sees only the code, its history and the issue, not production logs or monitoring.
+- `drafted` (job, actor, round), `edited` (the owner's last save) and `decision` (`outcome`, `reason` for a skip, `chosen` action indexes, what each `created`, `memoryEntryId`).
+
+### Drafting
+
+The `incident-review` job (`src/jobs/incident.ts`, worker, read-only, needs a checkout) runs for a work item in `incident-review` whose review is not decided. It gives the agent the issue text and images, the accepted spec if any, the merged change's files and diff, `git log` of those files at the merge commit, the memory index with earlier incident entries in full, and, for a redraft, the review as the owner left it: every why with who answered it, the questions asked and the owner's answers, which the agent must keep. Its output schema allows 1 to 7 whys, each with evidence or with `guess: true` and an `ownerQuestion`; an output that breaks it fails the job. The job stores the draft through `JobContext.saveIncidentDraft`; it writes nothing else. The core keeps an answer the owner wrote or confirmed as theirs when the redraft repeats it word for word, and refuses a draft when the owner saved edits after the job started.
+
+### Deciding: the owner only
+
+Start, edit, accept and skip are owner only (`human` via `web`), whatever the incident knowledge tier: this overrides "review of knowledge uses the same tier mechanism as code" for incident reviews. Agent and system actors get `forbidden` in the core, agent tokens get 401 on `/api`, and no MCP tool exists for them. Agents can still start the drafting job, which decides nothing.
+
+- **Edit** (`editIncidentReview`): the whole summary, whys, factors and actions. A why sent with a stored `id` and the same question and answer keeps its provenance (`confirmed: true` makes an agent's answer `confirmed`, `false` undoes it); a changed, replaced or new why is the owner's. Logs `incident.edited`; one commit.
+- **Accept** (`acceptIncidentReview`, `{ actions: number[] }`): refused without a summary and at least one why. Writes one `incident` memory entry, `Incident: <title>`, accepted `human-web`, whose body has "What happened", "Whys" (each with its evidence and who answered it), "Contributing factors", "Actions" (each created one named, the others "not taken") and the limitation. Creates only the chosen actions, each at its usual tier: a `new` work item (manual source) for `work`; a pending `tier` item for `tier` (owner only; a review never changes a tier); a `guide` item for `guide`, its file read from GitHub before the yard is locked; a memory proposal of its kind for `memory` (accepted at once only when that kind is at tier 1). Everything is checked before anything is written. Logs `incident.accepted`, makes the work item `done`, closes the issue; one commit naming the owner.
+- **Skip** (`skipIncidentReview`, `{ reason }`): refused without a reason. Logs `incident.skipped` with the reason, writes no memory, makes the work item `done`, closes the issue; one commit naming the owner.
+
+### HTTP API
+
+| Method and path | Body | Returns |
+|---|---|---|
+| `POST /api/projects/:id/work/:workItemId/incident/start` | | `{ review }` |
+| `POST /api/projects/:id/work/:workItemId/incident/edit` | `{ summary, whys: [{ id?, question, answer, evidence, confirmed? }], factors, actions }` | `{ review }` |
+| `POST /api/projects/:id/work/:workItemId/incident/accept` | `{ actions: number[] }` | `{ review }` |
+| `POST /api/projects/:id/work/:workItemId/incident/skip` | `{ reason }` | `{ review }` |
+
+`GET /api/projects/:id/work/:workItemId` includes `incidentReview` when there is one. The drafting job starts with `POST /api/projects/:id/jobs` (`type: "incident-review"`, `params.workItemId`).
+
+### Web
+
+- The work item page of an incident shows the path with an "Incident review" step before "Done". In review it shows the review panel: the limitation, Draft or Redraft with a budget, what happened, each why with who answered it (Confirm, edit, Replace, Remove), the agent's questions, Add a why, contributing factors, Save edits, the actions to tick, Accept, and Skip with a reason. A decided review shows the decision and links the memory entry. An incident not yet in review offers "Start the incident review now".
+- The work list shows the "Incident review" status; the review queue lists the incidents waiting for their review above its items.

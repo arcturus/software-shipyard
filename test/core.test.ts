@@ -10,11 +10,13 @@ import type { Issue, IssueSource } from "../src/jobs/github.js";
 import { createIntakeHandler } from "../src/jobs/intake.js";
 import { createGhIssueReader, issueViewArgs } from "../src/jobs/issue-reader.js";
 import { createAdoptHandler } from "../src/jobs/pipeline.js";
+import { incidentReviewHandler } from "../src/jobs/incident.js";
 import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { reviewInstructions } from "../src/jobs/review.js";
 import { FAKE_CHAT_REPLY, createFakeWorker } from "../src/worker/fake.js";
 import {
   BudgetStop,
+  INCIDENT_LIMITATION,
   LENGTH_MARGIN,
   MAX_REVIEW_ROUNDS,
   SHORTEN_ROUNDS,
@@ -4700,10 +4702,11 @@ describe("mapping new files after a merge", () => {
     /** As `built`, then merged: by the owner unless it merged on its own. One day passes after it. */
     async function fixed(labels: string[], areaIds: string[]): Promise<string> {
       const { workItemId, change } = await built(labels, areaIds);
-      if ((await core.getWorkItem("ship", workItemId)).item.status !== "done") {
+      if ((await core.getWorkItem("ship", workItemId)).item.status === "change-review") {
         await core.decideQueueItem("ship", change.itemId!, { decision: "accept" }, owner);
       }
-      expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("done");
+      // A merged incident waits for its review; it counts all the same.
+      expect((await core.getWorkItem("ship", workItemId)).item.status).toBe(labels.includes("incident") ? "incident-review" : "done");
       clock += DAY;
       return workItemId;
     }
@@ -4893,6 +4896,255 @@ describe("mapping new files after a merge", () => {
       await core.setAreaPaths("ship", "docs", ["docs"], owner);
       expect((await core.listActivity({ projectId: "ship" })).length).toBe(before);
     });
+  });
+
+  describe("incident review", () => {
+    let issue: number;
+    let bodies: string[];
+    let closed: { repo: string; issue: number; comment: string }[];
+    let tasks: WorkerTask[];
+    /** What the drafting agent answers. */
+    let draftOutput: unknown;
+    const draftWorker: Worker = {
+      name: "draft",
+      async run(task) {
+        tasks.push(task);
+        return { output: draftOutput, costUsd: 0.01, stoppedForBudget: false };
+      },
+    };
+    const incidentHost: ChangeHost = {
+      ...host,
+      openPullRequest: async (repo, input) => {
+        bodies.push(input.body);
+        return { repo, number: 1, url: `https://github.com/${repo}/pull/1` };
+      },
+      closeIssue: async (repo, number, comment) => {
+        closed.push({ repo, issue: number, comment });
+      },
+    };
+    const yardCommits = () => Number(git(["rev-list", "--count", "HEAD"], yard()));
+    const yardLast = () => git(["log", "-1", "--format=%s"], yard());
+    const incidents = async () => core.listMemory("ship", { kind: "incident" });
+
+    async function idle(): Promise<void> {
+      for (let i = 0; i < 1500 && (await core.listJobs({ projectId: "ship" })).some((job) => ["queued", "running"].includes(job.status)); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      // A finished job keeps the project's slot until its cleanup ends.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
+    /** A work item from an issue with `labels`, built in docs (tier 2) up to the owner's decision. */
+    async function built(labels: string[]): Promise<{ workItemId: string; change: WorkChange }> {
+      const n = ++issue;
+      files = { [`docs/fix-${n}.md`]: `${n}\n` };
+      const source = { type: "github-issue", repo: "acme/ship", number: n, url: `https://github.com/acme/ship/issues/${n}`, labels } as const;
+      const work = await core.createWorkItem("ship", { title: `Outage ${n}`, intent: "The page was blank for an hour.", source }, owner);
+      const spec = await core.propose(
+        "ship",
+        { kind: "spec", title: `Spec ${n}`, body: "b", payload: { workItemId: work.id, acceptanceCriteria: ["It works"], areaIds: ["docs"], tier: 2, openQuestions: [], outOfScope: [], memoryRefs: [] } },
+        agent,
+      );
+      await core.decideQueueItem("ship", spec.id, { decision: "accept" }, owner);
+      await idle();
+      await core.startJob({ projectId: "ship", type: "build", budgetUsd: 5, params: { workItemId: work.id } }, owner);
+      const change = await stopped(work.id);
+      await idle();
+      return { workItemId: work.id, change };
+    }
+
+    /** An incident whose change the owner accepted, now in review. */
+    async function inReview(): Promise<string> {
+      const { workItemId, change } = await built([" Incident "]);
+      await core.decideQueueItem("ship", change.itemId!, { decision: "accept" }, owner);
+      return workItemId;
+    }
+
+    async function draft(workItemId: string): Promise<void> {
+      await idle();
+      const job = await core.startJob({ projectId: "ship", type: "incident-review", budgetUsd: 2, params: { workItemId } }, owner);
+      await idle();
+      expect((await core.getJob(job.id)).status).toBe("succeeded");
+    }
+
+    beforeEach(async () => {
+      await shutdownCore(core);
+      issue = 0;
+      bodies = [];
+      closed = [];
+      tasks = [];
+      draftOutput = {
+        summary: "The page was blank for an hour after a release.",
+        whys: [
+          { question: "Why was the page blank?", answer: "The bundle failed to load.", evidence: ["docs/readme.md:1"] },
+          { question: "Why did it fail to load?", answer: "A path was renamed.", evidence: ["commit abc123"] },
+          { question: "Why was it not caught?", answer: "No check loads the page.", evidence: [], guess: true, ownerQuestion: "Is there a smoke test in CI?" },
+        ],
+        factors: ["The release was on a Friday."],
+        actions: [
+          { kind: "work", title: "Add a smoke test that loads the page", body: "Load / in CI." },
+          { kind: "tier", title: "Raise docs to tier 3", body: "Too many slips.", areaId: "docs", to: 3 },
+          { kind: "memory", title: "Releases need a smoke test", body: "Every release loads the page once.", memoryKind: "decision" },
+        ],
+      };
+      core = await createCore({ yardPath: yard(), worker: draftWorker, handlers: [...chain, incidentReviewHandler], changeHost: incidentHost });
+      await core.updateProject("ship", { repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" } }, owner);
+    });
+
+    it("ends an incident merged in the shipyard in incident-review, its pull request without a Closes line", async () => {
+      const bug = await built(["bug"]);
+      await core.decideQueueItem("ship", bug.change.itemId!, { decision: "accept" }, owner);
+      expect((await core.getWorkItem("ship", bug.workItemId)).item.status).toBe("done");
+      expect(bodies[0]).toContain("Closes #1");
+
+      const workItemId = await inReview();
+      const { item, incidentReview } = await core.getWorkItem("ship", workItemId);
+      expect(item.status).toBe("incident-review");
+      expect(incidentReview).toMatchObject({ state: "waiting", whys: [] });
+      expect(bodies[1]).not.toMatch(/Closes #/);
+      expect(closed).toEqual([]);
+      expect(fs.existsSync(path.join(yard(), "projects/ship/work", workItemId, "incident-review.md"))).toBe(true);
+    }, 60_000);
+
+    it("ends an incident merged on GitHub in incident-review", async () => {
+      const { workItemId } = await built(["incident"]);
+      prState = "merged";
+      await core.startJob({ projectId: "ship", type: "intake" }, owner);
+      await idle();
+      expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("incident-review");
+      expect(bodies[0]).not.toMatch(/Closes #/);
+      expect(closed).toEqual([]);
+    }, 60_000);
+
+    it("drafts read-only without changing the checkout, then lets the owner confirm, edit, replace and add whys for a redraft", async () => {
+      const workItemId = await inReview();
+      const head = git(["rev-parse", "HEAD"]);
+      const status = git(["status", "--porcelain"]);
+      await draft(workItemId);
+      expect(tasks[0]!.access).toBe("read-only");
+      expect(git(["rev-parse", "HEAD"])).toBe(head);
+      expect(git(["status", "--porcelain"])).toBe(status);
+      const drafted = (await core.getWorkItem("ship", workItemId)).incidentReview!;
+      expect(drafted.state).toBe("draft");
+      expect(drafted.limitation).toBe(INCIDENT_LIMITATION);
+      expect(drafted.whys.map((why) => why.answeredBy)).toEqual(["agent", "agent", "agent"]);
+      expect(drafted.whys[2]).toMatchObject({ guess: true, ownerQuestion: "Is there a smoke test in CI?" });
+
+      const [first, second, third] = drafted.whys;
+      const edited = await core.editIncidentReview(
+        "ship",
+        workItemId,
+        {
+          summary: drafted.summary,
+          whys: [
+            { ...first!, confirmed: true },
+            { id: second!.id, question: second!.question, answer: "A path was renamed without a redirect.", evidence: second!.evidence },
+            { id: third!.id, question: "Why did no test catch it?", answer: "There is no smoke test in CI.", evidence: [] },
+            { question: "Why is there none?", answer: "Nobody owned the release checklist.", evidence: [] },
+          ],
+          factors: [...drafted.factors, "Two people were away."],
+          actions: drafted.actions,
+        },
+        owner,
+      );
+      expect(edited.whys.map((why) => why.answeredBy)).toEqual(["confirmed", "owner", "owner", "owner"]);
+      expect(edited.whys[2]).toMatchObject({ ownerQuestion: "Is there a smoke test in CI?" });
+      expect(edited.whys[2]!.guess).toBeUndefined();
+      expect(edited.factors).toContain("Two people were away.");
+      expect(edited.edited?.by).toEqual(owner);
+
+      // The redraft's agent gets the owner's answers; an answer kept word for word stays the owner's.
+      draftOutput = { ...(draftOutput as object), whys: [{ question: "Why was the page blank?", answer: "A path was renamed without a redirect.", evidence: ["commit abc123"] }] };
+      await draft(workItemId);
+      expect(tasks[1]!.instructions).toContain("The review as the owner left it");
+      expect(tasks[1]!.instructions).toContain("There is no smoke test in CI.");
+      expect(tasks[1]!.instructions).toContain("Nobody owned the release checklist.");
+      expect(tasks[1]!.instructions).toContain("You asked the owner: Is there a smoke test in CI? The owner answered: There is no smoke test in CI.");
+      const redrafted = (await core.getWorkItem("ship", workItemId)).incidentReview!;
+      expect(redrafted.drafted?.round).toBe(2);
+      expect(redrafted.whys).toMatchObject([{ answeredBy: "owner" }]);
+    }, 60_000);
+
+    it("accepts into one incident memory entry, creates only the chosen actions, and finishes in one commit naming the owner", async () => {
+      const workItemId = await inReview();
+      await draft(workItemId);
+      const review = (await core.getWorkItem("ship", workItemId)).incidentReview!;
+      await core.editIncidentReview("ship", workItemId, { ...review, whys: review.whys.map((why, i) => ({ ...why, confirmed: i === 0 })) }, owner);
+      const work = (await core.listWorkItems("ship")).length;
+      const queue = await core.listQueue({ projectId: "ship" });
+      const commits = yardCommits();
+
+      const accepted = await core.acceptIncidentReview("ship", workItemId, { actions: [2, 0] }, owner);
+
+      expect(yardCommits()).toBe(commits + 1);
+      expect(yardLast()).toContain("incident.accepted");
+      expect(yardLast()).toContain("human:owner via web");
+      expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("done");
+      expect(closed).toEqual([{ repo: "acme/ship", issue: 1, comment: expect.stringContaining("accepted") }]);
+
+      const [entry, ...more] = await incidents();
+      expect(more).toEqual([]);
+      expect(entry!.id).toBe(accepted.decision!.memoryEntryId);
+      expect(entry!.acceptance).toMatchObject({ by: owner, mode: "human-web" });
+      for (const part of ["## What happened", "The page was blank for an hour after a release.", "## Whys", "Why did it fail to load?", "commit abc123", "Answered by: the agent, confirmed by the owner", "Answered by: the agent", "none (a guess)", "The agent asked the owner: Is there a smoke test in CI?", "## Contributing factors", "The release was on a Friday.", "## Actions", "Raise docs to tier 3 (not taken)", INCIDENT_LIMITATION]) {
+        expect(entry!.body).toContain(part);
+      }
+
+      const newWork = (await core.listWorkItems("ship")).filter((item) => item.title === "Add a smoke test that loads the page");
+      expect((await core.listWorkItems("ship")).length).toBe(work + 1);
+      expect(newWork).toHaveLength(1);
+      const added = (await core.listQueue({ projectId: "ship" })).filter((item) => !queue.some((old) => old.id === item.id));
+      expect(added).toHaveLength(1);
+      expect(added[0]).toMatchObject({ kind: "decision", title: "Releases need a smoke test", status: "pending" });
+      expect((await core.listQueue({ projectId: "ship", kind: "tier" })).filter((item) => !queue.some((old) => old.id === item.id))).toEqual([]);
+      expect(accepted.decision?.created?.map((made) => made.action)).toEqual([0, 2]);
+      // The tier was not changed by the review.
+      expect((await areaOf("docs"))!.tierInEffect).toBe(2);
+      await expectCode(core.acceptIncidentReview("ship", workItemId, { actions: [] }, owner), "conflict");
+    }, 60_000);
+
+    it("refuses a skip without a reason, and records a skip's reason with no memory entry, in one commit", async () => {
+      const workItemId = await inReview();
+      await expectCode(core.skipIncidentReview("ship", workItemId, { reason: "  " }, owner), "invalid");
+      const commits = yardCommits();
+      await core.skipIncidentReview("ship", workItemId, { reason: "Labelled by mistake" }, owner);
+      expect(yardCommits()).toBe(commits + 1);
+      expect(yardLast()).toContain("incident.skipped");
+      expect(yardLast()).toContain("human:owner via web");
+      expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("done");
+      expect((await core.listActivity({ projectId: "ship" })).find((entry) => entry.action === "incident.skipped")).toMatchObject({ detail: "Labelled by mistake", actor: owner });
+      expect(await incidents()).toEqual([]);
+      expect(closed).toHaveLength(1);
+    }, 60_000);
+
+    it("lets the owner start the review of an incident with no change, and leaves the issue open without a host", async () => {
+      await shutdownCore(core);
+      core = await createCore({ yardPath: yard(), worker: draftWorker, handlers: [...chain, incidentReviewHandler] });
+      const source: WorkSource = { type: "github-issue", repo: "acme/ship", number: 9, url: "https://github.com/acme/ship/issues/9", labels: ["incident"] };
+      const work = await core.createWorkItem("ship", { title: "Bad config", intent: "x", source }, owner);
+      const plain = await core.createWorkItem("ship", { title: "Not one", intent: "x" }, owner);
+      await expectCode(core.startIncidentReview("ship", plain.id, owner), "conflict");
+      await core.startIncidentReview("ship", work.id, owner);
+      expect((await core.getWorkItem("ship", work.id)).item.status).toBe("incident-review");
+      await expectCode(core.startIncidentReview("ship", work.id, owner), "conflict");
+      await draft(work.id);
+      expect(tasks[0]!.instructions).toContain("The incident needed no change");
+      await core.acceptIncidentReview("ship", work.id, { actions: [] }, owner);
+      expect((await core.listActivity({ projectId: "ship" })).find((entry) => entry.action === "incident.issue-left-open")?.detail).toContain("acme/ship#9");
+      expect(await incidents()).toHaveLength(1);
+    }, 60_000);
+
+    it("refuses start, edit, accept and skip to agents and the system", async () => {
+      const workItemId = await inReview();
+      const edit = { summary: "x", whys: [], factors: [], actions: [] };
+      for (const actor of [agent, system]) {
+        await expectCode(core.startIncidentReview("ship", workItemId, actor), "forbidden");
+        await expectCode(core.editIncidentReview("ship", workItemId, edit, actor), "forbidden");
+        await expectCode(core.acceptIncidentReview("ship", workItemId, { actions: [] }, actor), "forbidden");
+        await expectCode(core.skipIncidentReview("ship", workItemId, { reason: "No" }, actor), "forbidden");
+      }
+      expect((await core.getWorkItem("ship", workItemId)).item.status).toBe("incident-review");
+    }, 60_000);
   });
 });
 
