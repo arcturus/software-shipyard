@@ -6315,4 +6315,25 @@ describe("the project's chat", () => {
     expect(lines.map((line) => JSON.parse(line).status)).toEqual(["running", "succeeded", "running", "succeeded"]);
     await expectCode(core.listChat("ghost"), "not_found");
   });
+
+  it("lists turns with the same createdAt in the order they were written, whatever their ids, and resumes the last one's session", async () => {
+    const tasks: WorkerTask[] = [];
+    await shutdownCore(core);
+    const createdAt = "2026-12-27T10:00:00.000Z";
+    core = await createCore({ yardPath, worker: createFakeWorker((task) => (tasks.push(task), { output: "Reply" })), handlers: [handler, shapeHandler, policyHandler, intakeHandler], now: () => new Date(createdAt) });
+    await makeProject();
+    const stored = (id: string, sessionId: string) => ({ id, projectId: "demo", message: `Message ${id}`, reply: "Hi", status: "succeeded", spentUsd: 0, createdAt, finishedAt: createdAt, sessionId });
+    fs.mkdirSync(path.join(yardPath, ".state", "chat"), { recursive: true });
+    // The second turn's id sorts before the first's.
+    const lines = [stored("chat-20261227-zzzzzz", "session-first"), stored("chat-20261227-aaaaaa", "session-second")];
+    fs.writeFileSync(path.join(yardPath, ".state", "chat", "demo.jsonl"), lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+
+    expect((await core.listChat("demo")).map((turn) => turn.id)).toEqual(["chat-20261227-zzzzzz", "chat-20261227-aaaaaa"]);
+
+    const next = (await chat("Next")).turn;
+
+    expect(next.createdAt).toBe(createdAt);
+    expect(tasks.map((task) => task.session)).toEqual([{ resume: "session-second" }]);
+    expect((await core.listChat("demo")).map((turn) => turn.id)).toEqual(["chat-20261227-zzzzzz", "chat-20261227-aaaaaa", next.id]);
+  });
 });

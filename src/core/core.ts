@@ -5223,10 +5223,13 @@ export class Core implements ShipyardCore {
           finishedAt: job.finishedAt,
           sessionId: job.chat?.sessionId,
         }),
-      );
+      )
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
     const running = this.chats.get(project.id)?.turn;
+    // Turns come in the order their first line was written, which cannot tie; their ids end in random letters.
     const turns = this.storedTurns(project.id).map((turn) => (turn.id === running?.id ? { ...running } : turn));
-    return [...fromJobs, ...turns].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    // A stable sort: a tie keeps old jobs first and turns in file order.
+    return [...fromJobs, ...turns].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
   async cancelChat(projectId: string, actor: Actor): Promise<ChatTurn> {
