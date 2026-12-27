@@ -248,6 +248,8 @@ Two opt-in test runs make real agent calls:
 > - An agent running as the same operating-system user can read the owner's token.
 > - Secrets are hidden only as exact values. An encoded value or a screenshot is not caught, and a command can send a value to any allowed host. Use test accounts and keys with a spending limit.
 
+See [`SECURITY.md`](SECURITY.md) for what is protected, what is not, and how to report a problem.
+
 Not built yet:
 
 - The Run and Improve stages.
@@ -258,6 +260,7 @@ Not built yet:
 
 ## Documentation
 
+- [`SECURITY.md`](SECURITY.md): what is protected, what is not, and how to report a security problem.
 - [`docs/spec.md`](docs/spec.md): what the shipyard is and how it is meant to work.
 - [`docs/contract.md`](docs/contract.md): the yard's file layout, the HTTP API, the MCP tools and every rule the core enforces. This is the most precise description of the current behaviour.
 - [`docs/learning.md`](docs/learning.md): how the shipyard learns from merged work, bugs and incidents, with screenshots.
