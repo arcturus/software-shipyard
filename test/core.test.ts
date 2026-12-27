@@ -6605,3 +6605,175 @@ describe("the no-code rule", () => {
     }
   });
 });
+
+describe("the policy pass following the map pass", () => {
+  const areaInput = (id: string) => ({ kind: "area" as const, title: id, body: "b", payload: { id, name: id, paths: [`src/${id}`], description: "" } });
+  let policyRuns: JobContext[];
+
+  beforeEach(async () => {
+    await makeProject();
+    policyRuns = [];
+    run = async (ctx) => {
+      if (ctx.job.type === "relearn-map") {
+        await ctx.propose(areaInput("billing"));
+        await ctx.propose(areaInput("auth"));
+        await ctx.propose({ kind: "system-map", title: "Backend", body: "b" });
+        return { summary: "mapped" };
+      }
+      if (ctx.job.type === "relearn-policy") policyRuns.push(ctx);
+      return { summary: "done" };
+    };
+  });
+
+  async function mapPass(params?: Record<string, unknown>): Promise<{ job: Job; areas: QueueItem[] }> {
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1, ...(params ? { params } : {}) }, owner)).id);
+    const items = await Promise.all(job.itemIds.map((id) => core.getQueueItem("demo", id)));
+    return { job, areas: items.filter((item) => item.kind === "area") };
+  }
+
+  async function policyJobs(): Promise<Job[]> {
+    return (await core.listJobs({ projectId: "demo" })).filter((job) => job.type === "relearn-policy");
+  }
+
+  async function settle(): Promise<Job[]> {
+    for (let i = 0; i < 50; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    const jobs = await policyJobs();
+    for (const job of jobs) await waitForJob(job.id);
+    return policyJobs();
+  }
+
+  it("starts one policy pass with the stored budget once the last area is decided, by automation, naming the map pass", async () => {
+    const { job, areas } = await mapPass({ thenPolicy: { budgetUsd: 3 } });
+    expect(job.params).toBeUndefined();
+    expect(job.chain).toEqual({ budgetUsd: 3, state: "pending" });
+    await core.decideQueueItem("demo", areas[0]!.id, { decision: "accept" }, owner);
+    expect(await settle()).toHaveLength(0);
+    await core.decideQueueItem("demo", areas[1]!.id, { decision: "reject" }, owner);
+    const [started, ...more] = await settle();
+    expect(more).toHaveLength(0);
+    expect(started).toMatchObject({ budgetUsd: 3, startedBy: { kind: "system", id: "automation", via: "job" }, params: { followsJobId: job.id } });
+    expect(policyRuns).toHaveLength(1);
+    expect((await core.getJob(job.id)).chain).toEqual({ budgetUsd: 3, state: "started", policyJobId: started!.id });
+    const entry = (await core.listActivity({ projectId: "demo" })).find((one) => one.action === "job.started" && one.subject === started!.id);
+    expect(entry?.detail).toContain(job.id);
+    expect(entry?.actor).toEqual({ kind: "system", id: "automation", via: "job" });
+
+    // Later decisions start nothing more.
+    const again = await core.propose("demo", { ...areaInput("search"), jobId: job.id }, system);
+    await core.decideQueueItem("demo", again.id, { decision: "accept" }, owner);
+    expect(await settle()).toHaveLength(1);
+  });
+
+  it("starts nothing for a map pass without thenPolicy", async () => {
+    const { job, areas } = await mapPass();
+    expect(job.chain).toBeUndefined();
+    for (const area of areas) await core.decideQueueItem("demo", area.id, { decision: "accept" }, owner);
+    expect(await settle()).toHaveLength(0);
+  });
+
+  it("starts nothing when every area was rejected and the policy has no area, and says why", async () => {
+    const { job, areas } = await mapPass({ thenPolicy: { budgetUsd: 2 } });
+    for (const area of areas) await core.decideQueueItem("demo", area.id, { decision: "reject" }, owner);
+    expect(await settle()).toHaveLength(0);
+    expect((await core.getJob(job.id)).chain).toMatchObject({ state: "skipped", reason: expect.stringContaining("no confirmed code area") });
+    const skipped = (await core.listActivity({ projectId: "demo" })).find((one) => one.action === "automation.skipped");
+    expect(skipped).toMatchObject({ subject: job.id, detail: expect.stringContaining("no confirmed code area") });
+  });
+
+  it("never chains after a failed map pass, or one that proposed no area", async () => {
+    run = async () => {
+      throw new Error("boom");
+    };
+    const failed = await mapPass({ thenPolicy: { budgetUsd: 2 } });
+    expect(failed.job.chain).toMatchObject({ state: "skipped", reason: "the map pass failed" });
+    run = async () => ({ summary: "nothing" });
+    const empty = await mapPass({ thenPolicy: { budgetUsd: 2 } });
+    expect(empty.job.chain).toMatchObject({ state: "skipped", reason: "the map pass proposed no code area" });
+    expect(await settle()).toHaveLength(0);
+  });
+
+  it("refuses thenPolicy from an agent through MCP, on other job types and with a bad budget", async () => {
+    await expectCode(core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1, params: { thenPolicy: { budgetUsd: 2 } } }, agent), "forbidden");
+    await expectCode(core.startJob({ projectId: "demo", type: "relearn-policy", budgetUsd: 1, params: { thenPolicy: { budgetUsd: 2 } } }, owner), "invalid");
+    for (const budgetUsd of [0, -1, "2", Number.NaN]) {
+      await expectCode(core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1, params: { thenPolicy: { budgetUsd } } }, owner), "invalid");
+    }
+    expect(await core.listJobs({ projectId: "demo" })).toHaveLength(0);
+    expect(fs.existsSync(path.join(yardPath, ".state/chains/demo.json"))).toBe(false);
+  });
+
+  it("starts nothing after the owner cancels the chain, and shows it cancelled", async () => {
+    const { job, areas } = await mapPass({ thenPolicy: { budgetUsd: 2 } });
+    await expectCode(core.cancelChain(job.id, agent), "forbidden");
+    expect((await core.cancelChain(job.id, owner)).chain).toEqual({ budgetUsd: 2, state: "cancelled" });
+    for (const area of areas) await core.decideQueueItem("demo", area.id, { decision: "accept" }, owner);
+    expect(await settle()).toHaveLength(0);
+    expect((await core.getJob(job.id)).chain).toEqual({ budgetUsd: 2, state: "cancelled" });
+    await expectCode(core.cancelChain(job.id, owner), "conflict");
+    expect((await core.listActivity({ projectId: "demo" })).some((one) => one.action === "automation.cancelled" && one.subject === job.id)).toBe(true);
+  });
+
+  it("skips the chain when a policy pass is already running", async () => {
+    const { job, areas } = await mapPass({ thenPolicy: { budgetUsd: 2 } });
+    await core.decideQueueItem("demo", areas[0]!.id, { decision: "accept" }, owner);
+    await core.updateProject("demo", { concurrency: 2 }, owner);
+    let release!: () => void;
+    run = async () => {
+      await new Promise<void>((resolve) => (release = resolve));
+      return { summary: "done" };
+    };
+    const running = await core.startJob({ projectId: "demo", type: "relearn-policy", budgetUsd: 1 }, owner);
+    await core.decideQueueItem("demo", areas[1]!.id, { decision: "accept" }, owner);
+    expect((await core.getJob(job.id)).chain).toMatchObject({ state: "skipped", reason: expect.stringContaining(running.id) });
+    while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
+    release();
+    expect(await settle()).toHaveLength(1);
+  });
+
+  it("waits for a free slot at the job limit, and starts once after a new core loads the yard", async () => {
+    const { job, areas } = await mapPass({ thenPolicy: { budgetUsd: 2 } });
+    await core.decideQueueItem("demo", areas[0]!.id, { decision: "accept" }, owner);
+    let release!: () => void;
+    const mapRun = run;
+    run = async (ctx) => {
+      if (ctx.job.type !== "intake") return mapRun(ctx);
+      await new Promise<void>((resolve) => (release = resolve));
+      return { summary: "done" };
+    };
+    await core.startJob({ projectId: "demo", type: "intake" }, owner);
+    await core.decideQueueItem("demo", areas[1]!.id, { decision: "accept" }, owner);
+    expect(await settle()).toHaveLength(0);
+    expect((await core.getJob(job.id)).chain).toEqual({ budgetUsd: 2, state: "due" });
+    expect((await core.listActivity({ projectId: "demo" })).some((one) => one.action === "automation.waiting" && one.subject === job.id)).toBe(true);
+
+    // A new core over the same yard: the blocked job counts as interrupted, the slot is free and the chain fires.
+    const first = core;
+    core = await open();
+    const [started, ...more] = await settle();
+    expect(more).toHaveLength(0);
+    expect(started).toMatchObject({ status: "succeeded", budgetUsd: 2, params: { followsJobId: job.id } });
+    while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
+    release();
+    await shutdownCore(first);
+    expect(await policyJobs()).toHaveLength(1);
+  });
+
+  it("starts the waiting policy pass when the slot frees", async () => {
+    const { job, areas } = await mapPass({ thenPolicy: { budgetUsd: 2 } });
+    let release!: () => void;
+    const mapRun = run;
+    run = async (ctx) => {
+      if (ctx.job.type !== "intake") return mapRun(ctx);
+      await new Promise<void>((resolve) => (release = resolve));
+      return { summary: "done" };
+    };
+    await core.startJob({ projectId: "demo", type: "intake" }, owner);
+    for (const area of areas) await core.decideQueueItem("demo", area.id, { decision: "accept" }, owner);
+    expect(await settle()).toHaveLength(0);
+    while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
+    release();
+    const [started, ...more] = await settle();
+    expect(more).toHaveLength(0);
+    expect(started).toMatchObject({ status: "succeeded", params: { followsJobId: job.id } });
+  });
+});

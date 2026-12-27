@@ -7,7 +7,56 @@ import { TranscriptSection } from "../components/transcript";
 import { ActorText, ErrorNote, JobStatusBadge, Loading, Note, PageHeader, StatusBadge } from "../components/ui";
 import { FREE_JOB_TYPES, JOB_TYPE_LABEL, KIND_LABEL, formatDateTime, formatUsd, isJobActive, shortCommit } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
-import type { StagedSkillRecord } from "../../../src/core/types";
+import type { Job, StagedSkillRecord } from "../../../src/core/types";
+
+/** A map pass's policy chain: what will happen, or what did, and a way to cancel it while it can be. */
+function PolicyChainNote({ job, onChanged }: { job: Job; onChanged: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  const chain = job.chain;
+  if (!chain) return null;
+  const budget = formatUsd(chain.budgetUsd);
+
+  async function cancel() {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api.cancelChain(job.id);
+      await onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const text =
+    chain.state === "pending" ? (
+      <>When the last area this map pass proposed has been decided, the policy pass starts by itself with a budget of {budget}. Every tier it proposes still waits for you.</>
+    ) : chain.state === "due" ? (
+      <>The areas are decided. The policy pass starts by itself with a budget of {budget} as soon as the project has a free slot.</>
+    ) : chain.state === "started" && chain.policyJobId ? (
+      <>
+        The policy pass started by itself with a budget of {budget}: <Link to={`/projects/${job.projectId}/jobs/${chain.policyJobId}`}>follow it</Link>.
+      </>
+    ) : chain.state === "cancelled" ? (
+      <>You cancelled the policy pass that was to follow this map pass. You can still run it from Relearn and jobs.</>
+    ) : (
+      <>The policy pass was not started{chain.reason ? `: ${chain.reason}` : ""}.</>
+    );
+  return (
+    <section className="panel">
+      <h3>Then propose tiers</h3>
+      <p>{text}</p>
+      {chain.state === "pending" || chain.state === "due" ? (
+        <Button variant="outline" color="danger" onClick={() => void cancel()} disabled={busy}>
+          {busy ? "Cancelling…" : "Cancel the policy pass"}
+        </Button>
+      ) : null}
+      {error ? <ErrorNote error={error} /> : null}
+    </section>
+  );
+}
 
 /** One staged skill: its name, where it came from, and a short form of its content hash. */
 function SkillLine({ skill }: { skill: StagedSkillRecord }) {
@@ -174,6 +223,7 @@ export function JobPage() {
         </Note>
       ) : null}
       {j.summary ? <p className="job-summary">{j.summary}</p> : null}
+      <PolicyChainNote job={j} onChanged={job.reload} />
 
       {typeof j.params?.workItemId === "string" ? (
         <p>

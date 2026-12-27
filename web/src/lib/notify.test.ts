@@ -50,6 +50,17 @@ describe("activityNotes", () => {
     expect(notes.map((n) => n.url)).toEqual(["/jobs/job-1", "/jobs/job-2"]);
   });
 
+  it("links a policy pass started by automation after a map pass, and no other start", () => {
+    const automation = { kind: "system", id: "automation", via: "job" } as const;
+    const detail = "relearn-policy, budget $5, started on the owner's choice when starting the map pass job-m";
+    const notes = activityNotes([
+      entry("job.started", { actor: automation, detail, ref: { type: "job", id: "job-p" } }),
+      entry("job.started", { actor: OWNER, detail: "relearn-policy, budget $2", ref: { type: "job", id: "job-o" } }),
+      entry("job.started", { actor: automation, detail: "build, budget $2", ref: { type: "job", id: "job-b" } }),
+    ]);
+    expect(notes).toEqual([expect.objectContaining({ title: "The policy pass started by itself", url: "/jobs/job-p" })]);
+  });
+
   it("notifies work status changes by agents and the system, with from and to, but not the owner's", () => {
     const notes = activityNotes([
       entry("work.status", { detail: "shaping -> spec-review", ref: { type: "work", id: "w-1" } }),

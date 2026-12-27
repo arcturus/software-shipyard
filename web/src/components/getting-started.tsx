@@ -1,9 +1,10 @@
-import { Button } from "@mantine/core";
+import { Button, Checkbox } from "@mantine/core";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { Job, JobType, Project } from "../../../src/core/types";
 import { api } from "../api";
 import { STEP_STATE_LABEL, type GettingStartedStep, type StepState } from "../lib/getting-started";
+import { formatUsd, isJobActive } from "../lib/model";
 import { BudgetInput, ErrorNote, isBudget, Note, Tag } from "./ui";
 import type { Tone } from "../theme";
 
@@ -16,6 +17,7 @@ export function StartJob({
   button,
   defaultBudget,
   disabledReason,
+  offerPolicyChain,
   onStarted,
 }: {
   project: Project;
@@ -26,15 +28,19 @@ export function StartJob({
   defaultBudget: string;
   /** When set, the pass can't run yet and this explains why. */
   disabledReason?: string;
+  /** The map pass: offers "Then propose tiers", ticked, with the policy pass's budget. */
+  offerPolicyChain?: boolean;
   onStarted: () => void;
 }) {
   const navigate = useNavigate();
   const [budget, setBudget] = useState(defaultBudget);
+  const [chain, setChain] = useState(offerPolicyChain === true);
+  const [policyBudget, setPolicyBudget] = useState(POLICY_PASS_DEFAULT_BUDGET);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
 
   const amount = Number(budget);
-  const valid = isBudget(budget);
+  const valid = isBudget(budget) && (!chain || isBudget(policyBudget));
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -42,7 +48,8 @@ export function StartJob({
     setBusy(true);
     setError(undefined);
     try {
-      const job = await api.startJob(project.id, { type, budgetUsd: amount });
+      const params = chain ? { thenPolicy: { budgetUsd: Number(policyBudget) } } : undefined;
+      const job = await api.startJob(project.id, { type, budgetUsd: amount, ...(params ? { params } : {}) });
       onStarted();
       navigate(`/projects/${project.id}/jobs/${job.id}`);
     } catch (e) {
@@ -64,6 +71,25 @@ export function StartJob({
         disabled={!!disabledReason}
         title="The job stops when it reaches this amount and asks you whether to continue."
       />
+      {offerPolicyChain ? (
+        <div className="start-job-chain">
+          <Checkbox
+            label="Then propose tiers"
+            checked={chain}
+            onChange={(e) => setChain(e.currentTarget.checked)}
+            disabled={!!disabledReason}
+          />
+          {chain ? (
+            <BudgetInput
+              label="Policy pass budget (US dollars)"
+              value={policyBudget}
+              onChange={setPolicyBudget}
+              disabled={!!disabledReason}
+            />
+          ) : null}
+          <span className="field-hint">{POLICY_CHAIN_HELP}</span>
+        </div>
+      ) : null}
       <Button type="submit" disabled={busy || !valid || !!disabledReason}>
         {busy ? "Starting…" : button}
       </Button>
@@ -77,8 +103,56 @@ export const MAP_PASS_HELP =
   "Reads the checkout and proposes the code areas and one system map entry per area, for you to review. It calls Claude and costs up to the budget.";
 export const POLICY_PASS_HELP =
   "Proposes a tier for each confirmed code area, with its evidence. Each proposal waits for you; none changes the tier in effect.";
+/** The policy pass's usual budget: the "Then propose tiers" field starts here. */
+export const POLICY_PASS_DEFAULT_BUDGET = "5";
+export const POLICY_CHAIN_HELP =
+  "When the last area this map pass proposes has been decided, the policy pass starts by itself with this budget. Every tier it proposes still waits for you.";
 /** The map pass's budget field starts here, on the project page and in the registration form. */
 export const MAP_PASS_DEFAULT_BUDGET = "3";
+
+/**
+ * One line per map pass whose policy pass is still to start by itself, and per policy pass that
+ * started by itself and still runs. Nothing when there is none.
+ */
+export function PolicyChainNotes({ projectId, jobs }: { projectId: string; jobs: Job[] }) {
+  const base = `/projects/${projectId}/jobs`;
+  const byId = new Map(jobs.map((job) => [job.id, job]));
+  const lines = jobs.flatMap((job) => {
+    const chain = job.chain;
+    if (!chain) return [];
+    const map = <Link to={`${base}/${job.id}`}>the map pass</Link>;
+    if (chain.state === "pending") {
+      return [
+        <li key={job.id}>
+          The policy pass starts by itself with a budget of {formatUsd(chain.budgetUsd)} once the last area proposed by {map} is decided.
+        </li>,
+      ];
+    }
+    if (chain.state === "due") {
+      return [
+        <li key={job.id}>
+          The areas of {map} are decided: the policy pass starts by itself with a budget of {formatUsd(chain.budgetUsd)} when the
+          project has a free slot.
+        </li>,
+      ];
+    }
+    const policyJob = chain.state === "started" && chain.policyJobId ? byId.get(chain.policyJobId) : undefined;
+    if (policyJob && isJobActive(policyJob.status)) {
+      return [
+        <li key={job.id}>
+          The policy pass has started by itself after {map}. <Link to={`${base}/${policyJob.id}`}>Follow it</Link>.
+        </li>,
+      ];
+    }
+    return [];
+  });
+  if (lines.length === 0) return null;
+  return (
+    <Note tone="info" title="Then propose tiers">
+      <ul className="list">{lines}</ul>
+    </Note>
+  );
+}
 
 const STATE_TONE: Record<StepState, Tone> = { todo: "neutral", running: "accent", waiting: "warn", done: "ok" };
 

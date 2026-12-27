@@ -416,6 +416,9 @@ export const api = {
     })),
   cancelJob: (jobId: string) =>
     request<{ job: Job }>("POST", `/api/jobs/${enc(jobId)}/cancel`).then((r) => r.job),
+  /** Stops the policy pass that was to follow this map pass. */
+  cancelChain: (jobId: string) =>
+    request<{ job: Job }>("POST", `/api/jobs/${enc(jobId)}/cancel-chain`).then((r) => r.job),
   /** One page of the job's agent transcript, or why there is none. */
   getJobTranscript: (jobId: string, page: { offset?: number; limit?: number } = {}) =>
     request<{ transcript: JobTranscript }>("GET", `/api/jobs/${enc(jobId)}/transcript${query(page)}`).then(

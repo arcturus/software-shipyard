@@ -124,6 +124,7 @@ All routes under `/api` need `Authorization: Bearer <ownerToken>`. JSON in and o
 | `GET /api/jobs/:jobId` | | `{ job: Job }` |
 | `GET /api/jobs/:jobId/transcript?offset=&limit=` | | `{ transcript: JobTranscript }` (see "Job transcripts") |
 | `POST /api/jobs/:jobId/cancel` | | `{ job: Job }` |
+| `POST /api/jobs/:jobId/cancel-chain` | | `{ job: Job }` (see "The policy pass after the map pass") |
 | `GET /api/activity?projectId=&limit=&offset=&hideQuiet=` | | `{ activity: Activity[] }` (see "Quiet jobs in the activity list") |
 
 The server also serves `web/dist` at `/` (falling back to `index.html` for unknown non-API paths) when that folder exists.
@@ -255,6 +256,15 @@ Work item ids: `w-<yyyymmdd>-<6 random base36>`.
 All in `src/jobs/`, exported through `handlers` in `src/jobs/index.ts`. Handlers that need outside access take it as an injected dependency so tests use fakes.
 
 **`relearn-policy`** (worker, checkout). For each code area in the policy that has no pending `tier` item: gather facts itself with read-only git commands on the checkout (commits touching the area's paths, the share whose subject looks like a fix, date of the last change, whether tests exist under or beside those paths), then ask the worker, in one run for all areas, to assess each: what it touches (money, authentication, personal data, external parties, the rules that govern agents), how reversible a mistake is, how well tests cover it. Output per area: `{ areaId, proposedTier: 1 | 2 | 3, evidence: string[], reasoning: string }`. Then `ctx.setProposedTier` and one `tier` item per area (`TierPayload` with `from: tierInEffect`, `to: proposedTier`; body = the reasoning; `areaId` set). Skip an area whose proposed tier equals its tier in effect. With no confirmed areas, end with a summary saying the map pass must be reviewed first.
+
+#### The policy pass after the map pass
+
+- The owner, in the web app only, may start `relearn-map` with `params.thenPolicy: { budgetUsd }`. `checkJobInput` refuses it on any other job type (`invalid`), with a budget not above 0 (`invalid`), and from anyone else, an agent through MCP included (`forbidden`). It is not kept in the job's `params`: the core stores a `PolicyChain` (`{ mapJobId, projectId, budgetUsd, state, policyJobId?, reason?, requestedAt }`) as job state in `.state/chains/<projectId>.json`, so it survives a restart. `getJob` and `listJobs` show it on the map pass as `job.chain` (`{ budgetUsd, state, policyJobId?, reason? }`).
+- States: `pending`, `due`, `started`, `skipped`, `cancelled`. After the owner decides an `area` item proposed by the map pass (its `jobId`), and when the map pass ends, a `pending` chain moves on: if the map pass failed or was cancelled, or proposed no `area` item, it becomes `skipped`; while any of its `area` items is pending, nothing happens (its `system-map` items need not be decided); with every area decided and no code area in the policy, it becomes `skipped`; otherwise it becomes `due` and the policy pass starts. Every `skipped` logs `automation.skipped` with the reason. It moves on once: a later decision, or a map pass without `thenPolicy`, starts nothing.
+- A due chain starts `relearn-policy` through `checkJobInput`, with the stored budget, `params: { followsJobId: <map job id> }` and `startedBy` `{ kind: "system", id: "automation", via: "job" }`; its `job.started` detail names the map pass. If a policy pass is already running the chain is `skipped`. If the project has no free slot it stays `due` (logged once as `automation.waiting`) and starts from the pending starts when a slot frees, or when a new core starts. The decision stands whatever happens to the chain: this step never throws.
+- `cancelChain(jobId, actor)`, owner only in the web app, sets a `pending` or `due` chain to `cancelled` and logs `automation.cancelled`; otherwise `conflict`.
+- Every tier the policy pass proposes still waits in the review queue; no tier in effect changes by itself.
+- Web app: "Start the map pass" on Relearn and jobs has a **Then propose tiers** box, ticked, with the policy pass's budget (default $5) and a line saying what it does. The map pass's job page shows the chain's state, with **Cancel the policy pass** while it is pending or due. The queue and the project page say, while a chain is pending or due, that the policy pass will start by itself, with its budget, and on the project page, while a policy pass started this way runs, that it started, with a link. A browser notification links to the policy pass when it starts this way.
 
 **`intake`** (`usesWorker: false`, `needsCheckout: false`). For each `github` signal on the project, list open issues (not pull requests) through an injected `IssueSource`:
 

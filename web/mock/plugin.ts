@@ -225,6 +225,13 @@ function createApi(state: MockState) {
       itemIds: [],
       log: [{ at: now(), message: "Job queued." }],
     };
+    // shortcut: the mock keeps the policy chain on the job and never fires it.
+    const thenPolicy = (params?.thenPolicy as { budgetUsd?: number } | undefined)?.budgetUsd;
+    if (typeof thenPolicy === "number") {
+      created.chain = { budgetUsd: thenPolicy, state: "pending" };
+      const { thenPolicy: _chain, ...rest } = params!;
+      params = Object.keys(rest).length > 0 ? rest : undefined;
+    }
     if (params) created.params = params;
     state.jobs.unshift(created);
     log({ actor: by, projectId, action: "job.started", subject: created.id, ...(by === PIPELINE ? { detail: `${type}, started by the chain` } : {}), ref: { type: "job", id: created.id } });
@@ -1676,6 +1683,12 @@ function createApi(state: MockState) {
           settle(j);
         }
         log({ actor: OWNER, projectId: j.projectId, action: "job.cancelled", subject: j.id, ref: { type: "job", id: j.id } });
+        return [200, { job: j }];
+      }
+      if (method === "POST" && c === "cancel-chain") {
+        if (j.chain?.state !== "pending" && j.chain?.state !== "due") throw new HttpError(409, "conflict", "This job has no pending policy pass.");
+        j.chain = { ...j.chain, state: "cancelled" };
+        log({ actor: OWNER, projectId: j.projectId, action: "automation.cancelled", subject: j.id, ref: { type: "job", id: j.id } });
         return [200, { job: j }];
       }
     }

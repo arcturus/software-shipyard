@@ -1360,6 +1360,7 @@ export function seed(empty: boolean): MockState {
       startedAt: "2026-12-01T09:05:02.000Z",
       finishedAt: "2026-12-01T09:22:10.000Z",
       summary: "Read the repository and proposed 3 areas and 2 system map entries.",
+      chain: { budgetUsd: 5, state: "pending" },
       itemIds: ["q-20261201-sto001", "q-20261201-rej001", "q-20261201-pay001", "q-20261201-pay002", "q-20261201-ord001"],
       log: [
         { at: "2026-12-01T09:05:02.000Z", message: "Worker started." },

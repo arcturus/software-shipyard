@@ -17,7 +17,7 @@ import {
   TierLegend,
 } from "../components/ui";
 import { ActivityTable } from "../components/activity";
-import { GettingStarted, MapCostNotes, MAP_PASS_DEFAULT_BUDGET, StartJob } from "../components/getting-started";
+import { GettingStarted, MapCostNotes, MAP_PASS_DEFAULT_BUDGET, PolicyChainNotes, StartJob } from "../components/getting-started";
 import { levelOf } from "../lib/automation";
 import { gettingStartedSteps, hasNoCode } from "../lib/getting-started";
 import { MetricsPanel } from "../components/metrics";
@@ -51,7 +51,8 @@ export function ProjectPage() {
   const detail = useAsync(() => api.getProject(projectId), [projectId]);
   const jobs = useAsync(() => api.listJobs(projectId), [projectId], {
     pollMs: 3000,
-    shouldPoll: (list) => list.some((j) => isJobActive(j.status)),
+    // A due policy chain starts once a slot frees.
+    shouldPoll: (list) => list.some((j) => isJobActive(j.status) || j.chain?.state === "due"),
   });
   const memory = useAsync(() => api.listMemory(projectId), [projectId]);
   const chat = useAsync(() => api.listChat(projectId), [projectId]);
@@ -189,6 +190,7 @@ export function ProjectPage() {
           }}
         />
       ) : null}
+      {jobs.data ? <PolicyChainNotes projectId={project.id} jobs={jobs.data} /> : null}
 
       <Tabs value={tab} onChange={(value) => setTab(value ?? "work")} mt="xl">
         <Tabs.List mb="md">
@@ -304,6 +306,7 @@ export function ProjectPage() {
               button="Start the map pass"
               defaultBudget={MAP_PASS_DEFAULT_BUDGET}
               disabledReason={blockerOf("relearn-map") ? "A map pass is already running." : undefined}
+              offerPolicyChain
               onStarted={() => void jobs.reload()}
             />
             <StartJob
