@@ -3508,7 +3508,7 @@ export class Core implements ShipyardCore {
    * failing after the repair rounds), the branch is kept, local only, as `failedBuild`.
    * Call only while holding the yard's lock.
    */
-  private async abandonBuild(job: Job, actor: Actor, error?: unknown): Promise<void> {
+  private async abandonBuild(job: Job, actor: Actor, error?: unknown, secrets: readonly { name: string; value: string }[] = []): Promise<void> {
     const workItemId = job.params?.workItemId;
     if (typeof workItemId !== "string" || !this.workExists(job.projectId, workItemId)) return;
     const work = this.readWork(job.projectId, workItemId);
@@ -3516,7 +3516,7 @@ export class Core implements ShipyardCore {
     if (!this.yard.exists("projects", job.projectId, "project.yaml")) return;
     const project = this.loadProject(job.projectId);
     const checksFailed = work.status === "building" && !work.keptBranch && job.status === "running" && isChecksFailed(error);
-    const kept = checksFailed ? await this.keepFailedBranch(project, work, job, error as ChecksFailedError, actor) : false;
+    const kept = checksFailed ? await this.keepFailedBranch(project, work, job, error as ChecksFailedError, actor, secrets) : false;
     // A kept branch stays, with whatever the build committed to it; the next build recreates its worktree.
     if (!kept && !(work.status === "building" && work.keptBranch)) await this.removeWorkspace(project, workItemId);
     if (work.status === "building") {
@@ -3530,7 +3530,14 @@ export class Core implements ShipyardCore {
    * (local only, never pushed) and records it as `failedBuild`, replacing an earlier one. False, with
    * nothing kept, when the branch cannot be read or renamed; the caller then removes it as usual.
    */
-  private async keepFailedBranch(project: Project, work: WorkItem, job: Job, error: ChecksFailedError, actor: Actor): Promise<boolean> {
+  private async keepFailedBranch(
+    project: Project,
+    work: WorkItem,
+    job: Job,
+    error: ChecksFailedError,
+    actor: Actor,
+    secrets: readonly { name: string; value: string }[],
+  ): Promise<boolean> {
     const repoPath = project.repo.path;
     const record = this.buildRecord(project.id, work.id);
     if (!repoPath || !isGitCheckout(repoPath) || !record || !SAFE_ID.test(work.id)) return false;
@@ -3542,7 +3549,8 @@ export class Core implements ShipyardCore {
       await this.removeWorkspace(project, work.id, { keepBranch: true });
       await this.removeFailedBranch(project, work, actor, "a later build failed its checks too");
       await repoGit(repoPath, ["branch", "-q", "-M", from, branch]);
-      const first = error.failed[0];
+      // The record is committed to the yard and pushed with it, so secrets go as they do in the log.
+      const first = redactSecrets(error.failed[0] ? { ...error.failed[0] } : undefined, secrets);
       const outputFile = first?.file;
       work.failedBuild = clean({
         branch,
@@ -7082,7 +7090,7 @@ export class Core implements ShipyardCore {
       if (job.type === "build") {
         // A build that ended without a change leaves nothing behind and frees its work item.
         try {
-          await this.yard.exclusive(() => this.abandonBuild(job, actor, failure));
+          await this.yard.exclusive(() => this.abandonBuild(job, actor, failure, secrets));
         } catch (cleanupError) {
           job.log.push({ at: this.iso(), message: `Could not clean up the build's workspace: ${errorText(cleanupError)}` });
         }

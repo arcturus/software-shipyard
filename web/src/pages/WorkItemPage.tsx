@@ -1441,8 +1441,8 @@ function FailedBuildPanel({ item, jobs, onRemoved }: { item: WorkItem; jobs: Job
         </p>
       ) : null}
       <p className="muted">
-        The next build is told what failed and starts again from the default branch. This branch is removed when a later build proposes a change, or
-        when the work item is dropped.
+        The next build is told what failed and starts again from the default branch. This branch is removed when a later build proposes a change,
+        when the work item is dropped, or when its incident review starts.
       </p>
       <Group gap="xs">
         {confirm ? (

@@ -2311,6 +2311,8 @@ describe("a build whose checks still fail after its repair rounds", () => {
   let runnerCalled: boolean;
   let tasks: WorkerTask[];
   let costPerRun: number;
+  /** Printed before the failing output, as a check that echoes a secret would. */
+  let leaked: string;
 
   const runner: CommandRunner = {
     async run(command, _cwd, options) {
@@ -2319,7 +2321,8 @@ describe("a build whose checks still fail after its repair rounds", () => {
         await new Promise<void>((resolve) => (options.signal.aborted ? resolve() : options.signal.addEventListener("abort", () => resolve(), { once: true })));
       }
       if (checkPasses) return { command, ok: true, exitCode: 0, durationMs: 1, outputTail: "ok\n", output: "ok\n" };
-      return { command, ok: false, exitCode: 1, durationMs: 1, outputTail: failingOutput.slice(-4000), output: failingOutput };
+      const output = `${leaked}${failingOutput}`;
+      return { command, ok: false, exitCode: 1, durationMs: 1, outputTail: output.slice(-4000), output };
     },
   };
   const buildOutput = { summary: "Added the greeting.", criteria: [{ criterion: "It greets", met: true, how: "src/greet.ts" }], notes: [] };
@@ -2337,6 +2340,7 @@ describe("a build whose checks still fail after its repair rounds", () => {
     runnerCalled = false;
     tasks = [];
     costPerRun = 0.01;
+    leaked = "";
     await shutdownCore(core);
     core = await createCore({ yardPath, worker, handlers: [realBuild, ...allHandlers.filter((handler) => handler.type !== "build")] });
     await core.updateProject("ship", { build: { setup: [], checks: ["npm test"] } }, owner);
@@ -2405,6 +2409,24 @@ describe("a build whose checks still fail after its repair rounds", () => {
     expect(branches()).not.toContain(`shipyard/${workItemId}\n`);
     expect(branches().trim()).toBe(branch);
     expect(fs.existsSync(worktreeOf(workItemId))).toBe(false);
+  });
+
+  it("hides a secret the failing check printed from the record committed to the yard", async () => {
+    const value = "s3cr3t-value-123";
+    // The same runner stands in for the sandboxed one, which secrets need.
+    const sandboxedBuild = createBuildHandler({ runner, sandboxedRunner: () => runner, sandboxUnavailable: () => undefined, isIgnored: () => false });
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker, handlers: [sandboxedBuild, ...allHandlers.filter((handler) => handler.type !== "build")] });
+    await core.updateProject("ship", { sandbox: { enabled: true, allowedDomains: [] } }, owner);
+    await core.setSecret("ship", { name: "API_TOKEN", value }, owner);
+    leaked = `token is ${value}\n`;
+    const workItemId = await readyWork();
+    await runBuild(workItemId);
+    const { item } = await core.getWorkItem("ship", workItemId);
+    expect(item.failedBuild?.excerpt).toContain("token is [secret API_TOKEN]");
+    expect(item.failedBuild?.excerpt).toContain(ERROR_LINE);
+    expect(JSON.stringify(item)).not.toContain(value);
+    expect(execFileSync("git", ["log", "-p", "--all"], { cwd: yardPath }).toString()).not.toContain(value);
   });
 
   it("tells the next build what failed, starts it from the default branch, and removes the failed branch once it proposes a change", async () => {
