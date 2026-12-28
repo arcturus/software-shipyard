@@ -6,7 +6,7 @@ import { api } from "../api";
 import { CodeAreasSection } from "../components/areas";
 import { ProjectGuidesSection } from "../components/guides";
 import { ProjectSecretsSection } from "../components/secrets";
-import { ProjectSetupSection } from "../components/setup";
+import { ProjectSetupSection, SETUP_CHANGED_EVENT } from "../components/setup";
 import { HostHelpers, SANDBOX_DOMAIN, parseDomains } from "../components/hosts";
 import { ErrorNote, Loading, Note, PageHeader, Tag } from "../components/ui";
 import {
@@ -18,6 +18,7 @@ import {
   nextScheduledTurn,
 } from "../lib/model";
 import { AUTOMATION_DOCS_URL, DEFAULT_AUTOMATION_BUDGET, LEVELS, levelOf, levelPreset, type Level } from "../lib/automation";
+import { accessChanged } from "../lib/setup";
 import { useAsync } from "../lib/useAsync";
 import { RECORDED_ONLY_HINT } from "./ProjectNewPage";
 import { ACCESS_LABEL, STORAGE_LABEL } from "./ProjectsPage";
@@ -334,6 +335,10 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     setError(undefined);
     try {
       await api.updateProject(project.id, input);
+      // Not awaited: the project page opens at once, and the banner reads the new result when it arrives.
+      if (accessChanged(project, { repo, mode: { storage, access } })) {
+        api.checkSetup(project.id).then(() => window.dispatchEvent(new Event(SETUP_CHANGED_EVENT)), () => undefined);
+      }
       // One request per changed area, after the project update. Each is recorded as a tier item you accepted.
       for (const area of changedAreas) {
         await api.setAreaTier(project.id, area.id, { to: tierOf(area) });
@@ -380,7 +385,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
         title="Edit project"
         lead="Only the owner can change a project's definition, and only here. Agents cannot. Every change is recorded in the activity log."
       />
-      <ProjectSetupSection projectId={project.id} />
+      <ProjectSetupSection project={project} />
       <Tabs value={tab} onChange={(value) => setTab(value ?? "general")}>
         <Tabs.List mb="md">
           {EDIT_TABS.filter((t) => t.value !== "checkout" || hasCheckout).map((t) => (
