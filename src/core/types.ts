@@ -2574,7 +2574,7 @@ export interface ShipyardCore {
   createArea(projectId: string, input: { id: string; name: string; description?: string; paths: string[] }, tier: Tier, actor: Actor): Promise<Policy>;
   /** Changes an area's name, description or paths. Its id never changes. Logs `policy.area-updated`. */
   editArea(projectId: string, areaId: string, input: { name?: string; description?: string; paths?: string[] }, actor: Actor): Promise<Policy>;
-  /** Moves some of an area's paths to a new area at the same tier. Logs `policy.area-added`. */
+  /** Moves some of an area's paths to a new area at `tier`, or else the source area's tier. Logs `policy.area-added`. */
   splitArea(projectId: string, fromAreaId: string, input: { id: string; name: string; description?: string; paths: string[]; tier?: Tier }, actor: Actor): Promise<Policy>;
   /** Removes an area; its files fall to no area, governed as tier 3. Logs `policy.area-removed`. */
   deleteArea(projectId: string, areaId: string, actor: Actor): Promise<Policy>;
