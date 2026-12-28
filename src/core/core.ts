@@ -9,15 +9,95 @@ import os from "node:os";
 import path from "node:path";
 import { checkIncidentActions, incidentMemoryBody, withDraft, withEdit } from "./incident.js";
 import { classifyPaths, matchArea, tierZeroDetail } from "./paths.js";
-import { SKILL_NAME, copySkill, findSkills, hashSkill, skillBody } from "./skills.js";
+import { copySkill, findSkills, hashSkill, skillBody } from "./skills.js";
 import { Yard, trimEnd } from "./store.js";
-import { chatInstructions } from "../jobs/chat.js";
-import { sniffImage } from "../jobs/github.js";
-import { SANDBOX_HOME_ROOT, readPathRefusal, writePathRefusal } from "../worker/sandbox.js";
 import {
-  PROOF_LIMITS,
-  AUTOMATION_SETTINGS,
-  BUDGETLESS_AUTOMATION_SETTINGS,
+  SAFE_ID,
+  type StoredBudgetPayload,
+  checkReview,
+  checkBuild,
+  checkAutomation,
+  checkConcurrency,
+  isScheduleInterval,
+  checkSchedule,
+  SECRET_NAME,
+  RESERVED_SECRET_PREFIX,
+  RESERVED_SECRET_NAMES,
+  checkSandbox,
+  bugSignalSettings,
+  checkDomains,
+  checkSkills,
+  checkChecks,
+  checkAreaPayload,
+  checkBudgetPayload,
+  checkSpecPayload,
+  checkCardShape,
+  checkWords,
+  checkCardLimits,
+  checkSpecLimits,
+  checkIssueImages,
+  checkWorkSource,
+  checkRepo,
+  checkPeople,
+  checkSignals,
+  checkMode,
+  checkMemoryKind,
+  isText,
+  clean,
+} from "./validate.js";
+import {
+  allTier1,
+  tier1BesidesUnmapped,
+  submitReasons,
+  checksReason,
+  outsideCommitsReason,
+  sinceSubmit,
+  withReason,
+  whoAccepts,
+  oneLine,
+  proofIssueComment,
+  proofPrComment,
+  pullRequestBody,
+  ESCALATED_PREFIX,
+  OUTSIDE_PREFIX,
+  itemLink,
+  cardMarkdown,
+  skippedChecks,
+  requiredAttention,
+  changeCard,
+  accountsBody,
+  reviewComment,
+  describe,
+} from "./cards.js";
+import {
+  isCommit,
+  firstLine,
+  errorText,
+  checkGuideRepo,
+  checkGuidePath,
+  checkGuideRole,
+  checkGuideCommit,
+  checkGuidePayload,
+  cleanGuides,
+  sameFile,
+  guideTitle,
+  shortSha,
+  githubFileUrl,
+  guideSourceError,
+  codeFence,
+  textDiff,
+} from "./guides.js";
+import {
+  IMAGE_EXTENSIONS,
+  PROOF_ROOT,
+  NO_PROOF_SANDBOX,
+  NO_PROOF_SOCKETS,
+  NO_PROOF_FOLDER,
+  readProof,
+} from "./proof.js";
+import { chatInstructions } from "../jobs/chat.js";
+import { SANDBOX_HOME_ROOT } from "../worker/sandbox.js";
+import {
   BudgetStop,
   WorkerError,
   BUG_SIGNAL_DEFAULTS,
@@ -28,8 +108,6 @@ import {
   DEFAULT_KNOWLEDGE_AREAS,
   DEFAULT_TRANSCRIPT_PAGE,
   GUIDE_ROLES,
-  IMAGE_TYPES,
-  JOB_TYPES,
   MAX_ALWAYS_SKILL_CHARS,
   MAX_CONCURRENCY,
   MAX_GUIDE_CHARS,
@@ -39,7 +117,6 @@ import {
   DEFAULT_EXCLUDE_LABELS,
   MEMORY_KINDS,
   MIN_CONCURRENCY,
-  MIN_SCHEDULE_MINUTES,
   WORK_STATUSES,
   OWNER_ONLY_KINDS,
   POLICY_KINDS,
@@ -49,7 +126,6 @@ import {
   SKILL_ROLES,
   SECRET_LIMITS,
   NoAttachError,
-  proofByCriterion,
   redactSecrets,
   ChecksFailedError,
   type JobOutputText,
@@ -59,12 +135,10 @@ import {
   UNMAPPED_FILES_LIMIT,
   assumptionQuestion,
   changeTier,
-  countWords,
   firstReadJobId,
   guideRoleOf,
   isLoosening,
   startingTierAreaIds,
-  lengthCeiling,
   overrunExcess,
   reviewPassed,
   roundsUsed,
@@ -75,16 +149,10 @@ import {
   type ActivityFilter,
   type Actor,
   type AddGuideInput,
-  type AreaPayload,
   type AutomationSetting,
-  type AutomationSettings,
-  type AutomationSwitch,
   type BranchState,
-  type BudgetPayload,
-  type BuildConfig,
   type ChangeAccount,
   type ChangeConflict,
-  type ChangeFacts,
   type ChangeHost,
   type ChangePayload,
   type ChangedFile,
@@ -96,7 +164,6 @@ import {
   type CreateProjectInput,
   type CreateWorkItemInput,
   type DecideInput,
-  type DecisionCard,
   type DecisionCardInput,
   type EnabledSkill,
   type Guide,
@@ -144,11 +211,9 @@ import {
   type QueueItem,
   type QueueStatus,
   type RestorePreview,
-  type ReviewFinding,
   type ReviewInput,
   type ReviewKind,
   type ReviewRound,
-  type SandboxSettings,
   type ScheduleSettings,
   type SentBack,
   type SettleAssumptionInput,
@@ -160,13 +225,9 @@ import {
   type StagedImage,
   type ProofInput,
   type ProofSet,
-  type ProofShot,
-  type SkippedProof,
   type StagedProof,
   type StagedSkillRecord,
   type StagedSkills,
-  type Signal,
-  type SpecAssumption,
   type SpecAssumptionRecord,
   type SpecPayload,
   type SpecQuestion,
@@ -174,7 +235,6 @@ import {
   type SubmitOptions,
   type Tier,
   type BugEvidence,
-  type BugSignalSettings,
   type TierPayload,
   type TierReason,
   type TranscriptLine,
@@ -182,13 +242,16 @@ import {
   type WorkChange,
   type WorkImage,
   type WorkItem,
-  type WorkSource,
   type WorkSpec,
   type WorkStatus,
   type Worker,
   type Workspace,
   type WorkspaceChange,
 } from "./types.js";
+
+export { proofIssueComment, PROOF_SECRETS_SENTENCE, proofPrComment, pullRequestBody } from "./cards.js";
+export { PROOF_ROOT, NO_PROOF_SANDBOX, NO_PROOF_SOCKETS, readProof } from "./proof.js";
+export { githubFileUrl, textDiff } from "./guides.js";
 
 export interface CoreOptions {
   yardPath: string;
@@ -254,7 +317,6 @@ const defaultGit: GitExecutor = (args, options) =>
 export type TierTarget = TierPayload["target"];
 
 const PROJECT_ID = /^[a-z0-9][a-z0-9-]{1,40}$/;
-const SAFE_ID = /^[a-z0-9][a-z0-9-]*$/;
 const TERMINAL: readonly JobStatus[] = ["succeeded", "failed", "stopped-budget", "cancelled"];
 const DEFAULT_ACTIVITY_LIMIT = 200;
 
@@ -262,8 +324,6 @@ type QueueMeta = Omit<QueueItem, "body">;
 type MemoryMeta = Omit<MemoryEntry, "body">;
 type WorkMeta = Omit<WorkItem, "intent">;
 type SpecMeta = Omit<WorkSpec, "body">;
-/** A budget item also remembers the stopped job's params, so accepting it restarts the same work. */
-type StoredBudgetPayload = BudgetPayload & { params?: Record<string, unknown> };
 /** A job request after validation: the budget is always a number. */
 type CheckedJobInput = { projectId: string; type: JobType; budgetUsd: number; params?: Record<string, unknown> };
 
@@ -273,8 +333,6 @@ const SPEC_CLOSED: readonly WorkStatus[] = ["ready", "building", "in-review", "c
 const CHAIN_TYPES: readonly JobType[] = ["build", ...CHANGE_TASKS];
 /** With less than this left of a change's budget, no worker task is started. */
 const MIN_TASK_BUDGET = 0.1;
-const SIGNAL_KINDS: readonly string[] = ["jira", "sentry", "github", "other"];
-const MAX_BUILD_COMMANDS = 10;
 const MAX_DIFF_CHARS = 400_000;
 /** Commits the shipyard makes in a project's repository carry this identity and run no hooks. */
 const BUILD_GIT = [
@@ -315,15 +373,6 @@ const AUTOMATION_LABELS: Record<AutomationSetting, string> = {
  * a `guide` item is an owner-only kind, at tier 3.
  */
 const YARD_POLICY: Policy = { projectId: "", codeAreas: [], knowledgeAreas: [], updatedAt: "" };
-/** `owner/repo`, each part starting with a letter or digit. */
-const GUIDE_REPO = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
-/** A file path inside a repository: plain segments, no `..`, no leading slash. */
-const GUIDE_PATH = /^[A-Za-z0-9._@+-][A-Za-z0-9._@+ -]*(?:\/[A-Za-z0-9._@+-][A-Za-z0-9._@+ -]*)*$/;
-/**
- * Above this many pairs of changed lines, the guide diff stops looking for lines the two texts
- * share and shows the old part as removed and the new part as added.
- */
-const MAX_DIFF_CELLS = 4_000_000;
 /** What the core remembers about a build's workspace while it exists. */
 /** `from` is the branch the build started from: the change is merged back into that one. */
 type BuildRecord = { branch: string; baseCommit: string; path: string; from?: string };
@@ -7652,14 +7701,6 @@ function isAncestor(cwd: string, ancestor: string, descendant: string): Promise<
   );
 }
 
-function isCommit(value: unknown): value is string {
-  return typeof value === "string" && /^[0-9a-f]{7,64}$/.test(value);
-}
-
-function firstLine(text: string): string {
-  return text.split("\n").find((line) => line.trim() !== "")?.trim() ?? text;
-}
-
 /**
  * The paths that differ between two commits. A rename is listed under its new path, and its old
  * path is also listed as deleted: moving a file out of an area changes that area too.
@@ -7728,62 +7769,6 @@ function changePayload(change: WorkChange): ChangePayload {
     tierReasons: change.tierReasons,
     githubChecks: change.githubChecks,
   });
-}
-
-/** Whether every file of a change is in a tier 1 area: only then do tier reasons explain why it waits. */
-function allTier1(files: ChangedFile[]): boolean {
-  return files.length > 0 && files.every((file) => file.tier === 1);
-}
-
-/** Modified or deleted files in no area: each is governed as tier 3, and gives new files no tier (see `classifyPaths`). */
-function existingUnmapped(files: ChangedFile[]): ChangedFile[] {
-  return files.filter((file) => file.areaId === null && (file.status === "modified" || file.status === "deleted"));
-}
-
-/**
- * Whether every file besides the existing ones in no area is tier 1: only then do tier reasons explain
- * why a change waits. `rest` is the other files; `reasons` holds `unmapped-existing` when there are such files.
- */
-function tier1BesidesUnmapped(files: ChangedFile[]): { rest: ChangedFile[]; reasons: TierReason[] } | undefined {
-  const existing = existingUnmapped(files);
-  const rest = files.filter((file) => !existing.includes(file));
-  if (files.length === 0 || rest.some((file) => file.tier !== 1)) return undefined;
-  if (existing.length === 0) return { rest, reasons: [] };
-  const paths = existing.map((file) => `\`${file.path}\``).join(", ");
-  return { rest, reasons: [{ code: "unmapped-existing", text: `existing files in no area are governed as tier 3: ${paths}` }] };
-}
-
-/** The reasons a submitted change waits, from its files, checks and dependencies, in the order the rules run. */
-function submitReasons(files: ChangedFile[], checks: CheckResult[], dependencies: { added: string[]; changed: string[] }): TierReason[] {
-  const byFiles = tier1BesidesUnmapped(files);
-  if (!byFiles) return [];
-  const reasons: TierReason[] = [...byFiles.reasons];
-  if (changeTier(byFiles.rest, checks) !== 1) reasons.push(checksReason(checks));
-  const parts = [
-    ...(dependencies.added.length > 0 ? [`it adds a dependency: ${dependencies.added.join(", ")}`] : []),
-    ...(dependencies.changed.length > 0 ? [`it changes a dependency's version: ${dependencies.changed.join(", ")}`] : []),
-  ];
-  if (parts.length > 0) reasons.push({ code: "dependency", text: parts.join("; ") });
-  return reasons;
-}
-
-function checksReason(checks: CheckResult[]): TierReason {
-  const failed = checks.filter((check) => !check.ok).map((check) => `\`${check.command}\``);
-  return { code: "checks", text: `its checks failed or did not run: ${failed.length > 0 ? failed.join(", ") : "no check ran"}` };
-}
-
-function outsideCommitsReason(count: number): TierReason {
-  return { code: "outside-commits", text: `its branch holds ${count} commit(s) no shipyard agent wrote` };
-}
-
-/** `reasons` with `reason` last, replacing an earlier one with the same code. */
-/** The reasons a later step keeps: only `dependency`, which submit set; the rest describe an earlier step. */
-function sinceSubmit(reasons: TierReason[] | undefined): TierReason[] {
-  return (reasons ?? []).filter((reason) => reason.code === "dependency");
-}
-
-function withReason(reasons: TierReason[] | undefined, reason: TierReason): TierReason[] {
-  return [...(reasons ?? []).filter((other) => other.code !== reason.code), reason];
 }
 
 /** Why accepting failed when a change's branch moved since its review, and what the owner can do. */
@@ -7886,253 +7871,6 @@ function githubRepo(remote: string | undefined): string | undefined {
   return match[1] === "." || match[1] === ".." || match[2] === "." || match[2] === ".." ? undefined : repo;
 }
 
-function whoAccepts(tier: Tier): string {
-  if (tier === 0) return "It touches an observe-only (tier 0) path: it cannot be accepted, only rejected.";
-  if (tier === 1) return "Tier 1: it merges without a person once the agent review passes.";
-  if (tier === 2) return "Tier 2: the owner accepts it, in the shipyard's web app or by instructing an agent.";
-  return "Tier 3: only the owner can accept it, in the shipyard's web app.";
-}
-
-/** One line of text taken from a model or an issue, safe to put in a markdown list. */
-function oneLine(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
-}
-
-/**
- * The comment posted on a work item's source issue about its latest screenshots: each one's
- * criterion, caption and page, with the link to see them. Text only: the pictures are uploaded to
- * the pull request's comment (`proofPrComment`), not here. Undefined when there is no issue or no screenshot.
- * Exported for tests.
- */
-export function proofIssueComment(work: WorkItem, set: ProofSet | undefined, publicUrl?: string): string | undefined {
-  if (work.source.type !== "github-issue" || !set || set.shots.length === 0) return undefined;
-  const count = set.shots.length === 1 ? "1 screenshot" : `${set.shots.length} screenshots`;
-  return [
-    `**Proof of work:** ${count} by the building agent, at commit \`${set.commit.slice(0, 12)}\`.`,
-    "",
-    ...set.shots.map((shot) => `- Criterion ${shot.criterion}: ${oneLine(shot.caption)} (${oneLine(shot.url)}, ${oneLine(shot.viewport)})`),
-    "",
-    itemLink(publicUrl, work.projectId, work.id),
-  ].join("\n");
-}
-
-/** Said instead of the pictures for a change built with secrets: nobody has checked them for a secret yet. */
-export const PROOF_SECRETS_SENTENCE = "Screenshots are not posted here because this change was built with secrets. They are in the shipyard.";
-
-/**
- * The comment posted on a pull request with a proof set's screenshots: the heading, then each
- * criterion that has shots with its pictures (`![caption](./<file>)`) and their captions. With
- * secrets, the heading and `PROOF_SECRETS_SENTENCE` and no picture. Undefined without shots.
- * Exported for tests.
- */
-export function proofPrComment(
-  set: ProofSet | undefined,
-  criteria: readonly string[],
-  builtWithSecrets: boolean,
-): { body: string; shots: ProofShot[] } | undefined {
-  if (!set || set.shots.length === 0) return undefined;
-  const lines = [`Proof of work: screenshots by the building agent at commit \`${set.commit.slice(0, 12)}\``];
-  if (builtWithSecrets) return { body: [...lines, "", PROOF_SECRETS_SENTENCE].join("\n"), shots: [] };
-  proofByCriterion(criteria, set).forEach((group, index) => {
-    if (group.shots.length === 0) return;
-    lines.push("", `### Criterion ${index + 1}: ${oneLine(group.criterion)}`);
-    for (const shot of group.shots) {
-      const caption = oneLine(shot.caption);
-      lines.push("", `![${caption.replace(/[[\]\\]/g, "\\$&")}](./${shot.file})`, "", caption);
-    }
-  });
-  return { body: lines.join("\n"), shots: set.shots.filter((shot) => shot.criterion >= 1 && shot.criterion <= criteria.length) };
-}
-
-/** The description of a change's pull request. Exported for tests. */
-export function pullRequestBody(
-  work: WorkItem,
-  spec: WorkSpec | undefined,
-  change: WorkChange,
-  repo: string,
-  publicUrl?: string,
-): string {
-  const lines: string[] = [];
-  lines.push(`Opened by the Software Shipyard for work item \`${work.id}\`.`);
-  // An incident's issue stays open until its review is accepted or skipped.
-  if (work.source.type === "github-issue" && work.source.repo.toLowerCase() === repo.toLowerCase() && !isIncident(work)) {
-    lines.push("", `Closes #${work.source.number}`);
-  }
-  // The card first; the agent's full account stays in the shipyard, behind the link.
-  if (change.card) lines.push("", cardMarkdown(change.card));
-  lines.push("", itemLink(publicUrl, work.projectId, work.id));
-  // A count only: the pictures are posted in a comment once the pull request is open. No line when none were asked for.
-  const proof = change.proofs?.at(-1);
-  if (proof && proof.noteBy !== "shipyard") {
-    const shots = proof.shots.length;
-    lines.push("", `**Proof of work:** ${shots === 1 ? "1 screenshot" : `${shots} screenshots`} by the building agent, in a comment below and in the Software Shipyard (link above).`);
-  }
-  lines.push("", "## Acceptance criteria", "");
-  const criteria = spec?.acceptanceCriteria ?? [];
-  lines.push(...(criteria.length > 0 ? criteria.map((criterion) => `- ${oneLine(criterion)}`) : ["None recorded."]));
-  const assumptions = specAssumptions(spec?.assumptions, spec?.assumptionRecords);
-  if (assumptions.length > 0) {
-    lines.push("", "## Assumptions", "", "Open points the shaping agent settled itself; the change was built on them.", "");
-    for (const entry of assumptions) {
-      lines.push(
-        entry.state === "replaced"
-          ? `- ${oneLine(entry.question)} Replaced by the owner's answer: ${oneLine(entry.answer ?? "")}`
-          : `- ${oneLine(entry.question)} Assumed: ${oneLine(entry.assumption)} (${oneLine(entry.reason)})`,
-      );
-    }
-  }
-  lines.push("", "## Files, by area", "");
-  const areas = new Map<string, ChangedFile[]>();
-  for (const file of change.files) {
-    const key = file.areaId ?? "(no area)";
-    areas.set(key, [...(areas.get(key) ?? []), file]);
-  }
-  for (const [areaId, files] of areas) {
-    lines.push(`**${areaId}** (tier ${files[0]!.tier})`, "", ...files.map((file) => `- \`${file.path}\` (${file.status})`), "");
-  }
-  lines.push(`**Governing tier: ${change.tier}.** ${whoAccepts(change.tier)}`);
-  if (change.outsideSpec.length > 0) lines.push("", `Touches areas the spec did not name: ${change.outsideSpec.join(", ")}.`);
-  lines.push("", "## Checks", "");
-  lines.push(
-    ...(change.checks.length > 0
-      ? change.checks.map((check) => `- ${check.ok ? "passed" : "FAILED"}: \`${oneLine(check.command)}\``)
-      : ["No checks are configured for this project."]),
-  );
-  lines.push("", "An agent review follows as comments. No person has read this change yet.");
-  return lines.join("\n");
-}
-
-/** The line that starts the core's attention line for an escalated change. */
-const ESCALATED_PREFIX = "Escalated to a person: ";
-/** How the card's line about commits resolved by hand starts, so a later adoption replaces it. */
-const OUTSIDE_PREFIX = "Not written by a shipyard agent: ";
-/** How `outsideSpec` names paths in no code area. */
-const NO_AREA = "(no area)";
-
-/** Where a work item is in the shipyard's web app: a link with a public address, otherwise its path. */
-function itemLink(publicUrl: string | undefined, projectId: string, workItemId: string): string {
-  const itemPath = `/projects/${projectId}/work/${workItemId}`;
-  return publicUrl
-    ? `[Open work item \`${workItemId}\` in the Software Shipyard](${publicUrl}${itemPath})`
-    : `In the Software Shipyard: work item \`${workItemId}\`, at \`${itemPath}\` in its web app. The full account is there.`;
-}
-
-/** Up to five entries, then how many more. */
-function shortList(entries: string[]): string {
-  return entries.length <= 5 ? entries.join(", ") : `${entries.slice(0, 5).join(", ")} and ${entries.length - 5} more`;
-}
-
-/** The facts of a change's card as short phrases. */
-function factLines(facts: ChangeFacts): string[] {
-  const checks =
-    facts.checksPassed + facts.checksFailed + facts.checksSkipped === 0
-      ? "no checks configured"
-      : [
-          `${facts.checksPassed} check(s) passed`,
-          ...(facts.checksFailed ? [`${facts.checksFailed} failed`] : []),
-          ...(facts.checksSkipped ? [`${facts.checksSkipped} not run`] : []),
-        ].join(", ");
-  return [
-    `${facts.files} file(s), +${facts.linesAdded} −${facts.linesRemoved} lines`,
-    `tier ${facts.tier}`,
-    checks,
-    facts.outsideSpec.length ? `outside the spec: ${facts.outsideSpec.join(", ")}` : "inside the spec's areas",
-    facts.round === 0 ? "build" : `revision after round ${facts.round}`,
-  ];
-}
-
-/** A card as markdown, for pull requests and their comments. */
-function cardMarkdown(card: DecisionCard): string {
-  const lines = [`**${oneLine(card.headline)}**`];
-  if (card.facts) lines.push("", factLines(card.facts).join(" · "));
-  lines.push("", "**Worth your attention**", "");
-  lines.push(...(card.attention.length ? card.attention.map((line) => `- ${oneLine(line)}`) : ["Nothing unusual."]));
-  lines.push("", "**Not verified**", "");
-  lines.push(...(card.notVerified.length ? card.notVerified.map((line) => `- ${oneLine(line)}`) : ["Nothing listed."]));
-  return lines.join("\n");
-}
-
-/** Configured checks with no result: they did not run. */
-function skippedChecks(configured: readonly string[], checks: readonly CheckResult[]): string[] {
-  const ran = new Set(checks.map((check) => check.command));
-  return configured.filter((command) => !ran.has(command));
-}
-
-/**
- * The lines the core always puts under "Worth your attention" when they apply, whatever the agent
- * wrote: failed or skipped checks, areas outside the spec, paths in no area, an escalation, the
- * shaping agent's assumptions, deleted files and new dependencies.
- */
-function requiredAttention(input: {
-  files: ChangedFile[];
-  checks: CheckResult[];
-  configured: readonly string[];
-  outsideSpec: string[];
-  escalated: string | undefined;
-  assumptions: number;
-  dependencies: { added: string[]; changed: string[] };
-}): string[] {
-  const lines: string[] = [];
-  if (input.escalated) lines.push(`${ESCALATED_PREFIX}${oneLine(input.escalated)}`);
-  for (const check of input.checks.filter((entry) => !entry.ok)) lines.push(`Check failed: \`${oneLine(check.command)}\`.`);
-  for (const command of skippedChecks(input.configured, input.checks)) lines.push(`Check not run: \`${oneLine(command)}\`.`);
-  const areas = input.outsideSpec.filter((id) => id !== NO_AREA);
-  if (areas.length) lines.push(`Touches areas the spec did not name: ${areas.join(", ")}.`);
-  const existing = existingUnmapped(input.files);
-  if (existing.length) lines.push(`Existing files in no area, governed as tier 3: ${shortList(existing.map((file) => `\`${file.path}\``))}.`);
-  const unmapped = input.files.filter((file) => file.areaId === null && !existing.includes(file)).map((file) => `\`${file.path}\``);
-  if (unmapped.length) lines.push(`Paths in ${NO_AREA}, governed as tier 3: ${shortList(unmapped)}.`);
-  // Every one is listed: each is a tier the policy did not set.
-  const inherited = input.files.filter((file) => file.inherited).map((file) => `\`${file.path}\` (${file.areaId}, tier ${file.tier})`);
-  if (inherited.length) lines.push(`New paths in no area that took the tier of the rest of the change: ${inherited.join(", ")}.`);
-  if (input.assumptions > 0) lines.push(`Built on ${input.assumptions} assumption(s) of the shaping agent.`);
-  const deleted = input.files.filter((file) => file.status === "deleted").map((file) => `\`${file.path}\``);
-  if (deleted.length) lines.push(`Deletes ${shortList(deleted)}.`);
-  if (input.dependencies.added.length) lines.push(`New dependency: ${shortList(input.dependencies.added)}.`);
-  if (input.dependencies.changed.length) lines.push(`Changed dependency version: ${shortList(input.dependencies.changed)}.`);
-  return lines;
-}
-
-/**
- * A change's card: the core's required lines first, then the agent's bullets, and the facts.
- * Without an agent's card, the core writes a plain headline from the facts.
- */
-function changeCard(
-  agent: DecisionCardInput | undefined,
-  input: { facts: ChangeFacts; required: string[]; first: boolean },
-): DecisionCard {
-  const { facts } = input;
-  const checks =
-    facts.checksFailed > 0
-      ? `${facts.checksFailed} check(s) failed`
-      : facts.checksPassed > 0
-        ? "checks passed"
-        : "no checks ran";
-  const headline = agent?.headline ?? `${input.first ? "Built" : "Revised"} the change: ${facts.files} file(s); ${checks}.`;
-  return {
-    headline,
-    attention: [...input.required, ...(agent?.attention ?? [])],
-    notVerified: [...(agent?.notVerified ?? [])],
-    facts,
-  };
-}
-
-/** The accounts of a change by round, for its review item. A change without rounds gives its one account. */
-function accountsBody(change: WorkChange): string {
-  if (!change.accounts?.length) return change.account;
-  return change.accounts
-    .map((entry) =>
-      [
-        `### ${entry.round === 0 ? "Build" : `Revision after round ${entry.round}`}`,
-        "",
-        ...(entry.note ? [`_${entry.note}_`, ""] : []),
-        entry.account,
-        ...(entry.details ? ["", entry.details] : []),
-      ].join("\n"),
-    )
-    .join("\n\n");
-}
-
 /** Lines added and removed between two commits. Binary files count as none. */
 async function lineCounts(cwd: string, base: string, head: string): Promise<{ added: number; removed: number }> {
   const out = await repoGit(cwd, ["diff", "--numstat", "-M", "--no-ext-diff", base, head]);
@@ -8195,110 +7933,6 @@ function objectOf(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
-function reviewComment(round: ReviewRound, wantedCriteria: number, escalated: string | undefined): string {
-  const lines: string[] = [];
-  lines.push(`## Agent review, round ${round.round}: ${round.passed ? "passed" : "changes needed"}`, "", `Reviewed \`${round.headCommit.slice(0, 12)}\`.`, "", round.summary || "(no summary)");
-  const ordered = [...round.findings].sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "blocking" ? -1 : 1));
-  if (ordered.length > 0) {
-    lines.push("", "### Findings", "");
-    for (const finding of ordered) {
-      const where = finding.file ? ` (\`${finding.file}${finding.line !== undefined ? `:${finding.line}` : ""}\`)` : "";
-      lines.push(`- **${finding.severity}**: ${oneLine(finding.title)}${where}`, `  ${oneLine(finding.detail)}`);
-    }
-  }
-  if (round.criteria.length > 0) {
-    lines.push("", "### Acceptance criteria", "");
-    for (const entry of round.criteria) lines.push(`- ${entry.met ? "met" : "NOT met"}: ${oneLine(entry.criterion)}`, `  ${oneLine(entry.evidence)}`);
-  }
-  if (round.criteria.length < wantedCriteria) {
-    lines.push("", `The review covered ${round.criteria.length} of the spec's ${wantedCriteria} acceptance criteria, so it cannot pass.`);
-  }
-  if (escalated) lines.push("", `**${escalated}**`);
-  lines.push("", "_Written by a reviewing agent of the Software Shipyard, not by a person._");
-  return lines.join("\n");
-}
-
-/** Validates what a reviewing agent returned. Anything unclear counts against passing. */
-function checkReview(review: unknown): ReviewInput {
-  const candidate = review as Partial<ReviewInput> | null;
-  if (!candidate || typeof candidate !== "object" || !Array.isArray(candidate.findings) || !Array.isArray(candidate.criteria)) {
-    throw new ShipyardError("invalid", "A review needs a summary, a list of findings and a list of criteria.");
-  }
-  const findings: ReviewFinding[] = candidate.findings.map((entry: Partial<ReviewFinding>) => {
-    if (!entry || typeof entry !== "object" || !isText(entry.title)) {
-      throw new ShipyardError("invalid", "Each review finding needs a title.");
-    }
-    return clean({
-      // Only an explicit "suggestion" is optional; anything else blocks.
-      severity: entry.severity === "suggestion" ? ("suggestion" as const) : ("blocking" as const),
-      title: entry.title.trim(),
-      detail: typeof entry.detail === "string" ? entry.detail.trim() : "",
-      file: isText(entry.file) ? entry.file.trim() : undefined,
-      line: typeof entry.line === "number" && Number.isInteger(entry.line) && entry.line > 0 ? entry.line : undefined,
-    });
-  });
-  const criteria = candidate.criteria.map((entry: Partial<ReviewInput["criteria"][number]>) => {
-    if (!entry || typeof entry !== "object" || !isText(entry.criterion)) {
-      throw new ShipyardError("invalid", "Each reviewed criterion needs its text.");
-    }
-    return { criterion: entry.criterion.trim(), met: entry.met === true, evidence: typeof entry.evidence === "string" ? entry.evidence.trim() : "" };
-  });
-  return { summary: typeof candidate.summary === "string" ? candidate.summary.trim() : "", findings, criteria };
-}
-
-function checkBuild(build: unknown): BuildConfig {
-  const candidate = build as Partial<BuildConfig> | null;
-  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
-    throw new ShipyardError("invalid", "The build settings must have setup and checks command lists.");
-  }
-  const commands = (value: unknown, what: string): string[] => {
-    if (value === undefined) return [];
-    if (!Array.isArray(value) || !value.every(isText)) {
-      throw new ShipyardError("invalid", `Each ${what} command must be non-empty text.`);
-    }
-    if (value.length > MAX_BUILD_COMMANDS) {
-      throw new ShipyardError("invalid", `At most ${MAX_BUILD_COMMANDS} ${what} commands are allowed.`);
-    }
-    return value.map((command: string) => command.trim());
-  };
-  return { setup: commands(candidate.setup, "setup"), checks: commands(candidate.checks, "check") };
-}
-
-/**
- * Every automatic start carries a spending cap, so a switch that starts jobs cannot be on without
- * a budget > 0. `acceptTier1Specs` starts no job: its budget is ignored and may be 0.
- */
-function checkAutomation(automation: unknown): AutomationSettings {
-  if (!automation || typeof automation !== "object" || Array.isArray(automation)) {
-    throw new ShipyardError("invalid", "The automation settings must be an object.");
-  }
-  const candidate = automation as Record<string, unknown>;
-  for (const key of Object.keys(candidate)) {
-    if (!(AUTOMATION_SETTINGS as readonly string[]).includes(key)) {
-      throw new ShipyardError("invalid", `Unknown automation setting "${key}". Use one of: ${AUTOMATION_SETTINGS.join(", ")}.`);
-    }
-  }
-  const result: AutomationSettings = {};
-  for (const key of AUTOMATION_SETTINGS) {
-    const value = candidate[key];
-    if (value === undefined) continue;
-    const entry = value as Partial<AutomationSwitch> | null;
-    if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") {
-      throw new ShipyardError("invalid", `The ${key} setting needs enabled (true or false) and budgetUsd.`);
-    }
-    const budget = entry.budgetUsd ?? 0;
-    if (typeof budget !== "number" || !Number.isFinite(budget) || budget < 0) {
-      throw new ShipyardError("invalid", `The ${key} budget must be a number of US dollars.`);
-    }
-    // A setting that starts no job has nothing to spend, so it needs no budget.
-    if (entry.enabled && budget <= 0 && !BUDGETLESS_AUTOMATION_SETTINGS.includes(key)) {
-      throw new ShipyardError("invalid", `The ${key} setting needs a budget greater than 0 to be turned on.`);
-    }
-    result[key] = { enabled: entry.enabled, budgetUsd: budget };
-  }
-  return result;
-}
-
 /**
  * Why `automation.acceptTier1Specs` may not accept this spec, in one line, or undefined when it may.
  * Computed from the project and the policy in effect; the spec's own `tier` field is not trusted.
@@ -8338,44 +7972,6 @@ function assumptionsAsQuestions(spec: SpecPayload): SpecPayload {
   return { ...rest, openQuestions: [...rest.openQuestions, ...assumptions.map(assumptionQuestion)] };
 }
 
-/** Jobs at a time: a whole number from 1 to 4. */
-function checkConcurrency(value: unknown): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < MIN_CONCURRENCY || value > MAX_CONCURRENCY) {
-    throw new ShipyardError("invalid", `Jobs at a time must be a whole number from ${MIN_CONCURRENCY} to ${MAX_CONCURRENCY}.`);
-  }
-  return value;
-}
-
-/** A schedule's interval: a whole number of minutes, at least 5. */
-function isScheduleInterval(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= MIN_SCHEDULE_MINUTES;
-}
-
-/** Only the intake job can be scheduled, and only at a whole number of minutes, at least 5. */
-function checkSchedule(schedule: unknown): ScheduleSettings {
-  if (!schedule || typeof schedule !== "object" || Array.isArray(schedule)) {
-    throw new ShipyardError("invalid", "The schedule settings must be an object.");
-  }
-  const candidate = schedule as Record<string, unknown>;
-  for (const key of Object.keys(candidate)) {
-    if (key !== "intake") throw new ShipyardError("invalid", `Unknown schedule setting "${key}". Only intake can be scheduled.`);
-  }
-  const result: ScheduleSettings = {};
-  const value = candidate.intake;
-  if (value !== undefined) {
-    const entry = value as { enabled?: unknown; everyMinutes?: unknown } | null;
-    if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") {
-      throw new ShipyardError("invalid", "The intake schedule needs enabled (true or false) and everyMinutes.");
-    }
-    if (!isScheduleInterval(entry.everyMinutes)) {
-      throw new ShipyardError("invalid", `The intake schedule's interval must be a whole number of minutes, at least ${MIN_SCHEDULE_MINUTES}.`);
-    }
-    result.intake = { enabled: entry.enabled, everyMinutes: entry.everyMinutes };
-  }
-  return result;
-}
-
-/** A host name of letters, digits and dashes, optionally after a leading `*.`; nothing else. */
 /** Where the secrets' values are kept: under `.state/`, which the yard's .gitignore leaves out of every commit. */
 const SECRETS_FILE = [".state", "secrets.json"];
 interface StoredSecret {
@@ -8383,153 +7979,8 @@ interface StoredSecret {
   value: string;
   setAt: string;
 }
-/** An environment variable name: capital letters, digits and underscores, not starting with a digit. */
-const SECRET_NAME = /^[A-Z_][A-Z0-9_]*$/;
-/** Names `sandboxEnv` and the worker treat as their own (`src/worker/sandbox.ts`). */
-const RESERVED_SECRET_PREFIX = /^(SHIPYARD_|GH_|GITHUB_|CLAUDE_|ANTHROPIC_)/;
-const RESERVED_SECRET_NAMES = new Set([
-  "DBUS_SESSION_BUS_ADDRESS",
-  "XDG_RUNTIME_DIR",
-  "SSH_AUTH_SOCK",
-  "GPG_AGENT_INFO",
-  "DOCKER_HOST",
-  "PATH",
-  "HOME",
-  "NODE_OPTIONS",
-  "NPM_CONFIG_CACHE",
-  // The scratch home's variables (`homeVars` in `src/worker/sandbox.ts`).
-  "XDG_CONFIG_HOME",
-  "XDG_CACHE_HOME",
-  "XDG_DATA_HOME",
-  "GIT_CONFIG_GLOBAL",
-]);
-
-const SANDBOX_DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
-
 /** The shipyard-wide settings, at the root of the yard. */
 const SHIPYARD_FILE = "shipyard.yaml";
-
-/**
- * The sandbox setting: enabled, hosts that are exact names or a leading wildcard (no scheme, path,
- * port or bare `*`), localSockets as a boolean when given, and readPaths as folders that
- * `readPathRefusal` accepts against the real home and `yard`, and writePaths as folders that
- * `writePathRefusal` accepts against the real home and `writeRefused`, each kept as given (trimmed,
- * without duplicates; an empty list is no value). Missing means off.
- */
-function checkSandbox(sandbox: unknown, yard: string, writeRefused: readonly string[]): SandboxSettings {
-  const entry = sandbox as { enabled?: unknown; allowedDomains?: unknown; localSockets?: unknown; readPaths?: unknown; writePaths?: unknown } | null;
-  if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") {
-    throw new ShipyardError("invalid", "The sandbox setting needs enabled (true or false) and allowedDomains.");
-  }
-  if (entry.localSockets !== undefined && typeof entry.localSockets !== "boolean") {
-    throw new ShipyardError("invalid", "The sandbox's localSockets must be true or false.");
-  }
-  const readPaths = entry.readPaths ?? [];
-  if (!Array.isArray(readPaths) || !readPaths.every((item) => typeof item === "string")) {
-    throw new ShipyardError("invalid", "The sandbox's readPaths must be a list of folders.");
-  }
-  const folders = [...new Set((readPaths as string[]).map((item) => item.trim()).filter(Boolean))];
-  for (const folder of folders) {
-    const checked = readPathRefusal(folder, os.homedir(), yard);
-    if ("reason" in checked) throw new ShipyardError("invalid", `${checked.reason} It cannot be one of the sandbox's readPaths.`);
-  }
-  const writePaths = entry.writePaths ?? [];
-  if (!Array.isArray(writePaths) || !writePaths.every((item) => typeof item === "string")) {
-    throw new ShipyardError("invalid", "The sandbox's writePaths must be a list of folders.");
-  }
-  const writable = [...new Set((writePaths as string[]).map((item) => item.trim()).filter(Boolean))];
-  for (const folder of writable) {
-    const checked = writePathRefusal(folder, os.homedir(), writeRefused);
-    if ("reason" in checked) throw new ShipyardError("invalid", `${checked.reason} It cannot be one of the sandbox's writePaths.`);
-  }
-  return {
-    enabled: entry.enabled,
-    allowedDomains: checkDomains(entry.allowedDomains),
-    ...(entry.localSockets !== undefined ? { localSockets: entry.localSockets } : {}),
-    ...(folders.length > 0 ? { readPaths: folders } : {}),
-    ...(writable.length > 0 ? { writePaths: writable } : {}),
-  };
-}
-
-/** `bugSignal` of `shipyard.yaml`, with `BUG_SIGNAL_DEFAULTS` for what it leaves out. Each number must be a positive whole number. */
-function bugSignalSettings(value: unknown): BugSignalSettings {
-  if (value === undefined || value === null) return { ...BUG_SIGNAL_DEFAULTS };
-  if (typeof value !== "object" || Array.isArray(value)) throw new ShipyardError("invalid", "bugSignal in shipyard.yaml must be a mapping.");
-  const out = { ...BUG_SIGNAL_DEFAULTS };
-  for (const key of ["windowDays", "threshold", "quietDays"] as const) {
-    const given = (value as Record<string, unknown>)[key];
-    if (given === undefined || given === null) continue;
-    if (typeof given !== "number" || !Number.isInteger(given) || given <= 0) {
-      throw new ShipyardError("invalid", `bugSignal.${key} in shipyard.yaml must be a positive whole number.`);
-    }
-    out[key] = given;
-  }
-  return out;
-}
-
-/** Allowed hosts, a project's or the shipyard's: trimmed, lower case, without duplicates. Missing means none. */
-function checkDomains(value: unknown): string[] {
-  const domains = value ?? [];
-  if (!Array.isArray(domains) || !domains.every((domain) => typeof domain === "string")) {
-    throw new ShipyardError("invalid", "The sandbox's allowed domains must be a list of host names.");
-  }
-  const cleaned = domains.map((domain: string) => domain.trim().toLowerCase()).filter(Boolean);
-  for (const domain of cleaned) {
-    if (domain.length > 253 || !SANDBOX_DOMAIN.test(domain)) {
-      throw new ShipyardError(
-        "invalid",
-        `"${domain}" is not an allowed domain. Give a host name such as registry.npmjs.org, or a leading wildcard such as *.npmjs.org, without a scheme, path or port.`,
-      );
-    }
-  }
-  return [...new Set(cleaned)];
-}
-
-/**
- * The shipyard's enabled skills: each a plain name, a source, and one or more known roles (kept in
- * the order of `SKILL_ROLES`, without duplicates). Two entries may not share a name and a source,
- * nor a name and a role: both would be staged at `skills/<name>`. Missing means none.
- */
-function checkSkills(value: unknown): EnabledSkill[] {
-  const list = value ?? [];
-  if (!Array.isArray(list)) throw new ShipyardError("invalid", "The skills must be a list of entries with a name, a source and roles.");
-  const result: EnabledSkill[] = [];
-  for (const raw of list as unknown[]) {
-    const entry = raw as { name?: unknown; source?: unknown; roles?: unknown; always?: unknown } | null;
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      throw new ShipyardError("invalid", "Each skill needs a name, a source and roles.");
-    }
-    const { name, source, roles, always } = entry;
-    if (typeof name !== "string" || !SKILL_NAME.test(name)) {
-      throw new ShipyardError("invalid", `${JSON.stringify(name ?? null)} is not a skill name: give letters, digits, dots, dashes or underscores.`);
-    }
-    if (typeof source !== "string" || source.trim() === "" || source.length > 300 || /[\u0000-\u001f]/.test(source)) {
-      throw new ShipyardError("invalid", `The skill "${name}" needs its source: user, or the plugin it comes from.`);
-    }
-    if (!Array.isArray(roles) || roles.length === 0) {
-      throw new ShipyardError("invalid", `The skill "${name}" needs at least one role: ${SKILL_ROLES.join(", ")}.`);
-    }
-    for (const role of roles as unknown[]) {
-      if (!(SKILL_ROLES as readonly unknown[]).includes(role)) {
-        throw new ShipyardError("invalid", `${JSON.stringify(role)} is not a role for the skill "${name}": give ${SKILL_ROLES.join(", ")}.`);
-      }
-    }
-    if (always !== undefined && typeof always !== "boolean") {
-      throw new ShipyardError("invalid", `${JSON.stringify(always)} is not a setting for always loading the skill "${name}": give true or false.`);
-    }
-    const given = SKILL_ROLES.filter((role) => (roles as unknown[]).includes(role));
-    if (result.some((other) => other.name === name && other.source === source)) {
-      throw new ShipyardError("invalid", `The skill "${name}" from ${source} is listed twice.`);
-    }
-    const clash = result.find((other) => other.name === name && other.roles.some((role) => given.includes(role)));
-    if (clash) {
-      const role = clash.roles.find((r) => given.includes(r))!;
-      throw new ShipyardError("invalid", `Two skills named "${name}" are given to ${role} (from ${clash.source} and ${source}). A role can have only one skill of a name.`);
-    }
-    result.push({ name, source, roles: given, ...(always ? { always: true } : {}) });
-  }
-  return result;
-}
 
 /** Whole minutes since 1970-01-01 UTC. */
 function minuteOf(date: Date): number {
@@ -8556,169 +8007,6 @@ function automaticDetail(setting: AutomationSetting): string {
   return `started automatically by the setting "${AUTOMATION_LABELS[setting]}" (automation.${setting})`;
 }
 
-function checkChecks(checks: unknown): CheckResult[] {
-  if (checks === undefined) return [];
-  if (!Array.isArray(checks)) throw new ShipyardError("invalid", "A change's checks must be a list.");
-  return checks.map((entry: Partial<CheckResult>) => {
-    if (!entry || typeof entry !== "object" || typeof entry.command !== "string" || typeof entry.ok !== "boolean") {
-      throw new ShipyardError("invalid", "Each check needs a command and whether it passed.");
-    }
-    return {
-      command: entry.command,
-      ok: entry.ok,
-      exitCode: typeof entry.exitCode === "number" ? entry.exitCode : null,
-      durationMs: typeof entry.durationMs === "number" && entry.durationMs >= 0 ? entry.durationMs : 0,
-      outputTail: typeof entry.outputTail === "string" ? entry.outputTail.slice(-4000) : "",
-      ...(entry.sandboxed === true ? { sandboxed: true } : {}),
-    };
-  });
-}
-
-function checkAreaPayload(payload: unknown): AreaPayload {
-  const candidate = payload as Partial<AreaPayload> | undefined;
-  if (!candidate || typeof candidate !== "object") {
-    throw new ShipyardError("invalid", "An area item needs a payload with id, name, paths and description.");
-  }
-  if (typeof candidate.id !== "string" || !SAFE_ID.test(candidate.id)) {
-    throw new ShipyardError("invalid", "The area id must be lowercase letters, digits and dashes.");
-  }
-  if (!isText(candidate.name)) throw new ShipyardError("invalid", "The area needs a name.");
-  if (!Array.isArray(candidate.paths) || candidate.paths.length === 0 || !candidate.paths.every(isText)) {
-    throw new ShipyardError("invalid", "The area needs at least one path.");
-  }
-  return {
-    id: candidate.id,
-    name: candidate.name.trim(),
-    paths: candidate.paths.map((entry) => entry.trim()),
-    description: typeof candidate.description === "string" ? candidate.description.trim() : "",
-  };
-}
-
-function checkBudgetPayload(payload: unknown): StoredBudgetPayload {
-  const candidate = payload as Partial<StoredBudgetPayload> | undefined;
-  if (!candidate || typeof candidate !== "object") {
-    throw new ShipyardError("invalid", "A budget item needs a payload with jobId, type and budgetUsd.");
-  }
-  if (typeof candidate.jobId !== "string" || candidate.jobId === "") {
-    throw new ShipyardError("invalid", "A budget item needs the id of the job that stopped.");
-  }
-  if (!(JOB_TYPES as readonly string[]).includes(candidate.type as string)) {
-    throw new ShipyardError("invalid", `Unknown job type "${String(candidate.type)}".`);
-  }
-  if (typeof candidate.budgetUsd !== "number" || !Number.isFinite(candidate.budgetUsd) || candidate.budgetUsd <= 0) {
-    throw new ShipyardError("invalid", "The budget must be a number of US dollars greater than 0.");
-  }
-  const params = candidate.params;
-  if (params !== undefined && (params === null || typeof params !== "object" || Array.isArray(params))) {
-    throw new ShipyardError("invalid", "A budget item's params must be an object.");
-  }
-  return clean({ jobId: candidate.jobId, type: candidate.type as JobType, budgetUsd: candidate.budgetUsd, params });
-}
-
-function checkSpecPayload(payload: unknown): SpecPayload {
-  const candidate = payload as Partial<SpecPayload> | undefined;
-  if (!candidate || typeof candidate !== "object") {
-    throw new ShipyardError("invalid", "A spec item needs a payload naming its work item.");
-  }
-  if (typeof candidate.workItemId !== "string" || !SAFE_ID.test(candidate.workItemId)) {
-    throw new ShipyardError("invalid", "A spec item needs the id of its work item.");
-  }
-  const texts = (value: unknown, name: string): string[] => {
-    if (value === undefined || value === null) return [];
-    if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) {
-      throw new ShipyardError("invalid", `${name} must be a list of text.`);
-    }
-    return value.map((entry: string) => entry.trim()).filter(Boolean);
-  };
-  const tier = candidate.tier ?? null;
-  if (tier !== null && tier !== 0 && tier !== 1 && tier !== 2 && tier !== 3) {
-    throw new ShipyardError("invalid", "The spec's tier must be 0, 1, 2, 3 or null.");
-  }
-  const refs = candidate.memoryRefs ?? [];
-  if (!Array.isArray(refs)) throw new ShipyardError("invalid", "memoryRefs must be a list.");
-  const memoryRefs = refs.map((ref) => {
-    if (!ref || typeof ref !== "object" || !(MEMORY_KINDS as readonly string[]).includes(ref.kind) || !isText(ref.id)) {
-      throw new ShipyardError("invalid", "Each memory reference needs a memory kind and an entry id.");
-    }
-    return { kind: ref.kind, id: ref.id.trim(), why: typeof ref.why === "string" ? ref.why.trim() : "" };
-  });
-  const rawAssumptions = candidate.assumptions ?? [];
-  if (!Array.isArray(rawAssumptions)) throw new ShipyardError("invalid", "assumptions must be a list.");
-  const assumptions = rawAssumptions.map((entry: Partial<SpecAssumption> | null): SpecAssumption => {
-    if (!entry || typeof entry !== "object" || !isText(entry.question) || !isText(entry.assumption) || !isText(entry.reason)) {
-      throw new ShipyardError("invalid", "Each assumption needs a question, the assumption and a reason.");
-    }
-    return { question: entry.question.trim(), assumption: entry.assumption.trim(), reason: entry.reason.trim() };
-  });
-  const card = candidate.card === undefined || candidate.card === null ? undefined : checkCardShape(candidate.card);
-  return {
-    workItemId: candidate.workItemId,
-    acceptanceCriteria: texts(candidate.acceptanceCriteria, "acceptanceCriteria"),
-    areaIds: texts(candidate.areaIds, "areaIds"),
-    tier,
-    openQuestions: texts(candidate.openQuestions, "openQuestions"),
-    outOfScope: texts(candidate.outOfScope, "outOfScope"),
-    memoryRefs,
-    ...(assumptions.length > 0 ? { assumptions } : {}),
-    ...(card ? { card } : {}),
-  };
-}
-
-/** A card's headline and bullets, trimmed. Only the shape is checked here; `checkCardLimits` checks the lengths. */
-function checkCardShape(value: unknown): DecisionCardInput {
-  const candidate = value as Partial<DecisionCard> | null;
-  if (!candidate || typeof candidate !== "object") {
-    throw new ShipyardError("invalid", "card must be an object with a headline, attention bullets and not-verified bullets.");
-  }
-  if (!isText(candidate.headline)) throw new ShipyardError("invalid", "card.headline: a card needs a headline.");
-  const bullets = (list: unknown, name: string): string[] => {
-    if (list === undefined || list === null) return [];
-    if (!Array.isArray(list) || !list.every((entry) => typeof entry === "string")) {
-      throw new ShipyardError("invalid", `${name} must be a list of text.`);
-    }
-    return list.map((entry: string) => oneLine(entry)).filter(Boolean);
-  };
-  return {
-    headline: oneLine(candidate.headline),
-    attention: bullets(candidate.attention, "card.attention"),
-    notVerified: bullets(candidate.notVerified, "card.notVerified"),
-  };
-}
-
-/** Adds an overrun to `overruns` when `text` has more words than `lengthCeiling(limit)`. */
-function checkWords(overruns: LengthOverrun[], field: string, text: string, limit: number): void {
-  const words = countWords(text);
-  if (words > lengthCeiling(limit)) overruns.push({ field, count: words, limit, unit: "words" });
-}
-
-/** Adds an overrun to `overruns` when `list` has more entries than `lengthCeiling(limit)`. */
-function checkCount(overruns: LengthOverrun[], field: string, list: readonly unknown[], limit: number): void {
-  if (list.length > lengthCeiling(limit)) overruns.push({ field, count: list.length, limit, unit: "entries" });
-}
-
-/** Every field of a card an agent wrote that is over its limit of `TEXT_LIMITS`, past the margin. */
-function checkCardLimits(card: DecisionCardInput): LengthOverrun[] {
-  const overruns: LengthOverrun[] = [];
-  checkWords(overruns, "card.headline", card.headline, TEXT_LIMITS.headlineWords);
-  checkCount(overruns, "card.attention", card.attention, TEXT_LIMITS.attentionItems);
-  card.attention.forEach((entry, index) => checkWords(overruns, `card.attention[${index}]`, entry, TEXT_LIMITS.bulletWords));
-  checkCount(overruns, "card.notVerified", card.notVerified, TEXT_LIMITS.notVerifiedItems);
-  card.notVerified.forEach((entry, index) => checkWords(overruns, `card.notVerified[${index}]`, entry, TEXT_LIMITS.bulletWords));
-  return overruns;
-}
-
-/** Every field of a proposed spec over its limit: its body, each criterion, the reason of each memory reference, and its card. */
-function checkSpecLimits(body: string, spec: SpecPayload): LengthOverrun[] {
-  const overruns: LengthOverrun[] = [];
-  checkWords(overruns, "body", body, TEXT_LIMITS.specBodyWords);
-  spec.acceptanceCriteria.forEach((criterion, index) => checkWords(overruns, `acceptanceCriteria[${index}]`, criterion, TEXT_LIMITS.criterionWords));
-  spec.memoryRefs.forEach((ref, index) => checkWords(overruns, `memoryRefs[${index}].why`, ref.why, TEXT_LIMITS.memoryRefWhyWords));
-  if (spec.card) overruns.push(...checkCardLimits(spec.card));
-  return overruns;
-}
-
-const IMAGE_EXTENSIONS: Record<ImageType, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
-
 /** A stored image's file name: fixed by its link, so a reread finds the same file. */
 function imageFile(link: string, type: ImageType): string {
   return `${createHash("sha256").update(link).digest("hex").slice(0, 16)}.${IMAGE_EXTENSIONS[type]}`;
@@ -8732,216 +8020,14 @@ function proofPath(projectId: string, workItemId: string, jobId: string): string
 /** The jobs that run sandboxed commands (an agent's shell, or the project's setup and checks), and so get a scratch home. */
 const SANDBOX_HOME_JOBS = new Set(["build", "revise", "merge", "adopt"]);
 
-/** The root of every job's proof folder: under `/tmp`, which the sandboxed shell may write, outside every checkout. */
-export const PROOF_ROOT = "/tmp/shipyard-proof";
-
-/** The shipyard's reason when a job had no proof folder because the project's sandbox is off. */
-export const NO_PROOF_SANDBOX = "The project's sandbox is off, so the building agent had no browser and was not asked for screenshots.";
-/** The same, when the sandbox is on but local sockets are off. */
-export const NO_PROOF_SOCKETS = "Local sockets are off for this project, so the building agent's browser could not start and it was not asked for screenshots.";
-/** The same, for a job given no proof folder for another reason. */
-const NO_PROOF_FOLDER = "The job had no proof folder, so the building agent was not asked for screenshots.";
-
-/**
- * The screenshots listed in `entries` that may be kept, read from `dir`, and the rest with why:
- * outside the folder (after resolving links), missing, over the size limit, not a PNG, JPEG or WebP
- * by its bytes, an unknown criterion, or past the count limit. Exported for tests.
- */
-export function readProof(dir: string, entries: unknown[], criteria: number): { shots: { shot: ProofShot; data: Buffer }[]; skipped: SkippedProof[] } {
-  const shots: { shot: ProofShot; data: Buffer }[] = [];
-  const skipped: SkippedProof[] = [];
-  const inside = (root: string, target: string) => {
-    const relative = path.relative(root, target);
-    return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
-  };
-  let root: string;
-  try {
-    root = fs.realpathSync(dir);
-  } catch {
-    root = path.resolve(dir);
-  }
-  for (const raw of entries) {
-    const entry = (raw && typeof raw === "object" ? raw : {}) as Partial<Record<keyof ProofInput, unknown>>;
-    const file = typeof entry.file === "string" ? entry.file : "";
-    const skip = (reason: string) => skipped.push({ file: oneLine(file) || "(no name)", reason });
-    if (!file.trim()) {
-      skip("the entry names no file");
-      continue;
-    }
-    if (shots.length >= PROOF_LIMITS.files) {
-      skip(`the job already has ${PROOF_LIMITS.files} screenshots, the most that are kept`);
-      continue;
-    }
-    const criterion = entry.criterion;
-    if (typeof criterion !== "number" || !Number.isInteger(criterion) || criterion < 1 || criterion > criteria) {
-      skip(`it names no acceptance criterion of the spec (${criteria === 1 ? "only 1" : `1 to ${criteria}`})`);
-      continue;
-    }
-    const target = path.resolve(root, file);
-    if (!inside(root, target)) {
-      skip("it is outside the proof folder");
-      continue;
-    }
-    let real: string;
-    try {
-      real = fs.realpathSync(target);
-    } catch {
-      skip("it is missing from the proof folder");
-      continue;
-    }
-    if (!inside(root, real)) {
-      skip("it is outside the proof folder");
-      continue;
-    }
-    const stat = fs.statSync(real);
-    if (!stat.isFile()) {
-      skip("it is not a file");
-      continue;
-    }
-    if (stat.size > PROOF_LIMITS.bytes) {
-      skip(`it is over the limit of ${PROOF_LIMITS.bytes / (1024 * 1024)} MB`);
-      continue;
-    }
-    const data = fs.readFileSync(real);
-    const type = sniffImage(data);
-    if (!type || type === "image/gif") {
-      skip("it is not a PNG, JPEG or WebP image");
-      continue;
-    }
-    const text = (value: unknown) => (typeof value === "string" ? oneLine(value) : "");
-    shots.push({
-      shot: {
-        file: `${String(shots.length + 1).padStart(2, "0")}.${IMAGE_EXTENSIONS[type]}`,
-        type,
-        criterion,
-        caption: text(entry.caption),
-        url: text(entry.url),
-        viewport: text(entry.viewport),
-      },
-      data,
-    });
-  }
-  return { shots, skipped };
-}
-
-function checkIssueImages(value: unknown): IssueImages | undefined {
-  if (value === undefined) return undefined;
-  const candidate = value as { images?: unknown; skipped?: unknown } | null;
-  if (!candidate || typeof candidate !== "object" || !Array.isArray(candidate.images) || !Array.isArray(candidate.skipped)) {
-    throw new ShipyardError("invalid", "Images must list the images and the skipped links.");
-  }
-  for (const image of candidate.images as { link?: unknown; type?: unknown; data?: unknown }[]) {
-    if (!isText(image?.link) || !(IMAGE_TYPES as readonly unknown[]).includes(image.type) || !(image.data instanceof Uint8Array)) {
-      throw new ShipyardError("invalid", "Each image needs its link, an image type and its bytes.");
-    }
-  }
-  for (const entry of candidate.skipped as { link?: unknown; reason?: unknown }[]) {
-    if (!isText(entry?.link) || !isText(entry.reason)) throw new ShipyardError("invalid", "Each skipped image needs its link and a reason.");
-  }
-  return candidate as IssueImages;
-}
-
-function checkWorkSource(source: unknown): WorkSource {
-  if (source === undefined || source === null) return { type: "manual" };
-  const candidate = source as { type?: unknown; repo?: unknown; number?: unknown; url?: unknown; labels?: unknown; author?: unknown };
-  if (typeof candidate !== "object") throw new ShipyardError("invalid", "The source must be an object.");
-  if (candidate.type === "manual") return { type: "manual" };
-  if (candidate.type !== "github-issue") throw new ShipyardError("invalid", `Unknown work source "${String(candidate.type)}".`);
-  if (!isText(candidate.repo)) throw new ShipyardError("invalid", "An issue source needs its repository.");
-  if (typeof candidate.number !== "number" || !Number.isInteger(candidate.number) || candidate.number <= 0) {
-    throw new ShipyardError("invalid", "An issue source needs its issue number.");
-  }
-  if (!isText(candidate.url)) throw new ShipyardError("invalid", "An issue source needs its address.");
-  const labels = candidate.labels ?? [];
-  if (!Array.isArray(labels) || !labels.every((label) => typeof label === "string")) {
-    throw new ShipyardError("invalid", "An issue source's labels must be a list of text.");
-  }
-  return clean({
-    type: "github-issue" as const,
-    repo: candidate.repo.trim(),
-    number: candidate.number,
-    url: candidate.url.trim(),
-    labels: [...(labels as string[])],
-    author: isText(candidate.author) ? candidate.author.trim() : undefined,
-  });
-}
-
-function checkRepo(repo: unknown): Project["repo"] {
-  if (repo === undefined || repo === null) return {};
-  if (typeof repo !== "object") throw new ShipyardError("invalid", "repo must be an object.");
-  const candidate = repo as { path?: unknown; remote?: unknown; defaultBranch?: unknown };
-  const repoPath = candidate.path;
-  if (repoPath !== undefined && repoPath !== null && typeof repoPath !== "string") {
-    throw new ShipyardError("invalid", "repo.path must be a string.");
-  }
-  if (isText(repoPath) && !path.isAbsolute(repoPath.trim())) {
-    throw new ShipyardError("invalid", "repo.path must be an absolute path to a local checkout.");
-  }
-  return clean({
-    path: isText(repoPath) ? path.normalize(repoPath.trim()) : undefined,
-    remote: isText(candidate.remote) ? candidate.remote.trim() : undefined,
-    defaultBranch: isText(candidate.defaultBranch) ? candidate.defaultBranch.trim() : undefined,
-  });
-}
-
-function checkPeople(people: unknown): Project["people"] {
-  if (!Array.isArray(people)) throw new ShipyardError("invalid", "people must be a list.");
-  return people.map((person: { name?: unknown; role?: unknown }) => {
-    if (!person || typeof person !== "object" || !isText(person.name)) {
-      throw new ShipyardError("invalid", "Each person needs a name.");
-    }
-    return clean({ name: person.name.trim(), role: isText(person.role) ? person.role.trim() : undefined });
-  });
-}
-
-function checkSignals(signals: unknown): Signal[] {
-  if (!Array.isArray(signals)) throw new ShipyardError("invalid", "signals must be a list.");
-  return signals.map((signal: Partial<Signal>) => {
-    if (!signal || typeof signal !== "object" || !SIGNAL_KINDS.includes(signal.kind as string)) {
-      throw new ShipyardError("invalid", `A signal's kind must be one of: ${SIGNAL_KINDS.join(", ")}.`);
-    }
-    if (!isText(signal.ref)) throw new ShipyardError("invalid", "A signal needs a ref.");
-    const labels = signal.excludeLabels;
-    if (labels !== undefined && (!Array.isArray(labels) || !labels.every((label) => typeof label === "string"))) {
-      throw new ShipyardError("invalid", "A signal's excludeLabels must be a list of text.");
-    }
-    return clean({
-      kind: signal.kind as Signal["kind"],
-      ref: signal.ref.trim(),
-      note: isText(signal.note) ? signal.note.trim() : undefined,
-      excludeLabels: labels?.map((label) => label.trim()).filter(Boolean),
-    });
-  });
-}
-
-function checkMode(mode: { storage?: unknown; access?: unknown }): Project["mode"] {
-  if (mode.storage !== "overlay" && mode.storage !== "in-repo") {
-    throw new ShipyardError("invalid", 'The storage mode must be "overlay" or "in-repo".');
-  }
-  if (mode.access !== "observe" && mode.access !== "act") {
-    throw new ShipyardError("invalid", 'The access mode must be "observe" or "act".');
-  }
-  return { storage: mode.storage, access: mode.access };
-}
-
 function ownerOnly(actor: Actor, what: string): void {
   if (actor.kind !== "human" || actor.via !== "web") {
     throw new ShipyardError("forbidden", `Only the owner can ${what}, in the web app.`);
   }
 }
 
-function checkMemoryKind(kind: string): asserts kind is MemoryKind {
-  if (!(MEMORY_KINDS as readonly string[]).includes(kind)) {
-    throw new ShipyardError("invalid", `Unknown memory kind "${kind}".`);
-  }
-}
-
 function targetLabel(target: TierTarget): string {
   return target.type === "code" ? `code:${target.areaId}` : `knowledge:${target.kind satisfies KnowledgeKind}`;
-}
-
-function describe(actor: Actor): string {
-  return `${actor.kind}:${actor.id} via ${actor.via}`;
 }
 
 function slug(title: string): string {
@@ -8954,18 +8040,6 @@ function slug(title: string): string {
     .slice(0, 60)
     .replace(/-+$/, "");
   return base || "entry";
-}
-
-function isText(value: unknown): value is string {
-  return typeof value === "string" && value.trim() !== "";
-}
-
-/** Drops undefined values so files stay tidy. */
-function clean<T extends object>(value: T): T {
-  for (const key of Object.keys(value) as (keyof T)[]) {
-    if (value[key] === undefined) delete value[key];
-  }
-  return value;
 }
 
 function isChecksFailed(error: unknown): error is ChecksFailedError {
@@ -8981,10 +8055,6 @@ function isBudgetStop(error: unknown): boolean {
   return error instanceof BudgetStop || (error instanceof Error && error.name === "BudgetStop");
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 /** The name, under `.state/jobs/`, of a job's `n`th kept command output (1 first). */
 function outputFileName(jobId: string, n: number): string {
   return `${jobId}.output-${n}.txt`;
@@ -8993,173 +8063,4 @@ function outputFileName(jobId: string, n: number): string {
 /** The yard-relative parts of a job's transcript file. Under `.state/`, so never committed. */
 function transcriptFile(jobId: string): string[] {
   return [".state", "jobs", `${jobId}.transcript.jsonl`];
-}
-
-// ------------------------------------------------------------------ guides
-
-function checkGuideRepo(repo: unknown): string {
-  const text = typeof repo === "string" ? repo.trim() : "";
-  if (!GUIDE_REPO.test(text) || text.split("/").some((part) => part === "." || part === "..")) {
-    throw new ShipyardError("invalid", `"${String(repo)}" is not a GitHub repository. Give it as owner/repo.`);
-  }
-  return text;
-}
-
-function checkGuidePath(file: unknown): string {
-  const text = typeof file === "string" ? file.trim().replace(/^\.\//, "") : "";
-  if (!GUIDE_PATH.test(text) || text.length > 300 || text.split("/").some((part) => part === "." || part === "..")) {
-    throw new ShipyardError("invalid", `"${String(file)}" is not a file path in a repository, such as docs/rules.md.`);
-  }
-  return text;
-}
-
-function checkGuideRole(role: unknown): GuideRole {
-  if (!(GUIDE_ROLES as readonly unknown[]).includes(role)) {
-    throw new ShipyardError("invalid", 'A guide\'s role must be "build" or "review".');
-  }
-  return role as GuideRole;
-}
-
-function checkGuideCommit(commit: unknown): string {
-  const text = typeof commit === "string" ? commit.trim().toLowerCase() : "";
-  if (!/^[0-9a-f]{7,40}$/.test(text)) {
-    throw new ShipyardError("invalid", `"${String(commit)}" is not a commit. Give its hash, at least 7 characters.`);
-  }
-  return text;
-}
-
-function checkGuidePayload(payload: unknown): GuidePayload {
-  const candidate = payload as Partial<GuidePayload> | undefined;
-  if (
-    !candidate ||
-    (candidate.action !== "add" && candidate.action !== "update") ||
-    typeof candidate.guideId !== "string" ||
-    !SAFE_ID.test(candidate.guideId) ||
-    typeof candidate.text !== "string" ||
-    !isCommit(candidate.commit)
-  ) {
-    throw new ShipyardError("invalid", "This guide item's payload is damaged; it can only be rejected.");
-  }
-  return {
-    ...(candidate as GuidePayload),
-    repo: checkGuideRepo(candidate.repo),
-    path: checkGuidePath(candidate.path),
-    role: checkGuideRole(candidate.role),
-    title: isText(candidate.title) ? candidate.title.trim() : candidate.guideId,
-  };
-}
-
-/** A project's guides with empty roles dropped, or undefined when none is left. */
-function cleanGuides(guides: ProjectGuides): ProjectGuides | undefined {
-  const out: ProjectGuides = {};
-  for (const role of GUIDE_ROLES) {
-    const ids = guides[role];
-    if (ids && ids.length > 0) out[role] = ids;
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
-}
-
-function sameFile(guide: Pick<Guide, "repo" | "path">, repo: string, file: string): boolean {
-  return guide.repo.toLowerCase() === repo.toLowerCase() && guide.path === file;
-}
-
-/** The text's own name: a `name:` in its front matter, else its first heading, else the file's name. */
-function guideTitle(text: string, file: string): string {
-  const frontMatter = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(text)?.[1];
-  const named = frontMatter ? /^name:\s*["']?(.+?)["']?\s*$/m.exec(frontMatter)?.[1] : undefined;
-  const heading = /^#{1,3}\s+(.+?)\s*#*\s*$/m.exec(text)?.[1];
-  const title = (named ?? heading ?? file.split("/").pop() ?? file).trim();
-  return title.length > 120 ? `${title.slice(0, 119)}…` : title;
-}
-
-function shortSha(commit: string): string {
-  return commit.slice(0, 7);
-}
-
-export function githubFileUrl(repo: string, commit: string, file: string): string {
-  return `https://github.com/${repo}/blob/${commit}/${file.split("/").map(encodeURIComponent).join("/")}`;
-}
-
-/**
- * Turns what the guide source threw into a refusal that says why: no such file, or an unreadable
- * repository. A refusal of the request itself ("invalid", such as a file too large to fetch) stays as it is.
- */
-function guideSourceError(error: unknown, repo: string, file: string, commit?: string): ShipyardError {
-  if (error instanceof ShipyardError && error.code === "invalid") return error;
-  if (error instanceof ShipyardError && error.code === "not_found") {
-    return new ShipyardError(
-      "not_found",
-      commit
-        ? `No file ${file} in ${repo} at commit ${commit}. Check the path and the commit.`
-        : `No file ${file} on the default branch of ${repo}. Check the path.`,
-    );
-  }
-  return new ShipyardError(
-    "conflict",
-    `The repository ${repo} cannot be read: ${firstLine(errorText(error))} Only a public GitHub repository can be a guide's source.`,
-  );
-}
-
-/** A code fence longer than any run of backticks in the text. */
-function codeFence(text: string): string {
-  const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((match) => match[0].length));
-  return "`".repeat(longest + 1);
-}
-
-/**
- * A unified diff from one text to another, in one hunk with every line as context, in the form
- * `git diff` uses, so the web app can show it as it shows a change.
- */
-export function textDiff(file: string, before: string, after: string): string {
-  const a = before === "" ? [] : before.split("\n");
-  const b = after === "" ? [] : after.split("\n");
-  let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start++;
-  let endA = a.length;
-  let endB = b.length;
-  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
-    endA--;
-    endB--;
-  }
-  const midA = a.slice(start, endA);
-  const midB = b.slice(start, endB);
-  const middle: string[] = [];
-  if (midA.length * midB.length > MAX_DIFF_CELLS) {
-    middle.push(...midA.map((line) => `-${line}`), ...midB.map((line) => `+${line}`));
-  } else {
-    // Longest common subsequence of the changed middle, then a walk through it.
-    const n = midA.length;
-    const m = midB.length;
-    const table = new Uint32Array((n + 1) * (m + 1));
-    for (let i = n - 1; i >= 0; i--) {
-      for (let j = m - 1; j >= 0; j--) {
-        table[i * (m + 1) + j] =
-          midA[i] === midB[j] ? table[(i + 1) * (m + 1) + j + 1]! + 1 : Math.max(table[(i + 1) * (m + 1) + j]!, table[i * (m + 1) + j + 1]!);
-      }
-    }
-    // On a tie, removed lines come before the added lines that replace them.
-    let i = 0;
-    let j = 0;
-    while (i < n || j < m) {
-      if (i < n && j < m && midA[i] === midB[j]) {
-        middle.push(` ${midA[i]}`);
-        i++;
-        j++;
-      } else if (j < m && (i === n || table[i * (m + 1) + j + 1]! > table[(i + 1) * (m + 1) + j]!)) {
-        middle.push(`+${midB[j]}`);
-        j++;
-      } else {
-        middle.push(`-${midA[i]}`);
-        i++;
-      }
-    }
-  }
-  const lines = [...a.slice(0, start).map((line) => ` ${line}`), ...middle, ...a.slice(endA).map((line) => ` ${line}`)];
-  return [
-    `diff --git a/${file} b/${file}`,
-    `--- a/${file}`,
-    `+++ b/${file}`,
-    `@@ -${a.length === 0 ? 0 : 1},${a.length} +${b.length === 0 ? 0 : 1},${b.length} @@`,
-    ...lines,
-  ].join("\n");
 }
