@@ -293,7 +293,7 @@ const CERTIFICATE_HINT = `Hint: on macOS, tools written in Dart or Go (Flutter, 
 /** A loopback or any-interface address, as bind errors print it. */
 const LOCAL_ADDRESS = /127\.0\.0\.1|localhost|::1|0\.0\.0\.0/i;
 const PORT_HINT = `Hint: on macOS, the sandbox refuses opening a port on this machine, which test runners and dev servers (flutter test, browser tests, a local web server) need. The owner can turn on "Allow local ports" (sandbox.localPorts) in Edit project. This is about network ports, not the Unix sockets (files) the "local sockets" setting covers.`;
-const WRITE_HINT =`Hint: sandboxed commands can write only in the working copy, /tmp and the job's scratch home. If this tool writes in its own folder (as Flutter's SDK does in bin/cache), the owner can list the narrowest folder that works in the project's "Extra folders the sandbox may write" (sandbox.writePaths) in Edit project.`;
+const WRITE_HINT =`Hint: sandboxed commands can write only in the working copy, /tmp and the job's scratch home. If this tool writes in its own folder (as Flutter does in its SDK folder), the owner can list the narrowest folder that works in the project's "Extra folders the sandbox may write" (sandbox.writePaths) in Edit project.`;
 
 /** Where the runtime keeps the helpers it runs inside the sandbox (`apply-seccomp`, a Java proxy agent). */
 const RUNTIME_VENDOR_DIR = realish(path.join(path.dirname(path.dirname(createRequire(import.meta.url).resolve("@anthropic-ai/sandbox-runtime"))), "vendor"));
