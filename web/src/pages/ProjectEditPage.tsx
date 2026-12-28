@@ -163,6 +163,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const [sandboxDomains, setSandboxDomains] = useState((project.sandbox?.allowedDomains ?? []).join("\n"));
   const [localSockets, setLocalSockets] = useState(project.sandbox?.localSockets ?? false);
   const [readPathsText, setReadPathsText] = useState((project.sandbox?.readPaths ?? []).join("\n"));
+  const [writePathsText, setWritePathsText] = useState((project.sandbox?.writePaths ?? []).join("\n"));
   const shipyard = useAsync(() => api.getShipyardSettings(), []);
   const [scheduleOn, setScheduleOn] = useState(project.schedule?.intake?.enabled ?? false);
   const [scheduleMinutes, setScheduleMinutes] = useState(
@@ -243,10 +244,14 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const readPathList = readPathsText.split("\n").map((line) => line.trim()).filter(Boolean);
   const badReadPaths = readPathList.filter((line) => !line.startsWith("/") && line !== "~" && !line.startsWith("~/"));
   const readPathsError = badReadPaths.length ? `Not an absolute folder: ${badReadPaths.join(", ")}. Start each with / or ~/.` : undefined;
+  const writePathList = writePathsText.split("\n").map((line) => line.trim()).filter(Boolean);
+  const badWritePaths = writePathList.filter((line) => !line.startsWith("/") && line !== "~" && !line.startsWith("~/"));
+  const writePathsError = badWritePaths.length ? `Not an absolute folder: ${badWritePaths.join(", ")}. Start each with / or ~/.` : undefined;
   const sandboxChanged =
     sandboxOn !== (project.sandbox?.enabled ?? false) ||
     localSockets !== (project.sandbox?.localSockets ?? false) ||
     readPathList.join("\n") !== (project.sandbox?.readPaths ?? []).join("\n") ||
+    writePathList.join("\n") !== (project.sandbox?.writePaths ?? []).join("\n") ||
     domainList.join("\n") !== (project.sandbox?.allowedDomains ?? []).join("\n");
 
   const scheduleEvery = parseMinutes(scheduleMinutes);
@@ -283,7 +288,8 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     !autoLearnError &&
     !scheduleError &&
     !sandboxError &&
-    !readPathsError;
+    !readPathsError &&
+    !writePathsError;
 
   function setSignal(i: number, patch: Partial<SignalRow>) {
     setSignals(signals.map((s, j) => (j === i ? { ...s, ...patch } : s)));
@@ -320,7 +326,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     if (automationChanged) input.automation = nextAutomation;
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
     if (scheduleChanged) input.schedule = { intake: nextIntakeSchedule };
-    if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets, readPaths: readPathList };
+    if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets, readPaths: readPathList, writePaths: writePathList };
     if (gettingStartedHidden !== (project.gettingStartedHidden ?? false)) input.gettingStartedHidden = gettingStartedHidden;
     setBusy(true);
     setError(undefined);
@@ -342,7 +348,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
   const attention: Record<EditTab, boolean> = {
     general: !!(nameError || ownerError || pathError || !signalsValid || scheduleError),
     agents: !!(needsConfirm || needsTierConfirmTick || autoBuildError || autoShapeError || autoLearnError),
-    build: !!(buildError || sandboxError || readPathsError),
+    build: !!(buildError || sandboxError || readPathsError || writePathsError),
     guides: false,
     secrets: false,
     checkout: false,
@@ -1038,10 +1044,30 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
               commands, which run code written by agents. List only folders that hold no keys, tokens or private files.
             </Note>
           ) : null}
+          <Textarea
+            label="Extra folders the sandbox may write (optional)"
+            description={<>One absolute folder per line, for a toolchain that writes inside its own folder, such as
+              Flutter's <code>&lt;sdk&gt;/bin/cache</code>. <code>~/</code> means your home folder. These folders are also
+              readable. Refused: everything refused above, <code>/</code> and the system folders (<code>/usr</code>,{" "}
+              <code>/etc</code>, <code>/var</code>, <code>/System</code>, <code>/Library</code> and the like; folders below{" "}
+              <code>/usr/local</code> or <code>/opt</code> are allowed), the yard with its worktrees, the projects'
+              checkouts, the shipyard's own folder, the Node installation it runs on, and folders that do not exist.</>}
+            error={show(writePathsError)}
+            rows={Math.max(2, writePathList.length + 1)}
+            value={writePathsText}
+            onChange={(e) => setWritePathsText(e.target.value)}
+            placeholder="/opt/flutter/bin/cache"
+            spellCheck={false}
+          />
+          <Note tone="warn">
+            The commands of any job of this project can change everything in these folders, and the changes stay after
+            the job ends. Other programs on this machine that use these folders see the changes too, and a toolchain
+            changed here may later run outside the sandbox. List the narrowest folder that works.
+          </Note>
           <Note tone="info">
             <p>
-              <strong>What the commands can reach.</strong> They can write only in the build's worktree and in{" "}
-              <code>/tmp</code>. Their <code>HOME</code> is an empty scratch folder under <code>/tmp</code>, made for the
+              <strong>What the commands can reach.</strong> They can write only in the build's worktree, in{" "}
+              <code>/tmp</code> and in the extra writable folders above. Their <code>HOME</code> is an empty scratch folder under <code>/tmp</code>, made for the
               job, shared by its commands and removed when it ends; nothing from your home folder is copied there. They
               can read the worktree, the Node installation, the extra folders above and the system folders, but not the
               rest of your home folder: not <code>~/.ssh</code>, <code>~/.claude</code>, the yard or other projects'

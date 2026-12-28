@@ -1350,6 +1350,41 @@ describe("updating a project", () => {
     expect((await core.updateProject("demo", { sandbox: { ...on, readPaths: [] } }, owner)).sandbox).toEqual({ enabled: true, allowedDomains: [] });
   });
 
+  it("only the owner sets sandbox.writePaths; refused folders say why, and the owner's list is stored trimmed and de-duplicated", async () => {
+    const sdk = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-core-sdk-")));
+    const cache = path.join(sdk, "bin", "cache");
+    fs.mkdirSync(cache, { recursive: true });
+    try {
+      const on = { enabled: true, allowedDomains: [], writePaths: [cache] };
+      await expectCode(core.updateProject("demo", { sandbox: on }, agent), "forbidden");
+      await expectCode(core.updateProject("demo", { sandbox: on }, system), "forbidden");
+      const refusal = async (folder: string): Promise<string> => {
+        const error = await core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [], writePaths: [folder] } }, owner).then(
+          () => undefined,
+          (caught: unknown) => caught,
+        );
+        expect((error as ShipyardError).code).toBe("invalid");
+        return (error as ShipyardError).message;
+      };
+      expect(await refusal("~")).toMatch(/home folder or a folder above it.*writePaths/);
+      expect(await refusal("/usr")).toMatch(/system folder/);
+      expect(await refusal(path.join(sdk, "missing"))).toMatch(/not an existing folder/);
+      expect(await refusal(path.join(yardPath, ".state"))).toMatch(/holds the yard with the job worktrees/);
+      expect(await refusal(repoPath)).toMatch(/projects' checkouts/);
+      for (const bad of ["/x", [1], {}]) {
+        await expectCode(core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [], writePaths: bad as never } }, owner), "invalid");
+      }
+      expect((await core.getProject("demo")).sandbox).toBeUndefined();
+
+      const saved = await core.updateProject("demo", { sandbox: { ...on, writePaths: [` ${cache} `, sdk, cache, ""] } }, owner);
+      expect(saved.sandbox).toEqual({ enabled: true, allowedDomains: [], writePaths: [cache, sdk] });
+      expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).not.toContain("writeRefused");
+      expect((await core.updateProject("demo", { sandbox: { ...on, writePaths: [] } }, owner)).sandbox).toEqual({ enabled: true, allowedDomains: [] });
+    } finally {
+      fs.rmSync(sdk, { recursive: true, force: true });
+    }
+  });
+
   it("the scratch home's variables are reserved secret names", async () => {
     for (const name of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "GIT_CONFIG_GLOBAL", "NPM_CONFIG_CACHE"]) {
       await expectCode(core.setSecret("demo", { name, value: "x" }, owner), "invalid");
@@ -2433,6 +2468,8 @@ describe("automation", () => {
         sandboxedRunner: (settings) => ({
           run: async (command) => {
             homes.push(settings.home);
+            // The folders writePaths may not overlap reach the sandbox, set by the core, never stored.
+            expect(settings.writeRefused).toContain(yardPath);
             // Each call leaves a file where the next one looks.
             fs.writeFileSync(path.join(settings.home!, `${command}.txt`), command);
             return { command, ok: true, exitCode: 0, durationMs: 1, outputTail: fs.readdirSync(settings.home!).join(",") };

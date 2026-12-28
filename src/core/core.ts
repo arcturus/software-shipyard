@@ -13,7 +13,7 @@ import { SKILL_NAME, copySkill, findSkills, hashSkill, skillBody } from "./skill
 import { Yard, trimEnd } from "./store.js";
 import { chatInstructions } from "../jobs/chat.js";
 import { sniffImage } from "../jobs/github.js";
-import { SANDBOX_HOME_ROOT, readPathRefusal } from "../worker/sandbox.js";
+import { SANDBOX_HOME_ROOT, readPathRefusal, writePathRefusal } from "../worker/sandbox.js";
 import {
   PROOF_LIMITS,
   AUTOMATION_SETTINGS,
@@ -587,6 +587,12 @@ export class Core implements ShipyardCore {
       .map((id) => this.yard.readYaml<Project>("projects", id, "project.yaml"));
   }
 
+  /** The folders no `sandbox.writePaths` entry may overlap: the yard (with `.state/worktrees`), the checkouts folder and every project's checkout. */
+  private async sandboxWriteRefused(): Promise<string[]> {
+    const checkouts = (await this.listProjects()).flatMap((project) => (project.repo.path ? [project.repo.path] : []));
+    return [...new Set([this.yard.root, ...(this.checkoutsRoot ? [this.checkoutsRoot] : []), ...checkouts])];
+  }
+
   async getProject(projectId: string): Promise<Project> {
     return this.loadProject(projectId);
   }
@@ -698,7 +704,7 @@ export class Core implements ShipyardCore {
     const automation = input.automation !== undefined ? checkAutomation(input.automation) : undefined;
     const concurrency = input.concurrency !== undefined ? checkConcurrency(input.concurrency) : undefined;
     const schedule = input.schedule !== undefined ? checkSchedule(input.schedule) : undefined;
-    const sandbox = input.sandbox !== undefined ? checkSandbox(input.sandbox, this.yard.root) : undefined;
+    const sandbox = input.sandbox !== undefined ? checkSandbox(input.sandbox, this.yard.root, await this.sandboxWriteRefused()) : undefined;
     if (input.gettingStartedHidden !== undefined && typeof input.gettingStartedHidden !== "boolean") {
       throw new ShipyardError("invalid", "gettingStartedHidden must be true or false.");
     }
@@ -6875,7 +6881,8 @@ export class Core implements ShipyardCore {
       let outputDir: string | undefined;
       const ctx: JobContext = {
         job,
-        project,
+        // The folders writePaths may not overlap, checked again when the sandbox is built; never stored.
+        project: project.sandbox ? { ...project, sandbox: { ...project.sandbox, writeRefused: await this.sandboxWriteRefused() } } : project,
         ...((job.type === "build" || job.type === "revise") && "dir" in proofFrom ? { proofDir: proofFrom.dir } : {}),
         ...(sandboxHome ? { sandboxHome } : {}),
         allowedDomains: [...new Set([...shipyard.allowedDomains, ...(project.sandbox?.allowedDomains ?? [])])],
@@ -8405,11 +8412,12 @@ const SHIPYARD_FILE = "shipyard.yaml";
 /**
  * The sandbox setting: enabled, hosts that are exact names or a leading wildcard (no scheme, path,
  * port or bare `*`), localSockets as a boolean when given, and readPaths as folders that
- * `readPathRefusal` accepts against the real home and `yard`, kept as given (trimmed, without
- * duplicates; an empty list is no value). Missing means off.
+ * `readPathRefusal` accepts against the real home and `yard`, and writePaths as folders that
+ * `writePathRefusal` accepts against the real home and `writeRefused`, each kept as given (trimmed,
+ * without duplicates; an empty list is no value). Missing means off.
  */
-function checkSandbox(sandbox: unknown, yard: string): SandboxSettings {
-  const entry = sandbox as { enabled?: unknown; allowedDomains?: unknown; localSockets?: unknown; readPaths?: unknown } | null;
+function checkSandbox(sandbox: unknown, yard: string, writeRefused: readonly string[]): SandboxSettings {
+  const entry = sandbox as { enabled?: unknown; allowedDomains?: unknown; localSockets?: unknown; readPaths?: unknown; writePaths?: unknown } | null;
   if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") {
     throw new ShipyardError("invalid", "The sandbox setting needs enabled (true or false) and allowedDomains.");
   }
@@ -8425,11 +8433,21 @@ function checkSandbox(sandbox: unknown, yard: string): SandboxSettings {
     const checked = readPathRefusal(folder, os.homedir(), yard);
     if ("reason" in checked) throw new ShipyardError("invalid", `${checked.reason} It cannot be one of the sandbox's readPaths.`);
   }
+  const writePaths = entry.writePaths ?? [];
+  if (!Array.isArray(writePaths) || !writePaths.every((item) => typeof item === "string")) {
+    throw new ShipyardError("invalid", "The sandbox's writePaths must be a list of folders.");
+  }
+  const writable = [...new Set((writePaths as string[]).map((item) => item.trim()).filter(Boolean))];
+  for (const folder of writable) {
+    const checked = writePathRefusal(folder, os.homedir(), writeRefused);
+    if ("reason" in checked) throw new ShipyardError("invalid", `${checked.reason} It cannot be one of the sandbox's writePaths.`);
+  }
   return {
     enabled: entry.enabled,
     allowedDomains: checkDomains(entry.allowedDomains),
     ...(entry.localSockets !== undefined ? { localSockets: entry.localSockets } : {}),
     ...(folders.length > 0 ? { readPaths: folders } : {}),
+    ...(writable.length > 0 ? { writePaths: writable } : {}),
   };
 }
 

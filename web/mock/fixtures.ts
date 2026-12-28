@@ -330,7 +330,7 @@ export function seed(empty: boolean): MockState {
       mode: { storage: "overlay", access: "act" },
       build: { setup: ["npm ci"], checks: ["npm run typecheck", "npm test"] },
       automation: { acceptTier1Specs: { enabled: true, budgetUsd: 0 }, assumeInTier1: { enabled: true, budgetUsd: 0 } },
-      sandbox: { enabled: true, allowedDomains: ["registry.npmjs.org"], localSockets: true, readPaths: ["~/flutter"] },
+      sandbox: { enabled: true, allowedDomains: ["registry.npmjs.org"], localSockets: true, readPaths: ["~/flutter"], writePaths: ["/opt/flutter/bin/cache"] },
       entry: "relearn",
       createdAt: "2026-12-02T09:00:00.000Z",
       createdBy: OWNER,

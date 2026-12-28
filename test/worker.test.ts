@@ -27,11 +27,13 @@ import {
   SANDBOX_NPM_CACHE,
   SOCKET_DENY_READ,
   homeExports,
+  nodeInstallFolder,
   nodeReadPaths,
   readPathRefusal,
   sandboxEnv,
   sandboxSettings,
   sandboxUnavailable,
+  writePathRefusal,
 } from "../src/worker/sandbox.js";
 import { SANDBOX_CHECK_COMMAND, runSetupChecks, type SandboxProbe } from "../src/server/setup.js";
 
@@ -984,12 +986,87 @@ describe("sandboxed shell: options and gate", () => {
     rmSync(home, { recursive: true, force: true });
   });
 
+  it("adds accepted writePaths to allowWrite and allowRead, keeps the worktree's .git unwritable, and drops refused ones", () => {
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-home-")));
+    const sdk = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-sdk-")));
+    const yard = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-yard-")));
+    mkdirSync(path.join(home, "flutter", "bin", "cache"), { recursive: true });
+    try {
+      const settings = sandboxSettings(root, { ...on, writePaths: [sdk, "~/flutter/bin/cache", "/usr", yard, "~/.ssh"], writeRefused: [yard] }, home);
+      expect(settings.filesystem.allowWrite).toEqual([root, "/tmp", sdk, path.join(home, "flutter", "bin", "cache")]);
+      expect(settings.filesystem.allowRead).toEqual(expect.arrayContaining([sdk, path.join(home, "flutter", "bin", "cache")]));
+      expect(settings.filesystem.allowRead).not.toContain(yard);
+      expect(settings.filesystem.denyWrite).toEqual([path.join(root, ".git")]);
+      expect(runtimeConfig(settings).filesystem.denyWrite).toEqual([path.join(root, ".git")]);
+    } finally {
+      for (const dir of [home, sdk, yard]) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses as writePaths what readPaths refuses, /, system folders, missing folders, the yard, the checkouts, the kit and Node, each with the reason", () => {
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-home-")));
+    const yard = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-yard-")));
+    const checkouts = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-checkouts-")));
+    const sdk = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-sdk-")));
+    mkdirSync(path.join(yard, ".state", "worktrees", "demo"), { recursive: true });
+    mkdirSync(path.join(checkouts, "demo"), { recursive: true });
+    mkdirSync(path.join(home, ".ssh"));
+    const refused = (entry: string) => {
+      const result = writePathRefusal(entry, home, [yard, checkouts]);
+      return "reason" in result ? result.reason : undefined;
+    };
+    try {
+      expect(refused("~")).toMatch(/home folder or a folder above it/);
+      expect(refused("~/.ssh")).toMatch(/overlaps ~\/\.ssh: it holds SSH keys/);
+      expect(refused("relative")).toMatch(/not an absolute folder/);
+      expect(refused("/")).toMatch(/home folder or a folder above it/);
+      for (const folder of ["/usr", "/usr/lib", "/usr/local", "/bin", "/etc", "/var/lib", "/private/tmp/x", "/System/Library", "/Library/Caches", "/proc/1", "/sys", "/dev"]) {
+        expect(refused(folder)).toMatch(/is a system folder, or inside one/);
+      }
+      expect(refused(path.join(sdk, "missing"))).toBe(`"${path.join(sdk, "missing")}" is not an existing folder.`);
+      writeFileSync(path.join(sdk, "file"), "x");
+      expect(refused(path.join(sdk, "file"))).toMatch(/is not an existing folder/);
+      expect(refused(path.join(checkouts, "demo"))).toMatch(/overlaps .*checkouts/);
+      expect(refused(checkouts)).toMatch(/overlaps .*checkouts/);
+      expect(refused(path.join(yard, ".state", "worktrees", "demo"))).toMatch(/holds the yard with the job worktrees/);
+      expect(refused(process.cwd())).toMatch(/overlaps the shipyard's own folder/);
+      expect(refused(path.join(process.cwd(), "src"))).toMatch(/overlaps the shipyard's own folder/);
+      const node = nodeInstallFolder();
+      if (!node.startsWith("/usr/") || node.startsWith("/usr/local/")) expect(refused(node)).toMatch(/overlaps the Node installation/);
+      // Node in a prefix shared with other software refuses only its own folders there.
+      const usrLocal = writePathRefusal(sdk, home, [], "/usr/local/bin/node");
+      expect(usrLocal).toEqual({ path: sdk });
+      expect(writePathRefusal(sdk, home, [], path.join(sdk, "bin", "node"))).toEqual({ reason: `"${sdk}" overlaps the Node installation the shipyard runs on (${sdk}).` });
+      expect(writePathRefusal("/tmp/does-not-matter-x", home, [])).toEqual({ reason: `"/tmp/does-not-matter-x" is not an existing folder.` });
+      expect(writePathRefusal(` ${sdk} `, home, [yard, checkouts])).toEqual({ path: sdk });
+    } finally {
+      for (const dir of [home, yard, checkouts, sdk]) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("hints at the writePaths setting when a write outside the worktree, /tmp and the scratch home is refused", () => {
+    const flutter = [
+      "/opt/homebrew/Caskroom/flutter/3.32.4/flutter/bin/internal/update_engine_version.sh: line 71: /opt/homebrew/Caskroom/flutter/3.32.4/flutter/bin/cache/engine.stamp.tmp.19203: Operation not permitted",
+      "/opt/homebrew/Caskroom/flutter/3.32.4/flutter/bin/internal/update_engine_version.sh: line 78: /opt/homebrew/Caskroom/flutter/3.32.4/flutter/bin/cache/engine.realm: Operation not permitted",
+    ].join("\n");
+    const hint = toolchainHint(1, flutter, "/Users/ana", "/Users/ana/yard/.state/worktrees/demo/w-1", "/tmp/shipyard-home/job-1");
+    expect(hint).toContain("sandbox.writePaths");
+    expect(hint).not.toContain("sandbox.readPaths");
+    const inside = "EACCES: permission denied, open '/work/w-1/out.txt'\nmkdir /tmp/x: permission denied\nopen /tmp/shipyard-home/job-1/.cache: EPERM";
+    expect(toolchainHint(1, inside, "/home/ana", "/work/w-1", "/tmp/shipyard-home/job-1")).toBeUndefined();
+    const underHome = toolchainHint(1, "open /home/ana/go/pkg: permission denied\n", "/home/ana", "/work/w-1");
+    expect(underHome).toContain("sandbox.readPaths");
+    expect(underHome).toContain("sandbox.writePaths");
+    expect(toolchainHint(127, "sh: 1: flutter: not found\n", "/home/ana", "/work/w-1")).not.toContain("sandbox.writePaths");
+    expect(toolchainHint(1, "/usr/bin/bash: line 2: /srv/sdk/cache/x: Read-only file system\n", "/home/ana", "/work/w-1")).toContain("sandbox.writePaths");
+  });
+
   it("hints at the readPaths setting when a command is not found or denied under the real home, and only then", () => {
     expect(toolchainHint(127, "sh: 1: flutter: not found\n", "/home/ana")).toContain("sandbox.readPaths");
     expect(toolchainHint(1, "bash: cargo: command not found\n", "/home/ana")).toContain("Extra folders the sandbox may read");
     expect(toolchainHint(128, "fatal: unable to access '/Users/ana/.gitconfig': Operation not permitted\n", "/Users/ana")).toContain("sandbox.readPaths");
     expect(toolchainHint(1, "open /home/ana/go/pkg: permission denied\n", "/home/ana")).toContain("sandbox.readPaths");
-    expect(toolchainHint(1, "open /srv/data: permission denied\n", "/home/ana")).toBeUndefined();
+    expect(toolchainHint(1, "open /srv/data: permission denied\n", "/home/ana")).not.toContain("sandbox.readPaths");
     expect(toolchainHint(1, "1 test failed\n", "/home/ana")).toBeUndefined();
   });
 
@@ -2112,6 +2189,49 @@ describe.skipIf(!process.env["SHIPYARD_SANDBOX_SMOKE"])("sandboxed runner: setup
         expect((await runner.run(`cat ${path.join(base, "tool.txt")}`, dir, opts())).outputTail).toBe("tool\n");
         await runner.run(`echo x > ${path.join(base, "planted.txt")}`, dir, opts());
         expect(existsSync(path.join(base, "planted.txt"))).toBe(false);
+      } finally {
+        rmSync(base, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    300_000,
+  );
+
+  // A folder outside the home folder and /tmp this process can create. Not /dev/shm: the runtime mounts a fresh /dev and skips /dev paths.
+  const writeBase = (): string | undefined => {
+    const bases = [process.env["SHIPYARD_SANDBOX_WRITE_BASE"], `/run/user/${process.getuid?.() ?? ""}`, "/srv", "/mnt", "/opt"];
+    for (const base of bases) {
+      if (!base) continue;
+      try {
+        const made = realpathSync(mkdtempSync(path.join(base, "shipyard-runner-write-")));
+        if (!made.startsWith(`${realpathSync(homedir())}/`) && !made.startsWith("/tmp/")) return made;
+        rmSync(made, { recursive: true, force: true });
+      } catch {
+        // Not writable here: try the next.
+      }
+    }
+    return undefined;
+  };
+  it(
+    "writes in a listed folder outside the home folder and /tmp, and not in an unlisted folder next to it",
+    async (context) => {
+      const base = writeBase();
+      if (!base) return context.skip();
+      const listed = path.join(base, "listed");
+      const unlisted = path.join(base, "unlisted");
+      mkdirSync(listed);
+      mkdirSync(unlisted);
+      const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-runner-cwd-")));
+      const runner = createSandboxedRunner({ enabled: true, allowedDomains: [], writePaths: [listed] });
+      try {
+        const wrote = await runner.run(`echo x > ${path.join(listed, "stamp.txt")}`, dir, opts());
+        expect(wrote.outputTail).toBe("");
+        expect(wrote.ok).toBe(true);
+        expect(readFileSync(path.join(listed, "stamp.txt"), "utf8")).toBe("x\n");
+        const refused = await runner.run(`echo x > ${path.join(unlisted, "stamp.txt")}`, dir, opts());
+        expect(refused.ok).toBe(false);
+        expect(existsSync(path.join(unlisted, "stamp.txt"))).toBe(false);
+        expect(refused.outputTail).toContain("sandbox.writePaths");
       } finally {
         rmSync(base, { recursive: true, force: true });
         rmSync(dir, { recursive: true, force: true });
