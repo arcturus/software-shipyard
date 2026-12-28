@@ -115,7 +115,7 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
     setBusy(true);
     setError(undefined);
     try {
-      let policy =
+      const saved =
         change.action === "create"
           ? await api.createArea(project.id, { id: change.id, name: change.name, description: change.description, paths: change.paths, tier: change.tier ?? 0 })
           : change.action === "edit"
@@ -123,9 +123,10 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
             : change.action === "split"
               ? await api.splitArea(project.id, change.fromAreaId, { id: change.id, name: change.name, description: change.description, paths: change.paths, tier: change.tier })
               : await api.deleteArea(project.id, change.id);
+      // Show the saved edit even if the tier call below fails: the two calls are not atomic.
+      setAreas(saved.codeAreas);
       // Recorded as a tier item the owner proposed and accepted, as on the Agents tab.
-      if (tierEdit) policy = await api.setAreaTier(project.id, change.id, { to: tierEdit.to });
-      setAreas(policy.codeAreas);
+      if (tierEdit) setAreas((await api.setAreaTier(project.id, change.id, { to: tierEdit.to })).codeAreas);
       open(undefined);
       setMessage("Saved. The change is in the activity log.");
       onChanged();
@@ -290,13 +291,14 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
               <Note tone="warn" role="alert">
                 <p>
                   <strong>
-                    {tierEdit
-                      ? `Every file in this area moves from tier ${tierEdit.from} to tier ${tierEdit.to}.`
-                      : current!.reason
+                    {tierEdit ? `Every file in this area moves from tier ${tierEdit.from} to tier ${tierEdit.to}. ` : null}
+                    {current!.reason
                       ? "Without a checkout the files cannot be listed, so this change may move files to another tier."
                       : current!.looser > 0
                         ? `${current!.looser} file${current!.looser === 1 ? "" : "s"} would be governed by a lower tier: agents get more freedom there.`
-                        : `${current!.tierChanges} file${current!.tierChanges === 1 ? "" : "s"} would change tier.`}
+                        : current!.tierChanges > 0
+                          ? `${current!.tierChanges} file${current!.tierChanges === 1 ? "" : "s"} would change tier.`
+                          : null}
                   </strong>
                 </p>
                 <p>The new tiers take effect as soon as you save, for the next builds.</p>
