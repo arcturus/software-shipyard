@@ -155,7 +155,7 @@ async function streamChat(projectId: string, input: { message: string }, onEvent
   }
 }
 
-/** A work item's stored image as an object URL for an <img>: the API needs the owner token, which an <img> cannot send. */
+/** A file of the API (a stored image, a kept output) as an object URL: the API needs the owner token, which an <img> or a link cannot send. */
 async function imageUrl(path: string): Promise<string> {
   const token = getToken();
   if (!token) {
@@ -288,6 +288,9 @@ export const api = {
       `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/drop`,
       input,
     ).then((r) => r.item),
+  /** Owner only: deletes the local branch of the work item's last failed build, and its record. */
+  removeFailedBuild: (projectId: string, workItemId: string) =>
+    request<{ item: WorkItem }>("DELETE", `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/failed-build`).then((r) => r.item),
   /** Owner only: what restoring a dropped work item would give back, and the issue's state now. */
   restorePreview: (projectId: string, workItemId: string) =>
     request<RestorePreview>("GET", `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/restore`),
@@ -419,6 +422,8 @@ export const api = {
   /** Stops the policy pass that was to follow this map pass. */
   cancelChain: (jobId: string) =>
     request<{ job: Job }>("POST", `/api/jobs/${enc(jobId)}/cancel-chain`).then((r) => r.job),
+  /** An object URL for the whole output of one of the job's failed commands (`job.outputs[index]`); revoke it when done. */
+  jobOutputUrl: (jobId: string, index: number) => imageUrl(`/api/jobs/${enc(jobId)}/outputs/${index}`),
   /** One page of the job's agent transcript, or why there is none. */
   getJobTranscript: (jobId: string, page: { offset?: number; limit?: number } = {}) =>
     request<{ transcript: JobTranscript }>("GET", `/api/jobs/${enc(jobId)}/transcript${query(page)}`).then(

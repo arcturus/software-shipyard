@@ -157,6 +157,15 @@ const SANDBOX_SYSTEM_PROMPT = WRITE_SYSTEM_PROMPT.replace(
   ].join("\n"),
 );
 
+/** A write prompt that, for a task with extra read roots, also names them as readable (never writable). */
+function writeSystemPrompt(prompt: string, task: WorkerTask): string {
+  if (!task.readRoots?.length) return prompt;
+  return prompt.replace(
+    "You can read and search files inside the working directory,",
+    "You can read and search files inside the working directory and the other directories your instructions name (only read them),",
+  );
+}
+
 /** True for a glob that is absolute, starts from the home directory, or climbs with a `..` segment. */
 function escapes(pattern: string): boolean {
   if (path.isAbsolute(pattern) || path.win32.isAbsolute(pattern) || pattern.startsWith("~")) return true;
@@ -372,7 +381,8 @@ function sandboxOf(task: WorkerTask): SandboxSettings | undefined {
 /**
  * The SDK options for a task. `root` is the task's working directory as a real path.
  * A read-only task gets no tool server, unless it has `fetch`: then the `shipyard` server with `fetch_url`.
- * A write task gets the `shipyard` server with the delete tool. `readRoots` and `fetch` count for read-only tasks only.
+ * A write task gets the `shipyard` server with the delete tool. `fetch` counts for read-only tasks only;
+ * a write task's `readRoots` reach its reads only, never its writes (`checkWritePath` stays inside `root`).
  * A task with `skills` gets the staged folder as a local plugin (no MCP discovery), the Skill tool for exactly
  * those skills, the folder as a read root, and a `PreSkillShellCommand` hook that refuses every command.
  */
@@ -388,7 +398,11 @@ export function claudeOptions(task: WorkerTask, root: string, abortController: A
     cwd: root,
     abortController,
     systemPrompt: skillsPrompt(
-      sandbox ? SANDBOX_SYSTEM_PROMPT : writing ? WRITE_SYSTEM_PROMPT : task.session ? CHAT_SYSTEM_PROMPT : readOnlySystemPrompt(task),
+      writing
+        ? writeSystemPrompt(sandbox ? SANDBOX_SYSTEM_PROMPT : WRITE_SYSTEM_PROMPT, task)
+        : task.session
+          ? CHAT_SYSTEM_PROMPT
+          : readOnlySystemPrompt(task),
       skills,
       sandbox !== undefined,
     ),
@@ -425,7 +439,7 @@ export function claudeOptions(task: WorkerTask, root: string, abortController: A
     // before every file write and every tool server call, so no write or deletion happens without passing `writeGate`.
     permissionMode: "default",
     canUseTool: writing
-      ? writeGate(root, task.writeGuard, sandbox !== undefined, task.readFiles, skillRoots, skillNames, sandbox?.home)
+      ? writeGate(root, task.writeGuard, sandbox !== undefined, task.readFiles, [...(task.readRoots ?? []), ...skillRoots], skillNames, sandbox?.home)
       : readOnlyGate(root, task.readFiles, [...(task.readRoots ?? []), ...skillRoots], fetch !== undefined, skillNames),
     // The shell's commands run in the SDK's sandbox (see `sandboxSettings`), with no secrets in their environment
     // except the project's own (`sandbox.env`), which only build and revise jobs set.

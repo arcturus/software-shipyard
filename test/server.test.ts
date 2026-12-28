@@ -463,6 +463,27 @@ describe("jobs", () => {
     expect((await call("GET", "/api/jobs/ghost/transcript")).status).toBe(404);
   });
 
+  it("serves a job's kept output as a text file to download, to the owner only", async () => {
+    const job = core.jobs.find((one) => one.id === "job-demo")!;
+    job.outputs = [
+      { command: "npm test", file: "job-demo.output-1.txt" },
+      { command: "npm run lint", file: "job-demo.output-2.txt" },
+    ];
+    core.outputs.set("job-demo.output-1.txt", "[E] the error\nnoise\n");
+    const url = "/api/jobs/job-demo/outputs/0";
+    expect((await call("GET", url, undefined, MANAGER_TOKEN)).status).toBe(401);
+    const res = await call("GET", url);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(res.headers.get("content-disposition")).toBe('attachment; filename="job-demo.output-1.txt"');
+    expect(await res.text()).toBe("[E] the error\nnoise\n");
+    expect(lastCall("getJobOutput")!.args).toEqual(["job-demo", 0]);
+    // Removed by the retention limit, no such entry, or not a number.
+    expect((await call("GET", "/api/jobs/job-demo/outputs/1")).status).toBe(404);
+    expect((await call("GET", "/api/jobs/job-demo/outputs/7")).status).toBe(404);
+    expect((await call("GET", "/api/jobs/job-demo/outputs/x")).status).toBe(404);
+  });
+
   it("tells an older job from one whose transcript was removed", async () => {
     const older = await (await call("GET", "/api/jobs/job-ship/transcript")).json();
     expect(older.transcript).toEqual({ available: false, reason: "not-recorded" });
@@ -900,6 +921,24 @@ describe("policy pass, work items and Shape", () => {
     expect((await res.json()).item.status).toBe("dropped");
     expect(lastCall("dropWorkItem")!.args).toEqual(["demo", "w-issue", { reason: "Duplicate of #9." }, OWNER]);
     expect((await call("POST", "/api/projects/demo/work/w-done/drop", { reason: "r" })).status).toBe(409);
+  });
+
+  it("removes a failed build's branch, as the owner only", async () => {
+    const url = "/api/projects/demo/work/w-issue/failed-build";
+    expect((await call("DELETE", url)).status).toBe(409);
+    core.work.find((w) => w.id === "w-issue")!.failedBuild = {
+      branch: "shipyard/w-issue-failed",
+      commit: "abc",
+      command: "npm test",
+      excerpt: "[E] x",
+      jobId: "job-demo",
+      at: NOW,
+    };
+    expect((await call("DELETE", url, undefined, MANAGER_TOKEN)).status).toBe(401);
+    const res = await call("DELETE", url);
+    expect(res.status).toBe(200);
+    expect((await res.json()).item.failedBuild).toBeUndefined();
+    expect(lastCall("removeFailedBuild")!.args).toEqual(["demo", "w-issue", OWNER]);
   });
 
   it("starts, edits, accepts and skips an incident review as the owner only", async () => {

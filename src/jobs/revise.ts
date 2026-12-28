@@ -484,7 +484,7 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
       const sandbox = sandboxOf(ctx.project, ctx.allowedDomains, ctx.secrets, ctx.sandboxHome);
       if (sandbox?.env) ctx.log(`The agent's commands get the project's secrets: ${Object.keys(sandbox.env).join(", ")}`);
 
-      const runAgent = async (text: string, repairRound?: number): Promise<ReviseOutput> => {
+      const runAgent = async (text: string, repairRound?: number, readRoots?: string[]): Promise<ReviseOutput> => {
         const { output } = await runWorkerTask(ctx, {
           instructions: text,
           cwd: workspace.path,
@@ -497,6 +497,7 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
           ...(sandbox ? { sandbox } : {}),
           ...(repairRound ? { repairRound } : {}),
           readFiles: images.map((image) => image.path),
+          ...(readRoots?.length ? { readRoots } : {}),
           ...(skills ? { skills } : {}),
         });
         return output;

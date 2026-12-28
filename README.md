@@ -101,6 +101,7 @@ Tightening a tier needs no approval and applies at once. Loosening one always ne
 **From spec to merge**
 
 - A build agent works on its own branch in a separate git worktree.
+- When a build fails its checks, open the job's page: the whole output of every failed setup or check command is there to open or download. If the checks still fail after the two repair rounds, the work item page shows the failing part of the output and the agent's commits, kept on a local branch `shipyard/<work item>-failed` that is never pushed.
 - A second agent reviews every change without seeing the builder's account. The shipyard, not the reviewer, decides whether a review passed.
 - Up to three rounds of revise and review, then a wait for the checks GitHub runs on the pull request. Failed checks go back to be fixed with their logs.
 - One to four jobs at a time per project, with merges one at a time.

@@ -1421,6 +1421,11 @@ function createApi(state: MockState) {
           const diff = state.diffs[w.id] ?? (change.itemId ? state.diffs[change.itemId] : undefined);
           return [200, diff === undefined ? { diff: "", truncated: false, available: false } : { diff, truncated: false, available: true }];
         }
+        if (e === "failed-build" && method === "DELETE") {
+          if (!w.failedBuild) throw new HttpError(409, "conflict", "This work item has no failed build to remove.");
+          delete w.failedBuild;
+          return [200, { item: w }];
+        }
         if (e === "drop" && method === "POST") {
           const reason = ((body ?? {}) as { reason?: string }).reason?.trim();
           if (!reason) throw new HttpError(400, "invalid", "A reason is needed to drop a work item.");
@@ -1662,6 +1667,11 @@ function createApi(state: MockState) {
         });
         return [200, { job: j, items }];
       }
+      if (method === "GET" && c === "outputs" && d) {
+        const output = j.outputs?.[Number(d)];
+        if (!output) throw notFound(`Output ${d} of job “${j.id}”`);
+        return [200, new MockText(`$ ${output.command}\n${"console noise\n".repeat(40)} FAIL  src/search/isbn.test.ts\nAssertionError: expected [] to have a length of 1\n`, output.file)];
+      }
       if (method === "GET" && c === "transcript") {
         const offset = Math.max(0, Number(q.get("offset") ?? 0) || 0);
         const limit = Math.min(500, Math.max(1, Number(q.get("limit") ?? 200) || 200));
@@ -1735,6 +1745,14 @@ function readBody(req: IncomingMessage): Promise<unknown> {
   });
 }
 
+/** A kept command output, served as a text file as the server does. */
+class MockText {
+  constructor(
+    readonly text: string,
+    readonly file: string,
+  ) {}
+}
+
 /** The answer to a chat message: a turn's events, which the handler writes as server-sent events. */
 class MockStream {
   constructor(public readonly listen: (listener: (event: ChatEvent) => void) => void) {}
@@ -1768,6 +1786,12 @@ export function mockApi(): Plugin {
         }
         const body = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE" ? await readBody(req) : undefined;
         const [status, result] = route(req.method ?? "GET", new URL(req.url!, "http://mock"), body);
+        if (result instanceof MockText) {
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "text/plain; charset=utf-8");
+          res.setHeader("Content-Disposition", `attachment; filename="${result.file}"`);
+          return void res.end(result.text);
+        }
         if (result instanceof MockStream) {
           // A chat turn: server-sent events until it is done. Closing the page only stops the writing.
           res.statusCode = 200;

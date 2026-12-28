@@ -19,6 +19,7 @@ import {
   reviewsOf,
 } from "../components/change";
 import { IncidentPanel, StartIncidentReview } from "../components/incident";
+import { KeptOutputButtons } from "../components/output";
 import { ChangePipeline } from "../components/pipeline";
 import {
   ActorText,
@@ -221,6 +222,8 @@ export function WorkItemPage() {
           </p>
         </section>
       ) : null}
+
+      {item.failedBuild && !closed ? <FailedBuildPanel item={item} jobs={itemJobs} onRemoved={reload} /> : null}
 
       <AutomationNote waiting={work.data.autoStart} jobs={itemJobs} activeJob={activeJob} />
 
@@ -1101,7 +1104,11 @@ function NextStepBuild({
       {lastBuildJob && (lastBuildJob.status === "failed" || lastBuildJob.status === "cancelled") ? (
         <Note tone="error">
           The last build {lastBuildJob.status === "failed" ? "failed" : "was cancelled"}
-          {item.keptBranch ? ". The kept branch stays." : ", and its branch was removed."}{" "}
+          {item.keptBranch
+            ? ". The kept branch stays."
+            : item.failedBuild?.jobId === lastBuildJob.id
+              ? ": its checks still failed, and its branch is kept, local only, as shown above."
+              : ", and its branch was removed."}{" "}
           <Link to={`/projects/${lastBuildJob.projectId}/jobs/${lastBuildJob.id}`}>See what happened</Link>.
         </Note>
       ) : null}
@@ -1386,6 +1393,74 @@ function ReshapeForm({ item, onStarted }: { item: WorkItem; onStarted: () => voi
           {busy ? "Starting…" : "Reshape"}
         </Button>
       </form>
+    </section>
+  );
+}
+
+/**
+ * The last build failed its checks after its repair rounds: the command, the part of its output where
+ * it fails, the kept local branch and commit, the whole output, and a way for the owner to remove the branch.
+ */
+function FailedBuildPanel({ item, jobs, onRemoved }: { item: WorkItem; jobs: Job[]; onRemoved: () => void }) {
+  const failed = item.failedBuild!;
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | undefined>(undefined);
+  const job = jobs.find((j) => j.id === failed.jobId);
+  const outputIndex = failed.outputFile ? (job?.outputs ?? []).findIndex((o) => o.file === failed.outputFile) : -1;
+
+  async function remove() {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api.removeFailedBuild(item.projectId, item.id);
+      onRemoved();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+      setConfirm(false);
+    }
+  }
+
+  return (
+    <section className="panel kept-branch" aria-labelledby="failed-build">
+      <h3 id="failed-build">The last build failed its checks</h3>
+      <p>
+        <code>{failed.command}</code> still failed after the repair rounds of{" "}
+        <Link to={`/projects/${item.projectId}/jobs/${failed.jobId}`}>its build</Link> ({formatDateTime(failed.at)}). The agent's commits are kept on
+        the local branch <code>{failed.branch}</code> at commit <code title={failed.commit}>{shortCommit(failed.commit)}</code>, so you can look at
+        the code and run its checks. It is never pushed.
+      </p>
+      <pre className="check-output" aria-label="Where the check fails">{failed.excerpt}</pre>
+      {outputIndex >= 0 ? (
+        <KeptOutputButtons jobId={failed.jobId} index={outputIndex} file={failed.outputFile!} />
+      ) : failed.outputFile ? (
+        <p className="muted">
+          The whole output is on <Link to={`/projects/${item.projectId}/jobs/${failed.jobId}`}>the job's page</Link>.
+        </p>
+      ) : null}
+      <p className="muted">
+        The next build is told what failed and starts again from the default branch. This branch is removed when a later build proposes a change, or
+        when the work item is dropped.
+      </p>
+      <Group gap="xs">
+        {confirm ? (
+          <>
+            <Button size="xs" color="danger" onClick={() => void remove()} disabled={busy}>
+              {busy ? "Removing…" : `Delete ${failed.branch}`}
+            </Button>
+            <Button size="xs" variant="default" onClick={() => setConfirm(false)} disabled={busy}>
+              Keep it
+            </Button>
+          </>
+        ) : (
+          <Button size="xs" variant="outline" color="danger" onClick={() => setConfirm(true)}>
+            Remove the failed branch
+          </Button>
+        )}
+      </Group>
+      {error ? <ErrorNote error={error} /> : null}
     </section>
   );
 }

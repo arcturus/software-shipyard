@@ -16,8 +16,89 @@ export interface CommandRunner {
 /** Each command gets ten minutes. */
 export const COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
 
-/** How much of a command's output is kept: the end, where failures are reported. */
+/** How much of a command's output is kept as the short view: the end, where failures are reported. */
 export const OUTPUT_TAIL_CHARS = 4000;
+
+/** How much of a command's whole output is kept (`CheckResult.output`); past it, the middle is cut. */
+export const OUTPUT_KEEP_CHARS = 5 * 1024 * 1024;
+
+/**
+ * Collects a command's whole output up to `limit` characters. Past it, the first and last
+ * `limit / 2` are kept, with a line between them saying how much was cut.
+ */
+export function createOutputBuffer(limit = OUTPUT_KEEP_CHARS): { add(text: string): void; text(): string } {
+  const half = Math.floor(limit / 2);
+  let head = "";
+  let rest: string[] = [];
+  let restLength = 0;
+  let total = 0;
+  return {
+    add(text) {
+      total += text.length;
+      if (head.length < half) {
+        const take = half - head.length;
+        head += text.slice(0, take);
+        text = text.slice(take);
+      }
+      if (!text) return;
+      rest.push(text);
+      restLength += text.length;
+      // Drop whole chunks that are no longer needed for the last `half` characters.
+      while (rest.length > 1 && restLength - rest[0]!.length >= half) restLength -= rest.shift()!.length;
+    },
+    text() {
+      if (total <= limit) return head + rest.join("");
+      const tail = rest.join("").slice(-half);
+      const cut = total - head.length - tail.length;
+      return `${head}${head.endsWith("\n") ? "" : "\n"}[... ${cut.toLocaleString("en-US")} characters cut from the middle of the output ...]\n${tail}`;
+    },
+  };
+}
+
+/** Lines that usually mark where a test or command fails. A simple rule, not a parser per runner. */
+const FAILURE_MARK = /\[E\]|\bfail(?:s|ed|ure|ing)?\b|error|exception|\bexpected\b|assert|✗|×|✘/i;
+/** How much of the output the failure part may take, and the lines kept around each mark. */
+export const EXCERPT_CHARS = 6000;
+const EXCERPT_BEFORE = 2;
+const EXCERPT_AFTER = 12;
+const EXCERPT_MARKS = 10;
+const EXCERPT_LINE_CHARS = 500;
+
+/**
+ * The part of a command's output where things fail: the lines around the first matches of common
+ * failure marks (`[E]`, FAIL, Error, Exception, expected, a failed assertion, ✗, ×), up to
+ * `EXCERPT_CHARS` in all, then the last `OUTPUT_TAIL_CHARS` characters. An output no longer than
+ * the tail, or with no mark, is returned as its tail alone.
+ */
+export function failureExcerpt(output: string): string {
+  const tail = output.slice(-OUTPUT_TAIL_CHARS);
+  if (output.length <= OUTPUT_TAIL_CHARS) return output;
+  const lines = output.split("\n");
+  const windows: [number, number][] = [];
+  for (let index = 0; index < lines.length && windows.length < EXCERPT_MARKS; index++) {
+    if (!FAILURE_MARK.test(lines[index]!)) continue;
+    const from = Math.max(0, index - EXCERPT_BEFORE);
+    const to = Math.min(lines.length, index + EXCERPT_AFTER + 1);
+    const last = windows.at(-1);
+    if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+    else windows.push([from, to]);
+    index = to - 1;
+  }
+  if (windows.length === 0) return tail;
+  const parts: string[] = [];
+  let used = 0;
+  for (const [from, to] of windows) {
+    const lineText = lines.slice(from, to).map((line) => (line.length > EXCERPT_LINE_CHARS ? `${line.slice(0, EXCERPT_LINE_CHARS)} [...]` : line));
+    const block = (from > 0 ? "[...]\n" : "") + lineText.join("\n");
+    if (used + block.length > EXCERPT_CHARS) {
+      if (parts.length === 0) parts.push(block.slice(0, EXCERPT_CHARS));
+      break;
+    }
+    parts.push(block);
+    used += block.length;
+  }
+  return ["Where it fails (the lines around the first failure marks):", parts.join("\n"), "", "The end of the output:", tail].join("\n");
+}
 
 /**
  * Runs `sh -c <command>` in `cwd`. The command leads its own process group, and
@@ -30,7 +111,8 @@ export function createShellRunner(): CommandRunner {
 
 /**
  * Runs `sh -c <shellCommand>` and reports it as `command`. `env` replaces the process's environment
- * when set; `annotate` may add to the output before its tail is cut.
+ * when set; `annotate` may add to the output before its tail is cut. The whole output, cut in the
+ * middle past `OUTPUT_KEEP_CHARS`, is `output`; its end is `outputTail`.
  */
 function runProcess(
   command: string,
@@ -42,7 +124,7 @@ function runProcess(
 ): Promise<CheckResult> {
   return new Promise<CheckResult>((resolve) => {
     const started = Date.now();
-    let tail = "";
+    const buffer = createOutputBuffer();
     let note = "";
     let settled = false;
 
@@ -51,12 +133,13 @@ function runProcess(
       settled = true;
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
-      const outputTail = annotate(tail + (note ? `${tail && !tail.endsWith("\n") ? "\n" : ""}${note}\n` : "")).slice(-OUTPUT_TAIL_CHARS);
-      resolve({ command, ok: exitCode === 0 && !note, exitCode, durationMs: Date.now() - started, outputTail });
+      const text = buffer.text();
+      const output = annotate(text + (note ? `${text && !text.endsWith("\n") ? "\n" : ""}${note}\n` : ""));
+      resolve({ command, ok: exitCode === 0 && !note, exitCode, durationMs: Date.now() - started, outputTail: output.slice(-OUTPUT_TAIL_CHARS), output });
     };
 
     if (signal.aborted) {
-      resolve({ command, ok: false, exitCode: null, durationMs: 0, outputTail: "Cancelled before it started.\n" });
+      resolve({ command, ok: false, exitCode: null, durationMs: 0, outputTail: "Cancelled before it started.\n", output: "Cancelled before it started.\n" });
       return;
     }
 
@@ -69,9 +152,7 @@ function runProcess(
         // The group is already gone.
       }
     };
-    const onData = (chunk: Buffer) => {
-      tail = (tail + chunk.toString("utf8")).slice(-OUTPUT_TAIL_CHARS);
-    };
+    const onData = (chunk: Buffer) => buffer.add(chunk.toString("utf8"));
     const onAbort = () => {
       note = "Cancelled.";
       killGroup();
@@ -120,7 +201,7 @@ async function runSandboxed(
   settings: SandboxSettings,
 ): Promise<CheckResult> {
   if (options.signal.aborted) {
-    return { command, ok: false, exitCode: null, durationMs: 0, outputTail: "Cancelled before it started.\n", sandboxed: true };
+    return { command, ok: false, exitCode: null, durationMs: 0, outputTail: "Cancelled before it started.\n", output: "Cancelled before it started.\n", sandboxed: true };
   }
   const started = Date.now();
   try {
@@ -135,18 +216,13 @@ async function runSandboxed(
       SandboxManager.annotateStderrWithSandboxFailures(commandId, output),
     );
     const hint = result.ok ? undefined : toolchainHint(result.exitCode, result.outputTail);
-    const outputTail = hint ? `${result.outputTail}${result.outputTail && !result.outputTail.endsWith("\n") ? "\n" : ""}${hint}\n`.slice(-OUTPUT_TAIL_CHARS) : result.outputTail;
-    return { ...result, outputTail, sandboxed: true };
+    const output = result.output ?? result.outputTail;
+    const withHint = hint ? `${output}${output && !output.endsWith("\n") ? "\n" : ""}${hint}\n` : output;
+    return { ...result, outputTail: withHint.slice(-OUTPUT_TAIL_CHARS), output: withHint, sandboxed: true };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return {
-      command,
-      ok: false,
-      exitCode: null,
-      durationMs: Date.now() - started,
-      outputTail: `The sandbox could not start, so the command was not run: ${message}\n`.slice(-OUTPUT_TAIL_CHARS),
-      sandboxed: true,
-    };
+    const output = `The sandbox could not start, so the command was not run: ${message}\n`;
+    return { command, ok: false, exitCode: null, durationMs: Date.now() - started, outputTail: output.slice(-OUTPUT_TAIL_CHARS), output, sandboxed: true };
   } finally {
     await SandboxManager.reset().catch(() => undefined);
   }

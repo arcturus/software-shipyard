@@ -51,6 +51,8 @@ import {
   NoAttachError,
   proofByCriterion,
   redactSecrets,
+  ChecksFailedError,
+  type JobOutputText,
   ShipyardError,
   TEXT_LIMITS,
   TooLongError,
@@ -2563,6 +2565,10 @@ export class Core implements ShipyardCore {
   ): Promise<void> {
     const { keptBranch } = leftovers;
     if (leftovers.hadWorkspace) await this.removeWorkspace(this.loadProject(projectId), item.id);
+    if (item.failedBuild) {
+      await this.removeFailedBranch(this.loadProject(projectId), item, actor, event);
+      await this.yard.commit(`work.failed-branch-removed ${projectId}/${item.id}`);
+    }
     if (!keptBranch) return;
     // The local branch and worktree went above; then the remote branch, unless closing the pull request took it.
     if (!leftovers.remoteGone) await this.deleteKeptRemote(this.loadProject(projectId), item.id, keptBranch, actor);
@@ -3498,20 +3504,107 @@ export class Core implements ShipyardCore {
 
   /**
    * After a build job ended: if its work item is still `building` no change was proposed, so the
-   * workspace goes and the item returns to `ready`. Call only while holding the yard's lock.
+   * workspace goes and the item returns to `ready`. When `error` is a `ChecksFailedError` (checks still
+   * failing after the repair rounds), the branch is kept, local only, as `failedBuild`.
+   * Call only while holding the yard's lock.
    */
-  private async abandonBuild(job: Job, actor: Actor): Promise<void> {
+  private async abandonBuild(job: Job, actor: Actor, error?: unknown): Promise<void> {
     const workItemId = job.params?.workItemId;
     if (typeof workItemId !== "string" || !this.workExists(job.projectId, workItemId)) return;
     const work = this.readWork(job.projectId, workItemId);
     if (work.status !== "building" && work.status !== "dropped") return;
     if (!this.yard.exists("projects", job.projectId, "project.yaml")) return;
+    const project = this.loadProject(job.projectId);
+    const checksFailed = work.status === "building" && !work.keptBranch && job.status === "running" && isChecksFailed(error);
+    const kept = checksFailed ? await this.keepFailedBranch(project, work, job, error as ChecksFailedError, actor) : false;
     // A kept branch stays, with whatever the build committed to it; the next build recreates its worktree.
-    if (!(work.status === "building" && work.keptBranch)) await this.removeWorkspace(this.loadProject(job.projectId), workItemId);
+    if (!kept && !(work.status === "building" && work.keptBranch)) await this.removeWorkspace(project, workItemId);
     if (work.status === "building") {
       this.moveWork(work, "ready", actor);
       await this.yard.commit(`work.status ${job.projectId}/${work.id} ready (build ended without a change)`);
     }
+  }
+
+  /**
+   * For `abandonBuild`: removes the worktree, renames the build's branch to `shipyard/<id>-failed`
+   * (local only, never pushed) and records it as `failedBuild`, replacing an earlier one. False, with
+   * nothing kept, when the branch cannot be read or renamed; the caller then removes it as usual.
+   */
+  private async keepFailedBranch(project: Project, work: WorkItem, job: Job, error: ChecksFailedError, actor: Actor): Promise<boolean> {
+    const repoPath = project.repo.path;
+    const record = this.buildRecord(project.id, work.id);
+    if (!repoPath || !isGitCheckout(repoPath) || !record || !SAFE_ID.test(work.id)) return false;
+    const from = `shipyard/${work.id}`;
+    const branch = failedBranchName(work.id);
+    try {
+      const commit = (await repoGit(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${from}^{commit}`])).trim();
+      const files = (await changedPaths(repoPath, record.baseCommit, commit).catch(() => [])).map((file) => file.path);
+      await this.removeWorkspace(project, work.id, { keepBranch: true });
+      await this.removeFailedBranch(project, work, actor, "a later build failed its checks too");
+      await repoGit(repoPath, ["branch", "-q", "-M", from, branch]);
+      const first = error.failed[0];
+      const outputFile = first?.file;
+      work.failedBuild = clean({
+        branch,
+        commit,
+        command: first?.command ?? "",
+        excerpt: first?.excerpt ?? "",
+        jobId: job.id,
+        ...(outputFile ? { outputFile } : {}),
+        ...(files.length ? { files } : {}),
+        at: this.iso(),
+      });
+      this.saveWork(work);
+      this.record({
+        actor,
+        projectId: project.id,
+        action: "change.failed-branch-kept",
+        subject: work.id,
+        ref: { type: "work", id: work.id },
+        detail: `The build's checks still failed (${first?.command ?? "checks"}); its branch is kept locally as ${branch} at ${commit.slice(0, 12)}`,
+      });
+      return true;
+    } catch (failure) {
+      job.log.push({ at: this.iso(), message: `Could not keep the failed build's branch: ${errorText(failure)}` });
+      return false;
+    }
+  }
+
+  /**
+   * Deletes the local branch of the work item's last failed build and clears `failedBuild`, saving the
+   * work item. Does nothing when it has none. Best effort for the branch: the record goes either way.
+   * Call only while holding the yard's lock; the caller commits.
+   */
+  private async removeFailedBranch(project: Project, work: WorkItem, actor: Actor, event: string): Promise<void> {
+    const failed = work.failedBuild;
+    if (!failed) return;
+    const repoPath = project.repo.path;
+    // Only the name the shipyard gives, never a branch a damaged record names.
+    if (repoPath && isGitCheckout(repoPath) && failed.branch === failedBranchName(work.id)) {
+      await repoGit(repoPath, ["branch", "-q", "-D", failed.branch]).catch(() => undefined);
+    }
+    delete work.failedBuild;
+    this.saveWork(work);
+    this.record({
+      actor,
+      projectId: project.id,
+      action: "change.failed-branch-removed",
+      subject: work.id,
+      ref: { type: "work", id: work.id },
+      detail: `The failed build's branch ${failed.branch} was removed: ${event}`,
+    });
+  }
+
+  async removeFailedBuild(projectId: string, workItemId: string, actor: Actor): Promise<WorkItem> {
+    ownerOnly(actor, "remove a failed build's branch");
+    const project = this.loadProject(projectId);
+    return this.yard.exclusive(async () => {
+      const work = this.loadWork(projectId, workItemId);
+      if (!work.failedBuild) throw new ShipyardError("conflict", `Work item ${work.id} has no failed build to remove.`);
+      await this.removeFailedBranch(project, work, actor, `removed by ${describe(actor)}`);
+      await this.yard.commit(`work.failed-branch-removed ${projectId}/${work.id} by ${describe(actor)}`);
+      return work;
+    });
   }
 
   // --------------------------------------------------------- review pipeline
@@ -3757,6 +3850,7 @@ export class Core implements ShipyardCore {
         };
         this.saveChange(project.id, change);
         this.submitted.add(job.id);
+        await this.removeFailedBranch(project, work, actor, "the next build proposed a change");
         this.moveWork(work, "in-review", actor);
         this.record({ actor, projectId: project.id, action: "change.built", subject: work.id, ref, detail: `${files.length} file(s) on ${record.branch}, tier ${tier}` });
       } else {
@@ -6009,6 +6103,21 @@ export class Core implements ShipyardCore {
     return { available: true, total: lines.length, offset, messages };
   }
 
+  async getJobOutput(jobId: string, index: number): Promise<JobOutputText> {
+    const job = await this.getJob(jobId); // checks the id
+    const entry = Number.isInteger(index) && index >= 0 ? job.outputs?.[index] : undefined;
+    // The name is checked too, so a damaged record cannot point outside the job's own files.
+    if (!entry || !new RegExp(`^${job.id}\\.output-\\d+\\.txt$`).test(entry.file)) {
+      throw new ShipyardError("not_found", `Job ${job.id} has no kept output ${index}.`);
+    }
+    const { command, file } = entry;
+    try {
+      return { available: true, command, file, text: fs.readFileSync(this.yard.path(".state", "jobs", file), "utf8") };
+    } catch {
+      return { available: false, command, file };
+    }
+  }
+
   async cancelJob(jobId: string, actor: Actor): Promise<Job> {
     const existing = await this.getJob(jobId);
     return this.yard.exclusive(async () => {
@@ -6755,6 +6864,7 @@ export class Core implements ShipyardCore {
         fs.mkdirSync(sandboxHome, { recursive: true, mode: 0o700 });
         staged.push(sandboxHome);
       }
+      let outputDir: string | undefined;
       const ctx: JobContext = {
         job,
         project,
@@ -6802,6 +6912,33 @@ export class Core implements ShipyardCore {
             fs.writeFileSync(target, this.yard.readBytes("projects", project.id, "work", workItemId, "images", image.file));
             return { path: target, link: image.link };
           });
+        },
+        saveOutput: (command: string, output: string) => {
+          try {
+            const outputs = (job.outputs ??= []);
+            const file = outputFileName(job.id, outputs.length + 1);
+            // Under `.state/`, like the transcript: never committed, and pruned with it.
+            this.yard.writeBytes(Buffer.from(redactSecrets(String(output), secrets), "utf8"), ".state", "jobs", file);
+            outputs.push({ command: redactSecrets(String(command), secrets), file });
+            this.saveJob(job);
+          } catch (error) {
+            log(`Could not keep the output of ${command}: ${errorText(error)}`);
+            return undefined;
+          }
+          const file = job.outputs!.at(-1)!.file;
+          try {
+            // Like the images: a copy outside the yard and every checkout, which the agent may only read.
+            if (!outputDir) {
+              outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-output-"));
+              staged.push(outputDir);
+            }
+            const copy = path.join(outputDir, file);
+            fs.copyFileSync(this.yard.path(".state", "jobs", file), copy);
+            return { file, staged: copy };
+          } catch (error) {
+            log(`Could not copy the output of ${command} for the agent: ${errorText(error)}`);
+            return { file };
+          }
         },
         stageProof: async (workItemId): Promise<StagedProof[]> => {
           const change = this.changeOf(project.id, workItemId);
@@ -6907,10 +7044,12 @@ export class Core implements ShipyardCore {
       };
 
       let outcome: { status: JobStatus; summary?: string; error?: string; quiet?: boolean };
+      let failure: unknown;
       try {
         const { summary, quiet } = await handler.run(ctx);
         outcome = { status: "succeeded", summary, ...(quiet === true ? { quiet: true } : {}) };
       } catch (error) {
+        failure = error;
         outcome = { status: isBudgetStop(error) ? "stopped-budget" : "failed", error: errorText(error) };
       }
       outcome = redactSecrets(outcome, secrets);
@@ -6943,7 +7082,7 @@ export class Core implements ShipyardCore {
       if (job.type === "build") {
         // A build that ended without a change leaves nothing behind and frees its work item.
         try {
-          await this.yard.exclusive(() => this.abandonBuild(job, actor));
+          await this.yard.exclusive(() => this.abandonBuild(job, actor, failure));
         } catch (cleanupError) {
           job.log.push({ at: this.iso(), message: `Could not clean up the build's workspace: ${errorText(cleanupError)}` });
         }
@@ -6984,12 +7123,13 @@ export class Core implements ShipyardCore {
 
   /**
    * Keeps the transcripts of the project's `TRANSCRIPT_KEEP` newest jobs that have one (by
-   * `createdAt`) and deletes the other transcript files. Job records, logs and results are not
-   * touched. Never throws: a failed deletion is a warning.
+   * `createdAt`) and deletes the other transcript files; the same for kept command outputs
+   * (`Job.outputs`). Job records, logs and results are not touched. Never throws: a failed deletion is a warning.
    */
   private pruneTranscripts(projectId: string): void {
     try {
       const flagged: Job[] = [];
+      const withOutputs: Job[] = [];
       for (const file of this.yard.list(".state", "jobs")) {
         if (!file.endsWith(".json")) continue;
         const id = file.slice(0, -5);
@@ -7000,6 +7140,19 @@ export class Core implements ShipyardCore {
           continue; // a damaged record is left alone
         }
         if (job.projectId === projectId && job.hasTranscript) flagged.push(job);
+        if (job.projectId === projectId && job.outputs?.length) withOutputs.push(job);
+      }
+      withOutputs.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+      for (const job of withOutputs.slice(TRANSCRIPT_KEEP)) {
+        if (this.active.has(job.id)) continue;
+        for (const { file } of job.outputs ?? []) {
+          if (!file.startsWith(`${job.id}.output-`) || !this.yard.exists(".state", "jobs", file)) continue;
+          try {
+            this.yard.remove(".state", "jobs", file);
+          } catch (error) {
+            console.warn(`shipyard: could not delete the kept output ${file}: ${errorText(error)}`);
+          }
+        }
       }
       flagged.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
       for (const job of flagged.slice(TRANSCRIPT_KEEP)) {
@@ -7184,6 +7337,7 @@ export class Core implements ShipyardCore {
       dropReason: item.dropReason,
       specNeedsOwner: item.specNeedsOwner,
       keptBranch: item.keptBranch,
+      failedBuild: item.failedBuild,
       images: item.images,
       skippedImages: item.skippedImages,
       createdAt: item.createdAt,
@@ -8788,12 +8942,26 @@ function clean<T extends object>(value: T): T {
   return value;
 }
 
+function isChecksFailed(error: unknown): error is ChecksFailedError {
+  return error instanceof ChecksFailedError || (error instanceof Error && error.name === "ChecksFailedError" && Array.isArray((error as ChecksFailedError).failed));
+}
+
+/** The local-only name of a work item's failed build branch. The next build recreates `shipyard/<id>`. */
+function failedBranchName(workItemId: string): string {
+  return `shipyard/${workItemId}-failed`;
+}
+
 function isBudgetStop(error: unknown): boolean {
   return error instanceof BudgetStop || (error instanceof Error && error.name === "BudgetStop");
 }
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The name, under `.state/jobs/`, of a job's `n`th kept command output (1 first). */
+function outputFileName(jobId: string, n: number): string {
+  return `${jobId}.output-${n}.txt`;
 }
 
 /** The yard-relative parts of a job's transcript file. Under `.state/`, so never committed. */
