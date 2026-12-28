@@ -101,7 +101,7 @@ export const updateProjectSchema = z
     /** When the shipyard checks the project's signals by itself. */
     schedule: scheduleSchema.optional(),
     /** The sandboxed shell of build and revise agents. Form only; the core checks the hosts and folders and decides who may set it. */
-    sandbox: z.strictObject({ enabled: z.boolean(), allowedDomains: z.array(z.string()), localSockets: z.boolean().optional(), readPaths: z.array(z.string()).optional(), writePaths: z.array(z.string()).optional() }).optional(),
+    sandbox: z.strictObject({ enabled: z.boolean(), allowedDomains: z.array(z.string()), localSockets: z.boolean().optional(), macosCertificateService: z.boolean().optional(), readPaths: z.array(z.string()).optional(), writePaths: z.array(z.string()).optional() }).optional(),
     /** Hides or shows the project page's Getting started list. */
     gettingStartedHidden: z.boolean().optional(),
   })

@@ -1145,6 +1145,17 @@ describe("build under tiers", () => {
     expect(lastCall("updateProject")!.args).toEqual(["shipyard", { sandbox }, OWNER]);
   });
 
+  it("passes sandbox.macosCertificateService through as a boolean, and refuses any other type before calling the core", async () => {
+    for (const macosCertificateService of ["yes", 1, null]) {
+      const body = { sandbox: { enabled: true, allowedDomains: [], macosCertificateService } };
+      expect((await call("PATCH", "/api/projects/shipyard", body)).status, JSON.stringify(body)).toBe(400);
+    }
+    expect(lastCall("updateProject")).toBeUndefined();
+    const sandbox = { enabled: true, allowedDomains: [], macosCertificateService: true };
+    expect((await call("PATCH", "/api/projects/shipyard", { sandbox })).status).toBe(200);
+    expect(lastCall("updateProject")!.args).toEqual(["shipyard", { sandbox }, OWNER]);
+  });
+
   it("checks the shape of build commands before calling the core", async () => {
     const bad: unknown[] = [
       { build: { setup: ["npm ci"] } },

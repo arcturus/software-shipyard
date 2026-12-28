@@ -402,6 +402,7 @@ export function sandboxOf(
     enabled: true,
     allowedDomains: [...allowedDomains],
     ...(project.sandbox.localSockets === true ? { localSockets: true } : {}),
+    ...(project.sandbox.macosCertificateService === true ? { macosCertificateService: true } : {}),
     ...(project.sandbox.readPaths?.length ? { readPaths: [...project.sandbox.readPaths] } : {}),
     ...(project.sandbox.writePaths?.length ? { writePaths: [...project.sandbox.writePaths] } : {}),
     ...(project.sandbox.writeRefused?.length ? { writeRefused: [...project.sandbox.writeRefused] } : {}),
