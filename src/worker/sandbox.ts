@@ -29,12 +29,23 @@ export const SOCKET_DENY_READ = ["/run/user", "/run/dbus", "/var/run/dbus", "/ru
 
 /**
  * Where npm keeps its cache for sandboxed commands given no scratch home (the Claude Code process
- * itself): the home folder's cache is neither readable nor writable there.
+ * itself): the home folder's cache is neither readable nor writable there. Under `tmp` with links
+ * followed, since the macOS sandbox judges writes by the real path (/tmp is a link to /private/tmp).
  */
-export const SANDBOX_NPM_CACHE = "/tmp/shipyard-npm-cache";
+export function sandboxNpmCache(tmp: string = "/tmp"): string {
+  return path.join(realish(tmp), "shipyard-npm-cache");
+}
 
-/** Where the core makes each sandboxed job's scratch home, `<root>/<jobId>`, removed when the job ends. */
-export const SANDBOX_HOME_ROOT = "/tmp/shipyard-home";
+/** Where the core makes each sandboxed job's scratch home, `<root>/<jobId>`: under `tmp`, with links followed. */
+export function sandboxHomeRoot(tmp: string = "/tmp"): string {
+  return path.join(realish(tmp), "shipyard-home");
+}
+
+/** `sandboxNpmCache()`, worked out once when the module loads. */
+export const SANDBOX_NPM_CACHE = sandboxNpmCache();
+
+/** `sandboxHomeRoot()`, worked out once when the module loads; each job's home is removed when the job ends. */
+export const SANDBOX_HOME_ROOT = sandboxHomeRoot();
 
 /**
  * The variables that point sandboxed commands at `home`, a job's scratch home, instead of the real
@@ -171,7 +182,7 @@ export function writePathRefusal(
 
 /**
  * The sandbox for a task whose working directory is `root` (a real path). Writable: `root` and
- * `/tmp`, except `root`'s git data. Unreadable: the home folder, with `root`, the Node
+ * `tmp` (with links followed, as the macOS sandbox judges writes by the real path), except `root`'s git data. Unreadable: the home folder, with `root`, the Node
  * installation and the owner's `readPaths` (read only, checked again by `readPathRefusal`) added
  * back when they sit under it. The owner's `writePaths`, checked again by `writePathRefusal` against
  * `writeRefused`, are writable and readable; refused ones are dropped. Reachable: `allowedDomains` only. With
@@ -180,6 +191,7 @@ export function writePathRefusal(
  */
 export function sandboxSettings(root: string, settings: SandboxSettings, home: string = os.homedir(), tmp: string = "/tmp"): WorkerSandbox {
   const realHome = realish(path.resolve(home));
+  const realTmp = realish(path.resolve(tmp));
   const extra = (settings.readPaths ?? []).flatMap((entry) => {
     const checked = readPathRefusal(entry, realHome);
     return "path" in checked ? [checked.path] : [];
@@ -197,7 +209,7 @@ export function sandboxSettings(root: string, settings: SandboxSettings, home: s
     // The gate also denies the network prompt; strictAllowlist means no prompt is ever raised.
     network: { allowedDomains: [...settings.allowedDomains], strictAllowlist: true },
     filesystem: {
-      allowWrite: [...new Set([root, "/tmp", ...writable])],
+      allowWrite: [...new Set([root, realTmp, ...writable])],
       // The worktree's `.git` points at the checkout's git data; rewriting it could make the shipyard's own git run hooks.
       denyWrite: [path.join(root, ".git")],
       denyRead: [realHome],
@@ -208,12 +220,12 @@ export function sandboxSettings(root: string, settings: SandboxSettings, home: s
   return {
     ...base,
     network: { ...base.network, allowAllUnixSockets: true },
-    filesystem: { ...base.filesystem, denyRead: [...base.filesystem.denyRead, ...SOCKET_DENY_READ, ...sshAgentPaths(tmp)] },
+    filesystem: { ...base.filesystem, denyRead: [...base.filesystem.denyRead, ...SOCKET_DENY_READ, ...sshAgentPaths(realTmp)] },
     allowNestedUserNamespaces: true,
   };
 }
 
-/** The `ssh-*` entries in `tmp`, where ssh-agent puts its sockets. None when it cannot be read. */
+/** The `ssh-*` entries in `tmp` (a real path), where ssh-agent puts its sockets. None when it cannot be read. */
 function sshAgentPaths(tmp: string): string[] {
   try {
     return readdirSync(tmp)
