@@ -6,11 +6,15 @@
  *   npm run dev:mock        dev server with the mock
  *   npm run preview:mock    the built app with the mock
  *
- * Owner token: "mock-token". Set SHIPYARD_MOCK_EMPTY=1 to start with no data.
+ * Owner token: "mock-token". Set SHIPYARD_MOCK_EMPTY=1 to start with no data. Add
+ * `?mockStage=<stage>` to a page's address to see Lantern Notes at one stage of a first run
+ * (first-project.ts), with the clock frozen for `npm run docs:screenshots`.
  * It follows docs/contract.md closely enough to exercise the UI; the real
  * rules live in src/core.
  */
+import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 import type { Connect, Plugin } from "vite";
 import { governingTier } from "../../src/core/paths";
 import { planAreaChange } from "../../src/core/validate";
@@ -52,6 +56,7 @@ import type {
 } from "../../src/core/types";
 import { computeMetrics } from "../../src/server/metrics";
 import { seed, setupChecks, setupProjectChecks, type MockState } from "./fixtures.ts";
+import { FIRST_PROJECT_FILES, FIRST_PROJECT_ID, PROOF_SVG, STAGE_NOW, firstProjectState, isStage, type Stage } from "./first-project.ts";
 
 /**
  * A made-up transcript for a job that used a worker and has started: the shape the fake worker
@@ -86,6 +91,7 @@ const MOCK_TRACKED: Record<string, string[]> = {
   harbor: ["README.md", "package.json", "src/index.ts"],
   mooring: ["README.md", "LICENSE", ".gitignore"],
   jetty: ["README.md", "src/main.ts"],
+  [FIRST_PROJECT_ID]: FIRST_PROJECT_FILES,
 };
 
 /** How restrictive a tier is, as in the core. */
@@ -117,8 +123,9 @@ function rand(): string {
   return Math.random().toString(36).slice(2, 8).padEnd(6, "0");
 }
 
-function createApi(state: MockState) {
-  const now = () => new Date().toISOString();
+/** `now` freezes the clock and `signedIn` starts with every setup check passed: both for a `?mockStage=` stage. */
+function createApi(state: MockState, options: { now?: string; signedIn?: boolean } = {}) {
+  const now = () => options.now ?? new Date().toISOString();
   const log = (a: Omit<Activity, "at">) => state.activity.unshift({ at: now(), ...a });
 
   const project = (id: string): Project => {
@@ -1056,10 +1063,10 @@ function createApi(state: MockState) {
   ];
 
   /** The setup check as the server keeps it in memory. gh is signed out until the owner presses Check again. */
-  let ghSignedIn = false;
+  let ghSignedIn = options.signedIn ?? false;
   let setupReport: { checkedAt?: string; checks: unknown[]; projects: { projectId: string; name: string; checks: unknown[] }[] } = {
     checkedAt: now(),
-    checks: setupChecks(false),
+    checks: setupChecks(ghSignedIn),
     projects: [],
   };
   const projectSetup = (p: Project) => ({ projectId: p.id, name: p.name, checks: setupProjectChecks(p, ghSignedIn) });
@@ -1826,11 +1833,74 @@ class MockStream {
 /** A 1x1 grey PNG, served for every screenshot the mock lists. */
 const MOCK_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mN4+PDhfwAJBQPYyTrCVwAAAABJRU5ErkJggg==";
 
+/** Set by a page opened with `?mockStage=`, so that page's API calls answer from that stage. */
+const STAGE_COOKIE = "shipyard-mock-stage";
+
+/**
+ * Put first in the page's head in mock mode. With `?mockStage=<stage>` it keeps the stage in a
+ * cookie for the API, freezes the clock at the stage's time, turns off animations and the caret,
+ * and outlines what `?mockHighlight=<CSS selector>` names. Without it, it forgets the stage.
+ */
+export function mockHead(): string {
+  const script = `(() => {
+  const nows = ${JSON.stringify(STAGE_NOW)};
+  const query = new URLSearchParams(location.search);
+  const stage = query.get("mockStage");
+  if (!stage || !Object.hasOwn(nows, stage)) {
+    document.cookie = "${STAGE_COOKIE}=; path=/; max-age=0";
+    return;
+  }
+  document.cookie = "${STAGE_COOKIE}=" + stage + "; path=/; samesite=strict";
+  const fixed = Date.parse(nows[stage]);
+  window.Date = class extends Date {
+    constructor(...args) {
+      if (args.length === 0) super(fixed);
+      else super(...args);
+    }
+    static now() {
+      return fixed;
+    }
+  };
+  document.documentElement.classList.add("mock-shot");
+  const highlight = query.get("mockHighlight");
+  if (highlight && !/[{}<]/.test(highlight)) {
+    const style = document.createElement("style");
+    style.textContent = highlight + " { outline: 3px solid #c2410c !important; outline-offset: 2px; }";
+    document.head.append(style);
+  }
+})();`;
+  // The chat button is fixed to the window's corner, so it would land on top of a clipped picture.
+  const style = [
+    ".mock-shot *, .mock-shot *::before, .mock-shot *::after { animation: none !important; transition: none !important; caret-color: transparent !important; scroll-behavior: auto !important; }",
+    ".mock-shot .chat-toggle { display: none !important; }",
+  ].join("\n");
+  return `<style>${style}</style><script>${script}</script>`;
+}
+
+function withMockHead(html: string): string {
+  return html.includes(STAGE_COOKIE) ? html : html.replace("<head>", `<head>${mockHead()}`);
+}
+
 export function mockApi(): Plugin {
   const route = createApi(seed(process.env.SHIPYARD_MOCK_EMPTY === "1"));
+  const stageRoutes = new Map<Stage, ReturnType<typeof createApi>>();
+  const stageOf = (req: IncomingMessage): Stage | undefined => {
+    const stage = new RegExp(`(?:^|;\\s*)${STAGE_COOKIE}=([a-z-]+)`).exec(req.headers.cookie ?? "")?.[1];
+    return isStage(stage) ? stage : undefined;
+  };
+  const routeOf = (stage: Stage | undefined) => {
+    if (!stage) return route;
+    let stageRoute = stageRoutes.get(stage);
+    if (!stageRoute) {
+      stageRoute = createApi(firstProjectState(stage), { now: STAGE_NOW[stage], signedIn: true });
+      stageRoutes.set(stage, stageRoute);
+    }
+    return stageRoute;
+  };
 
   const handler: Connect.NextHandleFunction = (req: IncomingMessage, res: ServerResponse, next) => {
     if (!req.url || !req.url.startsWith("/api")) return next();
+    const stage = stageOf(req);
     const send = (status: number, body: unknown) => {
       res.statusCode = status;
       if (body === undefined) return void res.end();
@@ -1842,15 +1912,16 @@ export function mockApi(): Plugin {
         if (req.headers.authorization !== `Bearer ${MOCK_TOKEN}`) {
           throw new HttpError(401, "unauthorized", "The owner token is missing or wrong.");
         }
-        // A kept screenshot: the same 1x1 PNG for every one the mock lists, with the headers the server sends.
+        // A kept screenshot, with the headers the server sends: the same 1x1 PNG for every one the
+        // mock lists, or at a `?mockStage=` stage a drawing of the invented app.
         if (req.method === "GET" && /^\/api\/projects\/[^/]+\/work\/[^/]+\/proof\/[^/]+\/[^/]+$/.test(req.url!.split("?")[0]!)) {
           res.statusCode = 200;
-          res.setHeader("Content-Type", "image/png");
+          res.setHeader("Content-Type", stage ? "image/svg+xml" : "image/png");
           res.setHeader("X-Content-Type-Options", "nosniff");
-          return void res.end(Buffer.from(MOCK_PNG, "base64"));
+          return void res.end(stage ? PROOF_SVG : Buffer.from(MOCK_PNG, "base64"));
         }
         const body = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE" ? await readBody(req) : undefined;
-        const [status, result] = route(req.method ?? "GET", new URL(req.url!, "http://mock"), body);
+        const [status, result] = routeOf(stage)(req.method ?? "GET", new URL(req.url!, "http://mock"), body);
         if (result instanceof MockText) {
           res.statusCode = 200;
           res.setHeader("Content-Type", "text/plain; charset=utf-8");
@@ -1884,6 +1955,16 @@ export function mockApi(): Plugin {
     },
     configurePreviewServer(server) {
       server.middlewares.use(handler);
+      // Preview serves the build, which transformIndexHtml never saw: add the mock's head to its page.
+      const indexFile = path.resolve(server.config.root, server.config.build.outDir, "index.html");
+      server.middlewares.use((req, res, next) => {
+        const pathname = (req.url ?? "/").split("?")[0]!;
+        const page = pathname === "/index.html" || (!pathname.startsWith("/api") && path.extname(pathname) === "");
+        if (req.method !== "GET" || !page || !(req.headers.accept ?? "").includes("text/html")) return next();
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.end(withMockHead(readFileSync(indexFile, "utf8")));
+      });
     },
+    transformIndexHtml: withMockHead,
   };
 }
