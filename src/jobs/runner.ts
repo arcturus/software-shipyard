@@ -215,7 +215,9 @@ async function runSandboxed(
     const result = await runProcess(command, wrapped, cwd, options, sandboxEnv(process.env, settings.home), (output) =>
       SandboxManager.annotateStderrWithSandboxFailures(commandId, output),
     );
-    const hint = result.ok ? undefined : toolchainHint(result.exitCode, result.outputTail, os.homedir(), realish(path.resolve(cwd)), settings.home);
+    const hint = result.ok
+      ? undefined
+      : toolchainHint(result.exitCode, result.outputTail, os.homedir(), realish(path.resolve(cwd)), settings.home, process.platform, settings.macosCertificateService === true);
     const output = result.output ?? result.outputTail;
     const withHint = hint ? `${output}${output && !output.endsWith("\n") ? "\n" : ""}${hint}\n` : output;
     return { ...result, outputTail: withHint.slice(-OUTPUT_TAIL_CHARS), output: withHint, sandboxed: true };
@@ -232,10 +234,20 @@ async function runSandboxed(
  * The hint added to a failed sandboxed command's output when it looks like a toolchain the sandbox
  * cannot read: "command not found" (exit 127), or a permission error naming a path under the real
  * home folder `home`; or one it cannot write: a permission or read-only error naming a path outside `worktree`,
- * `/tmp` and the scratch home `scratch`. Under the real home both settings are named. Undefined
- * otherwise. It only names the settings; nothing is added automatically.
+ * `/tmp` and the scratch home `scratch`. Under the real home both settings are named. On macOS
+ * (`platform` darwin), with the project's `macosCertificateService` off (`certificateService`), a
+ * failure whose output shows a TLS or certificate error names that setting. Undefined otherwise. It
+ * only names the settings; nothing is added automatically.
  */
-export function toolchainHint(exitCode: number | null, output: string, home: string = os.homedir(), worktree?: string, scratch?: string): string | undefined {
+export function toolchainHint(
+  exitCode: number | null,
+  output: string,
+  home: string = os.homedir(),
+  worktree?: string,
+  scratch?: string,
+  platform: NodeJS.Platform = process.platform,
+  certificateService = false,
+): string | undefined {
   const notFound = exitCode === 127 || /command not found/i.test(output);
   const homePrefix = `${home.replace(/\/+$/, "")}/`;
   const writable = ["/tmp", "/private/tmp", ...(worktree ? [worktree] : []), ...(scratch ? [scratch] : [])].map((place) => place.replace(/\/+$/, ""));
@@ -249,11 +261,15 @@ export function toolchainHint(exitCode: number | null, output: string, home: str
   const lines = [
     ...(notFound || underHome ? [READ_HINT] : []),
     ...(underHome || outside ? [WRITE_HINT] : []),
+    ...(platform === "darwin" && !certificateService && exitCode !== 0 && TLS_ERROR.test(output) ? [CERTIFICATE_HINT] : []),
   ];
   return lines.length ? lines.join("\n") : undefined;
 }
 
 const READ_HINT = `Hint: sandboxed commands cannot read the home folder. If this tool is installed there, the owner can list its folder in the project's "Extra folders the sandbox may read" (sandbox.readPaths) in Edit project.`;
+/** What Dart, Go and similar tools print when macOS's certificate service (trustd) is out of reach. */
+const TLS_ERROR = /TLS error|CERTIFICATE_VERIFY_FAILED|x509|HandshakeException/;
+const CERTIFICATE_HINT = `Hint: on macOS, tools written in Dart or Go (Flutter, dart pub, gh, terraform…) verify TLS certificates through a system service the sandbox blocks. If this failed on a host already allowed, the owner can turn on "Allow the macOS certificate service" (sandbox.macosCertificateService) in Edit project.`;
 const WRITE_HINT = `Hint: sandboxed commands can write only in the working copy, /tmp and the job's scratch home. If this tool writes in its own folder (as Flutter's SDK does in bin/cache), the owner can list the narrowest folder that works in the project's "Extra folders the sandbox may write" (sandbox.writePaths) in Edit project.`;
 
 /** Where the runtime keeps the helpers it runs inside the sandbox (`apply-seccomp`, a Java proxy agent). */
@@ -271,5 +287,6 @@ export function runtimeConfig(sandbox: WorkerSandbox): SandboxRuntimeConfig {
     // The runtime's helpers run inside the sandbox, so they must stay readable when the shipyard is installed under the home folder.
     filesystem: { ...sandbox.filesystem, allowRead: [...sandbox.filesystem.allowRead, RUNTIME_VENDOR_DIR] },
     ...(sandbox.allowNestedUserNamespaces ? { allowNestedUserNamespaces: true } : {}),
+    ...(sandbox.enableWeakerNetworkIsolation ? { enableWeakerNetworkIsolation: true } : {}),
   };
 }

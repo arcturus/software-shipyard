@@ -1227,9 +1227,12 @@ function createApi(state: MockState, options: { now?: string; signedIn?: boolean
       }
       if (input.sandbox !== undefined) {
         const ls = (input.sandbox as { localSockets?: unknown }).localSockets;
-        if (typeof input.sandbox.enabled !== "boolean" || (ls !== undefined && typeof ls !== "boolean")) {
-          throw new HttpError(400, "invalid", "The sandbox setting needs enabled, allowedDomains and, if given, localSockets as true or false.");
+        const mc = (input.sandbox as { macosCertificateService?: unknown }).macosCertificateService;
+        if (typeof input.sandbox.enabled !== "boolean" || (ls !== undefined && typeof ls !== "boolean") || (mc !== undefined && typeof mc !== "boolean")) {
+          throw new HttpError(400, "invalid", "The sandbox setting needs enabled, allowedDomains and, if given, localSockets and macosCertificateService as true or false.");
         }
+        // Like the real core, the certificate service switch is stored only when on.
+        if (mc !== true) delete (input.sandbox as { macosCertificateService?: unknown }).macosCertificateService;
         // The real core also follows links and refuses the yard and the places that hold credentials.
         const rp = (input.sandbox as { readPaths?: unknown }).readPaths;
         if (rp !== undefined && (!Array.isArray(rp) || !rp.every((entry) => typeof entry === "string"))) {

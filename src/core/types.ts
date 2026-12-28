@@ -128,6 +128,13 @@ export interface SandboxSettings {
    */
   localSockets?: boolean;
   /**
+   * macOS only: lets commands reach the system's certificate service (`com.apple.trustd.agent`),
+   * which tools written in Dart or Go need to verify TLS certificates. Weakens the sandbox: one more
+   * system service is a possible way for data to leave. Sets the sandbox runtime's
+   * `enableWeakerNetworkIsolation`; Linux ignores it. Stored only when true; absent means off.
+   */
+  macosCertificateService?: boolean;
+  /**
    * Extra folders sandboxed commands may read, for toolchains installed under the home folder.
    * Absolute, or starting with `~/` for the real home. Read only, never writable. The home folder,
    * folders above it, the yard and the usual places of credentials are refused. Absent means none.

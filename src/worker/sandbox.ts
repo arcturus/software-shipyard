@@ -22,6 +22,8 @@ export interface WorkerSandbox {
   filesystem: { allowWrite: string[]; denyWrite: string[]; denyRead: string[]; allowRead: string[] };
   /** Set with `allowAllUnixSockets`: bubblewrap needs it to start with sockets allowed on an unprivileged host. */
   allowNestedUserNamespaces?: boolean;
+  /** macOS only, set with the project's `macosCertificateService`: commands may reach `com.apple.trustd.agent`. */
+  enableWeakerNetworkIsolation?: boolean;
 }
 
 /** Host sockets that lead out of the sandbox (session bus, systemd, containers, agents), hidden when local sockets are on. */
@@ -187,7 +189,9 @@ export function writePathRefusal(
  * back when they sit under it. The owner's `writePaths`, checked again by `writePathRefusal` against
  * `writeRefused`, are writable and readable; refused ones are dropped. Reachable: `allowedDomains` only. With
  * `localSockets` on, commands may also use Unix sockets, and the host's sockets that lead out of the
- * sandbox are hidden: `SOCKET_DENY_READ` and every `ssh-*` entry in `tmp` at call time.
+ * sandbox are hidden: `SOCKET_DENY_READ` and every `ssh-*` entry in `tmp` at call time. With
+ * `macosCertificateService` on, `enableWeakerNetworkIsolation` lets commands ask macOS's certificate
+ * service which certificates to trust (Linux ignores it).
  */
 export function sandboxSettings(root: string, settings: SandboxSettings, home: string = os.homedir(), tmp: string = "/tmp"): WorkerSandbox {
   const realHome = realish(path.resolve(home));
@@ -215,6 +219,7 @@ export function sandboxSettings(root: string, settings: SandboxSettings, home: s
       denyRead: [realHome],
       allowRead: [...new Set([...readable, ...writable])],
     },
+    ...(settings.macosCertificateService === true ? { enableWeakerNetworkIsolation: true } : {}),
   };
   if (settings.localSockets !== true) return base;
   return {

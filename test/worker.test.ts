@@ -1073,6 +1073,22 @@ describe("sandboxed shell: options and gate", () => {
     expect(toolchainHint(1, "1 test failed\n", "/home/ana")).toBeUndefined();
   });
 
+  it("hints at macosCertificateService only on macOS, with the setting off, a failed command and a TLS or certificate error", () => {
+    const pub = "Got TLS error trying to find package test at https://pub.dev.\nFailed to update packages.\n";
+    const errors = [pub, "CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate\n", "tls: failed to verify certificate: x509: certificate signed by unknown authority\n", "HandshakeException: Handshake error in client\n"];
+    for (const output of errors) {
+      expect(toolchainHint(1, output, "/Users/ana", "/w", "/tmp/h", "darwin", false)).toContain("sandbox.macosCertificateService");
+      expect(toolchainHint(null, output, "/Users/ana", "/w", "/tmp/h", "darwin", false)).toContain("Allow the macOS certificate service");
+      // Not macOS, the setting already on, or the command succeeded: no hint.
+      expect(toolchainHint(1, output, "/home/ana", "/w", "/tmp/h", "linux", false)).toBeUndefined();
+      expect(toolchainHint(1, output, "/Users/ana", "/w", "/tmp/h", "darwin", true)).toBeUndefined();
+      expect(toolchainHint(0, output, "/Users/ana", "/w", "/tmp/h", "darwin", false)).toBeUndefined();
+    }
+    // Failed on macOS with the setting off, but no TLS or certificate error in the output.
+    expect(toolchainHint(1, "1 test failed\n", "/Users/ana", "/w", "/tmp/h", "darwin", false)).toBeUndefined();
+    expect(toolchainHint(1, "tls is fine; x 509 others\n", "/Users/ana", "/w", "/tmp/h", "darwin", false)).toBeUndefined();
+  });
+
   it("the setup check's sandbox line is ok only when git and the home write succeed, else shows the command's error", async () => {
     const base = { env: { PATH: "" }, workerName: "fake", githubWrite: false, projects: [], exec: async () => ({ code: 0, stdout: "", stderr: "" }), platform: "darwin" as const };
     const line = async (probe: SandboxProbe) => (await runSetupChecks({ ...base, sandboxProbe: probe })).find((check) => check.name === "Sandbox tools")!;
@@ -1162,6 +1178,8 @@ describe("sandboxed shell: options and gate", () => {
     };
     expect(sandboxSettings(root, on, home, tmp)).toStrictEqual(before);
     expect(sandboxSettings(root, { ...on, localSockets: false }, home, tmp)).toStrictEqual(before);
+    expect(sandboxSettings(root, { ...on, macosCertificateService: false }, home, tmp)).toStrictEqual(before);
+    expect(sandboxSettings(root, { ...on, macosCertificateService: true }, home, tmp)).toStrictEqual({ ...before, enableWeakerNetworkIsolation: true });
     rmSync(home, { recursive: true, force: true });
     rmSync(tmp, { recursive: true, force: true });
   });
@@ -2132,6 +2150,22 @@ describe("sandboxed command runner: its config", () => {
     const sockets = runtimeConfig(sandboxSettings("/tmp/w", { enabled: true, allowedDomains: [], localSockets: true }, "/home/someone"));
     expect(sockets.network.allowAllUnixSockets).toBe(true);
     expect(sockets.allowNestedUserNamespaces).toBe(true);
+    expect("enableWeakerNetworkIsolation" in config).toBe(false);
+    for (const macosCertificateService of [false, true]) {
+      const trust = runtimeConfig(sandboxSettings("/tmp/w", { enabled: true, allowedDomains: [], macosCertificateService }, "/home/someone"));
+      expect("enableWeakerNetworkIsolation" in trust).toBe(macosCertificateService);
+      if (macosCertificateService) expect(trust.enableWeakerNetworkIsolation).toBe(true);
+    }
+  });
+
+  it("passes enableWeakerNetworkIsolation to the agent's shell in the SDK's sandbox option, only with macosCertificateService on", () => {
+    const root = "/tmp/w";
+    const on = { enabled: true, allowedDomains: [] };
+    const agentSandbox = (sandbox: typeof on & { macosCertificateService?: boolean }) =>
+      claudeOptions(task({ cwd: root, access: "write", sandbox }), root, new AbortController()).sandbox as Record<string, unknown>;
+    expect(agentSandbox({ ...on, macosCertificateService: true }).enableWeakerNetworkIsolation).toBe(true);
+    expect("enableWeakerNetworkIsolation" in agentSandbox(on)).toBe(false);
+    expect("enableWeakerNetworkIsolation" in agentSandbox({ ...on, macosCertificateService: false })).toBe(false);
   });
 });
 

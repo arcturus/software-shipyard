@@ -165,6 +165,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
   const [sandboxOn, setSandboxOn] = useState(project.sandbox?.enabled ?? false);
   const [sandboxDomains, setSandboxDomains] = useState((project.sandbox?.allowedDomains ?? []).join("\n"));
   const [localSockets, setLocalSockets] = useState(project.sandbox?.localSockets ?? false);
+  const [certificateService, setCertificateService] = useState(project.sandbox?.macosCertificateService ?? false);
   const [readPathsText, setReadPathsText] = useState((project.sandbox?.readPaths ?? []).join("\n"));
   const [writePathsText, setWritePathsText] = useState((project.sandbox?.writePaths ?? []).join("\n"));
   const shipyard = useAsync(() => api.getShipyardSettings(), []);
@@ -253,6 +254,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
   const sandboxChanged =
     sandboxOn !== (project.sandbox?.enabled ?? false) ||
     localSockets !== (project.sandbox?.localSockets ?? false) ||
+    certificateService !== (project.sandbox?.macosCertificateService ?? false) ||
     readPathList.join("\n") !== (project.sandbox?.readPaths ?? []).join("\n") ||
     writePathList.join("\n") !== (project.sandbox?.writePaths ?? []).join("\n") ||
     domainList.join("\n") !== (project.sandbox?.allowedDomains ?? []).join("\n");
@@ -329,7 +331,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     if (automationChanged) input.automation = nextAutomation;
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
     if (scheduleChanged) input.schedule = { intake: nextIntakeSchedule };
-    if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets, readPaths: readPathList, writePaths: writePathList };
+    if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets, macosCertificateService: certificateService, readPaths: readPathList, writePaths: writePathList };
     if (gettingStartedHidden !== (project.gettingStartedHidden ?? false)) input.gettingStartedHidden = gettingStartedHidden;
     setBusy(true);
     setError(undefined);
@@ -1029,6 +1031,17 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
               <code>.sock</code> path. This weakens the sandbox: commands may then use Unix sockets and create user namespaces,
               which can get round the hidden folders. The session bus, systemd, Docker, Podman, containerd and SSH agent
               sockets are hidden from them.</>}
+            my="sm"
+          />
+          <Checkbox
+            checked={certificateService}
+            onChange={(e) => setCertificateService(e.currentTarget.checked)}
+            label="Allow the macOS certificate service"
+            description={<>macOS only. Lets sandboxed commands ask the system which TLS certificates to trust. Tools written
+              in Dart or Go (Flutter, <code>dart pub</code>, <code>gh</code>, <code>terraform</code>…) need this to reach
+              allowed hosts over HTTPS; without it they fail with a TLS or certificate error. The cost: commands can talk to
+              one more system service, which is a possible way for data to leave the sandbox. Turn it on only if a check
+              fails with a TLS error on a host you already allowed.</>}
             my="sm"
           />
           <Textarea

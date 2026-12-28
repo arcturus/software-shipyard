@@ -712,6 +712,16 @@ describe("the sandboxed shell", () => {
     }
   });
 
+  it("passes macosCertificateService on to the write run only when the project has it on", async () => {
+    for (const macosCertificateService of [undefined, false, true]) {
+      const project = { sandbox: { ...sandbox, ...(macosCertificateService === undefined ? {} : { macosCertificateService }) } };
+      const seen: WorkerTask[] = [];
+      await handler(fakeRunner().runner).run(setup(writingWorker([{ files: { "src/api/jobs.ts": "x" } }], seen), { project }).ctx);
+      expect("macosCertificateService" in seen[0]!.sandbox!).toBe(macosCertificateService === true);
+      if (macosCertificateService) expect(seen[0]!.sandbox!.macosCertificateService).toBe(true);
+    }
+  });
+
   it("tells the agent about local sockets only while the setting is off, and about the host browser, in build and revise instructions", async () => {
     // SHIPYARD_BROWSER makes the browser the handler finds the same on every host.
     const dir = mkdtempSync(path.join(tmpdir(), "shipyard-browser-"));
