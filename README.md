@@ -172,6 +172,17 @@ Then it runs the setup check in the background and prints one line per check: No
 > [!TIP]
 > Set `SHIPYARD_WORKER=fake` to try the whole flow without spending anything on agents.
 
+### Updating
+
+```bash
+git pull
+npm run update
+```
+
+Then restart the shipyard and reload the page. `npm run update` runs `npm ci`, `npm --prefix web ci` and `npm run web:build` for the code that is checked out; it does not pull, restart or touch the yard.
+
+`npm run web:build` records in `web/dist/build-info.json` the commit and a hash of the web app's sources. If you pull and forget `npm run update`, the setup check **Web app built** shows as missing: "The web app was built from an older version of the code", with both commits, and tells you to run `npm run update`. It never stops the server. Without git (as in the Docker image) or without that record, it says ok but that it could not tell how old the copy is.
+
 ### Your first project
 
 1. Open the printed address and register a project with its GitHub repository. With a GitHub remote, the form offers the repository as a GitHub signal; keep it to have its open issues read. With a GitHub signal, the form also offers a scheduled check, on by default every 5 minutes, and one check runs as soon as the project is added. With a checkout path or a remote, the form also offers **Map the project after registering**, not ticked by default, with a budget (default $3): ticked, the map pass starts once the project is added. If a step after registering fails, the project is still added and its page says why.
