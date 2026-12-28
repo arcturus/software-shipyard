@@ -1,0 +1,100 @@
+# Your first project, step by step
+
+This page goes through a first run, from registering a project to its first merged change. It shows where each step is in the web app. The README's [Your first project](../README.md#your-first-project) gives the same steps as a short list.
+
+> [!NOTE]
+> The pictures show an imaginary project, **Lantern Notes**, from the web app's mock data (`SHIPYARD_MOCK=1`). They do not come from a real yard. The project, its repository `example_invalid_owner/lantern-notes`, its people and its issue are invented. To retake the pictures, run `npm run docs:screenshots`. It builds the web app, serves it in mock mode and writes the pictures to `docs/images/first-project/`. It needs the browser the shipyard uses for screenshots: `chromium`, `chromium-browser` or `google-chrome` on the path, or `SHIPYARD_BROWSER` set to its full path. Each stage can also be opened by hand in mock mode (`npm --prefix web run preview:mock`) by adding `?mockStage=<stage>` to a page's address. The stages are listed in `web/mock/first-project.ts`.
+
+Each job that calls Claude stops at the budget you give it. Every amount below is a default, and you can change it before you press the button.
+
+## 1. Register the project
+
+Open the address the server prints and choose **Add a project**. Give a name, the owner, and the checkout path or the repository's remote. With a GitHub remote, the form offers the repository as a GitHub signal. Without one, add the signal yourself with **Add a signal**, as here. Registering calls no agent and costs nothing.
+
+A signal is read only at certain times. One check runs as soon as the project is added. After that, open issues are read on the schedule (**Check GitHub on a schedule**, on by default, every 5 minutes) or when you press **Check GitHub** on the project page. **Map the project after registering** is not ticked by default. If you tick it, the map pass starts as soon as the project is added, within its budget (default $3).
+
+**What runs by itself** decides what starts without your click. **By hand**, the default, starts nothing: every step waits for you. **Assisted** shapes new work items and learns after a merge, each job within its budget (default $5 each). **Hands-off for tier 1** also builds accepted specs and accepts specs that stay in tier 1 areas (a build's default budget is $100). You can change the level later under **Automatic steps** in **Edit project**. See [`automation.md`](automation.md).
+
+![The Add a project form, filled in for Lantern Notes: a local checkout path, the "Map the project after registering" box unticked, a GitHub signal for example_invalid_owner/lantern-notes, "Check GitHub on a schedule" ticked with a check every 5 minutes, and "What runs by itself" set to By hand.](images/first-project/01-register.png)
+
+## 2. Read the Getting started list
+
+After **Add project**, the project page shows a **Getting started** list. Each step is marked to do, running, waiting for you or done, and the step you can take now has a button or a link. Paid steps start only when you press their button. Here **Read issues** is already done, because the schedule is on. The first check found no open issue.
+
+![The Getting started list of the new project. Map the project is to do, with a Map pass form, a budget of 3 dollars and a highlighted "Start the map pass" button. Review the proposed code areas, Propose tiers, Review the proposed tiers and Let agents work are to do. Read issues is done.](images/first-project/02-getting-started.png)
+
+## 3. Run the map pass and see what it proposes
+
+Press **Start the map pass**. The map pass is an agent that reads the checkout and proposes code areas, with one system map entry for each area. It calls Claude and stops at its budget (default $3). With **Then propose tiers** ticked, as it is by default, the policy pass starts by itself later (see step 5). The job's page shows what the job spends and its log while it runs.
+
+![The job page of the running map pass: Running, the "Then propose tiers" note with a budget of 5 dollars and a "Cancel the policy pass" button, 0.62 of a 3 dollar budget spent, and two log lines.](images/first-project/03-map-pass-running.png)
+
+When the map pass ends, its proposals wait for you in the review queue. The Getting started list links to them.
+
+![The Getting started list after the map pass: Map the project is done, and Review the proposed code areas is waiting for you, with a highlighted link "Review 3 proposed areas" and the line "An accepted area starts at tier 0."](images/first-project/03-map-pass-review.png)
+
+## 4. Review a proposed area
+
+Open a proposed area to see its paths, the agent's reasoning and its evidence. **Accept** adds the area to the autonomy policy at **tier 0** (observe), and **Reject** drops it. The map pass proposes no tiers. Deciding costs nothing.
+
+![The review queue filtered to code areas, with Area: Editor open: its paths app/editor/**, its reasoning and evidence, and the highlighted "Your decision" box saying that accepting adds this code area to the autonomy policy at tier 0 (observe) and that its tier is proposed separately.](images/first-project/04-area-open.png)
+
+## 5. Areas accepted: still at tier 0
+
+Accepted areas start at tier 0. Agents cannot change their files yet. The project page says so above the Getting started list, until each area has a tier that you accepted or set. A build that touches one of these files is refused, with a pointer to the policy pass. You can also set the tiers yourself under **Code area tiers** in Edit project.
+
+Because **Then propose tiers** was ticked, the policy pass started by itself when you decided the last area. It stops at its budget (default $5). You can cancel it from the map pass's job page before it starts.
+
+![The project page after the three areas were accepted: a highlighted warning that 3 code areas are still at the starting tier 0 and agents cannot change their files, with a "Go to the policy pass" button. In the Getting started list, Propose tiers is running, and a note says the policy pass started by itself after the map pass.](images/first-project/05-areas-at-tier-0.png)
+
+## 6. Review the proposed tiers
+
+Tiers come from the policy pass, not from the map pass. The policy pass proposes one tier for each confirmed area, with its evidence, and each proposal waits in the review queue. A tier change is a tier 3 item: only you, in the web app, can accept it. Here the policy pass proposes tier 2 for the editor, tier 3 for sync and tier 1 for the documentation.
+
+![The review queue filtered to tier changes, with three proposals. "Let agents propose changes to the editor" is open: from tier 0 (Observe) to tier 2 (Agent proposes), with its reasoning and its highlighted evidence.](images/first-project/06-tiers-proposed.png)
+
+## 7. Tiers accepted: the Autonomy policy tab
+
+Once you accept them, the tiers are in effect. The project page's **Autonomy policy** tab lists each code area with its paths and its tier. Tier 1: an agent's change merges by itself once its checks and the agent review pass. Tier 2: an agent proposes and you accept. Tier 3: only you accept, in the web app. In `observe` mode agents still write nothing, whatever the tiers say.
+
+To let agents work, open **Edit project**. On the **Build and sandbox** tab, add the commands that prepare and check a change (here `npm ci`, then `npm run typecheck` and `npm test`), and consider the sandbox. On the **Agents** tab, under **What agents may do**, switch the project from `observe` to `act`. That was the last step of the Getting started list, so the list goes away.
+
+![The Autonomy policy tab of Lantern Notes: a note that the project is observe-only, and the code areas Editor at tier 2 (Agent proposes), Sync at tier 3 (Human-led) and Documentation at tier 1 (Agent alone).](images/first-project/07-policy-tab.png)
+
+## 8. The first issue: shape it into a spec
+
+When someone opens an issue in the repository, the next scheduled check turns it into a work item. It is free and writes nothing to GitHub. With **By hand**, nothing more happens until you open the work item and press **Shape this work item**. Shaping is an agent that reads the code and the memory and drafts a spec with acceptance criteria. It calls Claude, with a default budget of $2.
+
+The spec waits for you in the review queue. Answer or discard its open question, then accept the spec, or reject it to send the work item back. Accepting costs nothing. It makes the work item ready to build.
+
+![The review queue with "Spec: Export a note as a Markdown file" open: what changes and how, three acceptance criteria, the areas it touches (Editor at tier 2, Documentation at tier 1) with governing tier 2, and the highlighted open question "Should the file be named after the note's title or after the date it was written?", with Answer and Discard buttons.](images/first-project/08-spec-open-question.png)
+
+## 9. Build it, then read the change
+
+On the work item, press **Build this work item** (default budget $5). That one budget covers the whole change, from the build to the merge. A build agent writes the change on its own branch, in a separate worktree. Then the shipyard runs your check commands. A second agent reviews the change against the spec. Both agents call Claude.
+
+![The work item "Export a note as a Markdown file" while it builds: the Building step, and a Building box saying that an agent is implementing the accepted spec in its own worktree, with a "Follow the job" button and 0.73 of 5 dollars spent so far.](images/first-project/09-build-running.png)
+
+A tier 2 change comes to you. The review queue shows the files with their areas and tiers, the checks the shipyard ran, the agent review with each acceptance criterion, and the diff. This project has no GitHub remote, so there is no pull request. With a GitHub repository in `act` mode, the shipyard pushes the branch and opens a pull request first.
+
+![The change in the review queue: four files changed in the Editor (tier 2) and Documentation (tier 1) areas, governing tier 2, two passed checks run in the sandbox, and a passed agent review, round 1, with one suggestion and all three criteria met.](images/first-project/09-change-review.png)
+
+The build agent can also hand over screenshots as proof of work, each under the criterion it shows. The shipyard checks only that each one is an image. The captions are the agent's own.
+
+![The proof of work of the change: one screenshot of the invented app's editor with an "Export as Markdown" button in its toolbar, under the first acceptance criterion. The other two criteria have no screenshot.](images/first-project/09-proof-of-work.png)
+
+## 10. Accept: the change merges
+
+**Accept** merges the change. Without a GitHub repository it merges into the default branch of the local checkout, and nothing is pushed. The work item is done. Its page offers **Learn**, an agent that proposes memory entries from how you settled the work item. Learn calls Claude (default budget $1). Each of its proposals waits in the review queue.
+
+![The work item after the merge: every step ticked through Done, a Done box saying the change was merged into the default branch of the local checkout and nothing was pushed, and a Learn box with a budget of 1 dollar.](images/first-project/10-merged.png)
+
+The project page shows no Getting started list now, because every step is done. If you hid the list earlier, you can bring it back under **Edit project**.
+
+![The Lantern Notes project page after the merge: 0 pending review, 3 memory entries, 0 open work items, 3 code areas and 4.65 dollars spent so far, with no Getting started list.](images/first-project/10-project-page.png)
+
+## 11. Check the Setup page
+
+**Settings**, **Setup** tab, shows whether this machine has what the shipyard needs: Node, `git`, `gh` and its login, the Claude login, the sandbox tools, a browser for screenshots and the built web app. Under each check that is not ok, it says what to do. **Check again** runs the checks again, and also checks each project's GitHub read and push access. Checking costs nothing.
+
+![The Setup tab of Shipyard settings: a Check again button, the time of the last check, and every check OK except "Browser for screenshots", which is missing but optional, with how to install Chromium.](images/first-project/11-setup.png)
