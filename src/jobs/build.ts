@@ -386,7 +386,8 @@ export function failedBuildSection(item: WorkItem, marker?: string): string[] {
 }
 
 /**
- * The sandbox with the effective hosts and the owner's extra readable folders when the project's
+ * The sandbox with the effective hosts and the owner's extra readable and writable folders (with the
+ * folders those may not overlap, `writeRefused`, as the core set them on the job's project) when the project's
  * sandbox is on; undefined when it is absent or off. `secrets` (`JobContext.secrets`) become
  * variables of the sandboxed commands' environment; `home` (`JobContext.sandboxHome`) is their `HOME`.
  */
@@ -402,6 +403,8 @@ export function sandboxOf(
     allowedDomains: [...allowedDomains],
     ...(project.sandbox.localSockets === true ? { localSockets: true } : {}),
     ...(project.sandbox.readPaths?.length ? { readPaths: [...project.sandbox.readPaths] } : {}),
+    ...(project.sandbox.writePaths?.length ? { writePaths: [...project.sandbox.writePaths] } : {}),
+    ...(project.sandbox.writeRefused?.length ? { writeRefused: [...project.sandbox.writeRefused] } : {}),
     ...(home ? { home } : {}),
     ...(secrets.length ? { env: Object.fromEntries(secrets.map((secret) => [secret.name, secret.value])) } : {}),
   };
@@ -430,7 +433,9 @@ export function sandboxLines(sandbox: SandboxSettings, proofDir?: string, secret
     ? `only these hosts: ${sandbox.allowedDomains.map((domain) => `\`${domain}\``).join(", ")}`
     : "no host at all";
   return [
-    `You have a shell, the Bash tool. Its commands run in a sandbox: they can write only in this working copy and \`/tmp\`, cannot read the rest of the home folder, have no secrets in their environment${
+    `You have a shell, the Bash tool. Its commands run in a sandbox: they can write only in this working copy and \`/tmp\`${
+      sandbox.writePaths?.length ? ` (and in the folders the owner listed: ${sandbox.writePaths.map((folder) => `\`${folder}\``).join(", ")}, which other programs share, so change only what the tool itself needs there)` : ""
+    }, cannot read the rest of the home folder, have no secrets in their environment${
       secretNames.length ? " other than the project's secrets named below" : ""
     }, and can reach ${hosts}. Do not try to get around it; when a command is refused, work without it and say so in \`notes\`.`,
     "",

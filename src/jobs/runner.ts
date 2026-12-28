@@ -215,7 +215,7 @@ async function runSandboxed(
     const result = await runProcess(command, wrapped, cwd, options, sandboxEnv(process.env, settings.home), (output) =>
       SandboxManager.annotateStderrWithSandboxFailures(commandId, output),
     );
-    const hint = result.ok ? undefined : toolchainHint(result.exitCode, result.outputTail);
+    const hint = result.ok ? undefined : toolchainHint(result.exitCode, result.outputTail, os.homedir(), realish(path.resolve(cwd)), settings.home);
     const output = result.output ?? result.outputTail;
     const withHint = hint ? `${output}${output && !output.endsWith("\n") ? "\n" : ""}${hint}\n` : output;
     return { ...result, outputTail: withHint.slice(-OUTPUT_TAIL_CHARS), output: withHint, sandboxed: true };
@@ -231,16 +231,30 @@ async function runSandboxed(
 /**
  * The hint added to a failed sandboxed command's output when it looks like a toolchain the sandbox
  * cannot read: "command not found" (exit 127), or a permission error naming a path under the real
- * home folder `home`. Undefined otherwise. It only names the setting; nothing is added automatically.
+ * home folder `home`; or one it cannot write: a permission or read-only error naming a path outside `worktree`,
+ * `/tmp` and the scratch home `scratch`. Under the real home both settings are named. Undefined
+ * otherwise. It only names the settings; nothing is added automatically.
  */
-export function toolchainHint(exitCode: number | null, output: string, home: string = os.homedir()): string | undefined {
+export function toolchainHint(exitCode: number | null, output: string, home: string = os.homedir(), worktree?: string, scratch?: string): string | undefined {
   const notFound = exitCode === 127 || /command not found/i.test(output);
-  const denied = output
+  const homePrefix = `${home.replace(/\/+$/, "")}/`;
+  const writable = ["/tmp", "/private/tmp", ...(worktree ? [worktree] : []), ...(scratch ? [scratch] : [])].map((place) => place.replace(/\/+$/, ""));
+  const deniedPaths = output
     .split("\n")
-    .some((line) => /permission denied|operation not permitted|EACCES|EPERM/i.test(line) && line.includes(`${home.replace(/\/+$/, "")}/`));
-  if (!notFound && !denied) return undefined;
-  return `Hint: sandboxed commands cannot read the home folder. If this tool is installed there, the owner can list its folder in the project's "Extra folders the sandbox may read" (sandbox.readPaths) in Edit project.`;
+    // Linux's sandbox refuses a write with EROFS, macOS's with EPERM.
+    .filter((line) => /permission denied|operation not permitted|read-only file system|EACCES|EPERM|EROFS/i.test(line))
+    .flatMap((line) => line.match(/(?<![\w.~-])\/[^\s:'"`,;()]+/g) ?? []);
+  const underHome = deniedPaths.some((found) => found.startsWith(homePrefix));
+  const outside = deniedPaths.some((found) => !writable.some((place) => found === place || found.startsWith(`${place}/`)));
+  const lines = [
+    ...(notFound || underHome ? [READ_HINT] : []),
+    ...(underHome || outside ? [WRITE_HINT] : []),
+  ];
+  return lines.length ? lines.join("\n") : undefined;
 }
+
+const READ_HINT = `Hint: sandboxed commands cannot read the home folder. If this tool is installed there, the owner can list its folder in the project's "Extra folders the sandbox may read" (sandbox.readPaths) in Edit project.`;
+const WRITE_HINT = `Hint: sandboxed commands can write only in the working copy, /tmp and the job's scratch home. If this tool writes in its own folder (as Flutter's SDK does in bin/cache), the owner can list the narrowest folder that works in the project's "Extra folders the sandbox may write" (sandbox.writePaths) in Edit project.`;
 
 /** Where the runtime keeps the helpers it runs inside the sandbox (`apply-seccomp`, a Java proxy agent). */
 const RUNTIME_VENDOR_DIR = realish(path.join(path.dirname(path.dirname(createRequire(import.meta.url).resolve("@anthropic-ai/sandbox-runtime"))), "vendor"));

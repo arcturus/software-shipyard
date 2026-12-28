@@ -114,7 +114,7 @@ export interface BuildConfig {
  * When `enabled`, build and revise agents get a shell (Bash) whose commands run inside the sandbox
  * runtime of the Claude Agent SDK (bubblewrap and socat on Linux). The commands can write only to
  * the worktree and `/tmp`, cannot read the home folder (except the worktree, a Node installation
- * under it and `readPaths`), get a scratch home as `HOME`, get no secrets in their environment, and reach only `allowedDomains`: exact host names
+ * under it and `readPaths`; `writePaths` are also writable), get a scratch home as `HOME`, get no secrets in their environment, and reach only `allowedDomains`: exact host names
  * (`registry.npmjs.org`) or a leading wildcard (`*.npmjs.org`). Empty means no network. A job whose
  * sandbox cannot start fails; commands never run unsandboxed.
  */
@@ -133,6 +133,19 @@ export interface SandboxSettings {
    * folders above it, the yard and the usual places of credentials are refused. Absent means none.
    */
   readPaths?: string[];
+  /**
+   * Extra folders sandboxed commands may write (and read), for toolchains that write in their own
+   * folder, such as Flutter's SDK. Absolute, or starting with `~/`. Commands of any job of the
+   * project can change them, and the change stays. Refused as `readPaths` are, and also system
+   * folders, missing folders, the yard (with its worktrees), the checkouts, the shipyard's own folder
+   * and its Node installation. The worktree's `.git` stays unwritable. Absent means none.
+   */
+  writePaths?: string[];
+  /**
+   * Never stored on a project: set by the core when it builds a job's context, to the folders no
+   * `writePaths` entry may overlap (the yard and the checkouts), checked again when the sandbox is built.
+   */
+  writeRefused?: string[];
   /**
    * Never stored on a project: set at runtime to the job's scratch home (`JobContext.sandboxHome`),
    * the `HOME` of the sandboxed commands.

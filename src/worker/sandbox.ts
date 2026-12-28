@@ -1,5 +1,6 @@
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import type { SandboxSettings } from "../core/types.js";
 import { realish } from "./paths.js";
@@ -115,11 +116,65 @@ export function readPathRefusal(entry: string, home: string = os.homedir(), yard
   return { path: real };
 }
 
+/** System folders refused in `writePaths`, with every folder below them, except below `/usr/local` (and `/opt`, not listed). */
+const SYSTEM_FOLDERS = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/var", "/private", "/System", "/Library", "/boot", "/proc", "/sys"];
+
+/** Install prefixes Node shares with other software. */
+const SHARED_PREFIXES = ["/", "/usr", "/usr/local", "/opt/homebrew", "/opt/local"];
+
+/** The shipyard kit this module runs from (`src/worker/` or `dist/worker/` sit two levels below it). */
+const KIT_ROOT = realish(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".."));
+
+/**
+ * One entry of `sandbox.writePaths` checked: first as `readPathRefusal` does (which refuses `/` as a
+ * folder above home), then refused when it is a system folder or below one (below `/usr/local` is
+ * allowed), `/dev` itself, not an existing directory, or overlapping the kit the shipyard runs from,
+ * the Node installation it runs on (`execPath`'s; in a shared prefix such as `/usr/local`, its `bin`,
+ * `lib/node_modules` and `include/node`), or a folder of `refused` (the yard with its worktrees, the
+ * checkouts). Compared without regard to case. The result is the path with links followed, or why.
+ */
+export function writePathRefusal(
+  entry: string,
+  home: string = os.homedir(),
+  refused: readonly string[] = [],
+  execPath: string = process.execPath,
+): { path: string } | { reason: string } {
+  const checked = readPathRefusal(entry, home);
+  if ("reason" in checked) return checked;
+  const given = entry.trim();
+  const real = checked.path.toLowerCase();
+  const overlaps = (place: string) => {
+    const other = realish(path.resolve(place)).toLowerCase();
+    return isUnder(other, real) || isUnder(real, other);
+  };
+  if (real === "/dev" || (SYSTEM_FOLDERS.some((folder) => isUnder(folder.toLowerCase(), real)) && !(isUnder("/usr/local", real) && real !== "/usr/local"))) {
+    return { reason: `"${given}" is a system folder, or inside one; only folders below /usr/local or /opt, or elsewhere, may be writable.` };
+  }
+  let directory = false;
+  try {
+    directory = statSync(checked.path).isDirectory();
+  } catch {
+    // Missing: refused below.
+  }
+  if (!directory) return { reason: `"${given}" is not an existing folder.` };
+  if (overlaps(KIT_ROOT)) return { reason: `"${given}" overlaps the shipyard's own folder (${KIT_ROOT}), the code that runs and limits the agents.` };
+  const node = nodeInstallFolder(execPath);
+  // In a prefix other software shares (/usr/local and the like) only Node's own folders count.
+  const nodePlaces = SHARED_PREFIXES.includes(node) ? [path.join(node, "bin"), path.join(node, "lib", "node_modules"), path.join(node, "include", "node")] : [node];
+  const nodePlace = nodePlaces.find(overlaps);
+  if (nodePlace) return { reason: `"${given}" overlaps the Node installation the shipyard runs on (${nodePlace}).` };
+  for (const place of refused) {
+    if (overlaps(place)) return { reason: `"${given}" overlaps ${place}, which holds the yard with the job worktrees, or the projects' checkouts.` };
+  }
+  return checked;
+}
+
 /**
  * The sandbox for a task whose working directory is `root` (a real path). Writable: `root` and
  * `/tmp`, except `root`'s git data. Unreadable: the home folder, with `root`, the Node
  * installation and the owner's `readPaths` (read only, checked again by `readPathRefusal`) added
- * back when they sit under it. Reachable: `allowedDomains` only. With
+ * back when they sit under it. The owner's `writePaths`, checked again by `writePathRefusal` against
+ * `writeRefused`, are writable and readable; refused ones are dropped. Reachable: `allowedDomains` only. With
  * `localSockets` on, commands may also use Unix sockets, and the host's sockets that lead out of the
  * sandbox are hidden: `SOCKET_DENY_READ` and every `ssh-*` entry in `tmp` at call time.
  */
@@ -127,6 +182,10 @@ export function sandboxSettings(root: string, settings: SandboxSettings, home: s
   const realHome = realish(path.resolve(home));
   const extra = (settings.readPaths ?? []).flatMap((entry) => {
     const checked = readPathRefusal(entry, realHome);
+    return "path" in checked ? [checked.path] : [];
+  });
+  const writable = (settings.writePaths ?? []).flatMap((entry) => {
+    const checked = writePathRefusal(entry, realHome, settings.writeRefused ?? []);
     return "path" in checked ? [checked.path] : [];
   });
   const readable = [root, ...nodeReadPaths(realHome), ...extra].filter((entry) => isUnder(realHome, entry));
@@ -138,11 +197,11 @@ export function sandboxSettings(root: string, settings: SandboxSettings, home: s
     // The gate also denies the network prompt; strictAllowlist means no prompt is ever raised.
     network: { allowedDomains: [...settings.allowedDomains], strictAllowlist: true },
     filesystem: {
-      allowWrite: [root, "/tmp"],
+      allowWrite: [...new Set([root, "/tmp", ...writable])],
       // The worktree's `.git` points at the checkout's git data; rewriting it could make the shipyard's own git run hooks.
       denyWrite: [path.join(root, ".git")],
       denyRead: [realHome],
-      allowRead: [...new Set(readable)],
+      allowRead: [...new Set([...readable, ...writable])],
     },
   };
   if (settings.localSockets !== true) return base;
@@ -171,11 +230,15 @@ function sshAgentPaths(tmp: string): string[] {
  * Folders outside the home folder are readable anyway, so they are not listed.
  */
 export function nodeReadPaths(home: string, execPath: string = process.execPath, env: NodeJS.ProcessEnv = process.env): string[] {
-  // <install>/bin/node, with links followed (nvm, volta and the like link into the home folder).
-  const install = path.dirname(path.dirname(realish(path.resolve(execPath))));
+  const install = nodeInstallFolder(execPath);
   const prefix = env["npm_config_prefix"]?.trim();
   const candidates = [install, ...(prefix ? [realish(path.resolve(prefix))] : [])];
   return [...new Set(candidates.filter((entry) => isUnder(home, entry)))];
+}
+
+/** The Node installation, `<install>/bin/node`, with links followed (nvm, volta and the like link into the home folder). */
+export function nodeInstallFolder(execPath: string = process.execPath): string {
+  return path.dirname(path.dirname(realish(path.resolve(execPath))));
 }
 
 function isUnder(parent: string, child: string): boolean {

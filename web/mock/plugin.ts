@@ -1219,6 +1219,19 @@ function createApi(state: MockState) {
         }
         input.sandbox = { ...input.sandbox, ...(folders.length ? { readPaths: [...new Set(folders)] } : {}) };
         if (!folders.length) delete (input.sandbox as { readPaths?: unknown }).readPaths;
+        // The real core also refuses missing folders, the yard, the checkouts, the kit and Node.
+        const wp = (input.sandbox as { writePaths?: unknown }).writePaths;
+        if (wp !== undefined && (!Array.isArray(wp) || !wp.every((entry) => typeof entry === "string"))) {
+          throw new HttpError(400, "invalid", "The sandbox's writePaths must be a list of folders.");
+        }
+        const writable = ((wp ?? []) as string[]).map((entry) => entry.trim()).filter(Boolean);
+        for (const folder of writable) {
+          if (["~", "~/", "/", "/home", "/Users"].includes(folder.replace(/\/+$/, "") || "/") || /^\/(usr|bin|sbin|lib|lib64|etc|var|private|System|Library|boot|proc|sys)(\/|$)/.test(folder) && !/^\/usr\/local\/./.test(folder)) {
+            throw new HttpError(400, "invalid", `"${folder}" cannot be one of the sandbox's writePaths: it is the home folder, above it, or a system folder.`);
+          }
+        }
+        input.sandbox = { ...input.sandbox, ...(writable.length ? { writePaths: [...new Set(writable)] } : {}) };
+        if (!writable.length) delete (input.sandbox as { writePaths?: unknown }).writePaths;
       }
       for (const key of ["name", "description", "owner", "people", "repo", "signals", "build", "sandbox", "schedule"] as const) {
         if (input[key] !== undefined && JSON.stringify(input[key]) !== JSON.stringify(p[key] ?? "")) {
