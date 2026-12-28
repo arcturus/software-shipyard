@@ -1522,6 +1522,11 @@ describe("managing code areas", () => {
     expect(split.status).toBe(200);
     expect(lastCall("splitArea")!.args).toEqual(["demo", "web", { id: "mock", name: "Mock", paths: ["web/mock/**"] }, OWNER]);
 
+    await call("PATCH", "/api/projects/demo/areas/web", { paths: ["web/**", "web/e2e/**"] });
+    const tiered = await call("POST", "/api/projects/demo/areas/web/split", { id: "e2e", name: "E2E", paths: ["web/e2e/**"], tier: 3 });
+    expect(tiered.status).toBe(200);
+    expect(lastCall("splitArea")!.args).toEqual(["demo", "web", { id: "e2e", name: "E2E", paths: ["web/e2e/**"], tier: 3 }, OWNER]);
+
     const deleted = await call("DELETE", "/api/projects/demo/areas/mock");
     expect(deleted.status).toBe(200);
     expect(await ids(deleted)).not.toContain("mock");
@@ -1533,6 +1538,10 @@ describe("managing code areas", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ files: [], total: 0 });
     expect(lastCall("previewAreaChange")!.args).toEqual(["demo", { action: "delete", id: "billing" }]);
+    await call("PATCH", "/api/projects/demo/areas/backend", { paths: ["backend", "backend/api/**"] });
+    const split = { action: "split", fromAreaId: "backend", id: "api", name: "API", paths: ["backend/api/**"], tier: 1 };
+    expect((await call("POST", "/api/projects/demo/areas/preview", split)).status).toBe(200);
+    expect(lastCall("previewAreaChange")!.args).toEqual(["demo", split]);
   });
 
   it("refuses an id change, a missing tier, a tie and an agent token", async () => {
@@ -1540,6 +1549,12 @@ describe("managing code areas", () => {
     expect((await call("POST", "/api/projects/demo/areas", { id: "web", name: "Web", paths: ["web/**"] })).status).toBe(400);
     expect(lastCall("editArea")).toBeUndefined();
     expect(lastCall("createArea")).toBeUndefined();
+    for (const tier of [4, -1, "2"]) {
+      const bad = await call("POST", "/api/projects/demo/areas/backend/split", { id: "api", name: "API", paths: ["backend"], tier });
+      expect(bad.status).toBe(400);
+      expect((await bad.json()).error.code).toBe("invalid");
+    }
+    expect(lastCall("splitArea")).toBeUndefined();
     const tie = await call("POST", "/api/projects/demo/areas", { id: "web", name: "Web", paths: ["backend"], tier: 1 });
     expect(tie.status).toBe(409);
     expect((await tie.json()).error.message).toContain('"Backend" (backend)');

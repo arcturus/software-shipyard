@@ -1057,10 +1057,10 @@ export class Core implements ShipyardCore {
     return this.changeAreas(projectId, clean({ action: "edit" as const, id: areaId, name, description, paths }), actor);
   }
 
-  async splitArea(projectId: string, fromAreaId: string, input: { id: string; name: string; description?: string; paths: string[] }, actor: Actor): Promise<Policy> {
+  async splitArea(projectId: string, fromAreaId: string, input: { id: string; name: string; description?: string; paths: string[]; tier?: Tier }, actor: Actor): Promise<Policy> {
     ownerOnly(actor, "split a code area");
-    const { id, name, description, paths } = input ?? ({} as never);
-    return this.changeAreas(projectId, clean({ action: "split" as const, fromAreaId, id, name, description, paths }), actor);
+    const { id, name, description, paths, tier } = input ?? ({} as never);
+    return this.changeAreas(projectId, clean({ action: "split" as const, fromAreaId, id, name, description, paths, tier }), actor);
   }
 
   async deleteArea(projectId: string, areaId: string, actor: Actor): Promise<Policy> {
@@ -1124,7 +1124,7 @@ export class Core implements ShipyardCore {
     policy.codeAreas = plan.areas;
     this.savePolicy(policy, at);
     const area = plan.areas.find((entry) => entry.id === change.id) ?? before.find((entry) => entry.id === change.id)!;
-    if (change.action === "create" && change.tier !== undefined) this.saveStartingTier(policy, area, actor, at);
+    if ((change.action === "create" || change.action === "split") && change.tier !== undefined) this.saveStartingTier(policy, area, actor, at);
 
     const changed = moved.filter((file) => file.direction);
     const shown = changed.slice(0, 20).map((file) => `${file.path} (tier ${file.from.tier} to ${file.to.tier}, ${file.direction})`);

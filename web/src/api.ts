@@ -276,8 +276,8 @@ export const api = {
   /** Owner only: changes a code area's name, description or paths. Its id never changes. */
   editArea: (projectId: string, areaId: string, input: { name?: string; description?: string; paths?: string[] }) =>
     request<{ policy: Policy }>("PATCH", `/api/projects/${enc(projectId)}/areas/${enc(areaId)}`, input).then((r) => r.policy),
-  /** Owner only: moves some of an area's paths to a new area at the same tier. */
-  splitArea: (projectId: string, fromAreaId: string, input: { id: string; name: string; description?: string; paths: string[] }) =>
+  /** Owner only: moves some of an area's paths to a new area, at `tier` or else the source area's tier. */
+  splitArea: (projectId: string, fromAreaId: string, input: { id: string; name: string; description?: string; paths: string[]; tier?: Tier }) =>
     request<{ policy: Policy }>("POST", `/api/projects/${enc(projectId)}/areas/${enc(fromAreaId)}/split`, input).then((r) => r.policy),
   /** Owner only: removes a code area; its files fall to no area (tier 3). */
   deleteArea: (projectId: string, areaId: string) =>

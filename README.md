@@ -84,7 +84,7 @@ Some facts raise a tier 1 change to the owner whatever its paths say: a new or c
 
 Tightening a tier needs no approval and applies at once. Loosening one always needs the owner. The bug signal and the incident review only propose a higher tier.
 
-The owner manages the areas themselves on the **Code areas** tab of Edit project: create an area at a chosen tier, edit its name, description and paths, split some of its paths into a new area at the same tier, or delete it so that its files fall to tier 3. A preview lists each file that changes area or tier, marked tighter or looser, and any tier change waits for a confirm tick. The same path listed in two areas is refused. An agent with the management tools can only propose these changes over MCP; they wait in the review queue for the owner.
+The owner manages the areas themselves on the **Code areas** tab of Edit project: create an area at a chosen tier, edit its name, description and paths, split some of its paths into a new area at the same tier or another one, or delete it so that its files fall to tier 3. A preview lists each file that changes area or tier, marked tighter or looser, and any tier change waits for a confirm tick. The same path listed in two areas is refused. An agent with the management tools can only propose these changes over MCP; they wait in the review queue for the owner.
 
 ## Features
 

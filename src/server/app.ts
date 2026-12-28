@@ -137,11 +137,11 @@ const newAreaFields = {
 const createAreaSchema = z.strictObject({ ...newAreaFields, tier: tierSchema });
 // Strict: an area's id never changes, so an `id` here is refused.
 const editAreaSchema = z.strictObject({ name: z.string().trim().min(1).optional(), description: z.string().optional(), paths: areaPathsSchema.optional() });
-const splitAreaSchema = z.strictObject(newAreaFields);
+const splitAreaSchema = z.strictObject({ ...newAreaFields, tier: tierSchema.optional() });
 const areaChangeSchema = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("create"), ...newAreaFields, tier: tierSchema.optional() }),
   z.strictObject({ action: z.literal("edit"), id: z.string().min(1), ...editAreaSchema.shape }),
-  z.strictObject({ action: z.literal("split"), fromAreaId: z.string().min(1), ...newAreaFields }),
+  z.strictObject({ action: z.literal("split"), fromAreaId: z.string().min(1), ...newAreaFields, tier: tierSchema.optional() }),
   z.strictObject({ action: z.literal("delete"), id: z.string().min(1) }),
 ]);
 

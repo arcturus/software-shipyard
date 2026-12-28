@@ -1466,11 +1466,11 @@ The owner creates, edits, splits and deletes code areas in the web app. Agents o
 
 ### Core
 
-- `createArea(projectId, { id, name, description?, paths }, tier, actor)`, `editArea(projectId, areaId, { name?, description?, paths? }, actor)`, `splitArea(projectId, fromAreaId, { id, name, description?, paths }, actor)` and `deleteArea(projectId, areaId, actor)`, each returning the `Policy`. Only a `human` via `web` (`forbidden` otherwise).
+- `createArea(projectId, { id, name, description?, paths }, tier, actor)`, `editArea(projectId, areaId, { name?, description?, paths? }, actor)`, `splitArea(projectId, fromAreaId, { id, name, description?, paths, tier? }, actor)` and `deleteArea(projectId, areaId, actor)`, each returning the `Policy`. Only a `human` via `web` (`forbidden` otherwise).
 - All four, `previewAreaChange` and accepted `area` items with an `action` share one helper (`planAreaChange` in `validate.ts`, then `applyAreaChange` in the core):
   - ids follow `SAFE_ID`; paths are checked as `setAreaPaths` checks them. An unknown area is `invalid`; an id already in use is `conflict`. An area's id never changes: `editArea` with a different `id` is `invalid`.
   - A path listed exactly the same (after `./`, `\` and a trailing `/` are normalised) in another area is `conflict`, naming that area. A more specific pattern is allowed.
-  - A split moves paths exactly as the source area lists them, leaves it at least one, and the new area takes the source's tier. A delete leaves the area's files in no area, governed as tier 3. A create without a tier (only from a proposal) starts at tier 0.
+  - A split moves paths exactly as the source area lists them, leaves it at least one, and the new area starts at `tier` when given (0 to 3, else `invalid`; recorded as an accepted `tier` item, as for create) or takes the source's tier. The source keeps its own tier. A delete leaves the area's files in no area, governed as tier 3. A create without a tier (only from a proposal) starts at tier 0.
   - The tracked files are listed with `git ls-files -z` and `governingTier` compared before and after. A file whose area or tier changes is listed with `from` and `to` (`{ areaId, tier }`) and, when the tier changes, `direction`: `tighter` or `looser`.
   - While a `build`, `revise` or `merge` job of the project is queued or running for a work item whose spec's `areaIds` include an area with files changing area or tier, the change is `conflict` (without a checkout: an area the change names). The core does not see which files a running build has edited.
   - Saving logs `policy.area-added` (create, split), `policy.area-updated` (edit) or `policy.area-removed` (delete), with the actor, the area's paths and the files that change tier (the first 20, then a count), and commits. A change that would change nothing writes nothing.
@@ -1487,7 +1487,7 @@ The owner creates, edits, splits and deletes code areas in the web app. Agents o
 |---|---|---|
 | `POST /api/projects/:id/areas` | `{ id, name, description?, paths, tier }` | `{ policy: Policy }` |
 | `PATCH /api/projects/:id/areas/:areaId` | `{ name?, description?, paths? }` (no `id`) | `{ policy: Policy }` |
-| `POST /api/projects/:id/areas/:areaId/split` | `{ id, name, description?, paths }` | `{ policy: Policy }` |
+| `POST /api/projects/:id/areas/:areaId/split` | `{ id, name, description?, paths, tier? }` | `{ policy: Policy }` |
 | `DELETE /api/projects/:id/areas/:areaId` | | `{ policy: Policy }` |
 | `POST /api/projects/:id/areas/preview` | an `AreaChange` | `AreaPreview` |
 
@@ -1499,6 +1499,6 @@ Management tools only (`manage`), each guarded like the other tools for projects
 
 ### Web
 
-- **Edit project**, **Code areas** tab: every area with its tier and paths, a last row for files in no area (tier 3), and forms to create (with a tier), edit, split (tick the paths to move) and delete. **Preview** lists the files that change area or tier with the direction. Save is enabled once the current change has been previewed and, when any file's tier changes or there is no checkout to list files, once the confirm tick is checked.
+- **Edit project**, **Code areas** tab: every area with its tier and paths, a last row for files in no area (tier 3), and forms, in a dialog over the page, to create (with a tier), edit, split (tick the paths to move; a tier preset to the source area's, sent only when changed) and delete. **Preview** lists the files that change area or tier with the direction. Save is enabled once the current change has been previewed and, when any file's tier changes or there is no checkout to list files, once the confirm tick is checked.
 - **Queue**: an area item with an action says what accepting it does, and editing it keeps its action.
 
