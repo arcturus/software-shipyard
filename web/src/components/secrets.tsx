@@ -1,17 +1,14 @@
-import { Button, Fieldset, PasswordInput, TextInput } from "@mantine/core";
-import { useState, type FormEvent } from "react";
+import { Button, FileButton, Fieldset, PasswordInput, TextInput } from "@mantine/core";
+import { useRef, useState, type FormEvent } from "react";
 import type { Project } from "../../../src/core/types";
 import { api } from "../api";
+import { NAME, parseEnvFile, SECRET_LIMITS } from "../lib/envfile";
 import { formatDateTime } from "../lib/model";
 import { useAsync } from "../lib/useAsync";
 import { ErrorNote, Loading, Note } from "./ui";
 
 /** The warning the owner reads next to the form. */
 export const SECRETS_WARNING = "Use test accounts and keys with a spending limit. Agents can use these values in the commands they run.";
-
-const NAME = /^[A-Z_][A-Z0-9_]*$/;
-/** Mirrors the core's `SECRET_LIMITS`: the contract is imported for types only. The core checks again. */
-const SECRET_LIMITS = { perProject: 20, minValue: 8, maxValue: 8192 } as const;
 
 /**
  * A project's secrets: names and the date each was last set, never a value. Saves on its own.
@@ -27,6 +24,9 @@ export function ProjectSecretsSection({ project }: { project: Project }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
   const [message, setMessage] = useState<string | undefined>(undefined);
+  /** Why the last env file was not imported: line numbers and reasons, never a value. */
+  const [problems, setProblems] = useState<string[]>([]);
+  const resetFile = useRef<() => void>(null);
 
   const secrets = list.data ?? [];
   const nameError = name && !NAME.test(name) ? "Capital letters, digits and underscores, not starting with a digit." : undefined;
@@ -39,6 +39,7 @@ export function ProjectSecretsSection({ project }: { project: Project }) {
     setBusy(true);
     setError(undefined);
     setMessage(undefined);
+    setProblems([]);
     try {
       await action();
       setMessage(done);
@@ -61,6 +62,46 @@ export function ProjectSecretsSection({ project }: { project: Project }) {
       () => api.setSecret(project.id, target, value, replacing !== undefined),
       replacing ? `Replaced the value of ${target}.` : `Added ${target}.`,
     );
+  }
+
+  /** Adds each new secret in the file in turn, through the same route as the form. Names already set are skipped. */
+  async function importFile(file: File | null) {
+    resetFile.current?.();
+    if (!file) return;
+    setBusy(true);
+    setError(undefined);
+    setMessage(undefined);
+    setProblems([]);
+    const added: string[] = [];
+    try {
+      const parsed = parseEnvFile(await file.text());
+      const existing = new Set(secrets.map((secret) => secret.name));
+      const fresh = parsed.entries.filter((entry) => !existing.has(entry.name));
+      const skipped = parsed.entries.filter((entry) => existing.has(entry.name)).map((entry) => entry.name);
+      const found = parsed.problems.map((problem) => `Line ${problem.line}: ${problem.reason}`);
+      if (secrets.length + fresh.length > SECRET_LIMITS.perProject) {
+        found.push(
+          `The file would bring the project to ${secrets.length + fresh.length} secrets. A project can have at most ${SECRET_LIMITS.perProject}.`,
+        );
+      }
+      if (found.length) return setProblems(found);
+      if (!fresh.length && !skipped.length) return setMessage("The file holds no secrets.");
+      for (const entry of fresh) {
+        await api.setSecret(project.id, entry.name, entry.value, false);
+        added.push(entry.name);
+      }
+      setMessage(
+        [added.length ? `Added ${added.join(", ")}.` : "", skipped.length ? `Skipped ${skipped.join(", ")}, already set.` : ""]
+          .filter(Boolean)
+          .join(" "),
+      );
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      setError(new Error(`${reason} Saved before this: ${added.length ? added.join(", ") : "none"}.`));
+    } finally {
+      if (added.length) await list.reload();
+      setBusy(false);
+    }
   }
 
   return (
@@ -140,11 +181,31 @@ export function ProjectSecretsSection({ project }: { project: Project }) {
             />
             {error ? <ErrorNote error={error} /> : null}
             {message ? <Note tone="ok">{message}</Note> : null}
+            {problems.length ? (
+              <Note tone="error" role="alert" title="Nothing was imported">
+                <ul aria-label="Problems in the env file">
+                  {problems.map((problem) => (
+                    <li key={problem}>{problem}</li>
+                  ))}
+                </ul>
+              </Note>
+            ) : null}
             <div className="form-actions">
               <Button type="submit" disabled={busy || !(replacing ?? name) || !!nameError || !value || !!valueError}>
                 {busy ? "Saving…" : replacing ? "Replace value" : "Add secret"}
               </Button>
+              <FileButton onChange={(file) => void importFile(file)} resetRef={resetFile}>
+                {(props) => (
+                  <Button {...props} variant="default" disabled={busy || !list.data}>
+                    Import from env file
+                  </Button>
+                )}
+              </FileButton>
             </div>
+            <p className="field-hint">
+              An env file has one <code>NAME=value</code> line per secret. Names already set are skipped. If any line has a
+              problem, nothing is imported.
+            </p>
           </form>
         ) : (
           <>
