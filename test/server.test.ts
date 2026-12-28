@@ -7,6 +7,7 @@ import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { createApp } from "../src/server/app.js";
 import { readConfig } from "../src/server/main.js";
 import { createSetupService, runProjectChecks, runSetupChecks, type SetupCheck, type SetupExec } from "../src/server/setup.js";
+import { readBuildInfo, webSources, writeBuildInfo } from "../src/server/web-stamp.js";
 import { createFakeWorker } from "../src/worker/fake.js";
 import { loadOrCreateTokens, tokensPath } from "../src/server/tokens.js";
 import { makeProject, NOW, MANAGER_TOKEN, OWNER_TOKEN, TOKENS, seedChange, seedGuide, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
@@ -2026,6 +2027,79 @@ describe("setup check", () => {
     const inHome = browser(await runSetupChecks({ ...base, platform: "darwin", home: "/Users/ana", isExecutable: (file) => file === app }));
     expect(inHome.found).toContain(app);
     expect(inHome.found).toMatch(/under the home folder/);
+  });
+
+  describe("Web app built", () => {
+    const OLD = "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const NEW = "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let root: string;
+    /** git as a stand-in: HEAD at `commit`, and the web app's sources are web/package.json and web/src/main.tsx. */
+    const git =
+      (commit = NEW): SetupExec =>
+      async (file, args) => {
+        if (file !== "git") return signedIn(file, args);
+        if (args.includes("rev-parse")) return { code: 0, stdout: `${commit}\n`, stderr: "" };
+        if (args.includes("ls-files")) return { code: 0, stdout: "web/src/main.tsx\0web/package.json\0", stderr: "" };
+        return { code: 0, stdout: "git version 2", stderr: "" };
+      };
+    const noGit: SetupExec = async (file, args) => (file === "git" ? { code: 128, stdout: "", stderr: "fatal: not a git repository" } : signedIn(file, args));
+    const check = async (exec: SetupExec) => byName(await runSetupChecks({ ...base, root, exec }), "Web app built");
+
+    beforeEach(async () => {
+      root = await mkdtemp(path.join(os.tmpdir(), "shipyard-web-"));
+      await mkdir(path.join(root, "web/src"), { recursive: true });
+      await mkdir(path.join(root, "web/dist"), { recursive: true });
+      await writeFile(path.join(root, "web/package.json"), "{}");
+      await writeFile(path.join(root, "web/src/main.tsx"), "export {};");
+      await writeFile(path.join(root, "web/dist/index.html"), "<html></html>");
+    });
+    afterEach(async () => {
+      await rm(root, { recursive: true, force: true });
+    });
+
+    it("writes the stamp with the commit and a hash of the web sources, and nothing without git", async () => {
+      const info = await writeBuildInfo(root, git(), new Date(NOW));
+      expect(info).toMatchObject({ commit: NEW, hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect(JSON.parse(await readFile(path.join(root, "web/dist/build-info.json"), "utf8"))).toEqual(info);
+      expect(readBuildInfo(root)).toEqual(info);
+      // An edit to a source changes the hash; the commit alone does not.
+      expect((await webSources(root, git(OLD)))?.hash).toBe(info!.hash);
+      await writeFile(path.join(root, "web/src/main.tsx"), "export const edited = 1;");
+      expect((await webSources(root, git()))?.hash).not.toBe(info!.hash);
+
+      await rm(path.join(root, "web/dist/build-info.json"));
+      expect(await writeBuildInfo(root, noGit)).toBeUndefined();
+      expect(readBuildInfo(root)).toBeUndefined();
+    });
+
+    it("is missing when the web app is not built", async () => {
+      await rm(path.join(root, "web/dist/index.html"));
+      expect(await check(git())).toMatchObject({ state: "missing", required: false, found: "The web app is not built." });
+    });
+
+    it("is ok when the stamp matches the current sources, even at another commit", async () => {
+      await writeBuildInfo(root, git(OLD));
+      expect(await check(git())).toMatchObject({ state: "ok", required: false, found: "The web app is built from the current sources." });
+    });
+
+    it("is missing, naming both commits and npm run update, when the sources changed since the build", async () => {
+      await writeBuildInfo(root, git(OLD));
+      await writeFile(path.join(root, "web/src/main.tsx"), "export const setting = 'Extra folders the sandbox may write';");
+      const stale = await check(git());
+      expect(stale).toMatchObject({ state: "missing", required: false });
+      expect(stale.found).toContain("built from an older version of the code");
+      expect(stale.found).toContain("1111111");
+      expect(stale.found).toContain("2222222");
+      expect(stale.todo).toContain("npm run update");
+    });
+
+    it("is ok but says it could not tell how old it is with no stamp or no git", async () => {
+      const noStamp = await check(git());
+      expect(noStamp).toMatchObject({ state: "ok", required: false, found: expect.stringContaining("could not tell how old it is") });
+      await writeBuildInfo(root, git(OLD));
+      const withoutGit = await check(noGit);
+      expect(withoutGit).toMatchObject({ state: "ok", required: false, found: expect.stringContaining("could not tell how old it is") });
+    });
   });
 
   it("reports a check whose command never returns as missing after 10 seconds", async () => {

@@ -9,6 +9,7 @@ import { ATTACH_FLAG } from "../host/github.js";
 import { createSandboxedRunner } from "../jobs/runner.js";
 import { findBrowser } from "../worker/browser.js";
 import { SANDBOX_HOME_ROOT, sandboxUnavailable } from "../worker/sandbox.js";
+import { readBuildInfo, webSources } from "./web-stamp.js";
 
 /**
  * The setup check: whether this machine has what the shipyard needs (tools, the gh login, the
@@ -155,6 +156,8 @@ export interface SetupInput {
   isExecutable?: (file: string) => boolean;
   /** The home folder, for the browser check; defaults to the real one. */
   home?: string;
+  /** The shipyard's folder, for the web app check; defaults to the real one. */
+  root?: string;
 }
 
 export async function runSetupChecks(input: SetupInput): Promise<SetupCheck[]> {
@@ -291,8 +294,19 @@ export async function runSetupChecks(input: SetupInput): Promise<SetupCheck[]> {
     }),
 
     timed("Web app built", false, async () => {
-      if (existsSync(path.join(ROOT, "web/dist/index.html"))) return { state: "ok", found: "The web app is built." };
-      return { state: "missing", found: "The web app is not built.", todo: "Run `npm run web:build`, then restart the shipyard." };
+      const root = input.root ?? ROOT;
+      if (!existsSync(path.join(root, "web/dist/index.html"))) {
+        return { state: "missing", found: "The web app is not built.", todo: "Run `npm run web:build`, then restart the shipyard." };
+      }
+      const built = readBuildInfo(root);
+      const current = built && (await webSources(root, exec));
+      if (!built || !current) return { state: "ok", found: "The web app is built; the shipyard could not tell how old it is." };
+      if (built.hash === current.hash) return { state: "ok", found: "The web app is built from the current sources." };
+      return {
+        state: "missing",
+        found: `The web app was built from an older version of the code (commit ${built.commit.slice(0, 7)}; the checkout is at ${current.commit.slice(0, 7)}).`,
+        todo: "Run `npm run update` (or `npm run web:build`), then reload the page.",
+      };
     }),
   ]);
 }

@@ -14,7 +14,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "web:dev": "npm --prefix web run dev",
-    "web:build": "npm --prefix web run build",
+    "web:build": "npm --prefix web run build && tsx src/server/web-stamp.ts",
+    "update": "npm ci && npm --prefix web ci && npm run web:build && echo \"Updated. Restart the shipyard, then reload the page.\"",
     "docs:screenshots": "tsx web/mock/screenshots.ts"
   },
   "dependencies": {
