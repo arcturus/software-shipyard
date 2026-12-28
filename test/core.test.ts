@@ -1334,6 +1334,25 @@ describe("updating a project", () => {
     }
   });
 
+  it("only the owner sets sandbox.localPorts, as a boolean; it is stored only when true", async () => {
+    const on = { enabled: true, allowedDomains: [], localPorts: true };
+    await expectCode(core.updateProject("demo", { sandbox: on }, agent), "forbidden");
+    await expectCode(core.updateProject("demo", { sandbox: on }, system), "forbidden");
+    for (const bad of ["yes", 1, null, {}]) {
+      await expectCode(core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [], localPorts: bad as never } }, owner), "invalid");
+    }
+    expect((await core.getProject("demo")).sandbox?.localPorts).toBeUndefined();
+    expect((await core.updateProject("demo", { sandbox: on }, owner)).sandbox).toEqual(on);
+    expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).toContain("localPorts: true");
+    expect((await core.getProject("demo")).sandbox?.localPorts).toBe(true);
+    // Off, or left out, stores no field.
+    for (const sandbox of [{ ...on, localPorts: false }, { enabled: true, allowedDomains: [] }]) {
+      expect((await core.updateProject("demo", { sandbox }, owner)).sandbox).toEqual({ enabled: true, allowedDomains: [] });
+      expect(fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8")).not.toContain("localPorts");
+      expect((await core.getProject("demo")).sandbox?.localPorts).toBeUndefined();
+    }
+  });
+
   it("only the owner sets sandbox.readPaths; the home folder, a parent, the yard and each credential place are refused with the reason", async () => {
     const on = { enabled: true, allowedDomains: [], readPaths: ["~/flutter-sdk"] };
     await expectCode(core.updateProject("demo", { sandbox: on }, agent), "forbidden");

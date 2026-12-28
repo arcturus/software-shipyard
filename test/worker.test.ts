@@ -1089,6 +1089,50 @@ describe("sandboxed shell: options and gate", () => {
     expect(toolchainHint(1, "tls is fine; x 509 others\n", "/Users/ana", "/w", "/tmp/h", "darwin", false)).toBeUndefined();
   });
 
+  it("hints at localPorts only on macOS, with the setting off, a failed command and a refused local bind", () => {
+    const dart = [
+      'Failed to load "/Users/ana/app/test/rich_text_test.dart": Failed to create server socket (OS Error: Operation not permitted, errno = 1), address = 127.0.0.1, port = 0',
+      "  dart:io-patch/socket_patch.dart 1248:7   _NativeSocket.bind",
+      "  package:flutter_tools/src/test/flutter_tester_device.dart 88:15  FlutterTesterTestDevice.start",
+      "",
+    ].join("\n");
+    const errors = [dart, "Error: bind EPERM 127.0.0.1:5173\n", "bind(0.0.0.0:8080): Operation not permitted\n", "listen tcp: bind: permission denied EACCES on [::1]:3000\n", "  s.bind(('localhost', 0))\nPermissionError: [Errno 1] Operation not permitted\n"];
+    for (const output of errors) {
+      expect(toolchainHint(1, output, "/Users/ana", "/w", "/tmp/h", "darwin", false, false)).toContain("sandbox.localPorts");
+      expect(toolchainHint(null, output, "/Users/ana", "/w", "/tmp/h", "darwin", false, false)).toContain("Allow local ports");
+      // Not macOS, the setting already on, or the command succeeded: no port hint.
+      expect(toolchainHint(1, output, "/home/ana", "/w", "/tmp/h", "linux", false, false) ?? "").not.toContain("sandbox.localPorts");
+      expect(toolchainHint(1, output, "/Users/ana", "/w", "/tmp/h", "darwin", false, true) ?? "").not.toContain("sandbox.localPorts");
+      expect(toolchainHint(0, output, "/Users/ana", "/w", "/tmp/h", "darwin", false, false) ?? "").not.toContain("sandbox.localPorts");
+    }
+    // A refused bind on another address, or a local address without a refused bind, is not this.
+    expect(toolchainHint(1, "bind 10.0.0.5:80: Operation not permitted\n", "/Users/ana", "/w", "/tmp/h", "darwin") ?? "").not.toContain("sandbox.localPorts");
+    expect(toolchainHint(1, "GET http://127.0.0.1:3000 failed: EPERM\n", "/Users/ana", "/w", "/tmp/h", "darwin") ?? "").not.toContain("sandbox.localPorts");
+  });
+
+  it("gives only the specific hints when the port or certificate hint matches, without the folder hints", () => {
+    const dart = 'Failed to load "/Users/ana/app/test/a_test.dart": Failed to create server socket (OS Error: Operation not permitted, errno = 1), address = 127.0.0.1, port = 0\n';
+    // On Linux the same output still gets the folder hints, as before.
+    expect(toolchainHint(1, dart, "/Users/ana", "/w", "/tmp/h", "linux")).toContain("sandbox.writePaths");
+    const ports = toolchainHint(1, dart, "/Users/ana", "/w", "/tmp/h", "darwin")!;
+    expect(ports).toContain("sandbox.localPorts");
+    expect(ports).not.toContain("sandbox.readPaths");
+    expect(ports).not.toContain("sandbox.writePaths");
+    const tls = "open /Users/ana/.pub-cache/x: Operation not permitted\nGot TLS error trying to find package test at https://pub.dev.\n";
+    expect(toolchainHint(1, tls, "/Users/ana", "/w", "/tmp/h", "linux")).toContain("sandbox.readPaths");
+    const certificate = toolchainHint(1, tls, "/Users/ana", "/w", "/tmp/h", "darwin")!;
+    expect(certificate).toContain("sandbox.macosCertificateService");
+    expect(certificate).not.toContain("sandbox.readPaths");
+    expect(certificate).not.toContain("sandbox.writePaths");
+    // Both specific hints can show together.
+    const both = toolchainHint(1, `${dart}${tls}`, "/Users/ana", "/w", "/tmp/h", "darwin")!;
+    expect(both).toContain("sandbox.localPorts");
+    expect(both).toContain("sandbox.macosCertificateService");
+    expect(both).not.toContain("sandbox.writePaths");
+    // With both settings on, the folder hints come back.
+    expect(toolchainHint(1, `${dart}${tls}`, "/Users/ana", "/w", "/tmp/h", "darwin", true, true)).toContain("sandbox.writePaths");
+  });
+
   it("the setup check's sandbox line is ok only when git and the home write succeed, else shows the command's error", async () => {
     const base = { env: { PATH: "" }, workerName: "fake", githubWrite: false, projects: [], exec: async () => ({ code: 0, stdout: "", stderr: "" }), platform: "darwin" as const };
     const line = async (probe: SandboxProbe) => (await runSetupChecks({ ...base, sandboxProbe: probe })).find((check) => check.name === "Sandbox tools")!;
@@ -1180,6 +1224,8 @@ describe("sandboxed shell: options and gate", () => {
     expect(sandboxSettings(root, { ...on, localSockets: false }, home, tmp)).toStrictEqual(before);
     expect(sandboxSettings(root, { ...on, macosCertificateService: false }, home, tmp)).toStrictEqual(before);
     expect(sandboxSettings(root, { ...on, macosCertificateService: true }, home, tmp)).toStrictEqual({ ...before, enableWeakerNetworkIsolation: true });
+    expect(sandboxSettings(root, { ...on, localPorts: false }, home, tmp)).toStrictEqual(before);
+    expect(sandboxSettings(root, { ...on, localPorts: true }, home, tmp)).toStrictEqual({ ...before, network: { ...before.network, allowLocalBinding: true } });
     rmSync(home, { recursive: true, force: true });
     rmSync(tmp, { recursive: true, force: true });
   });
@@ -2166,6 +2212,22 @@ describe("sandboxed command runner: its config", () => {
     expect(agentSandbox({ ...on, macosCertificateService: true }).enableWeakerNetworkIsolation).toBe(true);
     expect("enableWeakerNetworkIsolation" in agentSandbox(on)).toBe(false);
     expect("enableWeakerNetworkIsolation" in agentSandbox({ ...on, macosCertificateService: false })).toBe(false);
+  });
+
+  it("passes allowLocalBinding to the runtime and to the agent's shell only with localPorts on", () => {
+    const root = "/tmp/w";
+    const on = { enabled: true, allowedDomains: [] };
+    for (const localPorts of [undefined, false, true]) {
+      const sandbox = localPorts === undefined ? on : { ...on, localPorts };
+      const config = runtimeConfig(sandboxSettings(root, sandbox, "/home/someone"));
+      expect("allowLocalBinding" in config.network).toBe(localPorts === true);
+      const agent = claudeOptions(task({ cwd: root, access: "write", sandbox }), root, new AbortController()).sandbox as { network: Record<string, unknown> };
+      expect("allowLocalBinding" in agent.network).toBe(localPorts === true);
+      if (localPorts) {
+        expect(config.network.allowLocalBinding).toBe(true);
+        expect(agent.network.allowLocalBinding).toBe(true);
+      }
+    }
   });
 });
 

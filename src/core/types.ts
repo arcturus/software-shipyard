@@ -135,6 +135,14 @@ export interface SandboxSettings {
    */
   macosCertificateService?: boolean;
   /**
+   * Lets commands use network ports of this machine directly (test runners and dev servers that
+   * listen on 127.0.0.1). Weakens the sandbox: commands can also reach any local service without the
+   * allowlist. Sets the sandbox runtime's `network.allowLocalBinding`: macOS binds, accepts and
+   * connects to localhost on any port; Windows opens loopback; Linux ignores it (its sandbox has its
+   * own loopback). Stored only when true; absent means off.
+   */
+  localPorts?: boolean;
+  /**
    * Extra folders sandboxed commands may read, for toolchains installed under the home folder.
    * Absolute, or starting with `~/` for the real home. Read only, never writable. The home folder,
    * folders above it, the yard and the usual places of credentials are refused. Absent means none.

@@ -217,7 +217,7 @@ async function runSandboxed(
     );
     const hint = result.ok
       ? undefined
-      : toolchainHint(result.exitCode, result.outputTail, os.homedir(), realish(path.resolve(cwd)), settings.home, process.platform, settings.macosCertificateService === true);
+      : toolchainHint(result.exitCode, result.outputTail, os.homedir(), realish(path.resolve(cwd)), settings.home, process.platform, settings.macosCertificateService === true, settings.localPorts === true);
     const output = result.output ?? result.outputTail;
     const withHint = hint ? `${output}${output && !output.endsWith("\n") ? "\n" : ""}${hint}\n` : output;
     return { ...result, outputTail: withHint.slice(-OUTPUT_TAIL_CHARS), output: withHint, sandboxed: true };
@@ -236,7 +236,9 @@ async function runSandboxed(
  * home folder `home`; or one it cannot write: a permission or read-only error naming a path outside `worktree`,
  * `/tmp` and the scratch home `scratch`. Under the real home both settings are named. On macOS
  * (`platform` darwin), with the project's `macosCertificateService` off (`certificateService`), a
- * failure whose output shows a TLS or certificate error names that setting. Undefined otherwise. It
+ * failure whose output shows a TLS or certificate error names that setting; with `localPorts` off, a
+ * failure whose output shows a refused local bind (`refusedBind`) names that one. When either of
+ * these matches, only it (or both) is given, without the folder hints. Undefined otherwise. It
  * only names the settings; nothing is added automatically.
  */
 export function toolchainHint(
@@ -247,6 +249,7 @@ export function toolchainHint(
   scratch?: string,
   platform: NodeJS.Platform = process.platform,
   certificateService = false,
+  localPorts = false,
 ): string | undefined {
   const notFound = exitCode === 127 || /command not found/i.test(output);
   const homePrefix = `${home.replace(/\/+$/, "")}/`;
@@ -258,19 +261,39 @@ export function toolchainHint(
     .flatMap((line) => line.match(/(?<![\w.~-])\/[^\s:'"`,;()]+/g) ?? []);
   const underHome = deniedPaths.some((found) => found.startsWith(homePrefix));
   const outside = deniedPaths.some((found) => !writable.some((place) => found === place || found.startsWith(`${place}/`)));
-  const lines = [
-    ...(notFound || underHome ? [READ_HINT] : []),
-    ...(underHome || outside ? [WRITE_HINT] : []),
-    ...(platform === "darwin" && !certificateService && exitCode !== 0 && TLS_ERROR.test(output) ? [CERTIFICATE_HINT] : []),
+  const macFailure = platform === "darwin" && exitCode !== 0;
+  const specific = [
+    ...(macFailure && !certificateService && TLS_ERROR.test(output) ? [CERTIFICATE_HINT] : []),
+    ...(macFailure && !localPorts && refusedBind(output) ? [PORT_HINT] : []),
   ];
+  // A specific hint explains the failure; the folder hints would only mislead next to it.
+  const lines = specific.length
+    ? specific
+    : [...(notFound || underHome ? [READ_HINT] : []), ...(underHome || outside ? [WRITE_HINT] : [])];
   return lines.length ? lines.join("\n") : undefined;
+}
+
+/**
+ * Whether `output` shows a refused local bind: Dart's "Failed to create server socket", or `bind`
+ * with a permission error and a local address within three lines.
+ */
+function refusedBind(output: string): boolean {
+  if (/Failed to create server socket/i.test(output)) return true;
+  const lines = output.split("\n");
+  return lines.some((_, index) => {
+    const near = lines.slice(index, index + 3).join("\n");
+    return /\bbind\b/i.test(near) && /operation not permitted|EPERM|EACCES/i.test(near) && LOCAL_ADDRESS.test(near);
+  });
 }
 
 const READ_HINT = `Hint: sandboxed commands cannot read the home folder. If this tool is installed there, the owner can list its folder in the project's "Extra folders the sandbox may read" (sandbox.readPaths) in Edit project.`;
 /** What Dart, Go and similar tools print when macOS's certificate service (trustd) is out of reach. */
 const TLS_ERROR = /TLS error|CERTIFICATE_VERIFY_FAILED|x509|HandshakeException/;
 const CERTIFICATE_HINT = `Hint: on macOS, tools written in Dart or Go (Flutter, dart pub, gh, terraform…) verify TLS certificates through a system service the sandbox blocks. If this failed on a host already allowed, the owner can turn on "Allow the macOS certificate service" (sandbox.macosCertificateService) in Edit project.`;
-const WRITE_HINT = `Hint: sandboxed commands can write only in the working copy, /tmp and the job's scratch home. If this tool writes in its own folder (as Flutter's SDK does in bin/cache), the owner can list the narrowest folder that works in the project's "Extra folders the sandbox may write" (sandbox.writePaths) in Edit project.`;
+/** A loopback or any-interface address, as bind errors print it. */
+const LOCAL_ADDRESS = /127\.0\.0\.1|localhost|::1|0\.0\.0\.0/i;
+const PORT_HINT = `Hint: on macOS, the sandbox refuses opening a port on this machine, which test runners and dev servers (flutter test, browser tests, a local web server) need. The owner can turn on "Allow local ports" (sandbox.localPorts) in Edit project. This is about network ports, not the Unix sockets (files) the "local sockets" setting covers.`;
+const WRITE_HINT =`Hint: sandboxed commands can write only in the working copy, /tmp and the job's scratch home. If this tool writes in its own folder (as Flutter's SDK does in bin/cache), the owner can list the narrowest folder that works in the project's "Extra folders the sandbox may write" (sandbox.writePaths) in Edit project.`;
 
 /** Where the runtime keeps the helpers it runs inside the sandbox (`apply-seccomp`, a Java proxy agent). */
 const RUNTIME_VENDOR_DIR = realish(path.join(path.dirname(path.dirname(createRequire(import.meta.url).resolve("@anthropic-ai/sandbox-runtime"))), "vendor"));
@@ -283,6 +306,7 @@ export function runtimeConfig(sandbox: WorkerSandbox): SandboxRuntimeConfig {
       deniedDomains: [],
       strictAllowlist: true,
       ...(sandbox.network.allowAllUnixSockets ? { allowAllUnixSockets: true } : {}),
+      ...(sandbox.network.allowLocalBinding ? { allowLocalBinding: true } : {}),
     },
     // The runtime's helpers run inside the sandbox, so they must stay readable when the shipyard is installed under the home folder.
     filesystem: { ...sandbox.filesystem, allowRead: [...sandbox.filesystem.allowRead, RUNTIME_VENDOR_DIR] },
