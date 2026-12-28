@@ -1298,7 +1298,7 @@ A build or revise agent takes screenshots of the running application and the shi
 - The agent's result (`buildOutputSchema`, which `reviseOutputSchema` extends) gains two optional fields:
   - `proof`: a list of `{ file, criterion, caption, url, viewport }`: the file name in the proof folder, the acceptance criterion it shows by its position in the spec (the first is 1), one sentence saying what the picture shows, and the address and window size it was taken at.
   - `proofNote`: one sentence saying why, required when `proof` is empty.
-- With the sandbox or local sockets off, the agent is not asked for screenshots and its list is ignored; the shipyard records its own reason (`NO_PROOF_SANDBOX` or `NO_PROOF_SOCKETS` in `src/core/proof.ts`).
+- With the sandbox or local sockets off, the agent is not asked for screenshots and its list is ignored; the shipyard records its own reason (`NO_PROOF_SANDBOX` or `NO_PROOF_SOCKETS` in `src/core/core.ts`).
 
 ### Storing (core)
 
