@@ -2,6 +2,8 @@ import type {
   Activity,
   Actor,
   AddGuideInput,
+  AreaChange,
+  AreaPreview,
   BranchState,
   ChatEvent,
   ChatTurn,
@@ -268,6 +270,21 @@ export const api = {
       `/api/projects/${enc(projectId)}/areas/${enc(areaId)}/paths`,
       { paths },
     ).then((r) => r.policy),
+  /** Owner only: adds a code area at the chosen tier. */
+  createArea: (projectId: string, input: { id: string; name: string; description?: string; paths: string[]; tier: Tier }) =>
+    request<{ policy: Policy }>("POST", `/api/projects/${enc(projectId)}/areas`, input).then((r) => r.policy),
+  /** Owner only: changes a code area's name, description or paths. Its id never changes. */
+  editArea: (projectId: string, areaId: string, input: { name?: string; description?: string; paths?: string[] }) =>
+    request<{ policy: Policy }>("PATCH", `/api/projects/${enc(projectId)}/areas/${enc(areaId)}`, input).then((r) => r.policy),
+  /** Owner only: moves some of an area's paths to a new area at the same tier. */
+  splitArea: (projectId: string, fromAreaId: string, input: { id: string; name: string; description?: string; paths: string[] }) =>
+    request<{ policy: Policy }>("POST", `/api/projects/${enc(projectId)}/areas/${enc(fromAreaId)}/split`, input).then((r) => r.policy),
+  /** Owner only: removes a code area; its files fall to no area (tier 3). */
+  deleteArea: (projectId: string, areaId: string) =>
+    request<{ policy: Policy }>("DELETE", `/api/projects/${enc(projectId)}/areas/${enc(areaId)}`).then((r) => r.policy),
+  /** The files an area change would move to another area or tier. Writes nothing. */
+  previewAreaChange: (projectId: string, change: AreaChange) =>
+    request<AreaPreview>("POST", `/api/projects/${enc(projectId)}/areas/preview`, change),
   /** Tracked files of the checkout in no code area, each with a suggested area. At most 500; `total` counts all. */
   unmappedFiles: (projectId: string) => request<UnmappedFiles>("GET", `/api/projects/${enc(projectId)}/unmapped-files`),
 

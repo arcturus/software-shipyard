@@ -12,10 +12,14 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Connect, Plugin } from "vite";
+import { governingTier } from "../../src/core/paths";
+import { planAreaChange } from "../../src/core/validate";
 import type {
   Activity,
   Actor,
+  AreaChange,
   AreaPayload,
+  CodeArea,
   BudgetPayload,
   ChangePayload,
   ChangedFile,
@@ -73,6 +77,19 @@ function mockTranscript(j: Job, offset: number, limit: number): JobTranscript {
 export const MOCK_TOKEN = "mock-token";
 const OWNER: Actor = { kind: "human", id: "owner", via: "web" };
 const MEMORY_KINDS: MemoryKind[] = ["system-map", "decision", "incident", "hotspot", "open-question"];
+
+/** The invented checkouts' tracked files: paperboat has a few, lantern more than the limit. */
+const MOCK_TRACKED: Record<string, string[]> = {
+  paperboat: ["README.md", "package.json", "scripts/seed.ts", "scripts/what?.sh", "web/admin/index.ts", "web/schemas.ts", "web/storefront/index.ts"],
+  lantern: ["CHANGELOG.md", "README.md", "docs/guide.md", ...Array.from({ length: 520 }, (_, i) => `app/legacy/f${String(i).padStart(3, "0")}.ts`)],
+  // Register a project with one of these ids to see the Getting started list: harbor and jetty have code, mooring none.
+  harbor: ["README.md", "package.json", "src/index.ts"],
+  mooring: ["README.md", "LICENSE", ".gitignore"],
+  jetty: ["README.md", "src/main.ts"],
+};
+
+/** How restrictive a tier is, as in the core. */
+const RANK: Record<Policy["codeAreas"][number]["tierInEffect"], number> = { 0: 4, 3: 3, 2: 2, 1: 1 };
 
 class HttpError extends Error {
   constructor(
@@ -1256,14 +1273,7 @@ function createApi(state: MockState) {
     if (a === "projects" && b && c === "unmapped-files" && !d && method === "GET") {
       const p = project(b);
       if (!p.repo.path) return [200, { files: [], total: 0, reason: `Project ${b} has no local git checkout (repo.path) to read.` }];
-      const tracked: Record<string, string[]> = {
-        paperboat: ["README.md", "package.json", "scripts/seed.ts", "scripts/what?.sh", "web/admin/index.ts", "web/schemas.ts", "web/storefront/index.ts"],
-        lantern: ["CHANGELOG.md", "README.md", "docs/guide.md", ...Array.from({ length: 520 }, (_, i) => `app/legacy/f${String(i).padStart(3, "0")}.ts`)],
-        // Register a project with one of these ids to see the Getting started list: harbor and jetty have code, mooring none.
-        harbor: ["README.md", "package.json", "src/index.ts"],
-        mooring: ["README.md", "LICENSE", ".gitignore"],
-        jetty: ["README.md", "src/main.ts"],
-      };
+      const tracked = MOCK_TRACKED;
       const areas = policy(b).codeAreas;
       // shortcut: exact paths and "dir/**" only, first area wins; the real core uses matchArea.
       const areaOf = (file: string) =>
@@ -1286,6 +1296,48 @@ function createApi(state: MockState) {
         return suggestedAreaId ? { path: file, suggestedAreaId } : { path: file };
       });
       return [200, { files: listed, total: unmapped.length }];
+    }
+
+    // The owner manages code areas, with the core's own planning and path rules; the files are invented.
+    if (a === "projects" && b && c === "areas" && (d === "preview" || (!d && method === "POST") || (d && !e) || (d && e === "split"))) {
+      project(b);
+      const pol = policy(b);
+      const input = (body ?? {}) as Record<string, unknown>;
+      const change = (
+        d === "preview"
+          ? input
+          : !d
+            ? { ...input, action: "create" }
+            : e === "split"
+              ? { ...input, action: "split", fromAreaId: d }
+              : method === "DELETE"
+                ? { action: "delete", id: d }
+                : { ...input, action: "edit", id: d }
+      ) as AreaChange;
+      let planned: CodeArea[];
+      try {
+        planned = planAreaChange(pol.codeAreas, change).areas;
+      } catch (error) {
+        const code = (error as { code?: string }).code === "conflict" ? 409 : 400;
+        throw new HttpError(code, code === 409 ? "conflict" : "invalid", (error as Error).message);
+      }
+      if (d === "preview") {
+        if (!project(b).repo.path) return [200, { files: [], total: 0, tierChanges: 0, looser: 0, reason: `Project ${b} has no local git checkout (repo.path) to read.` }];
+        const after = { ...pol, codeAreas: planned };
+        const files = (MOCK_TRACKED[b] ?? []).flatMap((file) => {
+          const from = governingTier(pol, file);
+          const to = governingTier(after, file);
+          if (from.areaId === to.areaId && from.tier === to.tier) return [];
+          const direction = from.tier === to.tier ? {} : { direction: RANK[to.tier] < RANK[from.tier] ? "looser" : "tighter" };
+          return [{ path: file, from, to, ...direction }];
+        });
+        const moved = files.filter((file) => "direction" in file);
+        return [200, { files, total: files.length, tierChanges: moved.length, looser: moved.filter((file) => file.direction === "looser").length }];
+      }
+      pol.codeAreas = planned;
+      const action = change.action === "delete" ? "policy.area-removed" : change.action === "edit" ? "policy.area-updated" : "policy.area-added";
+      log({ actor: OWNER, projectId: b, action, subject: change.id, detail: change.id, ref: { type: "project", id: b } });
+      return [200, { policy: pol }];
     }
 
     // The owner replaces a code area's paths.

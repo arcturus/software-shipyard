@@ -596,12 +596,60 @@ export interface Anchor {
  */
 export type QueueStatus = "pending" | "accepted" | "rejected" | "replaced";
 
-/** Payload of an `area` item. */
+export const AREA_ACTIONS = ["create", "edit", "split", "delete"] as const;
+export type AreaAction = (typeof AREA_ACTIONS)[number];
+
+/**
+ * Payload of an `area` item. Without `action` (the map pass, the format before it existed),
+ * accepting it adds the area at tier 0 or replaces an existing one's name, paths and description.
+ * With `action` it is checked and applied like the owner's own change (see `AreaChange`): `create`
+ * starts at `tier` (recorded as an accepted `tier` item) or at 0; `split` moves `paths` out of
+ * `fromAreaId` into the new area `id`; `delete` removes `id`, whose `name` and `paths` are kept only
+ * to show what goes.
+ */
 export interface AreaPayload {
   id: string;
   name: string;
   paths: string[];
   description: string;
+  action?: AreaAction;
+  fromAreaId?: string;
+  tier?: Tier;
+}
+
+/**
+ * A change to the code areas. An area's id never changes. `split` moves some of `fromAreaId`'s
+ * paths, exactly as listed there, to the new area `id`, which takes `fromAreaId`'s tier. `delete`
+ * leaves the area's files in no area, governed as tier 3.
+ */
+export type AreaChange =
+  | { action: "create"; id: string; name: string; description?: string; paths: string[]; tier?: Tier }
+  | { action: "edit"; id: string; name?: string; description?: string; paths?: string[] }
+  | { action: "split"; fromAreaId: string; id: string; name: string; description?: string; paths: string[] }
+  | { action: "delete"; id: string };
+
+/** One tracked file whose area or tier an area change moves. `direction` is set when the tier changes. */
+export interface AreaFileChange {
+  path: string;
+  from: { areaId: string | null; tier: Tier };
+  to: { areaId: string | null; tier: Tier };
+  direction?: "tighter" | "looser";
+}
+
+/** The most files `previewAreaChange` lists; the counts still cover them all. */
+export const AREA_PREVIEW_LIMIT = 500;
+
+/**
+ * What an area change would do to the tracked files of the checkout (`git ls-files`), sorted by path.
+ * `total` counts the files that change area or tier, `tierChanges` those whose tier changes and
+ * `looser` those that end at a less restrictive tier. `reason` says why there is no file list.
+ */
+export interface AreaPreview {
+  files: AreaFileChange[];
+  total: number;
+  tierChanges: number;
+  looser: number;
+  reason?: string;
 }
 
 /** Payload of a `budget` item. Accepting it starts a new job of the same type with this budget. */
@@ -2515,6 +2563,22 @@ export interface ShipyardCore {
    * No MCP tool calls it.
    */
   setAreaPaths(projectId: string, areaId: string, paths: string[], actor: Actor): Promise<Policy>;
+  /**
+   * Owner in the web app only, like the three below. Adds a code area at `tier`, recorded as an
+   * accepted `tier` item. Each of the four refuses a path listed exactly the same in another area
+   * (naming it), and refuses while a build, revise or merge job works on a work item whose spec names
+   * an area whose files would change area or tier. Each logs a `policy.*` entry listing the files
+   * that change tier, and commits to the yard.
+   */
+  createArea(projectId: string, input: { id: string; name: string; description?: string; paths: string[] }, tier: Tier, actor: Actor): Promise<Policy>;
+  /** Changes an area's name, description or paths. Its id never changes. Logs `policy.area-updated`. */
+  editArea(projectId: string, areaId: string, input: { name?: string; description?: string; paths?: string[] }, actor: Actor): Promise<Policy>;
+  /** Moves some of an area's paths to a new area at the same tier. Logs `policy.area-added`. */
+  splitArea(projectId: string, fromAreaId: string, input: { id: string; name: string; description?: string; paths: string[] }, actor: Actor): Promise<Policy>;
+  /** Removes an area; its files fall to no area, governed as tier 3. Logs `policy.area-removed`. */
+  deleteArea(projectId: string, areaId: string, actor: Actor): Promise<Policy>;
+  /** Read-only, for anyone who can see the project: checks an area change and lists the files it moves. */
+  previewAreaChange(projectId: string, change: AreaChange): Promise<AreaPreview>;
   /**
    * Read-only: the tracked files of the checkout (`git ls-files`) in no code area, sorted by path,
    * each with a suggested area. At most `UNMAPPED_FILES_LIMIT` files; `total` counts them all.

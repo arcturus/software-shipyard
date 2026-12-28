@@ -3,6 +3,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { startingTierAreaIds, type AutomationSettings, type CodeArea, type Policy, type Project, type Signal, type Tier, type UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
+import { CodeAreasSection } from "../components/areas";
 import { ProjectGuidesSection } from "../components/guides";
 import { ProjectSecretsSection } from "../components/secrets";
 import { ProjectSetupSection } from "../components/setup";
@@ -99,21 +100,22 @@ export function ProjectEditPage() {
       </div>
     );
   }
-  return <EditForm project={detail.data.project} policy={detail.data.policy} />;
+  return <EditForm project={detail.data.project} policy={detail.data.policy} onPolicyChanged={() => void detail.reload()} />;
 }
 
-/** The edit page's tabs. The first three are one form with one Save; guides, secrets and the checkout save on their own. */
+/** The edit page's tabs. The first three are one form with one Save; code areas, guides, secrets and the checkout save on their own. */
 const EDIT_TABS = [
   { value: "general", label: "General" },
   { value: "agents", label: "Agents" },
   { value: "build", label: "Build and sandbox" },
+  { value: "areas", label: "Code areas" },
   { value: "guides", label: "Guides" },
   { value: "secrets", label: "Secrets" },
   { value: "checkout", label: "Checkout" },
 ] as const;
 type EditTab = (typeof EDIT_TABS)[number]["value"];
 
-function EditForm({ project, policy }: { project: Project; policy: Policy }) {
+function EditForm({ project, policy, onPolicyChanged }: { project: Project; policy: Policy; onPolicyChanged: () => void }) {
   const navigate = useNavigate();
   const [search, setSearch] = useSearchParams();
   const hasCheckout = !!(project.repo.path && project.repo.remote);
@@ -349,6 +351,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
     general: !!(nameError || ownerError || pathError || !signalsValid || scheduleError),
     agents: !!(needsConfirm || needsTierConfirmTick || autoBuildError || autoShapeError || autoLearnError),
     build: !!(buildError || sandboxError || readPathsError || writePathsError),
+    areas: false,
     guides: false,
     secrets: false,
     checkout: false,
@@ -666,7 +669,7 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           <p className="field-hint">
             The tier in effect of each code area: who accepts a change there after the agent review. Saving a changed
             tier records it as a tier item you proposed and accepted, and the activity log shows it. Adding or changing
-            the areas themselves still goes through the review queue.
+            the areas themselves is on the Code areas tab.
           </p>
           {policy.codeAreas.length === 0 ? (
             <p className="field-hint">This project has no code areas yet. The map pass proposes them.</p>
@@ -1119,6 +1122,9 @@ function EditForm({ project, policy }: { project: Project; policy: Policy }) {
           </>
         ) : null}
       </form>
+        <Tabs.Panel value="areas">
+          <CodeAreasSection project={project} policy={policy} onChanged={onPolicyChanged} />
+        </Tabs.Panel>
         <Tabs.Panel value="guides">
           <ProjectGuidesSection project={project} />
         </Tabs.Panel>

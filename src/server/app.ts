@@ -10,6 +10,7 @@ import {
   REVIEW_KINDS,
   ShipyardError,
   type Actor,
+  type AreaChange,
   type ChatEvent,
   type ErrorCode,
   type GuideRole,
@@ -124,6 +125,25 @@ const setAreaTierSchema = z.object({
 });
 
 const setAreaPathsSchema = z.object({ paths: z.array(z.string().trim().min(1)).min(1) });
+
+const tierSchema = z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]);
+const areaPathsSchema = z.array(z.string().trim().min(1)).min(1);
+const newAreaFields = {
+  id: z.string().min(1),
+  name: z.string().trim().min(1),
+  description: z.string().optional(),
+  paths: areaPathsSchema,
+};
+const createAreaSchema = z.strictObject({ ...newAreaFields, tier: tierSchema });
+// Strict: an area's id never changes, so an `id` here is refused.
+const editAreaSchema = z.strictObject({ name: z.string().trim().min(1).optional(), description: z.string().optional(), paths: areaPathsSchema.optional() });
+const splitAreaSchema = z.strictObject(newAreaFields);
+const areaChangeSchema = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.literal("create"), ...newAreaFields, tier: tierSchema.optional() }),
+  z.strictObject({ action: z.literal("edit"), id: z.string().min(1), ...editAreaSchema.shape }),
+  z.strictObject({ action: z.literal("split"), fromAreaId: z.string().min(1), ...newAreaFields }),
+  z.strictObject({ action: z.literal("delete"), id: z.string().min(1) }),
+]);
 
 const updateCheckoutSchema = z.object({ discardLocal: z.boolean().optional() });
 
@@ -312,6 +332,33 @@ export function createApp(options: AppOptions): Hono {
     const { id, areaId } = c.req.param();
     const { paths } = parse(setAreaPathsSchema, await jsonBody(c));
     return c.json({ policy: await core.setAreaPaths(id, areaId, paths, OWNER) });
+  });
+
+  api.post("/projects/:id/areas", async (c) => {
+    const { tier, ...input } = parse(createAreaSchema, await jsonBody(c));
+    return c.json({ policy: await core.createArea(c.req.param("id"), compact(input), tier, OWNER) });
+  });
+
+  api.post("/projects/:id/areas/preview", async (c) => {
+    const change = parse(areaChangeSchema, await jsonBody(c));
+    return c.json(await core.previewAreaChange(c.req.param("id"), compact(change) as AreaChange));
+  });
+
+  api.patch("/projects/:id/areas/:areaId", async (c) => {
+    const { id, areaId } = c.req.param();
+    const input = parse(editAreaSchema, await jsonBody(c));
+    return c.json({ policy: await core.editArea(id, areaId, compact(input), OWNER) });
+  });
+
+  api.post("/projects/:id/areas/:areaId/split", async (c) => {
+    const { id, areaId } = c.req.param();
+    const input = parse(splitAreaSchema, await jsonBody(c));
+    return c.json({ policy: await core.splitArea(id, areaId, compact(input), OWNER) });
+  });
+
+  api.delete("/projects/:id/areas/:areaId", async (c) => {
+    const { id, areaId } = c.req.param();
+    return c.json({ policy: await core.deleteArea(id, areaId, OWNER) });
   });
 
   api.get("/projects/:id/unmapped-files", async (c) => c.json(await core.unmappedFiles(c.req.param("id"))));

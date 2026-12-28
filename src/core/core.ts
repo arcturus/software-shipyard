@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { checkIncidentActions, incidentMemoryBody, withDraft, withEdit } from "./incident.js";
-import { classifyPaths, matchArea, tierZeroDetail } from "./paths.js";
+import { classifyPaths, governingTier, matchArea, tierZeroDetail } from "./paths.js";
 import { copySkill, findSkills, hashSkill, skillBody } from "./skills.js";
 import { Yard, trimEnd } from "./store.js";
 import {
@@ -29,6 +29,9 @@ import {
   checkSkills,
   checkChecks,
   checkAreaPayload,
+  checkAreaPaths,
+  areaChangeOf,
+  planAreaChange,
   checkBudgetPayload,
   checkSpecPayload,
   checkCardShape,
@@ -133,6 +136,7 @@ import {
   TEXT_LIMITS,
   TooLongError,
   UNMAPPED_FILES_LIMIT,
+  AREA_PREVIEW_LIMIT,
   assumptionQuestion,
   changeTier,
   firstReadJobId,
@@ -149,6 +153,9 @@ import {
   type ActivityFilter,
   type Actor,
   type AddGuideInput,
+  type AreaChange,
+  type AreaFileChange,
+  type AreaPreview,
   type AutomationSetting,
   type BranchState,
   type ChangeAccount,
@@ -1019,17 +1026,7 @@ export class Core implements ShipyardCore {
     if (typeof areaId !== "string" || !SAFE_ID.test(areaId)) {
       throw new ShipyardError("invalid", `No code area "${String(areaId)}" in the policy.`);
     }
-    if (!Array.isArray(paths) || paths.length === 0 || !paths.every(isText)) {
-      throw new ShipyardError("invalid", "The area needs at least one path.");
-    }
-    const cleaned = [...new Set(paths.map((entry) => entry.trim()))];
-    const escaping = cleaned.filter((entry) => {
-      const resolved = path.posix.normalize(entry.replace(/\\/g, "/"));
-      return path.posix.isAbsolute(resolved) || resolved === "." || resolved === ".." || resolved.startsWith("../");
-    });
-    if (escaping.length > 0) {
-      throw new ShipyardError("invalid", `These paths are not inside the repository: ${escaping.join(", ")}.`);
-    }
+    const cleaned = checkAreaPaths(paths);
 
     return this.yard.exclusive(async () => {
       const policy = this.loadPolicy(projectId);
@@ -1043,20 +1040,161 @@ export class Core implements ShipyardCore {
     });
   }
 
+  async createArea(projectId: string, input: { id: string; name: string; description?: string; paths: string[] }, tier: Tier, actor: Actor): Promise<Policy> {
+    ownerOnly(actor, "create a code area");
+    if (tier !== 0 && tier !== 1 && tier !== 2 && tier !== 3) throw new ShipyardError("invalid", "A tier must be 0, 1, 2 or 3.");
+    const { id, name, description, paths } = input ?? ({} as never);
+    return this.changeAreas(projectId, clean({ action: "create" as const, id, name, description, paths, tier }), actor);
+  }
+
+  async editArea(projectId: string, areaId: string, input: { name?: string; description?: string; paths?: string[] }, actor: Actor): Promise<Policy> {
+    ownerOnly(actor, "edit a code area");
+    const given = (input ?? {}) as { id?: unknown; name?: string; description?: string; paths?: string[] };
+    if (given.id !== undefined && given.id !== areaId) {
+      throw new ShipyardError("invalid", "A code area's id cannot be changed: specs and memory refer to it.");
+    }
+    const { name, description, paths } = given;
+    return this.changeAreas(projectId, clean({ action: "edit" as const, id: areaId, name, description, paths }), actor);
+  }
+
+  async splitArea(projectId: string, fromAreaId: string, input: { id: string; name: string; description?: string; paths: string[] }, actor: Actor): Promise<Policy> {
+    ownerOnly(actor, "split a code area");
+    const { id, name, description, paths } = input ?? ({} as never);
+    return this.changeAreas(projectId, clean({ action: "split" as const, fromAreaId, id, name, description, paths }), actor);
+  }
+
+  async deleteArea(projectId: string, areaId: string, actor: Actor): Promise<Policy> {
+    ownerOnly(actor, "delete a code area");
+    return this.changeAreas(projectId, { action: "delete", id: areaId }, actor);
+  }
+
+  async previewAreaChange(projectId: string, change: AreaChange): Promise<AreaPreview> {
+    const project = this.loadProject(projectId);
+    const policy = this.loadPolicy(projectId);
+    const plan = planAreaChange(policy.codeAreas, change);
+    const tracked = await this.trackedFiles(project);
+    if (!tracked) return { files: [], total: 0, tierChanges: 0, looser: 0, reason: noCheckoutReason(projectId) };
+    const moved = movedFiles(policy, plan.areas, tracked);
+    return {
+      files: moved.slice(0, AREA_PREVIEW_LIMIT),
+      total: moved.length,
+      tierChanges: moved.filter((file) => file.direction).length,
+      looser: moved.filter((file) => file.direction === "looser").length,
+    };
+  }
+
+  /** The owner's four area methods: checks, then applies the change under the lock and commits it. */
+  private async changeAreas(projectId: string, change: AreaChange, actor: Actor): Promise<Policy> {
+    const project = this.loadProject(projectId);
+    // Refuse a bad change before reading the checkout; it is checked again under the lock.
+    planAreaChange(this.loadPolicy(projectId).codeAreas, change);
+    const tracked = await this.trackedFiles(project);
+    return this.yard.exclusive(async () => {
+      const policy = this.loadPolicy(projectId);
+      const applied = this.applyAreaChange(policy, change, actor, this.iso(), tracked);
+      if (!applied) return policy;
+      this.record({ actor, projectId, action: applied.action, subject: applied.subject, ref: { type: "project", id: projectId }, detail: applied.detail });
+      await this.yard.commit(`${applied.action} ${projectId}/${applied.subject} by ${describe(actor)}`);
+      return policy;
+    });
+  }
+
+  /**
+   * The helper behind the owner's area methods and accepted `area` items with an action. Plans the
+   * change, refuses it while a build, revise or merge job works on a work item whose spec names an
+   * area whose files would change area or tier (without a checkout: an area the change names), then
+   * saves the policy. A new area with a chosen tier also gets an accepted `tier` item, as `setAreaTier`
+   * records one. Returns the policy entry to log, or undefined when nothing would change. Call only
+   * while holding the yard's lock; `tracked` is the checkout's files, undefined without one.
+   */
+  private applyAreaChange(
+    policy: Policy,
+    change: AreaChange,
+    actor: Actor,
+    at: string,
+    tracked: string[] | undefined,
+  ): { action: string; subject: string; detail: string } | undefined {
+    const plan = planAreaChange(policy.codeAreas, change);
+    if (JSON.stringify(plan.areas) === JSON.stringify(policy.codeAreas)) return undefined;
+    const moved = movedFiles(policy, plan.areas, tracked ?? []);
+    const affected = tracked ? moved.flatMap((file) => [file.from.areaId, file.to.areaId]).filter((id): id is string => id !== null) : plan.changed;
+    this.assertAreasFree(policy.projectId, new Set(affected));
+
+    const before = policy.codeAreas;
+    policy.codeAreas = plan.areas;
+    this.savePolicy(policy, at);
+    const area = plan.areas.find((entry) => entry.id === change.id) ?? before.find((entry) => entry.id === change.id)!;
+    if (change.action === "create" && change.tier !== undefined) this.saveStartingTier(policy, area, actor, at);
+
+    const changed = moved.filter((file) => file.direction);
+    const shown = changed.slice(0, 20).map((file) => `${file.path} (tier ${file.from.tier} to ${file.to.tier}, ${file.direction})`);
+    const more = changed.length > shown.length ? `, and ${changed.length - shown.length} more` : "";
+    const tiers = tracked === undefined ? "no checkout to list files" : changed.length === 0 ? "no file changes tier" : `${changed.length} file(s) change tier: ${shown.join(", ")}${more}`;
+    const paths = area.paths.join(", ");
+    if (change.action === "delete") return { action: "policy.area-removed", subject: area.id, detail: `${area.name} removed (${paths}); ${tiers}` };
+    if (change.action === "edit") return { action: "policy.area-updated", subject: area.id, detail: `${area.name}: ${paths}; ${tiers}` };
+    const origin = change.action === "split" ? `split from ${change.fromAreaId}, ` : "";
+    return { action: "policy.area-added", subject: area.id, detail: `${area.name} (${origin}tier ${area.tierInEffect}): ${paths}; ${tiers}` };
+  }
+
+  /** Throws `conflict` while a build, revise or merge job of the project works on a spec naming one of `areaIds`. */
+  private assertAreasFree(projectId: string, areaIds: Set<string>): void {
+    for (const { job } of this.active.values()) {
+      if (job.projectId !== projectId || !["build", "revise", "merge"].includes(job.type)) continue;
+      const workItemId = job.params?.workItemId;
+      if (typeof workItemId !== "string" || !this.workExists(projectId, workItemId)) continue;
+      const named = this.specAreas(projectId, workItemId).filter((id) => areaIds.has(id));
+      if (named.length > 0) {
+        throw new ShipyardError(
+          "conflict",
+          `A ${job.type} job (${job.id}) is ${job.status} for work item ${workItemId}, whose spec names ${named.join(", ")}; this change would move files of ${named.length === 1 ? "that area" : "those areas"}. Try again when the job has finished.`,
+        );
+      }
+    }
+  }
+
+  /** Records the tier a new area starts at as a `tier` item the deciding person accepted, so it does not count as a starting tier 0. */
+  private saveStartingTier(policy: Policy, area: CodeArea, actor: Actor, at: string): void {
+    const item: QueueItem = {
+      id: this.newId("q", (id) => this.yard.exists("projects", policy.projectId, "queue", `${id}.md`)),
+      projectId: policy.projectId,
+      kind: "tier",
+      title: `${area.name}: starts at tier ${area.tierInEffect}`,
+      body: "Chosen when the code area was created.",
+      areaId: area.id,
+      anchor: { date: at.slice(0, 10) },
+      evidence: [],
+      payload: { target: { type: "code", areaId: area.id }, from: 0, to: area.tierInEffect },
+      status: "accepted",
+      tier: tierFor(policy, "tier"),
+      proposedBy: actor,
+      createdAt: at,
+      decision: { by: actor, at, edited: false, mode: "human-web" },
+    };
+    this.saveItem(item);
+    const ref = { type: "item" as const, id: item.id };
+    this.record({ actor, projectId: policy.projectId, action: "item.proposed", subject: item.id, ref, detail: `${item.kind}: ${item.title}` });
+    this.record({ actor, projectId: policy.projectId, action: "item.accepted", subject: item.id, ref, detail: item.title });
+  }
+
+  /** The tracked files of the project's checkout (`git ls-files -z`, the index), or undefined without one. */
+  private async trackedFiles(project: Project): Promise<string[] | undefined> {
+    const repoPath = project.repo.path;
+    if (!repoPath || !path.isAbsolute(repoPath) || !isGitCheckout(repoPath)) return undefined;
+    const out = await this.git([...UNATTENDED_GIT, "ls-files", "-z"], { cwd: repoPath, timeoutMs: CHECKOUT_GIT_TIMEOUT_MS });
+    // An unmerged path is listed once per stage.
+    return [...new Set(out.split("\0").filter((entry) => entry !== ""))];
+  }
+
   /**
    * The tracked files of the checkout in no code area, sorted by path. Each gets the area holding the
    * most tracked files directly in its folder (the first listed in the policy on a tie). Reads only: no lock, no writes.
    */
   async unmappedFiles(projectId: string): Promise<UnmappedFiles> {
     const project = this.loadProject(projectId);
-    const repoPath = project.repo.path;
-    if (!repoPath || !path.isAbsolute(repoPath) || !isGitCheckout(repoPath)) {
-      return { files: [], total: 0, reason: `Project ${projectId} has no local git checkout (repo.path) to read.` };
-    }
+    const tracked = await this.trackedFiles(project);
+    if (!tracked) return { files: [], total: 0, reason: noCheckoutReason(projectId) };
     const policy = this.loadPolicy(projectId);
-    const out = await this.git([...UNATTENDED_GIT, "ls-files", "-z"], { cwd: repoPath, timeoutMs: CHECKOUT_GIT_TIMEOUT_MS });
-    // An unmerged path is listed once per stage.
-    const tracked = [...new Set(out.split("\0").filter((entry) => entry !== ""))];
     const counts = new Map<string, Map<string, number>>();
     const unmapped: string[] = [];
     for (const file of tracked) {
@@ -1638,7 +1776,8 @@ export class Core implements ShipyardCore {
         accepted.payload = !edited && Array.isArray(overLimit) && overLimit.length > 0 ? { ...spec, lengthOverruns: overLimit } : spec;
       }
       // Side effects first: if the policy refuses (for example a tier past its cap) the item stays pending.
-      const policyChange = this.applyAccepted(policy, accepted);
+      const tracked = accepted.kind === "area" ? await this.trackedFiles(this.loadProject(projectId)) : undefined;
+      const policyChange = this.applyAccepted(policy, accepted, undefined, tracked);
       this.saveItem(accepted);
       this.record({ actor, projectId, action: "item.accepted", subject: accepted.id, ref, detail: accepted.title });
       if (policyChange) {
@@ -7497,6 +7636,7 @@ export class Core implements ShipyardCore {
     policy: Policy,
     item: QueueItem,
     setting?: AutomationSetting,
+    tracked?: string[],
   ): { action: string; subject: string; detail: string } | undefined {
     const decision = item.decision;
     if (!decision) throw new Error("applyAccepted needs a decided item");
@@ -7529,6 +7669,13 @@ export class Core implements ShipyardCore {
 
     if (item.kind === "area") {
       const payload = checkAreaPayload(item.payload);
+      const change = areaChangeOf(payload);
+      if (change) {
+        // A proposal with an action is checked again now, against the policy and jobs of the moment.
+        const applied = this.applyAreaChange(policy, change, decision.by, decision.at, tracked);
+        if (!applied) throw new ShipyardError("conflict", "This area change would change nothing in the policy as it is now. Reject it instead.");
+        return applied;
+      }
       const existing = policy.codeAreas.find((area) => area.id === payload.id);
       if (existing) {
         existing.name = payload.name;
@@ -7649,6 +7796,23 @@ export class Core implements ShipyardCore {
 
 function isBugSignalItem(item: QueueItem): boolean {
   return item.kind === "tier" && item.proposedBy.kind === "system" && item.proposedBy.id === BUG_SIGNAL_ACTOR.id;
+}
+
+function noCheckoutReason(projectId: string): string {
+  return `Project ${projectId} has no local git checkout (repo.path) to read.`;
+}
+
+/** The files whose area or tier differs between the policy's areas and `after`, sorted by path. */
+function movedFiles(policy: Policy, after: CodeArea[], tracked: readonly string[]): AreaFileChange[] {
+  const next: Policy = { ...policy, codeAreas: after };
+  const moved: AreaFileChange[] = [];
+  for (const file of [...tracked].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const from = governingTier(policy, file);
+    const to = governingTier(next, file);
+    if (from.areaId === to.areaId && from.tier === to.tier) continue;
+    moved.push(from.tier === to.tier ? { path: file, from, to } : { path: file, from, to, direction: isLoosening(from.tier, to.tier) ? "looser" : "tighter" });
+  }
+  return moved;
 }
 
 function tierFor(policy: Policy, kind: ReviewKind): Tier {

@@ -143,3 +143,18 @@ About $1.50 of agent spend through the shipyard itself: $1.40 for the map pass a
 - All 10 were fixed, together with gaps 1 to 7 above. Fixing the read-only check exposed one more hole the review had missed, a symlink case, which was closed too.
 - The test count went from 88 to 119.
 - The spec's "Version one" section was rewritten after the owner's rejection: version one is proven on the shipyard itself, taking one piece of work from intent to merged change, and other projects are tests.
+
+## Later: the Code areas tab
+
+28 December 2026. When `src/core/core.ts` was split into smaller files, the new files landed in the existing area at tier 3, and giving them their own areas meant proposing and accepting each area and then setting each tier. The **Code areas** tab of **Edit project** now lets the owner do it directly. It lists every area with its tier and paths, and a last row for files in no area, which are governed as tier 3. From there the owner can:
+
+- **Create** an area and choose the tier it starts at.
+- **Edit** an area's name, description and paths. Its id never changes, because specs and memory refer to it.
+- **Split** some of an area's paths into a new area, which keeps the tier of the area they came from.
+- **Delete** an area. Its files fall to no area, so they are governed as tier 3.
+
+**Preview** lists each file that would change area or tier, marked tighter or looser. When any file's tier changes, in either direction, **Save** stays disabled until the confirm tick is checked. A path listed exactly the same in another area is refused with that area's name. A more specific pattern is allowed and shows in the preview. Every change is recorded in the activity log and the yard's history, with who made it and which files changed tier.
+
+![The Code areas tab, from mock data: a new area "Schemas" at tier 1, with a preview showing two files moving from no area (tier 3) to tier 1, marked looser, and Save disabled until the confirm tick is checked.](images/code-areas-tab.png)
+
+An agent whose token has the management tools can only propose the same four changes, with `propose_area_create`, `propose_area_edit`, `propose_area_split` and `propose_area_delete`. Each puts an area item in the review queue for the owner and returns the same preview. Loosening still needs the owner.

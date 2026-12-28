@@ -6430,6 +6430,186 @@ describe("files in no area", () => {
   });
 });
 
+describe("managing code areas by hand", () => {
+  function git(...args: string[]): string {
+    return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", ...args], {
+      cwd: repoPath,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).toString();
+  }
+
+  const policyFile = () => fs.readFileSync(path.join(yardPath, "projects/demo/policy.yaml"));
+  const areaOf = async (id: string) => (await core.getPolicy("demo")).codeAreas.find((area) => area.id === id);
+  const lastActivity = async () => (await core.listActivity({ projectId: "demo", limit: 1 }))[0]!;
+
+  beforeEach(async () => {
+    git("init", "-q", "-b", "main");
+    for (const file of ["README.md", "src/a.ts", "src/b.ts", "src/sub/c.ts", "docs/x.md"]) {
+      fs.mkdirSync(path.dirname(path.join(repoPath, file)), { recursive: true });
+      fs.writeFileSync(path.join(repoPath, file), "x\n");
+    }
+    git("add", "-A");
+    git("commit", "-q", "-m", "seed");
+    await makeProject();
+    for (const [id, paths] of [["app", ["src/a.ts", "src/b.ts", "src/sub/**"]], ["docs", ["docs/**"]]] as const) {
+      const item = await core.propose("demo", { kind: "area", title: id, body: "b", payload: { id, name: id, paths: [...paths], description: id } }, system);
+      await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+    }
+    await core.setAreaTier("demo", "app", 2, undefined, owner);
+    await core.setAreaTier("demo", "docs", 1, undefined, owner);
+  });
+
+  it("previews the files that change area or tier, with the direction, and writes nothing", async () => {
+    const before = { policy: policyFile(), activity: activityCount(), commits: commitCount() };
+    // A more specific pattern than app's src/sub/** is fine, and shows in the preview.
+    expect(await core.previewAreaChange("demo", { action: "create", id: "core", name: "Core", paths: ["src/sub/c.ts"], tier: 3 })).toEqual({
+      files: [{ path: "src/sub/c.ts", from: { areaId: "app", tier: 2 }, to: { areaId: "core", tier: 3 }, direction: "tighter" }],
+      total: 1,
+      tierChanges: 1,
+      looser: 0,
+    });
+    expect(await core.previewAreaChange("demo", { action: "edit", id: "docs", paths: ["docs/**", "README.md"] })).toEqual({
+      files: [{ path: "README.md", from: { areaId: null, tier: 3 }, to: { areaId: "docs", tier: 1 }, direction: "looser" }],
+      total: 1,
+      tierChanges: 1,
+      looser: 1,
+    });
+    // A split changes the area but not the tier.
+    expect(await core.previewAreaChange("demo", { action: "split", fromAreaId: "app", id: "lib", name: "Lib", paths: ["src/a.ts"] })).toEqual({
+      files: [{ path: "src/a.ts", from: { areaId: "app", tier: 2 }, to: { areaId: "lib", tier: 2 } }],
+      total: 1,
+      tierChanges: 0,
+      looser: 0,
+    });
+    expect(policyFile().equals(before.policy)).toBe(true);
+    expect(activityCount()).toBe(before.activity);
+    expect(commitCount()).toBe(before.commits);
+  });
+
+  it("refuses a path another area lists exactly, naming that area", async () => {
+    const before = policyFile();
+    for (const attempt of [
+      core.createArea("demo", { id: "more", name: "More", paths: ["src/sub/**"] }, 1, owner),
+      core.previewAreaChange("demo", { action: "create", id: "more", name: "More", paths: ["./docs/**/"] }),
+      core.editArea("demo", "app", { paths: ["src/a.ts", "docs/**"] }, owner),
+    ]) {
+      const error = await attempt.then(() => undefined, (caught: unknown) => caught);
+      expect(error).toBeInstanceOf(ShipyardError);
+      expect((error as ShipyardError).message).toMatch(/already listed in the code area "(app|docs)" \((app|docs)\)/);
+    }
+    expect(policyFile().equals(before)).toBe(true);
+  });
+
+  it("creates an area at the chosen tier, records the tier as accepted, and logs the files that change tier", async () => {
+    await core.createArea("demo", { id: "core", name: "Core", paths: ["src/sub/c.ts"], description: "The core" }, 3, owner);
+    expect(await areaOf("core")).toEqual({ id: "core", name: "Core", paths: ["src/sub/c.ts"], description: "The core", tierInEffect: 3 });
+    const tierItems = await core.listQueue({ projectId: "demo", kind: "tier", status: "accepted" });
+    expect(tierItems.find((item) => item.areaId === "core")).toMatchObject({ payload: { target: { type: "code", areaId: "core" }, to: 3 }, decision: { by: owner } });
+    expect(await lastActivity()).toMatchObject({ actor: owner, action: "policy.area-added", subject: "core" });
+    expect((await lastActivity()).detail).toContain("src/sub/c.ts (tier 2 to 3, tighter)");
+    expect(lastCommit()).toMatch(/policy\.area-added demo\/core by/);
+    // Chosen at 0, it does not count as a starting tier.
+    await core.createArea("demo", { id: "watch", name: "Watch", paths: ["README.md"] }, 0, owner);
+    expect(startingTierAreaIds(await core.getPolicy("demo"), await core.listQueue({ projectId: "demo" }))).not.toContain("watch");
+  });
+
+  it("edits an area's name, description and paths, but never its id", async () => {
+    await core.editArea("demo", "docs", { name: "Documentation", paths: ["docs/**", "README.md"] }, owner);
+    expect(await areaOf("docs")).toMatchObject({ id: "docs", name: "Documentation", description: "docs", paths: ["docs/**", "README.md"], tierInEffect: 1 });
+    expect(await lastActivity()).toMatchObject({ action: "policy.area-updated", subject: "docs" });
+    expect((await lastActivity()).detail).toContain("README.md (tier 3 to 1, looser)");
+    await expectCode(core.editArea("demo", "docs", { id: "documents" } as never, owner), "invalid");
+    await expectCode(core.editArea("demo", "ghost", { name: "x" }, owner), "invalid");
+    expect(await areaOf("documents")).toBeUndefined();
+    // Nothing to change: nothing is written.
+    const commits = commitCount();
+    await core.editArea("demo", "docs", { name: "Documentation" }, owner);
+    expect(commitCount()).toBe(commits);
+  });
+
+  it("splits paths into a new area that keeps the source tier", async () => {
+    await core.splitArea("demo", "app", { id: "lib", name: "Lib", paths: ["src/a.ts"] }, owner);
+    expect(await areaOf("lib")).toMatchObject({ paths: ["src/a.ts"], tierInEffect: 2 });
+    expect(await areaOf("app")).toMatchObject({ paths: ["src/b.ts", "src/sub/**"], tierInEffect: 2 });
+    expect(await lastActivity()).toMatchObject({ action: "policy.area-added", subject: "lib" });
+    expect((await lastActivity()).detail).toContain("split from app");
+    expect((await lastActivity()).detail).toContain("no file changes tier");
+    await expectCode(core.splitArea("demo", "app", { id: "x", name: "X", paths: ["src/zzz.ts"] }, owner), "invalid");
+    await expectCode(core.splitArea("demo", "app", { id: "x", name: "X", paths: ["src/b.ts", "src/sub/**"] }, owner), "invalid");
+    await expectCode(core.splitArea("demo", "app", { id: "docs", name: "X", paths: ["src/b.ts"] }, owner), "conflict");
+  });
+
+  it("deletes an area, leaving its files governed as tier 3", async () => {
+    await core.deleteArea("demo", "docs", owner);
+    const policy = await core.getPolicy("demo");
+    expect(policy.codeAreas.map((area) => area.id)).toEqual(["app"]);
+    expect(classifyPaths(policy, [{ path: "docs/x.md", status: "modified" }])[0]).toMatchObject({ areaId: null, tier: 3 });
+    expect(await lastActivity()).toMatchObject({ actor: owner, action: "policy.area-removed", subject: "docs" });
+    expect((await lastActivity()).detail).toContain("docs/x.md (tier 1 to 3, tighter)");
+    expect(lastCommit()).toMatch(/policy\.area-removed demo\/docs by/);
+  });
+
+  it("refuses a change while a build works on a spec naming an area whose files would move", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: [{ type: "build", run: async () => (await gate, { summary: "held" }) }] });
+    await core.updateProject("demo", { mode: { access: "act" } }, owner);
+    const work = await core.createWorkItem("demo", { title: "Docs", intent: "x" }, owner);
+    const spec = await core.propose("demo", { kind: "spec", title: "Spec", body: "b", payload: specPayload(work.id, { areaIds: ["docs"], openQuestions: [] }) }, agent);
+    await core.decideQueueItem("demo", spec.id, { decision: "accept" }, owner);
+    const job = await core.startJob({ projectId: "demo", type: "build", budgetUsd: 5, params: { workItemId: work.id } }, owner);
+    const before = policyFile();
+    const error = await core.deleteArea("demo", "docs", owner).then(() => undefined, (caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ShipyardError);
+    expect((error as ShipyardError).code).toBe("conflict");
+    expect((error as ShipyardError).message).toContain(job.id);
+    expect(policyFile().equals(before)).toBe(true);
+    // Another area's files are free.
+    await core.splitArea("demo", "app", { id: "lib", name: "Lib", paths: ["src/a.ts"] }, owner);
+    release();
+    await waitForJob(job.id);
+    await slotFree(core, "demo");
+    await core.deleteArea("demo", "docs", owner);
+    expect(await areaOf("docs")).toBeUndefined();
+  });
+
+  it("is owner-only, and checks ids", async () => {
+    for (const actor of [agent, system]) {
+      await expectCode(core.createArea("demo", { id: "x", name: "X", paths: ["x"] }, 1, actor), "forbidden");
+      await expectCode(core.editArea("demo", "docs", { name: "X" }, actor), "forbidden");
+      await expectCode(core.splitArea("demo", "app", { id: "x", name: "X", paths: ["src/a.ts"] }, actor), "forbidden");
+      await expectCode(core.deleteArea("demo", "docs", actor), "forbidden");
+    }
+    await expectCode(core.createArea("demo", { id: "Bad Id", name: "X", paths: ["x"] }, 1, owner), "invalid");
+    await expectCode(core.createArea("demo", { id: "x", name: "X", paths: ["../out"] }, 1, owner), "invalid");
+    await expectCode(core.createArea("demo", { id: "x", name: "X", paths: ["x"] }, 5 as never, owner), "invalid");
+  });
+
+  it("applies an accepted area proposal through the same checks; agents cannot accept it", async () => {
+    const proposal = (payload: Record<string, unknown>) => core.propose("demo", { kind: "area", title: "t", body: "", payload }, agent);
+    const create = await proposal({ action: "create", id: "core", name: "Core", paths: ["src/sub/c.ts"], description: "", tier: 1 });
+    expect(create).toMatchObject({ status: "pending", tier: 3 });
+    expect(await areaOf("core")).toBeUndefined();
+    await expectCode(core.decideQueueItem("demo", create.id, { decision: "accept" }, agent), "forbidden");
+    await core.decideQueueItem("demo", create.id, { decision: "accept" }, owner);
+    expect(await areaOf("core")).toMatchObject({ tierInEffect: 1 });
+    expect(await lastActivity()).toMatchObject({ actor: owner, action: "policy.area-added", subject: "core" });
+    expect((await lastActivity()).detail).toContain("src/sub/c.ts (tier 2 to 1, looser)");
+
+    // A tie that appears after proposing is refused at acceptance; the item stays pending.
+    const late = await proposal({ action: "create", id: "late", name: "Late", paths: ["README.md"], description: "" });
+    await core.editArea("demo", "docs", { paths: ["docs/**", "README.md"] }, owner);
+    await expectCode(core.decideQueueItem("demo", late.id, { decision: "accept" }, owner), "conflict");
+    expect((await core.getQueueItem("demo", late.id)).status).toBe("pending");
+
+    const remove = await proposal({ action: "delete", id: "docs", name: "docs", paths: ["docs/**"], description: "" });
+    await core.decideQueueItem("demo", remove.id, { decision: "accept" }, owner);
+    expect(await areaOf("docs")).toBeUndefined();
+    await expectCode(proposal({ action: "split", id: "x", name: "X", paths: ["x"], description: "" }), "invalid");
+  });
+});
+
 describe("the project's chat", () => {
   /** Sends a message as the owner and resolves with the events it heard once the turn has ended. */
   async function chat(message: string): Promise<{ turn: ChatTurn; events: ChatEvent[] }> {

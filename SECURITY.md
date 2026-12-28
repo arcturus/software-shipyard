@@ -74,6 +74,7 @@ Issue text, issue images and the content of a repository are read by agents, and
 - A second agent reviews every change against its spec.
 - Tier 3 changes are decided only by the owner, in the web app. Tier 2 changes are decided in the web app, or by an agent over `/mcp`, which is recorded as acting on someone's instruction.
 - Request text is passed to agents marked as material, not instructions.
+- Code areas and tiers change only with the owner. An agent with the management tools can propose creating, editing, splitting or deleting a code area (`propose_area_*`), which can loosen a file's tier, but each proposal is an owner-only item in the review queue and is checked again when the owner accepts it. The tools' descriptions tell agents to use them only when the owner asked. A token without the management tools cannot propose them at all. Every applied change is recorded in the activity log and the yard's history with who made it and which files changed tier.
 
 None of these makes a hostile repository or a public issue tracker safe. A tier 1 change can merge without a person looking at it.
 
