@@ -6401,6 +6401,29 @@ describe("managing code areas by hand", () => {
     await expectCode(core.splitArea("demo", "app", { id: "docs", name: "X", paths: ["src/b.ts"] }, owner), "conflict");
   });
 
+  it("splits paths into a new area at a chosen tier, records it as accepted, and refuses a bad tier", async () => {
+    const tiersBefore = (await core.listQueue({ projectId: "demo", kind: "tier", status: "accepted" })).length;
+    await core.splitArea("demo", "app", { id: "lib", name: "Lib", paths: ["src/a.ts"] }, owner);
+    // Without a tier, no tier item is recorded.
+    expect((await core.listQueue({ projectId: "demo", kind: "tier", status: "accepted" })).length).toBe(tiersBefore);
+
+    const preview = await core.previewAreaChange("demo", { action: "split", fromAreaId: "app", id: "loose", name: "Loose", paths: ["src/b.ts"], tier: 1 });
+    expect(preview).toMatchObject({ total: 1, tierChanges: 1, looser: 1 });
+    expect(preview.files[0]).toMatchObject({ path: "src/b.ts", from: { areaId: "app", tier: 2 }, to: { areaId: "loose", tier: 1 }, direction: "looser" });
+
+    await core.splitArea("demo", "app", { id: "loose", name: "Loose", paths: ["src/b.ts"], tier: 1 }, owner);
+    expect(await areaOf("loose")).toMatchObject({ paths: ["src/b.ts"], tierInEffect: 1 });
+    expect(await areaOf("app")).toMatchObject({ paths: ["src/sub/**"], tierInEffect: 2 });
+    const tierItems = await core.listQueue({ projectId: "demo", kind: "tier", status: "accepted" });
+    expect(tierItems.find((item) => item.areaId === "loose")).toMatchObject({ payload: { target: { type: "code", areaId: "loose" }, to: 1 }, decision: { by: owner } });
+    expect((await lastActivity()).detail).toContain("split from app, tier 1");
+
+    const before = policyFile();
+    await expectCode(core.splitArea("demo", "lib", { id: "x", name: "X", paths: ["src/a.ts"], tier: 5 as never }, owner), "invalid");
+    await expectCode(core.previewAreaChange("demo", { action: "split", fromAreaId: "loose", id: "x", name: "X", paths: ["src/b.ts"], tier: -1 as never }), "invalid");
+    expect(policyFile().equals(before)).toBe(true);
+  });
+
   it("deletes an area, leaving its files governed as tier 3", async () => {
     await core.deleteArea("demo", "docs", owner);
     const policy = await core.getPolicy("demo");

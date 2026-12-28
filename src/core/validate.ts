@@ -450,6 +450,8 @@ export function planAreaChange(areas: readonly CodeArea[], change: AreaChange): 
   } else if (action === "split") {
     const from = find(typeof change.fromAreaId === "string" ? change.fromAreaId : "");
     assertNew(id);
+    const tier = change.tier ?? from.tierInEffect;
+    if (![0, 1, 2, 3].includes(tier)) throw new ShipyardError("invalid", "A tier must be 0, 1, 2 or 3.");
     const moved = checkAreaPaths(change.paths);
     const missing = moved.filter((entry) => !from.paths.includes(entry));
     if (missing.length > 0) {
@@ -459,7 +461,7 @@ export function planAreaChange(areas: readonly CodeArea[], change: AreaChange): 
       throw new ShipyardError("invalid", `A split must leave "${from.name}" (${from.id}) at least one path.`);
     }
     from.paths = from.paths.filter((entry) => !moved.includes(entry));
-    target = { id, name: name(change.name), paths: moved, description: description(change.description, ""), tierInEffect: from.tierInEffect };
+    target = { id, name: name(change.name), paths: moved, description: description(change.description, ""), tierInEffect: tier };
     next.splice(next.indexOf(from) + 1, 0, target);
     changed.push(from.id);
   } else {

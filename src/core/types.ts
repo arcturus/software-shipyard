@@ -619,13 +619,14 @@ export interface AreaPayload {
 
 /**
  * A change to the code areas. An area's id never changes. `split` moves some of `fromAreaId`'s
- * paths, exactly as listed there, to the new area `id`, which takes `fromAreaId`'s tier. `delete`
+ * paths, exactly as listed there, to the new area `id`, which starts at `tier` (recorded as an
+ * accepted `tier` item) or takes `fromAreaId`'s tier. `delete`
  * leaves the area's files in no area, governed as tier 3.
  */
 export type AreaChange =
   | { action: "create"; id: string; name: string; description?: string; paths: string[]; tier?: Tier }
   | { action: "edit"; id: string; name?: string; description?: string; paths?: string[] }
-  | { action: "split"; fromAreaId: string; id: string; name: string; description?: string; paths: string[] }
+  | { action: "split"; fromAreaId: string; id: string; name: string; description?: string; paths: string[]; tier?: Tier }
   | { action: "delete"; id: string };
 
 /** One tracked file whose area or tier an area change moves. `direction` is set when the tier changes. */
@@ -2573,8 +2574,8 @@ export interface ShipyardCore {
   createArea(projectId: string, input: { id: string; name: string; description?: string; paths: string[] }, tier: Tier, actor: Actor): Promise<Policy>;
   /** Changes an area's name, description or paths. Its id never changes. Logs `policy.area-updated`. */
   editArea(projectId: string, areaId: string, input: { name?: string; description?: string; paths?: string[] }, actor: Actor): Promise<Policy>;
-  /** Moves some of an area's paths to a new area at the same tier. Logs `policy.area-added`. */
-  splitArea(projectId: string, fromAreaId: string, input: { id: string; name: string; description?: string; paths: string[] }, actor: Actor): Promise<Policy>;
+  /** Moves some of an area's paths to a new area at `tier`, or else the source area's tier. Logs `policy.area-added`. */
+  splitArea(projectId: string, fromAreaId: string, input: { id: string; name: string; description?: string; paths: string[]; tier?: Tier }, actor: Actor): Promise<Policy>;
   /** Removes an area; its files fall to no area, governed as tier 3. Logs `policy.area-removed`. */
   deleteArea(projectId: string, areaId: string, actor: Actor): Promise<Policy>;
   /** Read-only, for anyone who can see the project: checks an area change and lists the files it moves. */

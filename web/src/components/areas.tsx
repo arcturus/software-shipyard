@@ -1,4 +1,4 @@
-import { Box, Button, Checkbox, Fieldset, Group, Select, Table, Textarea, TextInput, VisuallyHidden } from "@mantine/core";
+import { Box, Button, Checkbox, Fieldset, Group, Modal, Select, Table, Textarea, TextInput, VisuallyHidden } from "@mantine/core";
 import { useState, type FormEvent } from "react";
 import type { AreaChange, AreaPreview, CodeArea, Policy, Project, Tier } from "../../../src/core/types";
 import { api } from "../api";
@@ -26,7 +26,7 @@ function parsePaths(text: string): string[] {
 
 /**
  * The "Code areas" tab of Edit project: the areas with their tiers and paths, and forms to create,
- * edit, split and delete one. Each change is previewed first; when any file's tier would change,
+ * edit, split and delete one, in a dialog over the page. Each change is previewed first; when any file's tier would change,
  * Save waits for the confirm tick. Saves on its own, not with the page's form.
  */
 export function CodeAreasSection({ project, policy, onChanged }: { project: Project; policy: Policy; onChanged: () => void }) {
@@ -53,7 +53,7 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
     setName(next?.kind === "edit" ? area!.name : "");
     setDescription(next?.kind === "edit" ? area!.description : "");
     setPathsText(next?.kind === "edit" ? area!.paths.join("\n") : "");
-    setTier(3);
+    setTier(next?.kind === "split" ? area!.tierInEffect : 3);
     setMoved([]);
     setPreview(undefined);
     setConfirm(false);
@@ -74,7 +74,16 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
           : undefined
         : mode.kind === "split"
           ? id && name.trim() && moved.length > 0
-            ? { action: "split", fromAreaId: mode.area.id, id, name: name.trim(), description, paths: moved }
+            ? {
+                action: "split",
+                fromAreaId: mode.area.id,
+                id,
+                name: name.trim(),
+                description,
+                paths: moved,
+                // Sent only when changed: an unchanged tier records no tier item.
+                ...(tier !== mode.area.tierInEffect ? { tier } : {}),
+              }
             : undefined
           : { action: "delete", id: mode.area.id };
   const key = JSON.stringify(change ?? null);
@@ -109,7 +118,7 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
           : change.action === "edit"
             ? await api.editArea(project.id, change.id, { name: change.name, description: change.description, paths: change.paths })
             : change.action === "split"
-              ? await api.splitArea(project.id, change.fromAreaId, { id: change.id, name: change.name, description: change.description, paths: change.paths })
+              ? await api.splitArea(project.id, change.fromAreaId, { id: change.id, name: change.name, description: change.description, paths: change.paths, tier: change.tier })
               : await api.deleteArea(project.id, change.id);
       setAreas(policy.codeAreas);
       open(undefined);
@@ -201,9 +210,14 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
         {message ? <Note tone="ok">{message}</Note> : null}
       </Fieldset>
 
-      {mode ? (
-        <form onSubmit={(event) => void save(event)} noValidate>
-          <Fieldset legend={mode.kind === "create" ? "New code area" : `${ACTION_LABEL[mode.kind]} ${mode.area.name}`}>
+      <Modal
+        opened={!!mode}
+        onClose={() => open(undefined)}
+        title={!mode ? undefined : mode.kind === "create" ? "New code area" : `${ACTION_LABEL[mode.kind]} ${mode.area.name}`}
+        size="lg"
+      >
+        {mode ? (
+          <form onSubmit={(event) => void save(event)} noValidate>
             {mode.kind === "delete" ? (
               <p>
                 Its paths fall to no area, so its files are governed as tier 3 until another area lists them.
@@ -212,8 +226,8 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
             {mode.kind === "split" ? (
               <>
                 <p className="field-hint">
-                  The ticked paths move to a new area, which starts at tier {mode.area.tierInEffect}, the tier of{" "}
-                  {mode.area.name}. At least one path stays.
+                  The ticked paths move to a new area, which starts at the tier chosen below: by default tier{" "}
+                  {mode.area.tierInEffect}, the tier of {mode.area.name}, which keeps its own tier. At least one path stays.
                 </p>
                 {mode.area.paths.map((entry) => (
                   <Checkbox
@@ -255,7 +269,7 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
                 onChange={(e) => setPathsText(e.target.value)}
               />
             ) : null}
-            {mode.kind === "create" ? (
+            {mode.kind === "create" || mode.kind === "split" ? (
               <Select
                 label="Tier"
                 description="The tier the area starts at."
@@ -300,9 +314,9 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
               </Button>
             </div>
             {!current && change ? <p className="field-hint">Preview the change to see which files it moves before saving.</p> : null}
-          </Fieldset>
-        </form>
-      ) : null}
+          </form>
+        ) : null}
+      </Modal>
     </section>
   );
 }
