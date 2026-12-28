@@ -1156,6 +1156,17 @@ describe("build under tiers", () => {
     expect(lastCall("updateProject")!.args).toEqual(["shipyard", { sandbox }, OWNER]);
   });
 
+  it("passes sandbox.localPorts through as a boolean, and refuses any other type before calling the core", async () => {
+    for (const localPorts of ["yes", 1, null]) {
+      const body = { sandbox: { enabled: true, allowedDomains: [], localPorts } };
+      expect((await call("PATCH", "/api/projects/shipyard", body)).status, JSON.stringify(body)).toBe(400);
+    }
+    expect(lastCall("updateProject")).toBeUndefined();
+    const sandbox = { enabled: true, allowedDomains: [], localPorts: true };
+    expect((await call("PATCH", "/api/projects/shipyard", { sandbox })).status).toBe(200);
+    expect(lastCall("updateProject")!.args).toEqual(["shipyard", { sandbox }, OWNER]);
+  });
+
   it("checks the shape of build commands before calling the core", async () => {
     const bad: unknown[] = [
       { build: { setup: ["npm ci"] } },

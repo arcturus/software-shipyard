@@ -166,6 +166,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
   const [sandboxDomains, setSandboxDomains] = useState((project.sandbox?.allowedDomains ?? []).join("\n"));
   const [localSockets, setLocalSockets] = useState(project.sandbox?.localSockets ?? false);
   const [certificateService, setCertificateService] = useState(project.sandbox?.macosCertificateService ?? false);
+  const [localPorts, setLocalPorts] = useState(project.sandbox?.localPorts ?? false);
   const [readPathsText, setReadPathsText] = useState((project.sandbox?.readPaths ?? []).join("\n"));
   const [writePathsText, setWritePathsText] = useState((project.sandbox?.writePaths ?? []).join("\n"));
   const shipyard = useAsync(() => api.getShipyardSettings(), []);
@@ -255,6 +256,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     sandboxOn !== (project.sandbox?.enabled ?? false) ||
     localSockets !== (project.sandbox?.localSockets ?? false) ||
     certificateService !== (project.sandbox?.macosCertificateService ?? false) ||
+    localPorts !== (project.sandbox?.localPorts ?? false) ||
     readPathList.join("\n") !== (project.sandbox?.readPaths ?? []).join("\n") ||
     writePathList.join("\n") !== (project.sandbox?.writePaths ?? []).join("\n") ||
     domainList.join("\n") !== (project.sandbox?.allowedDomains ?? []).join("\n");
@@ -331,7 +333,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     if (automationChanged) input.automation = nextAutomation;
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
     if (scheduleChanged) input.schedule = { intake: nextIntakeSchedule };
-    if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets, macosCertificateService: certificateService, readPaths: readPathList, writePaths: writePathList };
+    if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets, macosCertificateService: certificateService, localPorts, readPaths: readPathList, writePaths: writePathList };
     if (gettingStartedHidden !== (project.gettingStartedHidden ?? false)) input.gettingStartedHidden = gettingStartedHidden;
     setBusy(true);
     setError(undefined);
@@ -1027,7 +1029,8 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
             checked={localSockets}
             onChange={(e) => setLocalSockets(e.currentTarget.checked)}
             label="Let commands create local sockets (needed by tsx, some test runners and browsers)"
-            description={<>Off by default. Turn it on when the tests fail with <code>EPERM</code> on a <code>.pipe</code> or{" "}
+            description={<>Unix sockets (files), not network ports: for a refused port, see "Allow local ports" below. Off by
+              default. Turn it on when the tests fail with <code>EPERM</code> on a <code>.pipe</code> or{" "}
               <code>.sock</code> path. This weakens the sandbox: commands may then use Unix sockets and create user namespaces,
               which can get round the hidden folders. The session bus, systemd, Docker, Podman, containerd and SSH agent
               sockets are hidden from them.</>}
@@ -1042,6 +1045,18 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
               allowed hosts over HTTPS; without it they fail with a TLS or certificate error. The cost: commands can talk to
               one more system service, which is a possible way for data to leave the sandbox. Turn it on only if a check
               fails with a TLS error on a host you already allowed.</>}
+            my="sm"
+          />
+          <Checkbox
+            checked={localPorts}
+            onChange={(e) => setLocalPorts(e.currentTarget.checked)}
+            label="Allow local ports"
+            description={<>Network ports, not the Unix socket files of the setting above. Lets sandboxed commands listen on
+              ports of this machine and connect to them. Test runners and dev servers need this: <code>flutter test</code>,
+              browser tests, a local web server. Without it they fail with errors like "Failed to create server socket" or
+              "bind: Operation not permitted". The cost: a sandboxed command can also talk to other services listening on
+              this machine (a local database, another dev server), without going through the allowed hosts. Turn it on only
+              if a check fails for this reason. macOS only (Windows opens loopback too); Linux needs no change.</>}
             my="sm"
           />
           <Textarea

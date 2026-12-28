@@ -18,7 +18,8 @@ export interface WorkerSandbox {
   /** Every command still goes to the worker's gate (`writeGate`). */
   autoAllowBashIfSandboxed: boolean;
   /** `strictAllowlist`: unlisted hosts are denied outright, never put to a prompt. */
-  network: { allowedDomains: string[]; strictAllowlist: boolean; allowAllUnixSockets?: boolean };
+  /** `allowLocalBinding`, set with the project's `localPorts`: commands may use local ports directly (macOS, Windows; Linux ignores it). */
+  network: { allowedDomains: string[]; strictAllowlist: boolean; allowAllUnixSockets?: boolean; allowLocalBinding?: boolean };
   filesystem: { allowWrite: string[]; denyWrite: string[]; denyRead: string[]; allowRead: string[] };
   /** Set with `allowAllUnixSockets`: bubblewrap needs it to start with sockets allowed on an unprivileged host. */
   allowNestedUserNamespaces?: boolean;
@@ -191,7 +192,8 @@ export function writePathRefusal(
  * `localSockets` on, commands may also use Unix sockets, and the host's sockets that lead out of the
  * sandbox are hidden: `SOCKET_DENY_READ` and every `ssh-*` entry in `tmp` at call time. With
  * `macosCertificateService` on, `enableWeakerNetworkIsolation` lets commands ask macOS's certificate
- * service which certificates to trust (Linux ignores it).
+ * service which certificates to trust (Linux ignores it). With `localPorts` on, `allowLocalBinding`
+ * lets commands listen on and connect to local ports (Linux ignores it).
  */
 export function sandboxSettings(root: string, settings: SandboxSettings, home: string = os.homedir(), tmp: string = "/tmp"): WorkerSandbox {
   const realHome = realish(path.resolve(home));
@@ -211,7 +213,7 @@ export function sandboxSettings(root: string, settings: SandboxSettings, home: s
     allowUnsandboxedCommands: false,
     autoAllowBashIfSandboxed: false,
     // The gate also denies the network prompt; strictAllowlist means no prompt is ever raised.
-    network: { allowedDomains: [...settings.allowedDomains], strictAllowlist: true },
+    network: { allowedDomains: [...settings.allowedDomains], strictAllowlist: true, ...(settings.localPorts === true ? { allowLocalBinding: true } : {}) },
     filesystem: {
       allowWrite: [...new Set([root, realTmp, ...writable])],
       // The worktree's `.git` points at the checkout's git data; rewriting it could make the shipyard's own git run hooks.

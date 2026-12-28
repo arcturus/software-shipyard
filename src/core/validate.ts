@@ -202,14 +202,14 @@ const SANDBOX_DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9](
 
 /**
  * The sandbox setting: enabled, hosts that are exact names or a leading wildcard (no scheme, path,
- * port or bare `*`), localSockets as a boolean when given, macosCertificateService as a boolean
- * (kept only when true), and readPaths as folders that
+ * port or bare `*`), localSockets as a boolean when given, macosCertificateService and localPorts as
+ * booleans (each kept only when true), and readPaths as folders that
  * `readPathRefusal` accepts against the real home and `yard`, and writePaths as folders that
  * `writePathRefusal` accepts against the real home and `writeRefused`, each kept as given (trimmed,
  * without duplicates; an empty list is no value). Missing means off.
  */
 export function checkSandbox(sandbox: unknown, yard: string, writeRefused: readonly string[]): SandboxSettings {
-  const entry = sandbox as { enabled?: unknown; allowedDomains?: unknown; localSockets?: unknown; macosCertificateService?: unknown; readPaths?: unknown; writePaths?: unknown } | null;
+  const entry = sandbox as { enabled?: unknown; allowedDomains?: unknown; localSockets?: unknown; macosCertificateService?: unknown; localPorts?: unknown; readPaths?: unknown; writePaths?: unknown } | null;
   if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") {
     throw new ShipyardError("invalid", "The sandbox setting needs enabled (true or false) and allowedDomains.");
   }
@@ -218,6 +218,9 @@ export function checkSandbox(sandbox: unknown, yard: string, writeRefused: reado
   }
   if (entry.macosCertificateService !== undefined && typeof entry.macosCertificateService !== "boolean") {
     throw new ShipyardError("invalid", "The sandbox's macosCertificateService must be true or false.");
+  }
+  if (entry.localPorts !== undefined && typeof entry.localPorts !== "boolean") {
+    throw new ShipyardError("invalid", "The sandbox's localPorts must be true or false.");
   }
   const readPaths = entry.readPaths ?? [];
   if (!Array.isArray(readPaths) || !readPaths.every((item) => typeof item === "string")) {
@@ -242,6 +245,7 @@ export function checkSandbox(sandbox: unknown, yard: string, writeRefused: reado
     allowedDomains: checkDomains(entry.allowedDomains),
     ...(entry.localSockets !== undefined ? { localSockets: entry.localSockets } : {}),
     ...(entry.macosCertificateService === true ? { macosCertificateService: true } : {}),
+    ...(entry.localPorts === true ? { localPorts: true } : {}),
     ...(folders.length > 0 ? { readPaths: folders } : {}),
     ...(writable.length > 0 ? { writePaths: writable } : {}),
   };
