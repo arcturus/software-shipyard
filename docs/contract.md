@@ -1499,6 +1499,6 @@ Management tools only (`manage`), each guarded like the other tools for projects
 
 ### Web
 
-- **Edit project**, **Code areas** tab: every area with its tier and paths, a last row for files in no area (tier 3), and forms to create (with a tier), edit, split (tick the paths to move) and delete. **Preview** lists the files that change area or tier with the direction. Save is enabled once the current change has been previewed and, when any file's tier changes or there is no checkout to list files, once the confirm tick is checked.
+- **Edit project**, **Code areas** tab: every area with its tier and paths, a last row for files in no area (tier 3), and forms to create (with a tier), edit (with the tier in effect), split (tick the paths to move) and delete. **Preview** lists the files that change area or tier with the direction. Save is enabled once the current change has been previewed and, when any file's tier changes, the edited area's tier changes, or there is no checkout to list files, once the confirm tick is checked. An edit that changes the tier sends the area edit, then one tier request for that area, recorded as a `tier` item the owner proposed and accepted, as from the Agents tab.
 - **Queue**: an area item with an action says what accepting it does, and editing it keeps its action.
 

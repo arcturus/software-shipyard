@@ -53,7 +53,7 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
     setName(next?.kind === "edit" ? area!.name : "");
     setDescription(next?.kind === "edit" ? area!.description : "");
     setPathsText(next?.kind === "edit" ? area!.paths.join("\n") : "");
-    setTier(next?.kind === "split" ? area!.tierInEffect : 3);
+    setTier(next?.kind === "split" || next?.kind === "edit" ? area!.tierInEffect : 3);
     setMoved([]);
     setPreview(undefined);
     setConfirm(false);
@@ -86,10 +86,13 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
               }
             : undefined
           : { action: "delete", id: mode.area.id };
-  const key = JSON.stringify(change ?? null);
+  // An edit's tier is saved apart, through setAreaTier, so it is not in the change: the key carries it.
+  const tierEdit = mode?.kind === "edit" && tier !== mode.area.tierInEffect ? { from: mode.area.tierInEffect, to: tier } : undefined;
+  const key = JSON.stringify([change ?? null, tierEdit ?? null]);
   const current = preview?.key === key ? preview.result : undefined;
   // Without a checkout the files cannot be listed, so any change may move a tier: confirm it too.
-  const needsTick = !!current && (current.tierChanges > 0 || !!current.reason);
+  // The preview does not count a tier-only edit, so the tier change needs the tick on its own.
+  const needsTick = !!current && (current.tierChanges > 0 || !!current.reason || !!tierEdit);
   const canSave = !!change && !!current && (!needsTick || confirm) && !busy;
 
   async function runPreview() {
@@ -112,7 +115,7 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
     setBusy(true);
     setError(undefined);
     try {
-      const policy =
+      let policy =
         change.action === "create"
           ? await api.createArea(project.id, { id: change.id, name: change.name, description: change.description, paths: change.paths, tier: change.tier ?? 0 })
           : change.action === "edit"
@@ -120,6 +123,8 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
             : change.action === "split"
               ? await api.splitArea(project.id, change.fromAreaId, { id: change.id, name: change.name, description: change.description, paths: change.paths, tier: change.tier })
               : await api.deleteArea(project.id, change.id);
+      // Recorded as a tier item the owner proposed and accepted, as on the Agents tab.
+      if (tierEdit) policy = await api.setAreaTier(project.id, change.id, { to: tierEdit.to });
       setAreas(policy.codeAreas);
       open(undefined);
       setMessage("Saved. The change is in the activity log.");
@@ -269,10 +274,10 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
                 onChange={(e) => setPathsText(e.target.value)}
               />
             ) : null}
-            {mode.kind === "create" || mode.kind === "split" ? (
+            {mode.kind === "create" || mode.kind === "split" || mode.kind === "edit" ? (
               <Select
                 label="Tier"
-                description="The tier the area starts at."
+                description={mode.kind === "edit" ? "The tier in effect for this area." : "The tier the area starts at."}
                 value={String(tier)}
                 onChange={(value) => setTier(Number(value) as Tier)}
                 data={TIERS.map((t) => ({ value: String(t), label: TIER_LABEL[t] }))}
@@ -285,7 +290,9 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
               <Note tone="warn" role="alert">
                 <p>
                   <strong>
-                    {current!.reason
+                    {tierEdit
+                      ? `Every file in this area moves from tier ${tierEdit.from} to tier ${tierEdit.to}.`
+                      : current!.reason
                       ? "Without a checkout the files cannot be listed, so this change may move files to another tier."
                       : current!.looser > 0
                         ? `${current!.looser} file${current!.looser === 1 ? "" : "s"} would be governed by a lower tier: agents get more freedom there.`
