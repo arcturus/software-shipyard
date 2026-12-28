@@ -1,8 +1,10 @@
 import { Button } from "@mantine/core";
 import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
+import type { Project } from "../../../src/core/types";
 import type { SetupCheck, SetupReport } from "../../../src/server/setup";
 import { api } from "../api";
+import { projectAccessView, type ProjectAccessView } from "../lib/setup";
 import { ErrorNote, Markdown, Note, Tag } from "./ui";
 
 /** Sent after a check ran again, so the banner reads the new results. */
@@ -56,30 +58,43 @@ export function SetupBanner() {
   );
 }
 
-/** One project's read and push checks, run when the section opens (the project's edit page) and on demand. */
-export function ProjectSetupSection({ projectId }: { projectId: string }) {
-  const [checks, setChecks] = useState<SetupCheck[] | undefined>(undefined);
+/**
+ * One project's read and push checks, shown on its edit page only when one is missing. Reads the kept
+ * report; runs the checks only when the report holds no result for the project, or on "Check again".
+ */
+export function ProjectSetupSection({ project }: { project: Project }) {
+  const [view, setView] = useState<ProjectAccessView>({ kind: "hide" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | undefined>(undefined);
+  const fail = (e: unknown) => setError(e instanceof Error ? e : new Error(String(e)));
   const run = () => {
     setBusy(true);
     setError(undefined);
     api
-      .checkSetup(projectId)
+      .checkSetup(project.id)
       .then((report) => {
-        setChecks(report.projects.find((p) => p.projectId === projectId)?.checks ?? []);
+        const next = projectAccessView(report, project.id, project.repo.remote);
+        setView(next.kind === "show" ? next : { kind: "hide" });
         window.dispatchEvent(new Event(SETUP_CHANGED_EVENT));
       })
-      .catch((e: unknown) => setError(e instanceof Error ? e : new Error(String(e))))
+      .catch(fail)
       .finally(() => setBusy(false));
   };
-  useEffect(run, [projectId]);
-  if (checks !== undefined && checks.length === 0 && !error) return null;
+  useEffect(() => {
+    setView({ kind: "hide" });
+    setError(undefined);
+    api.getSetup().then((report) => {
+      const next = projectAccessView(report, project.id, project.repo.remote);
+      if (next.kind === "check") run();
+      else setView(next);
+    }, fail);
+  }, [project.id, project.repo.remote]);
+  if (view.kind !== "show" && !error) return null;
   return (
     <section className="section" aria-labelledby="project-setup">
       <h2 id="project-setup">GitHub access</h2>
       {error ? <ErrorNote error={error} /> : null}
-      {checks ? <SetupList checks={checks} /> : busy ? <p className="muted" role="status">Checking the gh login…</p> : null}
+      {view.kind === "show" ? <SetupList checks={view.checks} /> : null}
       <Button variant="default" size="xs" mt="sm" mb="lg" loading={busy} onClick={run}>
         Check again
       </Button>

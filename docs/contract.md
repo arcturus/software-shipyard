@@ -1360,7 +1360,7 @@ Both are owner only, like the rest of `/api`; an agent token is refused.
 
 - **Setup**, the first and default tab of **Shipyard settings** (`/settings?tab=setup`; the old `/setup` address redirects there): the list, with a **Check again** button, and each checked project's read and push results.
 - While a required check is `missing`, every page shows a banner naming it, with a link to Settings → Setup (`/settings?tab=setup`).
-- A project's edit page runs that project's checks when it opens, and shows them with its own **Check again**.
+- A project's edit page reads that project's kept result and shows its checks, with its own **Check again**, only when one is missing. It runs the checks itself only when the report holds no result for a GitHub project. Saving a changed remote, path, default branch or access mode runs them again in the background.
 
 ### Job errors
 
