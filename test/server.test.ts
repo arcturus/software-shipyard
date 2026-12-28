@@ -1505,6 +1505,52 @@ describe("files in no area", () => {
   });
 });
 
+describe("managing code areas", () => {
+  const ids = async (res: Response) => ((await res.json()).policy.codeAreas as { id: string }[]).map((area) => area.id);
+
+  it("creates, edits, splits and deletes areas as the owner", async () => {
+    const created = await call("POST", "/api/projects/demo/areas", { id: "web", name: "Web", paths: ["web/**"], tier: 1 });
+    expect(created.status).toBe(200);
+    expect(await ids(created)).toContain("web");
+    expect(lastCall("createArea")!.args).toEqual(["demo", { id: "web", name: "Web", paths: ["web/**"] }, 1, OWNER]);
+
+    expect((await call("PATCH", "/api/projects/demo/areas/web", { name: "Front end" })).status).toBe(200);
+    expect(lastCall("editArea")!.args).toEqual(["demo", "web", { name: "Front end" }, OWNER]);
+
+    await call("PATCH", "/api/projects/demo/areas/web", { paths: ["web/**", "web/mock/**"] });
+    const split = await call("POST", "/api/projects/demo/areas/web/split", { id: "mock", name: "Mock", paths: ["web/mock/**"] });
+    expect(split.status).toBe(200);
+    expect(lastCall("splitArea")!.args).toEqual(["demo", "web", { id: "mock", name: "Mock", paths: ["web/mock/**"] }, OWNER]);
+
+    const deleted = await call("DELETE", "/api/projects/demo/areas/mock");
+    expect(deleted.status).toBe(200);
+    expect(await ids(deleted)).not.toContain("mock");
+    expect(lastCall("deleteArea")!.args).toEqual(["demo", "mock", OWNER]);
+  });
+
+  it("previews a change", async () => {
+    const res = await call("POST", "/api/projects/demo/areas/preview", { action: "delete", id: "billing" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ files: [], total: 0 });
+    expect(lastCall("previewAreaChange")!.args).toEqual(["demo", { action: "delete", id: "billing" }]);
+  });
+
+  it("refuses an id change, a missing tier, a tie and an agent token", async () => {
+    expect((await call("PATCH", "/api/projects/demo/areas/backend", { id: "api" })).status).toBe(400);
+    expect((await call("POST", "/api/projects/demo/areas", { id: "web", name: "Web", paths: ["web/**"] })).status).toBe(400);
+    expect(lastCall("editArea")).toBeUndefined();
+    expect(lastCall("createArea")).toBeUndefined();
+    const tie = await call("POST", "/api/projects/demo/areas", { id: "web", name: "Web", paths: ["backend"], tier: 1 });
+    expect(tie.status).toBe(409);
+    expect((await tie.json()).error.message).toContain('"Backend" (backend)');
+    for (const token of [MANAGER_TOKEN, null]) {
+      expect((await call("DELETE", "/api/projects/demo/areas/backend", undefined, token)).status).toBe(401);
+      expect((await call("POST", "/api/projects/demo/areas/preview", { action: "delete", id: "backend" }, token)).status).toBe(401);
+    }
+    expect(lastCall("deleteArea")).toBeUndefined();
+  });
+});
+
 describe("setting a code area's paths", () => {
   it("sets the paths as the owner and returns the policy", async () => {
     const res = await call("POST", "/api/projects/demo/areas/backend/paths", { paths: ["src/**", " lib/x.ts "] });

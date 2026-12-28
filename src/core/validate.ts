@@ -7,6 +7,7 @@ import path from "node:path";
 import { oneLine } from "./cards.js";
 import { SKILL_NAME } from "./skills.js";
 import {
+  AREA_ACTIONS,
   AUTOMATION_SETTINGS,
   BUDGETLESS_AUTOMATION_SETTINGS,
   BUG_SIGNAL_DEFAULTS,
@@ -21,12 +22,14 @@ import {
   TEXT_LIMITS,
   countWords,
   lengthCeiling,
+  type AreaChange,
   type AreaPayload,
   type AutomationSettings,
   type AutomationSwitch,
   type BudgetPayload,
   type BuildConfig,
   type CheckResult,
+  type CodeArea,
   type DecisionCard,
   type DecisionCardInput,
   type EnabledSkill,
@@ -349,12 +352,127 @@ export function checkAreaPayload(payload: unknown): AreaPayload {
   if (!Array.isArray(candidate.paths) || candidate.paths.length === 0 || !candidate.paths.every(isText)) {
     throw new ShipyardError("invalid", "The area needs at least one path.");
   }
-  return {
+  const { action, fromAreaId, tier } = candidate;
+  if (action !== undefined && !(AREA_ACTIONS as readonly string[]).includes(action)) {
+    throw new ShipyardError("invalid", `Unknown area action "${String(action)}".`);
+  }
+  if (fromAreaId !== undefined && (action !== "split" || typeof fromAreaId !== "string" || !SAFE_ID.test(fromAreaId))) {
+    throw new ShipyardError("invalid", "Only a split names the area it comes from, by its id.");
+  }
+  if (action === "split" && fromAreaId === undefined) throw new ShipyardError("invalid", "A split names the area it comes from.");
+  if (tier !== undefined && (action !== "create" || ![0, 1, 2, 3].includes(tier))) {
+    throw new ShipyardError("invalid", "Only a new area starts at a tier, which must be 0, 1, 2 or 3.");
+  }
+  return clean({
     id: candidate.id,
     name: candidate.name.trim(),
     paths: candidate.paths.map((entry) => entry.trim()),
     description: typeof candidate.description === "string" ? candidate.description.trim() : "",
+    action,
+    fromAreaId,
+    tier,
+  });
+}
+
+/** The change an area item with an `action` stands for; undefined for one without (it adds or replaces). */
+export function areaChangeOf(payload: AreaPayload): AreaChange | undefined {
+  const { action, id, name, description, paths } = payload;
+  if (action === "create") return clean({ action, id, name, description, paths, tier: payload.tier });
+  if (action === "edit") return { action, id, name, description, paths };
+  if (action === "split") return { action, fromAreaId: payload.fromAreaId!, id, name, description, paths };
+  if (action === "delete") return { action, id };
+  return undefined;
+}
+
+/** An area's paths, trimmed and without repeats. Each must be non-empty and stay inside the repository. */
+export function checkAreaPaths(paths: unknown): string[] {
+  if (!Array.isArray(paths) || paths.length === 0 || !paths.every(isText)) {
+    throw new ShipyardError("invalid", "The area needs at least one path.");
+  }
+  const cleaned = [...new Set(paths.map((entry) => entry.trim()))];
+  const escaping = cleaned.filter((entry) => {
+    const resolved = path.posix.normalize(entry.replace(/\\/g, "/"));
+    return path.posix.isAbsolute(resolved) || resolved === "." || resolved === ".." || resolved.startsWith("../");
+  });
+  if (escaping.length > 0) {
+    throw new ShipyardError("invalid", `These paths are not inside the repository: ${escaping.join(", ")}.`);
+  }
+  return cleaned;
+}
+
+/** A path as written in an area, compared for exact ties: `./a/` and `a` are the same. */
+function samePathKey(entry: string): string {
+  return path.posix.normalize(entry.replace(/\\/g, "/")).replace(/\/+$/, "");
+}
+
+/**
+ * The code areas after `change`, as new objects; `areas` is left as it is. Checks ids, names and
+ * paths, and refuses a path that another area lists exactly the same, naming that area. Also returns
+ * the ids of the areas the change itself adds, edits or removes.
+ */
+export function planAreaChange(areas: readonly CodeArea[], change: AreaChange): { areas: CodeArea[]; changed: string[] } {
+  if (!change || typeof change !== "object") throw new ShipyardError("invalid", "An area change is required.");
+  const { action, id } = change;
+  if (!(AREA_ACTIONS as readonly string[]).includes(action)) throw new ShipyardError("invalid", `Unknown area action "${String(action)}".`);
+  if (typeof id !== "string" || !SAFE_ID.test(id)) throw new ShipyardError("invalid", "The area id must be lowercase letters, digits and dashes.");
+  const next = areas.map((area) => ({ ...area, paths: [...area.paths] }));
+  const find = (areaId: string): CodeArea => {
+    const area = next.find((entry) => entry.id === areaId);
+    if (!area) throw new ShipyardError("invalid", `No code area "${areaId}" in the policy.`);
+    return area;
   };
+  const name = (value: unknown): string => {
+    if (!isText(value)) throw new ShipyardError("invalid", "The area needs a name.");
+    return value.trim();
+  };
+  const description = (value: unknown, fallback: string): string => {
+    if (value === undefined) return fallback;
+    if (typeof value !== "string") throw new ShipyardError("invalid", "The description must be text.");
+    return value.trim();
+  };
+  const assertNew = (areaId: string): void => {
+    if (next.some((area) => area.id === areaId)) throw new ShipyardError("conflict", `A code area "${areaId}" already exists.`);
+  };
+
+  let target: CodeArea | undefined;
+  const changed = [id];
+  if (action === "create") {
+    assertNew(id);
+    const tier = change.tier ?? 0;
+    if (![0, 1, 2, 3].includes(tier)) throw new ShipyardError("invalid", "A tier must be 0, 1, 2 or 3.");
+    target = { id, name: name(change.name), paths: checkAreaPaths(change.paths), description: description(change.description, ""), tierInEffect: tier };
+    next.push(target);
+  } else if (action === "edit") {
+    target = find(id);
+    if (change.name !== undefined) target.name = name(change.name);
+    target.description = description(change.description, target.description);
+    if (change.paths !== undefined) target.paths = checkAreaPaths(change.paths);
+  } else if (action === "split") {
+    const from = find(typeof change.fromAreaId === "string" ? change.fromAreaId : "");
+    assertNew(id);
+    const moved = checkAreaPaths(change.paths);
+    const missing = moved.filter((entry) => !from.paths.includes(entry));
+    if (missing.length > 0) {
+      throw new ShipyardError("invalid", `"${from.name}" (${from.id}) does not list these paths: ${missing.join(", ")}. A split moves paths exactly as the area lists them.`);
+    }
+    if (moved.length === from.paths.length) {
+      throw new ShipyardError("invalid", `A split must leave "${from.name}" (${from.id}) at least one path.`);
+    }
+    from.paths = from.paths.filter((entry) => !moved.includes(entry));
+    target = { id, name: name(change.name), paths: moved, description: description(change.description, ""), tierInEffect: from.tierInEffect };
+    next.splice(next.indexOf(from) + 1, 0, target);
+    changed.push(from.id);
+  } else {
+    next.splice(next.indexOf(find(id)), 1);
+  }
+
+  if (target) {
+    for (const entry of target.paths) {
+      const holder = next.find((area) => area !== target && area.paths.some((other) => samePathKey(other) === samePathKey(entry)));
+      if (holder) throw new ShipyardError("conflict", `"${entry}" is already listed in the code area "${holder.name}" (${holder.id}).`);
+    }
+  }
+  return { areas: next, changed };
 }
 
 export function checkBudgetPayload(payload: unknown): StoredBudgetPayload {

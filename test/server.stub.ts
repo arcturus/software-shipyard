@@ -8,6 +8,7 @@ import {
   specQuestions,
   type Activity,
   type Actor,
+  type AreaChange,
   type ChatTurn,
   type CreateProjectInput,
   type CreateWorkItemInput,
@@ -35,6 +36,7 @@ import {
   type WorkSpec,
 } from "../src/core/types.js";
 import type { Tokens } from "../src/server/tokens.js";
+import { planAreaChange } from "../src/core/validate.js";
 
 /**
  * An in-memory stand-in for the core, for testing the front ends. It keeps
@@ -218,6 +220,13 @@ export function createStubCore(): StubCore {
       throw new ShipyardError("forbidden", "Only the owner, in the web app.");
     }
   };
+  const changeAreas = (projectId: string, change: AreaChange): Policy => {
+    needProject(projectId);
+    const policy = policies.get(projectId);
+    if (!policy) throw new ShipyardError("invalid", "The project has no policy.");
+    policy.codeAreas = planAreaChange(policy.codeAreas, change).areas;
+    return policy;
+  };
   const permission = (item: QueueItem, actor: Actor): Permission => {
     if (actor.kind === "system") return { allowed: false, reason: "A system actor can never decide." };
     if (item.tier === 3 && actor.kind !== "human") {
@@ -331,6 +340,33 @@ export function createStubCore(): StubCore {
       }
       area.paths = paths.map((p) => p.trim());
       return policy;
+    },
+    async createArea(projectId, input, tier, actor) {
+      record("createArea", projectId, input, tier, actor);
+      ownerOnly(actor);
+      return changeAreas(projectId, { action: "create", ...input, tier });
+    },
+    async editArea(projectId, areaId, input, actor) {
+      record("editArea", projectId, areaId, input, actor);
+      ownerOnly(actor);
+      return changeAreas(projectId, { action: "edit", id: areaId, ...input });
+    },
+    async splitArea(projectId, fromAreaId, input, actor) {
+      record("splitArea", projectId, fromAreaId, input, actor);
+      ownerOnly(actor);
+      return changeAreas(projectId, { action: "split", fromAreaId, ...input });
+    },
+    async deleteArea(projectId, areaId, actor) {
+      record("deleteArea", projectId, areaId, actor);
+      ownerOnly(actor);
+      return changeAreas(projectId, { action: "delete", id: areaId });
+    },
+    async previewAreaChange(projectId, change) {
+      record("previewAreaChange", projectId, change);
+      needProject(projectId);
+      planAreaChange(policies.get(projectId)?.codeAreas ?? [], change);
+      // The stub reads no git: the core lists the checkout's files.
+      return { files: [], total: 0, tierChanges: 0, looser: 0, reason: "The stub reads no checkout." };
     },
     async unmappedFiles(projectId) {
       record("unmappedFiles", projectId);

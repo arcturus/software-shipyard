@@ -40,6 +40,7 @@ export const ACTION_LABEL: Record<string, string> = {
   "job.stopped-budget": "Job stopped at its budget",
   "policy.area-added": "Added a code area to the autonomy policy",
   "policy.area-updated": "Updated a code area in the autonomy policy",
+  "policy.area-removed": "Removed a code area from the autonomy policy",
   "policy.tier-changed": "Changed a tier in the autonomy policy",
   "policy.loosened": "Autonomy loosened: agents may do more",
   "policy.tightened": "Autonomy tightened automatically",

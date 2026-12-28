@@ -98,6 +98,13 @@ const STATUS_FILTERS: { value: StatusFilter; label: string }[] = [
 /** The "all kinds" choice of the kind filter; not a review kind. */
 const ANY_KIND = "*";
 
+const AREA_ACTION_HEADING: Record<NonNullable<AreaPayload["action"]>, string> = {
+  create: "Proposed new code area",
+  edit: "Proposed change to a code area",
+  split: "Proposed split of a code area",
+  delete: "Proposed deletion of a code area",
+};
+
 function isAreaPayload(payload: QueueItem["payload"]): payload is AreaPayload {
   const p = payload as Partial<AreaPayload> | undefined;
   return !!p && typeof p.id === "string" && typeof p.name === "string" && Array.isArray(p.paths);
@@ -564,6 +571,8 @@ function ItemReviewLoaded({
       if (bodyChanged) input.editedBody = body;
       if (payloadChanged && area) {
         input.editedPayload = {
+          // An agent's proposal keeps what it does (create, edit, split, delete) and its tier.
+          ...area,
           id: area.id,
           name: areaName.trim(),
           paths: editedPaths,
@@ -739,7 +748,16 @@ function ItemReviewLoaded({
 
       {area ? (
         <section className="panel">
-          <h3>Proposed code area</h3>
+          <h3>{area.action ? AREA_ACTION_HEADING[area.action] : "Proposed code area"}</h3>
+          {area.action === "split" ? (
+            <p>
+              These paths move out of <code>{area.fromAreaId}</code> into a new area at its tier.
+            </p>
+          ) : area.action === "delete" ? (
+            <p>Accepting removes the area: its files fall to no area, governed as tier 3.</p>
+          ) : area.action === "create" && area.tier !== undefined ? (
+            <p>It starts at tier {area.tier} when accepted.</p>
+          ) : null}
           {editing ? (
             <div className="form-grid">
               <TextInput
@@ -781,7 +799,15 @@ function ItemReviewLoaded({
               </div>
             </dl>
           )}
-          <p className="muted">{STARTING_TIER_LINE} The map pass proposes no tiers.</p>
+          {area.action ? (
+            <p className="muted">
+              Accepting checks the change again and applies it at once. The agent was shown which files change tier;
+              the <Link to={`/projects/${item.projectId}/edit?tab=areas`}>Code areas</Link> tab previews the same
+              change without saving it.
+            </p>
+          ) : (
+            <p className="muted">{STARTING_TIER_LINE} The map pass proposes no tiers.</p>
+          )}
         </section>
       ) : null}
 
