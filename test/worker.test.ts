@@ -24,6 +24,7 @@ import { WorkerError, type WorkerTask } from "../src/core/types.js";
 import { findBrowser } from "../src/worker/browser.js";
 import {
   REFUSED_HOME_PLACES,
+  SANDBOX_HOME_ROOT,
   SANDBOX_NPM_CACHE,
   SOCKET_DENY_READ,
   homeExports,
@@ -31,6 +32,8 @@ import {
   nodeReadPaths,
   readPathRefusal,
   sandboxEnv,
+  sandboxHomeRoot,
+  sandboxNpmCache,
   sandboxSettings,
   sandboxUnavailable,
   writePathRefusal,
@@ -1073,27 +1076,76 @@ describe("sandboxed shell: options and gate", () => {
   it("the setup check's sandbox line is ok only when git and the home write succeed, else shows the command's error", async () => {
     const base = { env: { PATH: "" }, workerName: "fake", githubWrite: false, projects: [], exec: async () => ({ code: 0, stdout: "", stderr: "" }), platform: "darwin" as const };
     const line = async (probe: SandboxProbe) => (await runSetupChecks({ ...base, sandboxProbe: probe })).find((check) => check.name === "Sandbox tools")!;
-    const seen: { command: string; home: string; timeoutMs: number }[] = [];
-    const ok = await line(async (command, home, timeoutMs) => {
-      seen.push({ command, home, timeoutMs });
+    const seen: { command: string; cwd: string; home: string; timeoutMs: number }[] = [];
+    const ok = await line(async (command, cwd, home, timeoutMs) => {
+      seen.push({ command, cwd, home, timeoutMs });
+      expect(existsSync(cwd)).toBe(true);
       expect(existsSync(home)).toBe(true);
+      expect(realpathSync(cwd)).toBe(cwd);
       return { command, ok: true, exitCode: 0, durationMs: 5, outputTail: "git version 2.43.0\nok\n", sandboxed: true };
     });
     expect(ok.state).toBe("ok");
     expect(seen[0]!.command).toBe(SANDBOX_CHECK_COMMAND);
     expect(seen[0]!.command).toContain("git --version");
-    expect(seen[0]!.command).toContain("$HOME");
+    expect(seen[0]!.command).toContain('mkdir -p "$HOME/.config"');
+    expect(seen[0]!.cwd).not.toBe(seen[0]!.home);
+    expect(seen[0]!.home.startsWith(`${SANDBOX_HOME_ROOT}/`)).toBe(true);
     expect(seen[0]!.timeoutMs).toBeLessThanOrEqual(15_000);
+    expect(existsSync(seen[0]!.cwd)).toBe(false);
     expect(existsSync(seen[0]!.home)).toBe(false);
 
     const noGit = await line(async (command) => ({ command, ok: false, exitCode: 128, durationMs: 5, outputTail: "fatal: unable to access '/Users/ana/.gitconfig': Operation not permitted\n" }));
     expect(noGit.state).toBe("missing");
     expect(noGit.found).toContain("exit code 128");
     expect(noGit.found).toContain("Operation not permitted");
-    const noWrite = await line(async (command) => ({ command, ok: false, exitCode: 1, durationMs: 5, outputTail: "git version 2.43.0\nsh: 1: cannot create /tmp/shipyard-home/x/.shipyard-check: Read-only file system\n" }));
-    expect(noWrite).toMatchObject({ state: "missing", found: expect.stringContaining("Read-only file system") });
+    const noWrite = await line(async (command) => ({
+      command,
+      ok: false,
+      exitCode: 1,
+      durationMs: 5,
+      outputTail: "git version 2.43.0\nmkdir: cannot create directory '/tmp/shipyard-home/setup-check-x/.config': Operation not permitted\n",
+    }));
+    expect(noWrite).toMatchObject({ state: "missing", found: expect.stringContaining("cannot create directory '/tmp/shipyard-home/setup-check-x/.config'") });
+    expect(noWrite.todo).toContain("bug in the shipyard");
+    expect(noWrite.todo).toContain("report it");
+    expect(noWrite.todo).not.toMatch(/turn the projects' sandbox off/);
     const thrown = await line(async () => Promise.reject(new Error("bwrap: setting up uid map: Permission denied")));
     expect(thrown).toMatchObject({ state: "missing", found: expect.stringContaining("bwrap: setting up uid map") });
+  });
+
+  it("with tmp a symbolic link, gives the sandbox, the scratch home, the npm cache and the variables only its real path", () => {
+    const real = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-real-tmp-")));
+    const linkDir = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-link-dir-")));
+    const tmp = path.join(linkDir, "tmp");
+    symlinkSync(real, tmp);
+    mkdirSync(path.join(real, "ssh-abc"));
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-fake-home-")));
+    try {
+      const settings = sandboxSettings(root, { ...on, localSockets: true }, home, tmp);
+      expect(settings.filesystem.allowWrite).toEqual([root, real]);
+      expect(settings.filesystem.denyRead).toContain(path.join(real, "ssh-abc"));
+      expect(settings.filesystem.denyRead.some((entry) => entry.startsWith(tmp))).toBe(false);
+      expect(sandboxNpmCache(tmp)).toBe(path.join(real, "shipyard-npm-cache"));
+      expect(sandboxHomeRoot(tmp)).toBe(path.join(real, "shipyard-home"));
+      const jobHome = path.join(sandboxHomeRoot(tmp), "job-1");
+      const env = sandboxEnv({ PATH: "/usr/bin" }, jobHome);
+      for (const name of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "npm_config_cache"]) {
+        expect(env[name]!.startsWith(`${real}/`)).toBe(true);
+      }
+      expect(Object.values(env).some((value) => value.includes(tmp))).toBe(false);
+    } finally {
+      for (const dir of [real, linkDir, home]) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(process.platform === "linux")("on Linux, where /tmp is real, keeps /tmp in allowWrite and the scratch home at /tmp/shipyard-home", () => {
+    expect(sandboxSettings(root, on).filesystem.allowWrite).toEqual([root, "/tmp"]);
+    expect(SANDBOX_HOME_ROOT).toBe("/tmp/shipyard-home");
+    expect(SANDBOX_NPM_CACHE).toBe("/tmp/shipyard-npm-cache");
+  });
+
+  it("still refuses /private and /private/tmp as writePaths", () => {
+    for (const entry of ["/private", "/private/tmp"]) expect(writePathRefusal(entry, "/home/someone")).toHaveProperty("reason");
   });
 
   it("with local sockets absent or off, returns the same settings as before", () => {
@@ -1106,7 +1158,7 @@ describe("sandboxed shell: options and gate", () => {
       allowUnsandboxedCommands: false,
       autoAllowBashIfSandboxed: false,
       network: { allowedDomains: ["registry.npmjs.org"], strictAllowlist: true },
-      filesystem: { allowWrite: [root, "/tmp"], denyWrite: [path.join(root, ".git")], denyRead: [home], allowRead: [] },
+      filesystem: { allowWrite: [root, realpathSync(tmp)], denyWrite: [path.join(root, ".git")], denyRead: [home], allowRead: [] },
     };
     expect(sandboxSettings(root, on, home, tmp)).toStrictEqual(before);
     expect(sandboxSettings(root, { ...on, localSockets: false }, home, tmp)).toStrictEqual(before);
@@ -1122,10 +1174,11 @@ describe("sandboxed shell: options and gate", () => {
     const settings = sandboxSettings(root, { ...on, localSockets: true }, home, tmp);
     expect(settings.network.allowAllUnixSockets).toBe(true);
     expect(settings.allowNestedUserNamespaces).toBe(true);
-    for (const hidden of ["/run/user", "/run/dbus", "/var/run/dbus", "/run/docker.sock", "/var/run/docker.sock", "/run/podman", "/run/containerd", path.join(tmp, "ssh-abc")]) {
+    const ssh = path.join(realpathSync(tmp), "ssh-abc");
+    for (const hidden of ["/run/user", "/run/dbus", "/var/run/dbus", "/run/docker.sock", "/var/run/docker.sock", "/run/podman", "/run/containerd", ssh]) {
       expect(settings.filesystem.denyRead).toContain(hidden);
     }
-    expect(settings.filesystem.denyRead).toEqual([home, ...SOCKET_DENY_READ, path.join(tmp, "ssh-abc")]);
+    expect(settings.filesystem.denyRead).toEqual([home, ...SOCKET_DENY_READ, ssh]);
     const off = sandboxSettings(root, on, home, tmp);
     expect(settings.filesystem.allowRead).toEqual(off.filesystem.allowRead);
     expect(settings.filesystem.allowWrite).toEqual(off.filesystem.allowWrite);
@@ -2172,6 +2225,31 @@ describe.skipIf(!process.env["SHIPYARD_SANDBOX_SMOKE"])("sandboxed runner: setup
         expect((await runner.run(`ls ${homedir()}/.ssh`, dir, opts())).ok).toBe(false);
       } finally {
         rmSync(home, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    300_000,
+  );
+
+  it(
+    "creates a folder in a scratch home whose tmp is reached through a symbolic link",
+    async () => {
+      const real = realpathSync(mkdtempSync(path.join("/tmp", "shipyard-runner-real-tmp-")));
+      const link = `${real}-link`;
+      symlinkSync(real, link);
+      const home = path.join(sandboxHomeRoot(link), "job-1");
+      mkdirSync(home, { recursive: true, mode: 0o700 });
+      const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-runner-cwd-")));
+      const runner = createSandboxedRunner({ enabled: true, allowedDomains: [], home });
+      try {
+        expect(home.startsWith(`${real}/`)).toBe(true);
+        const made = await runner.run('mkdir -p "$HOME/.config" && echo ok > "$HOME/.config/check" && cat "$HOME/.config/check"', dir, opts());
+        expect(made.outputTail).toBe("ok\n");
+        expect(made.ok).toBe(true);
+        expect(existsSync(path.join(real, "shipyard-home", "job-1", ".config", "check"))).toBe(true);
+      } finally {
+        rmSync(link, { force: true });
+        rmSync(real, { recursive: true, force: true });
         rmSync(dir, { recursive: true, force: true });
       }
     },

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CheckResult, Project } from "../core/types.js";
@@ -60,23 +61,24 @@ export const execSetupCommand: SetupExec = (file, args) =>
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
- * Runs `command` in the sandbox with no hosts, `home` as its working folder and scratch home, within
- * `timeoutMs`. Injected into the setup check so tests use a stand-in.
+ * Runs `command` in the sandbox with no hosts, in the working folder `cwd` and with `home` as its
+ * scratch home (two different folders, as in a job), within `timeoutMs`. Injected into the setup
+ * check so tests use a stand-in.
  */
-export type SandboxProbe = (command: string, home: string, timeoutMs: number) => Promise<CheckResult>;
+export type SandboxProbe = (command: string, cwd: string, home: string, timeoutMs: number) => Promise<CheckResult>;
 
 /** The "Sandbox tools" check's own limit: long enough for the sandbox to start, short enough never to hold up the start. */
 export const SANDBOX_CHECK_TIMEOUT_MS = 15_000;
 
-/** What "Sandbox tools" runs in the sandbox: git, and a file written to and read back from the scratch home. */
-export const SANDBOX_CHECK_COMMAND = 'git --version && echo ok > "$HOME/.shipyard-check" && cat "$HOME/.shipyard-check"';
+/** What "Sandbox tools" runs in the sandbox: git, and a folder made in the scratch home with a file written to and read back from it. */
+export const SANDBOX_CHECK_COMMAND = 'git --version && mkdir -p "$HOME/.config" && echo ok > "$HOME/.config/shipyard-check" && cat "$HOME/.config/shipyard-check"';
 
 /** The real probe: the sandboxed runner the jobs use, cancelled when the time is up. */
-export const probeSandbox: SandboxProbe = async (command, home, timeoutMs) => {
+export const probeSandbox: SandboxProbe = async (command, cwd, home, timeoutMs) => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await createSandboxedRunner({ enabled: true, allowedDomains: [], home }).run(command, home, { timeoutMs, signal: controller.signal });
+    return await createSandboxedRunner({ enabled: true, allowedDomains: [], home }).run(command, cwd, { timeoutMs, signal: controller.signal });
   } finally {
     clearTimeout(timer);
   }
@@ -243,20 +245,24 @@ export async function runSetupChecks(input: SetupInput): Promise<SetupCheck[]> {
       async () => {
         const unavailable = sandboxUnavailable(input.platform ?? process.platform, pathEnv);
         if (unavailable) return { state: "missing", found: "The sandbox for agents' commands cannot start on this machine.", todo: unavailable };
-        // A scratch home like a job's, under /tmp (which the sandbox may write), removed afterwards.
-        mkdirSync(SANDBOX_HOME_ROOT, { recursive: true });
-        const home = mkdtempSync(path.join(SANDBOX_HOME_ROOT, "setup-check-"));
+        // As in a job: a working folder (a real path, like a worktree) and a separate scratch home
+        // under the sandbox's /tmp, so the write to the home is tested on its own. Both removed afterwards.
+        const cwd = realpathSync(mkdtempSync(path.join(os.tmpdir(), "shipyard-setup-check-")));
+        let home: string | undefined;
         try {
-          const result = await (input.sandboxProbe ?? probeSandbox)(SANDBOX_CHECK_COMMAND, home, SANDBOX_CHECK_TIMEOUT_MS - 1000);
+          mkdirSync(SANDBOX_HOME_ROOT, { recursive: true });
+          home = mkdtempSync(path.join(SANDBOX_HOME_ROOT, "setup-check-"));
+          const result = await (input.sandboxProbe ?? probeSandbox)(SANDBOX_CHECK_COMMAND, cwd, home, SANDBOX_CHECK_TIMEOUT_MS - 1000);
           if (result.ok) return { state: "ok", found: "The sandbox for agents' commands started on this machine, ran git and wrote to its scratch home." };
           const output = result.outputTail.trim().split("\n").slice(-5).join(" ").slice(-600);
           return {
             state: "missing",
             found: `The sandbox could not run git and write to its scratch home${result.exitCode !== null ? ` (exit code ${result.exitCode})` : ""}: ${output || "no output"}`,
-            todo: "Run the check again; if it still fails, fix what the error names (git must be installed outside the home folder), or turn the projects' sandbox off.",
+            todo: `Run the check again; if it still fails, fix what the error names (git must be installed outside the home folder). If the error names the scratch home (${SANDBOX_HOME_ROOT}), it is a bug in the shipyard: report it with the error shown here.`,
           };
         } finally {
-          rmSync(home, { recursive: true, force: true });
+          rmSync(cwd, { recursive: true, force: true });
+          if (home !== undefined) rmSync(home, { recursive: true, force: true });
         }
       },
       SANDBOX_CHECK_TIMEOUT_MS,
