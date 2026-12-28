@@ -844,6 +844,11 @@ export interface CheckResult {
   durationMs: number;
   /** The last part of the command's output. */
   outputTail: string;
+  /**
+   * The whole output, cut in the middle past 5 MB, as the runner returned it. Only in memory: a
+   * failed command's output is kept in a file (`Job.outputs`), and this field is never stored.
+   */
+  output?: string;
   /** True when it ran in the project's sandbox. Absent (results from before) means on the host. */
   sandboxed?: boolean;
 }
@@ -1693,7 +1698,21 @@ export interface Job {
   chat?: ChatResult;
   /** A map pass started with `params.thenPolicy`: its policy chain. Shown when the job is read, not stored with it. */
   chain?: Pick<PolicyChain, "budgetUsd" | "state" | "policyJobId" | "reason">;
+  /**
+   * The whole output of each failed setup or check command, in order: `file` is the name of the
+   * file under `.state/jobs/`, `<jobId>.output-<n>.txt`. Removed with the transcripts
+   * (`TRANSCRIPT_KEEP`); the entry stays. Absent when none was kept.
+   */
+  outputs?: JobOutput[];
 }
+
+export interface JobOutput {
+  command: string;
+  file: string;
+}
+
+/** What `getJobOutput` returns: the text of a kept output, or that the retention limit removed it. */
+export type JobOutputText = { available: true; command: string; file: string; text: string } | { available: false; command: string; file: string };
 
 export interface ChatResult {
   reply: string;
@@ -1810,6 +1829,12 @@ export interface WorkItem {
    * Cleared when the work item is done or dropped, which removes the branch and its worktree.
    */
   keptBranch?: KeptBranch;
+  /**
+   * Set when the last build's checks still failed after its repair rounds: its branch was kept,
+   * local only and never pushed, under `branch`. Cleared, and the branch deleted, when the next build
+   * proposes a change, when the work item is dropped or its incident review starts, and by the owner.
+   */
+  failedBuild?: FailedBuild;
   /** The images of its issue stored with it, each tied to its link in `intent`. Absent when none. */
   images?: WorkImage[];
   /** Image links of its issue that were not stored, with the reason. Absent when none. */
@@ -1817,6 +1842,24 @@ export interface WorkItem {
   createdAt: string;
   createdBy: Actor;
   updatedAt: string;
+}
+
+/** A build whose checks still failed after its repair rounds, as recorded on its work item. */
+export interface FailedBuild {
+  /** `shipyard/<work item id>-failed`, local only. */
+  branch: string;
+  /** The tip of the branch: the agent's last commit. */
+  commit: string;
+  /** The first check that still failed. */
+  command: string;
+  /** The part of its output where it fails (`failureExcerpt`). */
+  excerpt: string;
+  jobId: string;
+  /** Its whole output, `Job.outputs[].file`, when it was kept. */
+  outputFile?: string;
+  /** The files the failed branch changed, from the build's base. */
+  files?: string[];
+  at: string;
 }
 
 /** A branch kept after its change was rejected, and where it is. */
@@ -2075,9 +2118,10 @@ export interface WorkerTask {
    */
   readFiles?: string[];
   /**
-   * read-only only: absolute paths of directories outside `cwd` whose files the agent may also read
-   * and search (Read, and Grep or Glob with a `path` there), symlinks followed. Only the shape job
-   * sets it, to the project's own directory in the yard.
+   * Absolute paths of directories outside `cwd` whose files the agent may also read and search
+   * (Read, and Grep or Glob with a `path` there), symlinks followed. Never writable, also for a write
+   * task. The shape job sets it to the project's own directory in the yard; build and revise to the
+   * staged output of failed commands (`JobContext.saveOutput`).
    */
   readRoots?: string[];
   /**
@@ -2239,6 +2283,14 @@ export interface JobContext {
    * folder is removed when the job ends. Undefined when no skill is staged.
    */
   stageSkills?(role: SkillRole): Promise<StagedSkills | undefined>;
+  /**
+   * Keeps the whole output of a failed setup or check command: writes it to
+   * `.state/jobs/<jobId>.output-<n>.txt`, records it on `job.outputs`, and copies it into a folder
+   * under the system's temporary folder, outside every checkout, for the agent to read and search
+   * (a read root, never writable). The folder is removed when the job ends. Never throws: a write
+   * error is a job log line and undefined.
+   */
+  saveOutput?(command: string, output: string): { file: string; staged?: string } | undefined;
   /** Marks the job's staged skills of these names as loaded (`StagedSkillRecord.loaded`). Never unmarks one. */
   markSkillsLoaded?(names: readonly string[]): void;
   /**
@@ -2396,6 +2448,20 @@ export interface JobHandler {
    * default; the job is still logged. Throw `BudgetStop` to end as stopped-budget.
    */
   run(ctx: JobContext): Promise<{ summary: string; quiet?: boolean }>;
+}
+
+/**
+ * Thrown by a build or revise when checks still fail after the repair rounds. `failed` are the
+ * failing results, each with `excerpt` (its failure part) and `file`, its kept output, when saved.
+ */
+export class ChecksFailedError extends Error {
+  constructor(
+    message: string,
+    public readonly failed: readonly { command: string; excerpt: string; file?: string }[],
+  ) {
+    super(message);
+    this.name = "ChecksFailedError";
+  }
 }
 
 export class BudgetStop extends Error {
@@ -2571,6 +2637,11 @@ export interface ShipyardCore {
   createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem>;
   /** Owner in the web app only. Not allowed once the item is done. */
   dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem>;
+  /**
+   * Owner only. Deletes the local branch of the work item's last failed build (`failedBuild`) and
+   * clears the record. `conflict` when there is none.
+   */
+  removeFailedBuild(projectId: string, workItemId: string, actor: Actor): Promise<WorkItem>;
   /** Owner in the web app only. What restoring a `dropped` work item would give back (otherwise `conflict`). Reads only. */
   restorePreview(projectId: string, workItemId: string, actor: Actor): Promise<RestorePreview>;
   /**
@@ -2635,6 +2706,11 @@ export interface ShipyardCore {
    * and is capped at `MAX_TRANSCRIPT_PAGE`. Owner only: not exposed through MCP.
    */
   getJobTranscript(jobId: string, options?: { offset?: number; limit?: number }): Promise<JobTranscript>;
+  /**
+   * The whole output of a job's failed command, `job.outputs[index]` (0 first). `not_found` for no such
+   * entry; `available: false` once the retention limit removed its file. Owner only: not exposed through MCP.
+   */
+  getJobOutput(jobId: string, index: number): Promise<JobOutputText>;
 
   /**
    * Owner in the web app only. Starts one turn of the project's chat at once, whatever jobs the

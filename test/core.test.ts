@@ -784,6 +784,42 @@ describe("transcripts", () => {
     expect(await core.getJobTranscript(old(0).id)).toEqual({ available: false, reason: "removed" });
     expect((await core.getJobTranscript(old(2).id)).available).toBe(true);
   });
+
+  it("removes kept command outputs by the same rule, and keeps the job's record of them", async () => {
+    await reopen(createFakeWorker());
+    const jobsDir = path.join(yardPath, ".state/jobs");
+    const old = (i: number): Job => {
+      const id = `job-20260101-out${String(i).padStart(3, "0")}`;
+      return {
+        id,
+        projectId: "demo",
+        type: "merge",
+        status: "failed",
+        budgetUsd: 0,
+        spentUsd: 0,
+        worker: "none",
+        startedBy: owner,
+        createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+        itemIds: [],
+        log: [],
+        outputs: [{ command: "npm test", file: `${id}.output-1.txt` }],
+      };
+    };
+    for (let i = 0; i < 51; i++) {
+      fs.writeFileSync(path.join(jobsDir, `${old(i).id}.json`), JSON.stringify(old(i)));
+      fs.writeFileSync(path.join(jobsDir, `${old(i).id}.output-1.txt`), `output ${i}\n`);
+    }
+    await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    const outputFile = (i: number) => path.join(jobsDir, `${old(i).id}.output-1.txt`);
+    for (let i = 0; i < 200 && fs.existsSync(outputFile(0)); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(fs.existsSync(outputFile(0))).toBe(false);
+    expect(fs.existsSync(outputFile(1))).toBe(true);
+    expect(fs.readdirSync(jobsDir).filter((file) => file.includes(".output-"))).toHaveLength(50);
+    expect((await core.getJob(old(0).id)).outputs).toEqual(old(0).outputs);
+    expect(await core.getJobOutput(old(0).id, 0)).toEqual({ available: false, command: "npm test", file: `${old(0).id}.output-1.txt` });
+    expect(await core.getJobOutput(old(1).id, 0)).toMatchObject({ available: true, text: "output 1\n" });
+  });
 });
 
 describe("jobs", () => {

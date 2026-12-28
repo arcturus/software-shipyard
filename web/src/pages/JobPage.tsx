@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, type JobItemSummary } from "../api";
 import { GuideCommit } from "../components/guides";
+import { KeptOutputs } from "../components/output";
 import { TranscriptSection } from "../components/transcript";
 import { ActorText, ErrorNote, JobStatusBadge, Loading, Note, PageHeader, StatusBadge } from "../components/ui";
 import { FREE_JOB_TYPES, JOB_TYPE_LABEL, KIND_LABEL, formatDateTime, formatUsd, isJobActive, shortCommit } from "../lib/model";
@@ -224,6 +225,7 @@ export function JobPage() {
       ) : null}
       {j.summary ? <p className="job-summary">{j.summary}</p> : null}
       <PolicyChainNote job={j} onChanged={job.reload} />
+      <KeptOutputs job={j} />
 
       {typeof j.params?.workItemId === "string" ? (
         <p>

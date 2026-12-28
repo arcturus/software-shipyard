@@ -62,6 +62,8 @@ export interface StubCore extends ShipyardCore {
   workDiffs: Map<string, string>;
   /** Transcript lines by job id. A job with none and `hasTranscript` lost it to retention. */
   transcripts: Map<string, TranscriptLine[]>;
+  /** Kept command outputs by file name, for `getJobOutput`. */
+  outputs: Map<string, string>;
   /** The yard's guides, and its `guide` items. */
   guides: Guide[];
   guideItems: QueueItem[];
@@ -163,6 +165,7 @@ export function createStubCore(): StubCore {
   const changes = new Map<string, WorkChange>();
   const workDiffs = new Map<string, string>();
   const transcripts = new Map<string, TranscriptLine[]>();
+  const outputs = new Map<string, string>();
   const guides: Guide[] = [];
   const guideItems: QueueItem[] = [];
   const chat: ChatTurn[] = [];
@@ -237,6 +240,7 @@ export function createStubCore(): StubCore {
     changes,
     workDiffs,
     transcripts,
+    outputs,
     guides,
     guideItems,
     chat,
@@ -609,6 +613,14 @@ export function createStubCore(): StubCore {
       work.push(item);
       return item;
     },
+    async removeFailedBuild(projectId, workItemId, actor) {
+      record("removeFailedBuild", projectId, workItemId, actor);
+      const item = needWork(projectId, workItemId);
+      ownerOnly(actor);
+      if (!item.failedBuild) throw new ShipyardError("conflict", "No failed build to remove.");
+      delete item.failedBuild;
+      return item;
+    },
     async dropWorkItem(projectId, workItemId, input, actor) {
       record("dropWorkItem", projectId, workItemId, input, actor);
       const item = needWork(projectId, workItemId);
@@ -844,6 +856,14 @@ export function createStubCore(): StubCore {
       if (!turn) throw new ShipyardError("conflict", "No chat turn is running in this project.");
       Object.assign(turn, { status: "cancelled", error: "Cancelled by the owner.", finishedAt: NOW });
       return turn;
+    },
+    async getJobOutput(jobId, index) {
+      record("getJobOutput", jobId, index);
+      const job = jobs.find((j) => j.id === jobId);
+      const entry = job?.outputs?.[index];
+      if (!job || !entry) throw new ShipyardError("not_found", `Job "${jobId}" has no kept output ${index}.`);
+      const text = outputs.get(entry.file);
+      return text === undefined ? { available: false, ...entry } : { available: true, ...entry, text };
     },
     async getJobTranscript(jobId, options) {
       record("getJobTranscript", jobId, options);

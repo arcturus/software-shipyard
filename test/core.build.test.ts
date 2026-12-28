@@ -29,8 +29,12 @@ import {
   type Tier,
   type WorkChange,
   type Worker,
+  type WorkerTask,
 } from "../src/core/index.js";
 import { classifyPaths } from "../src/core/paths.js";
+import { createBuildHandler } from "../src/jobs/build.js";
+import type { CommandRunner } from "../src/jobs/runner.js";
+import { createFakeWorker } from "../src/worker/fake.js";
 
 const owner: Actor = { kind: "human", id: "owner", via: "web" };
 const agent: Actor = { kind: "agent", id: "local-agent", via: "mcp" };
@@ -2293,5 +2297,212 @@ describe("checks on GitHub before a merge", () => {
     const accepted = await core.decideQueueItem("ship", item!.id, { decision: "accept", confirmChecks: true }, owner);
     expect(accepted.status).toBe("accepted");
     expect(gh.calls).toContain("merge 1");
+  });
+});
+
+describe("a build whose checks still fail after its repair rounds", () => {
+  const ERROR_LINE = "[E] greets: expected 'bye' to be 'hello' (test/greet.test.ts:3)";
+  const noise = Array.from({ length: 120 }, (_, n) => `console.log: browser noise line ${n} ${"·".repeat(30)}`).join("\n");
+  const failingOutput = `Running 410 tests\n${ERROR_LINE}\n    at test/greet.test.ts:3:5\n${noise}\n1 failed: greets\n`;
+  /** Whether `npm test` passes; while it fails it prints the error line, then more than 4,000 characters of noise. */
+  let checkPasses: boolean;
+  /** Set to make the runner wait for the job to be cancelled. */
+  let waitForCancel: boolean;
+  let runnerCalled: boolean;
+  let tasks: WorkerTask[];
+  let costPerRun: number;
+  /** Printed before the failing output, as a check that echoes a secret would. */
+  let leaked: string;
+
+  const runner: CommandRunner = {
+    async run(command, _cwd, options) {
+      runnerCalled = true;
+      if (waitForCancel) {
+        await new Promise<void>((resolve) => (options.signal.aborted ? resolve() : options.signal.addEventListener("abort", () => resolve(), { once: true })));
+      }
+      if (checkPasses) return { command, ok: true, exitCode: 0, durationMs: 1, outputTail: "ok\n", output: "ok\n" };
+      const output = `${leaked}${failingOutput}`;
+      return { command, ok: false, exitCode: 1, durationMs: 1, outputTail: output.slice(-4000), output };
+    },
+  };
+  const buildOutput = { summary: "Added the greeting.", criteria: [{ criterion: "It greets", met: true, how: "src/greet.ts" }], notes: [] };
+  const worker = createFakeWorker((task) => {
+    tasks.push(task);
+    // Each run writes something new, so every round makes a commit.
+    write(task.cwd, "src/greet.ts", `export const greet = "bye ${tasks.length}";\n`);
+    return { output: buildOutput, costUsd: costPerRun };
+  });
+  const realBuild = createBuildHandler({ runner, isIgnored: () => false });
+
+  beforeEach(async () => {
+    checkPasses = false;
+    waitForCancel = false;
+    runnerCalled = false;
+    tasks = [];
+    costPerRun = 0.01;
+    leaked = "";
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker, handlers: [realBuild, ...allHandlers.filter((handler) => handler.type !== "build")] });
+    await core.updateProject("ship", { build: { setup: [], checks: ["npm test"] } }, owner);
+  });
+
+  const runBuild = async (workItemId: string, budgetUsd = 5): Promise<Job> => {
+    const started = await start({ projectId: "ship", type: "build", budgetUsd, params: { workItemId } });
+    const job = await waitForJob(started.id);
+    await settle();
+    return job;
+  };
+
+  it("gives the repair agent the error line inside the untrusted wrapper, and keeps the whole output in a file", async () => {
+    const workItemId = await readyWork();
+    const job = await runBuild(workItemId);
+    expect(job.status).toBe("failed");
+    expect(tasks).toHaveLength(1 + 2);
+    const repair = tasks[1]!.instructions;
+    const at = repair.indexOf(ERROR_LINE);
+    expect(at).toBeGreaterThan(-1);
+    const opened = repair.lastIndexOf("<<<OUTPUT ", at);
+    expect(opened).toBeGreaterThan(-1);
+    const closed = repair.indexOf(">>>", at);
+    // No block closes between the opening marker and the error line, and the next close is that block's.
+    expect(repair.slice(opened, at)).not.toContain(">>>");
+    expect(repair.slice(at, closed + 3)).toMatch(/OUTPUT [0-9a-f]+>>>$/);
+    // The tail alone would not have it: the error is more than 4,000 characters from the end.
+    expect(failingOutput.slice(-4000)).not.toContain(ERROR_LINE);
+
+    // The whole output is kept under .state/jobs, recorded on the job, and readable by the owner.
+    expect(job.outputs?.length).toBeGreaterThanOrEqual(1);
+    const first = job.outputs![0]!;
+    expect(first).toEqual({ command: "npm test", file: `${job.id}.output-1.txt` });
+    expect(fs.readFileSync(path.join(yardPath, ".state", "jobs", first.file), "utf8")).toBe(failingOutput);
+    expect(await core.getJobOutput(job.id, 0)).toEqual({ available: true, command: "npm test", file: first.file, text: failingOutput });
+    await expectCode(core.getJobOutput(job.id, 99), "not_found");
+    // Never committed to the yard.
+    expect(execFileSync("git", ["ls-files", ".state"], { cwd: yardPath }).toString()).toBe("");
+
+    // The repair agent may read a staged copy, named in its instructions, outside every checkout.
+    const roots = tasks[1]!.readRoots ?? [];
+    expect(roots).toHaveLength(1);
+    expect(roots[0]!.startsWith(os.tmpdir())).toBe(true);
+    expect(repair).toContain(path.join(roots[0]!, first.file));
+    expect(repair).toContain("search it with Grep for the failing test's name");
+    expect(tasks[0]!.readRoots).toBeUndefined();
+    // The staged folder is gone once the job ended.
+    expect(fs.existsSync(roots[0]!)).toBe(false);
+  });
+
+  it("keeps the branch with the agent's commits, and records it on the work item", async () => {
+    const workItemId = await readyWork();
+    const job = await runBuild(workItemId);
+    const { item } = await core.getWorkItem("ship", workItemId);
+    expect(item.status).toBe("ready");
+    const branch = `shipyard/${workItemId}-failed`;
+    expect(item.failedBuild).toMatchObject({ branch, command: "npm test", jobId: job.id, files: ["src/greet.ts"] });
+    expect(item.failedBuild!.commit).toBe(git(["rev-parse", branch]));
+    expect(item.failedBuild!.excerpt).toContain(ERROR_LINE);
+    expect(item.failedBuild!.outputFile).toBe(job.outputs!.at(-1)!.file);
+    const log = git(["log", "--format=%s", `main..${branch}`]);
+    expect(log).toContain("Repair after failing checks (round 2)");
+    expect(log).toContain("Add a greeting");
+    expect(git(["show", `${branch}:src/greet.ts`])).toContain("bye 3");
+    // The build's own branch and worktree are gone.
+    expect(branches()).not.toContain(`shipyard/${workItemId}\n`);
+    expect(branches().trim()).toBe(branch);
+    expect(fs.existsSync(worktreeOf(workItemId))).toBe(false);
+  });
+
+  it("hides a secret the failing check printed from the record committed to the yard", async () => {
+    const value = "s3cr3t-value-123";
+    // The same runner stands in for the sandboxed one, which secrets need.
+    const sandboxedBuild = createBuildHandler({ runner, sandboxedRunner: () => runner, sandboxUnavailable: () => undefined, isIgnored: () => false });
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker, handlers: [sandboxedBuild, ...allHandlers.filter((handler) => handler.type !== "build")] });
+    await core.updateProject("ship", { sandbox: { enabled: true, allowedDomains: [] } }, owner);
+    await core.setSecret("ship", { name: "API_TOKEN", value }, owner);
+    leaked = `token is ${value}\n`;
+    const workItemId = await readyWork();
+    await runBuild(workItemId);
+    const { item } = await core.getWorkItem("ship", workItemId);
+    expect(item.failedBuild?.excerpt).toContain("token is [secret API_TOKEN]");
+    expect(item.failedBuild?.excerpt).toContain(ERROR_LINE);
+    expect(JSON.stringify(item)).not.toContain(value);
+    expect(execFileSync("git", ["log", "-p", "--all"], { cwd: yardPath }).toString()).not.toContain(value);
+  });
+
+  it("tells the next build what failed, starts it from the default branch, and removes the failed branch once it proposes a change", async () => {
+    const workItemId = await readyWork();
+    await runBuild(workItemId);
+    const branch = `shipyard/${workItemId}-failed`;
+    tasks = [];
+    checkPasses = true;
+    let startedClean: boolean | undefined;
+    const before = worker.run;
+    worker.run = async (task) => {
+      startedClean ??= !fs.existsSync(path.join(task.cwd, "src/greet.ts"));
+      return before(task);
+    };
+    try {
+      await runBuild(workItemId);
+    } finally {
+      worker.run = before;
+    }
+    const instructions = tasks[0]!.instructions;
+    expect(instructions).toContain("## The last build failed its checks");
+    expect(instructions).toContain("`npm test`");
+    expect(instructions).toContain(`\`${branch}\``);
+    expect(instructions).toContain(ERROR_LINE);
+    expect(instructions).toContain("- `src/greet.ts`");
+    expect(startedClean).toBe(true);
+    const { item, change } = await core.getWorkItem("ship", workItemId);
+    expect(change?.baseCommit).toBe(git(["rev-parse", "main"]));
+    expect(item.failedBuild).toBeUndefined();
+    expect(branches()).not.toContain(branch);
+  });
+
+  it("is removed when the work item is dropped, and by the owner only", async () => {
+    const dropped = await readyWork();
+    await runBuild(dropped);
+    expect(branches()).toContain(`shipyard/${dropped}-failed`);
+    await core.dropWorkItem("ship", dropped, { reason: "not needed" }, owner);
+    expect(branches()).not.toContain(`shipyard/${dropped}-failed`);
+    expect((await core.getWorkItem("ship", dropped)).item.failedBuild).toBeUndefined();
+
+    const removed = await readyWork();
+    await runBuild(removed);
+    await expectCode(core.removeFailedBuild("ship", removed, agent), "forbidden");
+    expect(branches()).toContain(`shipyard/${removed}-failed`);
+    const item = await core.removeFailedBuild("ship", removed, owner);
+    expect(item.failedBuild).toBeUndefined();
+    expect(branches()).not.toContain(`shipyard/${removed}-failed`);
+    expect((await core.getWorkItem("ship", removed)).item.failedBuild).toBeUndefined();
+    await expectCode(core.removeFailedBuild("ship", removed, owner), "conflict");
+  });
+
+  it("a budget-stopped build still removes its branch and returns the item to ready", async () => {
+    const workItemId = await readyWork();
+    costPerRun = 1;
+    const job = await runBuild(workItemId, 1);
+    expect(job.status).toBe("stopped-budget");
+    const { item } = await core.getWorkItem("ship", workItemId);
+    expect(item.status).toBe("ready");
+    expect(item.failedBuild).toBeUndefined();
+    expect(branches()).toBe("");
+  });
+
+  it("a cancelled build still removes its branch and returns the item to ready", async () => {
+    const workItemId = await readyWork();
+    waitForCancel = true;
+    const started = await start({ projectId: "ship", type: "build", budgetUsd: 5, params: { workItemId } });
+    for (let i = 0; i < 1000 && !runnerCalled; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    await core.cancelJob(started.id, owner);
+    const job = await waitForJob(started.id);
+    await settle();
+    expect(job.status).toBe("cancelled");
+    // The job reads as cancelled at once; the build's cleanup follows when its handler returns.
+    for (let i = 0; i < 1000 && (await status(workItemId)) === "building"; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    const { item } = await core.getWorkItem("ship", workItemId);
+    expect(item.status).toBe("ready");
+    expect(item.failedBuild).toBeUndefined();
+    expect(branches()).toBe("");
   });
 });

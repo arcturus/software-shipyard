@@ -112,7 +112,7 @@ export async function runWorkerTask<T>(
     repairRound?: number;
     /** Files outside `cwd` the agent may Read: the work item's staged images. */
     readFiles?: string[];
-    /** read-only only: directories outside `cwd` the agent may read. Only the shape job passes one. */
+    /** Directories outside `cwd` the agent may read, never write: the shape job's yard folder, a repair round's staged output. */
     readRoots?: string[];
     /** read-only only: the `fetch_url` tool and its hosts. Only the shape job passes it. */
     fetch?: WorkerFetch;
@@ -132,7 +132,7 @@ export async function runWorkerTask<T>(
       ...(options.writeGuard ? { writeGuard: options.writeGuard } : {}),
       ...(options.sandbox && options.access === "write" ? { sandbox: options.sandbox } : {}),
       ...(options.readFiles?.length ? { readFiles: options.readFiles } : {}),
-      ...(options.readRoots?.length && options.access !== "write" ? { readRoots: options.readRoots } : {}),
+      ...(options.readRoots?.length ? { readRoots: options.readRoots } : {}),
       ...(options.fetch && options.access !== "write" ? { fetch: options.fetch } : {}),
       ...(options.skills ? { skills: options.skills } : {}),
       outputSchema: options.jsonSchema,

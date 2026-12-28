@@ -1391,14 +1391,37 @@ describe("the project's directory in the yard as a read root", () => {
     expect(await ask(gate, "Glob", { pattern: "../other/**", path: own })).toBe("deny");
   });
 
-  it("is opened only to a read-only task that names it", async () => {
+  it("is opened only to a task that names it", async () => {
     const spec = path.join(own, "work", "w-1", "spec.md");
     expect(await ask(readOnlyGate(root), "Read", { file_path: spec })).toBe("deny");
     const withRoot = claudeOptions(task({ cwd: root, readRoots: [own] }), root, new AbortController());
     expect(await ask(withRoot.canUseTool!, "Read", { file_path: spec })).toBe("allow");
     expect(String(withRoot.systemPrompt)).toContain("and the other directories your instructions name");
-    const writing = claudeOptions(task({ cwd: root, access: "write", readRoots: [own] }), root, new AbortController());
+    const writing = claudeOptions(task({ cwd: root, access: "write" }), root, new AbortController());
     expect(await ask(writing.canUseTool!, "Read", { file_path: spec })).toBe("deny");
+  });
+});
+
+describe("a write task given the staged output folder as a read root", () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-gate-write-")));
+  const staged = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-output-")));
+  const file = path.join(staged, "check-1.txt");
+  writeFileSync(file, "[E] the error\n");
+  const ask = async (gate: ReturnType<typeof readOnlyGate>, tool: string, input: Record<string, unknown>) =>
+    (await gate(tool, input, { signal: new AbortController().signal } as never))?.behavior;
+
+  it("may Read and Grep it but is refused Write or Edit there", async () => {
+    const options = claudeOptions(task({ cwd: root, access: "write", readRoots: [staged] }), root, new AbortController());
+    const gate = options.canUseTool!;
+    expect(await ask(gate, "Read", { file_path: file })).toBe("allow");
+    expect(await ask(gate, "Grep", { pattern: "error", path: staged })).toBe("allow");
+    expect(await ask(gate, "Write", { file_path: file, content: "x" })).toBe("deny");
+    expect(await ask(gate, "Edit", { file_path: file, old_string: "the", new_string: "an" })).toBe("deny");
+    expect(await ask(gate, "Write", { file_path: path.join(staged, "new.txt"), content: "x" })).toBe("deny");
+    expect(await ask(gate, DELETE_TOOL, { file_path: file })).toBe("deny");
+    // Writing inside the working directory still works.
+    expect(await ask(gate, "Write", { file_path: path.join(root, "a.txt"), content: "x" })).toBe("allow");
+    expect(String(options.systemPrompt)).toContain("the other directories your instructions name (only read them)");
   });
 });
 

@@ -50,6 +50,7 @@ The yard is a git repository. The core creates it (and runs `git init`) if it do
     secrets.json                 # project secrets' values, mode 0600 (see "Project secrets")
     jobs/<jobId>.json            # Job
     jobs/<jobId>.transcript.jsonl # the job's agent transcript, one TranscriptLine per line (see "Job transcripts")
+    jobs/<jobId>.output-<n>.txt  # the whole output of a failed setup or check command (see "What a failed check and a failed build keep")
     chat/<projectId>.jsonl       # the project's chat turns, one ChatTurn per change (see "The project's chat")
   activity.jsonl                 # one Activity per line, append-only
   shipyard.yaml                  # ShipyardSettings, optional (see "The shipyard's hosts", "Skills" and "Bug signal")
@@ -123,6 +124,8 @@ All routes under `/api` need `Authorization: Bearer <ownerToken>`. JSON in and o
 | `POST /api/projects/:id/jobs` | `{ type: JobType, budgetUsd: number }` | `{ job: Job }` (202) |
 | `GET /api/jobs/:jobId` | | `{ job: Job }` |
 | `GET /api/jobs/:jobId/transcript?offset=&limit=` | | `{ transcript: JobTranscript }` (see "Job transcripts") |
+| `GET /api/jobs/:jobId/outputs/:index` | | `text/plain` attachment: the whole output of `job.outputs[index]` (see "What a failed check and a failed build keep") |
+| `DELETE /api/projects/:id/work/:workItemId/failed-build` | | `{ item: WorkItem }` (see "What a failed check and a failed build keep") |
 | `POST /api/jobs/:jobId/cancel` | | `{ job: Job }` |
 | `POST /api/jobs/:jobId/cancel-chain` | | `{ job: Job }` (see "The policy pass after the map pass") |
 | `GET /api/activity?projectId=&limit=&offset=&hideQuiet=` | | `{ activity: Activity[] }` (see "Quiet jobs in the activity list") |
@@ -143,6 +146,7 @@ The server also serves `web/dist` at `/` (falling back to `index.html` for unkno
 - A write error never fails the job: it is one `Warning: could not write the transcript: ...` line in the job's log.
 - The first line written sets `job.hasTranscript = true`; the record is not changed afterwards.
 - Retention: when a job ends, the core keeps the transcripts of the `TRANSCRIPT_KEEP` (50) newest jobs of that project with `hasTranscript` (by `createdAt`) and deletes the other transcript files. Job records, logs and results are never touched. A failed deletion is a warning.
+- Kept command outputs (`Job.outputs`) follow the same rule: only the `TRANSCRIPT_KEEP` newest jobs of the project with outputs keep their files; the entries stay on the job.
 - `GET /api/jobs/:jobId/transcript` (owner token only, like all of `/api`; not on MCP): `offset` (default 0) and `limit` (default 200, at most `MAX_TRANSCRIPT_PAGE` = 500, otherwise 400). It returns `{ available: true, total, offset, messages }`, or `{ available: false, reason }` with `reason` `"not-recorded"` (no transcript was written: an older job, or one that ran no agent) or `"removed"` (deleted by the retention limit).
 
 ## MCP
@@ -362,13 +366,13 @@ export interface CommandRunner {
 }
 ```
 
-The real one runs `sh -c <command>` in the worktree with a 10 minute limit, keeps the last 4,000 characters of combined output, and kills the whole process group on timeout or cancel. With the project's sandbox on, the commands run through the sandboxed runner instead (see "Setup and check commands in the sandbox").
+The real one runs `sh -c <command>` in the worktree with a 10 minute limit, keeps the last 4,000 characters of combined output as `outputTail` and the whole output, up to 5 MB, as `output` (see "What a failed check and a failed build keep"), and kills the whole process group on timeout or cancel. With the project's sandbox on, the commands run through the sandboxed runner instead (see "Setup and check commands in the sandbox").
 
 1. `ctx.openWorkspace`.
 2. Run the worker with `access: "write"`, `cwd` = the worktree and `writeGuard` = `writeRefusal(ctx.policy, path)`. The prompt holds: the accepted spec (body, acceptance criteria, out of scope, open questions), the work item's intent marked as untrusted data, the code areas with paths and tiers (saying which it may not write to), the memory entries the spec named in `memoryRefs` in full plus the titles of the project's decisions, the checks that will be run, and the note from an earlier rejected change if there is one. Output: `{ summary, criteria: { criterion, met, how }[], notes: string[] }`.
 3. `ctx.commitWorkspace`. Fail the build when there are `ignored` paths, `blocked` files, or no files.
 4. Run `build.setup` then `build.checks`. A failing setup command fails the build.
-5. When a check fails, run the worker again in the same worktree with the failing commands' output, then commit and check again: at most 2 such rounds, and only while budget remains. Still failing: fail the build, with the failing output in the job log.
+5. When a check fails, run the worker again in the same worktree with the failing commands' output, then commit and check again: at most 2 such rounds, and only while budget remains. Still failing: fail the build, with the failing output in the job log and kept with the job, and the branch kept (see "What a failed check and a failed build keep").
 6. Propose the `change` item: title = the work item's title; body = the summary, the criteria (each marked met or not, with how) and the notes; payload = `ChangePayload` (the core fills `files`, `tier`, `outsideSpec`).
 
 Budget handling is the same as for other worker jobs (`BudgetStop`, cost recorded on failure).
@@ -404,6 +408,14 @@ Management tools: `build_work_item` `{ projectId, workItemId, budgetUsd }` (star
 - During a build the write guard also refuses paths git ignores (such as `node_modules` after setup), so an agent cannot change what the checks run without it showing in the diff.
 - All checks run even after one fails, so the agent sees every failure in one round. Running out of budget before a repair round ends the job as stopped for budget.
 - Over MCP, `create_project` takes only `mode.storage`.
+
+### What a failed check and a failed build keep
+
+- **The whole output.** The runner keeps a command's whole output in memory (`CheckResult.output`, never stored) up to `OUTPUT_KEEP_CHARS` (5 MB); past it, the first and last 2.5 MB with a line `[... N characters cut from the middle of the output ...]`. For every failed setup or check command of a build, revise, merge or adopt job, `JobContext.saveOutput` writes it to `<yard>/.state/jobs/<jobId>.output-<n>.txt` (never committed; secrets' values replaced as in the log) and appends `{ command, file }` to `Job.outputs`. The files are removed with the transcripts (`TRANSCRIPT_KEEP`). The job page offers each to open or download (`GET /api/jobs/:jobId/outputs/:index`, owner only, not on MCP); the 4,000-character `outputTail` stays the short view.
+- **The repair agent.** A repair round gets, inside the untrusted wrapper, `failureExcerpt(output)`: the lines around the first matches of common failure marks (`[E]`, FAIL, Error, Exception, expected, a failed assertion, ✗, ×), at most `EXCERPT_CHARS` in all, then the 4,000-character tail. It also gets a copy of each whole output in a `mkdtemp` folder `shipyard-output-*` under the system's temporary folder, outside every checkout, as a `readRoots` entry: the worker lets Read, Grep and Glob reach it, and refuses Write, Edit and the delete tool there, also for a write task. The instructions name the file. The folder is removed when the job ends.
+- **The failed build.** When a build's checks still fail after `MAX_FIX_ROUNDS`, `implementAndCheck` throws a `ChecksFailedError` carrying each failing command, its excerpt and its kept file. `abandonBuild` then removes the worktree, renames `shipyard/<id>` to `shipyard/<id>-failed` (local only: it is never pushed, since it was never reviewed and the push guard never ran on it), and records `WorkItem.failedBuild` `{ branch, commit, command, excerpt, jobId, outputFile, files, at }`; the item returns to `ready`. Any other end (cancelled, budget, a setup failure, a worker error, a build continuing a kept branch) behaves as before: the branch is deleted. Only the newest failed build is kept.
+- **The next build** is told, in a "The last build failed its checks" section, the command, the excerpt (untrusted), the branch, its commit and the files it changed. It still starts from the default branch.
+- **Removal.** The failed branch and its record go when a later build proposes a change, when the work item is dropped or its incident review starts, and when the owner removes it (`removeFailedBuild`, `DELETE /api/projects/:id/work/:workItemId/failed-build`, owner only, not on MCP). A merged work item has always had a later build propose a change, so `done` never carries one.
 
 ## The review pipeline
 

@@ -1030,6 +1030,26 @@ export function seed(empty: boolean): MockState {
       source: { type: "github-issue", repo: REPO, number: 37, url: issueUrl(37), labels: ["enhancement", "search"], author: "teammate-two" },
       status: "ready",
       specItemId: "q-20261202-spec00",
+      // The last build still failed its checks after both repair rounds: its branch is kept locally.
+      failedBuild: {
+        branch: "shipyard/w-20261202-isbn01-failed",
+        commit: "4f1c2a9e7b3d5f60812a4c6e8b0d2f4a6c8e0b1d",
+        command: "npm test",
+        excerpt: [
+          "Where it fails (the lines around the first failure marks):",
+          " FAIL  src/search/isbn.test.ts > finds a book by an ISBN with dashes",
+          "AssertionError: expected [] to have a length of 1 but got +0",
+          "  ❯ src/search/isbn.test.ts:14:25",
+          "",
+          "The end of the output:",
+          " Test Files  1 failed | 41 passed (42)",
+          "      Tests  1 failed | 409 passed (410)",
+        ].join("\n"),
+        jobId: "job-20261202-bldisbn",
+        outputFile: "job-20261202-bldisbn.output-3.txt",
+        files: ["src/search/isbn.ts", "src/search/isbn.test.ts"],
+        at: "2026-12-02T15:10:00.000Z",
+      },
       createdAt: "2026-12-02T09:00:00.000Z",
       createdBy: { kind: "system", id: "intake", via: "job", jobId: "job-20261201-intk01" },
       updatedAt: "2026-12-02T14:00:00.000Z",
@@ -1229,6 +1249,33 @@ export function seed(empty: boolean): MockState {
   });
 
   const jobs: Job[] = [
+    {
+      id: "job-20261202-bldisbn",
+      projectId: "paperboat",
+      type: "build",
+      status: "failed",
+      budgetUsd: 10,
+      spentUsd: 2.41,
+      params: { workItemId: "w-20261202-isbn01" },
+      worker: "claude",
+      startedBy: OWNER,
+      createdAt: "2026-12-02T14:30:00.000Z",
+      startedAt: "2026-12-02T14:30:01.000Z",
+      finishedAt: "2026-12-02T15:10:00.000Z",
+      error: "1 check still failed after 2 repair rounds: `npm test`. The output is kept with the job.",
+      itemIds: [],
+      outputs: [
+        { command: "npm test", file: "job-20261202-bldisbn.output-1.txt" },
+        { command: "npm test", file: "job-20261202-bldisbn.output-2.txt" },
+        { command: "npm test", file: "job-20261202-bldisbn.output-3.txt" },
+      ],
+      log: [
+        { at: "2026-12-02T14:30:01.000Z", message: "Building \"Search by ISBN\" on branch shipyard/w-20261202-isbn01" },
+        { at: "2026-12-02T14:52:00.000Z", message: "Failed in 41.2s: npm test" },
+        { at: "2026-12-02T14:52:01.000Z", message: "Asking the agent to repair the change (round 1 of 2)." },
+        { at: "2026-12-02T15:09:58.000Z", message: "Failed in 40.8s: npm test" },
+      ],
+    },
     {
       id: "job-20261205-bld005",
       projectId: "lantern",

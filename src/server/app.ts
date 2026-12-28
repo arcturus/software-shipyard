@@ -346,6 +346,12 @@ export function createApp(options: AppOptions): Hono {
     return c.json(await core.getWorkChangeDiff(id, workItemId));
   });
 
+  // The local branch of the last failed build. Owner only; never pushed, and no MCP tool removes it.
+  api.delete("/projects/:id/work/:workItemId/failed-build", async (c) => {
+    const { id, workItemId } = c.req.param();
+    return c.json({ item: await core.removeFailedBuild(id, workItemId, OWNER) });
+  });
+
   api.post("/projects/:id/work/:workItemId/drop", async (c) => {
     const { id, workItemId } = c.req.param();
     const input = parse(dropWorkItemSchema, await jsonBody(c));
@@ -567,6 +573,19 @@ export function createApp(options: AppOptions): Hono {
   });
 
   // Owner only, like the rest of /api: a transcript holds file contents of the project's repository.
+  // Owner only, like a transcript: the whole output of a failed command, as a file to open or download.
+  api.get("/jobs/:jobId/outputs/:index", async (c) => {
+    const { jobId, index } = c.req.param();
+    const output = await core.getJobOutput(jobId, /^\d+$/.test(index) ? Number(index) : -1);
+    if (!output.available) throw new ShipyardError("not_found", `The output of \`${output.command}\` was removed by the retention limit.`);
+    return c.body(output.text, 200, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Disposition": `attachment; filename="${output.file}"`,
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "private, no-store",
+    });
+  });
+
   api.get("/jobs/:jobId/transcript", async (c) => {
     const page = parse(transcriptQuerySchema, query(c, "offset", "limit"));
     return c.json({ transcript: await core.getJobTranscript(c.req.param("jobId"), compact(page)) });
