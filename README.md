@@ -191,6 +191,8 @@ Then restart the shipyard and reload the page. `npm run update` runs `npm ci`, `
 
 The project page then shows a **Getting started** list with the same steps as below, each marked to do, running, waiting for you or done, with a button or link for the next one. Paid steps start only when you press their button. The list goes away once every step is done; you can hide it, and bring it back, under **Edit project**.
 
+![The Getting started list of a new project: Map the project to do, with a budget and a "Start the map pass" button, then the review, tier and act steps to do, and Read issues done.](docs/images/first-project/02-getting-started.png)
+
 2. **Map the project**: run the Relearn map pass. A checkout holding only a README, a licence, `.gitignore` or `.gitattributes` has nothing to map yet, and the step says so. Until an area is confirmed, every file is in no area, so every change is treated as tier 3 and waits for you.
 3. **Review the proposed code areas** in the queue. An accepted area starts at tier 0: agents cannot change its files. The map pass proposes no tiers.
 4. **Propose tiers**: the policy pass starts by itself once the last area the map pass proposed has been decided, with at least one area confirmed, when you started the map pass under **Relearn and jobs** with **Then propose tiers** ticked, as it is by default (its budget is set next to it, default $5). Untick it to run the policy pass yourself. You can cancel it from the map pass's job page before it starts, and run the policy pass by hand at any time. Every tier it proposes still waits for you.
@@ -201,6 +203,8 @@ The project page then shows a **Getting started** list with the same steps as be
 Only GitHub signals are read. Jira, Sentry and other signals are recorded only.
 
 A project starts in `observe` mode, where agents read and record but never write to it.
+
+[`docs/first-project.md`](docs/first-project.md) walks through these steps with a picture of each, taken from an imaginary project in mock mode.
 
 ## Running with Docker
 
@@ -266,6 +270,7 @@ npm test            # unit tests; no agent calls
 npm run typecheck
 npm run dev         # server with reload
 npm run web:dev     # web app with reload, proxying /api to the server
+npm run docs:screenshots  # retake the pictures of docs/first-project.md from mock data; needs a browser
 ```
 
 CI runs `npm run typecheck`, `npm test` and `npm run web:build` on Node 22 and 26 for every pull request.
@@ -296,6 +301,7 @@ Not built yet:
 - [`docs/spec.md`](docs/spec.md): the intended product: what the shipyard is and how it is meant to work. It marks the parts that are not built or only partly built.
 - [`docs/contract.md`](docs/contract.md): the yard's file layout, the HTTP API, the MCP tools and every rule the core enforces. This is the most precise description of the current behaviour.
 - [`SECURITY.md`](SECURITY.md): what the shipyard protects, what it does not, and how to report a security problem.
+- [`docs/first-project.md`](docs/first-project.md): your first project, step by step, with a picture of each step from an imaginary project.
 - [`docs/automation.md`](docs/automation.md): what runs by itself: the five automatic steps, the three levels, what they cost and who can change them.
 - [`docs/learning.md`](docs/learning.md): how the shipyard learns from merged work, bugs and incidents, with screenshots.
 - [`docs/first-run.md`](docs/first-run.md): a record of how the first version was built.
