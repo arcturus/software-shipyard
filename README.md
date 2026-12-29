@@ -245,10 +245,25 @@ This starts the shipyard with the free `fake` worker and no other setup. Set `SH
 
 - **The yard lives on a volume.** `compose.yaml` mounts the named volume `shipyard-data` on `/data`, which holds the yard (`/data/yard`), its owner and agent tokens (`/data/yard/.state/tokens.json`) and the project clones (`/data/checkouts`). The yard is never part of the image. `docker compose down` keeps the volume, so the same yard and owner token come back on the next `up`. `docker compose down -v` deletes them. With plain `docker run`, always pass `-v shipyard-data:/data`, or the yard is lost with the container.
 - **Bind address.** Inside the container the server listens on `0.0.0.0`, because a server on `127.0.0.1` there cannot be reached from the host at all. Compose publishes the port on `127.0.0.1:4780` only, so it is reachable from your machine and not from your network: the shipyard speaks plain HTTP and the tokens are its only protection.
-- **Logging in to Claude and GitHub.** Uncomment the lines in `compose.yaml`: for Claude, either `ANTHROPIC_API_KEY` or the read-only mount of `~/.claude` on `/home/shipyard/.claude`; for GitHub, either `GH_TOKEN` or the mount of `~/.config/gh`. Git pushes need credentials too: the yard backup to its `origin` and the project branches the shipyard pushes. With a GitHub login, run `docker compose exec shipyard gh auth setup-git` once so git pushes over HTTPS through `gh`. Otherwise set `SHIPYARD_YARD_PUSH=off` and `SHIPYARD_GITHUB_WRITE=off`.
-- **Skills** are read from `~/.claude` in the container (its `skills/` folder and installed plugins). Without the `~/.claude` mount the skills list is empty.
+- **Logging in to Claude and GitHub: use tokens.** Uncomment the lines in `compose.yaml`:
+  - `CLAUDE_CODE_OAUTH_TOKEN`, a token made on the host with `claude setup-token`, uses your Claude subscription.
+  - `ANTHROPIC_API_KEY` uses an API key, billed per use.
+  - `GH_TOKEN` logs in to GitHub, for example with the value of `gh auth token`.
+
+  The mounts of `~/.claude` (read-only, on `/home/shipyard/.claude`) and `~/.config/gh` log the container in only on a Linux host that stores its logins in those folders. On macOS the logins are in the Keychain, so the mounts do not log the container in. These token logins reach Claude Code only for projects whose sandbox is off, which in Docker it must be anyway (see below). Git pushes need credentials too: the yard backup to its `origin` and the project branches the shipyard pushes. With a GitHub login, run `docker compose exec shipyard gh auth setup-git` once so git pushes over HTTPS through `gh`. Otherwise set `SHIPYARD_YARD_PUSH=off` and `SHIPYARD_GITHUB_WRITE=off`.
+- **Skills** are read from `~/.claude` in the container (its `skills/` folder and installed plugins). Mounting `~/.claude` is the way to bring them in, on any host. Without the mount the skills list is empty.
+- **No screenshots.** The image has no browser, so agents cannot take screenshots ("Browser for screenshots" shows as missing).
 - **Local repositories.** A project registered with a local `repo.path` needs that path mounted in the container at the same location, for example `- /home/me/code/app:/home/me/code/app`. Otherwise register it with a remote, so it is cloned into the volume.
-- **The sandbox is limited in Docker for now.** bubblewrap usually cannot create its namespaces inside a container, so with the sandbox turned on a project's setup and check commands may fail. See the sandbox investigation issue.
+- **Leave each project's sandbox off.** The sandbox does not start in a container run with Docker's default settings. The "Sandbox tools" setup check then shows an error like `bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.` With the sandbox off, the container is the only protection:
+
+  | What | Protected? |
+  |---|---|
+  | The host's files and programs | Yes, by the container |
+  | The GitHub and Claude logins given to the container | No: agents' commands run as the same user and can read them |
+  | The yard's owner and agent tokens on the volume | No |
+  | Which hosts a command may reach | Not limited |
+
+  Use a GitHub token limited to the repositories you try the shipyard with, and use this setup only to try the shipyard, not on code or credentials that matter.
 - **The printed link.** Until the owner-link issue is done, the link the server prints shows the container's own address, which your browser cannot open. Open `http://localhost:4780/?token=…` instead, with the token from the printed link (`docker compose logs shipyard`).
 
 ## Configuration

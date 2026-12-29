@@ -7,9 +7,11 @@ services:
       - "127.0.0.1:4780:4780"
     environment:
       SHIPYARD_WORKER: ${SHIPYARD_WORKER:-fake}
-      # Claude: an API key, or the read-only ~/.claude mount below.
+      # Claude: a subscription token from `claude setup-token`, or an API key (billed per use).
+      # The read-only ~/.claude mount below logs in only on a Linux host, not on macOS.
+      # CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN}
       # ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
-      # GitHub: a token, or the ~/.config/gh mount below.
+      # GitHub: a token, or the ~/.config/gh mount below (Linux hosts only).
       # GH_TOKEN: ${GH_TOKEN}
     volumes:
       # The yard, its tokens and the checkouts. Without this volume they are lost with the container.
