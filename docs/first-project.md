@@ -1,6 +1,6 @@
 # Your first project, step by step
 
-This page goes through a first run, from registering a project to its first merged change. It shows where each step is in the web app. The README's [Your first project](../README.md#your-first-project) gives the same steps as a short list.
+This page goes through a first run, from registering a project to its first merged change. It shows where each step is in the web app. [The steps in short](#the-steps-in-short), at the end, lists them without the pictures.
 
 > [!NOTE]
 > The pictures show an imaginary project, **Lantern Notes**, from the web app's mock data (`SHIPYARD_MOCK=1`). They do not come from a real yard. The project, its repository `example_invalid_owner/lantern-notes`, its people and its issue are invented. To retake the pictures, run `npm run docs:screenshots`. It builds the web app, serves it in mock mode and writes the pictures to `docs/images/first-project/`. It needs the browser the shipyard uses for screenshots: `chromium`, `chromium-browser` or `google-chrome` on the path, or `SHIPYARD_BROWSER` set to its full path. Each stage can also be opened by hand in mock mode (`npm --prefix web run preview:mock`) by adding `?mockStage=<stage>` to a page's address. The stages are listed in `web/mock/first-project.ts`.
@@ -100,3 +100,26 @@ The project page shows no Getting started list, because it was hidden in step 7.
 **Settings**, **Setup** tab, shows whether this machine has what the shipyard needs: Node, `git`, `gh` and its login, the Claude login, the sandbox tools, a browser for screenshots and the built web app. Under each check that is not ok, it says what to do. **Check again** runs the checks again, and also checks each project's GitHub read and push access. Checking costs nothing.
 
 ![The Setup tab of Shipyard settings: a Check again button, the time of the last check, and every check OK except "Browser for screenshots", which is missing but optional, with how to install Chromium.](images/first-project/11-setup.png)
+
+## The steps in short
+
+1. Open the printed address and register a project with its GitHub repository, written as `owner/name`, `https://github.com/owner/name` or `git@github.com:owner/name.git`; `owner/name` is stored as `https://github.com/owner/name`. With a GitHub remote, the form offers the repository as a GitHub signal; keep it to have its open issues read. With a GitHub signal, the form also offers a scheduled check, on by default every 5 minutes, and one check runs as soon as the project is added. With a checkout path or a remote, the form also offers **Map the project after registering**, not ticked by default, with a budget (default $3): ticked, the map pass starts once the project is added. If a step after registering fails, the project is still added and its page says why.
+
+   The form also asks for the project's **Build and checks**, both optional: setup commands that prepare a fresh working copy (such as `npm ci`) and check commands that test a change before it reaches you or merges (such as `npm test`), one per line, at most 10 of each. You can change them later under **Build and sandbox** in **Edit project**. With no check commands, nothing tests a change before it reaches you, and changes in tier 1 areas wait for you instead of merging on their own; the form says so when you choose a level that builds by itself.
+
+   The form also asks **What runs by itself**, with three levels: **By hand** (the default: every step waits for your click and nothing is spent without one), **Assisted** (new work items are shaped and learning runs after a merge, each job within a budget) and **Hands-off for tier 1** (all five automatic steps, including building and accepting specs that stay in tier 1 areas). A level only sets the switches; the project page shows the current level, and you change it later under **Automatic steps** in **Edit project**. Issues already open at the first read of GitHub are never shaped by themselves; the project page offers to shape them. See [`docs/automation.md`](automation.md).
+
+The project page then shows a **Getting started** list with the same steps as below, each marked to do, running, waiting for you, done or not yet, with a button or link for the next one. Paid steps start only when you press their button. The list goes away once every step is done; you can hide it, and bring it back, under **Edit project**.
+
+2. **Map the project**: run the Relearn map pass. A checkout holding only a README, a licence, `.gitignore` or `.gitattributes` has nothing to map yet, and the step says so. Until an area is confirmed, every file is in no area, so every change is treated as tier 3 and waits for you.
+3. **Review the proposed code areas** in the queue. An accepted area starts at tier 0: agents cannot change its files. The map pass proposes no tiers.
+4. **Propose tiers**: the policy pass starts by itself once the last area the map pass proposed has been decided, with at least one area confirmed, when you started the map pass under **Relearn and jobs** with **Then propose tiers** ticked, as it is by default (its budget is set next to it, default $5). Untick it to run the policy pass yourself. You can cancel it from the map pass's job page before it starts, and run the policy pass by hand at any time. Every tier it proposes still waits for you.
+5. **Review the proposed tiers**: accept or change each, or set them by hand under **Code area tiers** in Edit project. To create, edit, split or delete areas yourself, use the **Code areas** tab there. Until then the project page counts the areas still at their starting tier 0, and a build that touches one of their files is refused with a pointer to the policy pass. To keep an area at tier 0 on purpose, tick **Keep it at tier 0 on purpose** there.
+6. **Let agents work**: consider the sandbox, and switch the project from `observe` to `act`. The step points to the check commands in the next step.
+7. **Add check commands (optional)**: done once the project has at least one check command. Skip it if the project relies on CI only.
+8. **Read issues** (with a GitHub signal): open issues become work items at each check, or when you choose **Check GitHub**. Shape one.
+9. **Choose what runs by itself**: shown as "Not yet" until the project is in `act` mode and no confirmed area is at its starting tier 0. It recommends **Assisted** next, and **Hands-off for tier 1** once a few changes have gone through, with a link to **Automatic steps** in Edit project and to [`docs/automation.md`](automation.md). Done once any automatic step is on. To stay by hand, hide the list.
+
+Only GitHub signals are read. Jira, Sentry and other signals are recorded only.
+
+A project starts in `observe` mode, where agents read and record but never write to it.

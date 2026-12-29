@@ -1,4 +1,4 @@
-# For trying the shipyard with Node projects; see "Running with Docker" in README.md.
+# For trying the shipyard with Node projects; see docs/docker.md.
 # The kit only: the yard and its tokens live on the /data volume, never in the image.
 # Only linux/amd64 is built and tested.
 

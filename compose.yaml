@@ -1,4 +1,4 @@
-# For trying the shipyard with Node projects; see "Running with Docker" in README.md.
+# For trying the shipyard with Node projects; see docs/docker.md.
 services:
   shipyard:
     build: .
