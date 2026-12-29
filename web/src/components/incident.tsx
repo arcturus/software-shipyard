@@ -1,8 +1,8 @@
 import { Button, Checkbox, Group, Textarea, TextInput } from "@mantine/core";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import type { IncidentReview, IncidentWhy, Job, WorkItem } from "../../../src/core/types";
-import { api } from "../api";
+import type { IncidentReview, IncidentWhy, WorkItem } from "../../../src/core/types";
+import { api, type ListedJob } from "../api";
 import { formatDateTime, isJobActive } from "../lib/model";
 import { ActorText, BudgetInput, ErrorNote, isBudget, JobStatusBadge, Note, Tag } from "./ui";
 
@@ -63,7 +63,7 @@ export function StartIncidentReview({ item, onStarted }: { item: WorkItem; onSta
 }
 
 /** The incident review of a work item: drafting, the owner's edits, and the decision. */
-export function IncidentPanel({ item, review, jobs, onChanged }: { item: WorkItem; review: IncidentReview; jobs: Job[]; onChanged: () => void }) {
+export function IncidentPanel({ item, review, jobs, onChanged }: { item: WorkItem; review: IncidentReview; jobs: ListedJob[]; onChanged: () => void }) {
   const [summary, setSummary] = useState(review.summary);
   const [whys, setWhys] = useState<WhyDraft[]>(review.whys.map(toDraft));
   const [factors, setFactors] = useState(review.factors.join("\n"));

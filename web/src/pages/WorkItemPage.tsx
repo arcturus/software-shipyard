@@ -1,9 +1,9 @@
 import { Button, Group, Modal, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import type { IssueReread, Job, PendingAutoStart, Project, RestorePreview, WorkImage, WorkItem } from "../../../src/core/types";
+import type { IssueReread, PendingAutoStart, Project, RestorePreview, WorkImage, WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
-import { api, type WorkDetail } from "../api";
+import { api, type ListedJob, type WorkDetail } from "../api";
 import {
   AccountsByRound,
   ChangeAlerts,
@@ -691,7 +691,7 @@ const AUTOMATION_SETTING_LABEL: Record<PendingAutoStart["setting"], string> = {
   learnAfterMerge: "Learn from answers after a merge",
 };
 /** The skills the latest shape job used, linked to it. Nothing when it was offered none. */
-function ShapeSkills({ job }: { job: Job | undefined }) {
+function ShapeSkills({ job }: { job: ListedJob | undefined }) {
   const line = job ? skillsUsedLine([job]) : undefined;
   if (!job || !line) return null;
   return (
@@ -717,8 +717,8 @@ function LearnSection({
   item: WorkItem;
   project: Project | undefined;
   /** This work item's learn jobs, in any order. */
-  jobs: Job[];
-  activeJob: Job | undefined;
+  jobs: ListedJob[];
+  activeJob: ListedJob | undefined;
   onStarted: () => void;
 }) {
   const [budget, setBudget] = useState("1");
@@ -814,7 +814,7 @@ function LearnSection({
 }
 
 /** Why a step cannot start now: this item already has a job, or every slot of the project is taken. */
-function BusyNote({ job, item, project }: { job: Job; item: WorkItem; project: Project | undefined }) {
+function BusyNote({ job, item, project }: { job: ListedJob; item: WorkItem; project: Project | undefined }) {
   const limit = project?.concurrency ?? 1;
   if (job.params?.workItemId === item.id) {
     return (
@@ -845,7 +845,7 @@ function RunningNow({
   projectId: string;
   itemId: string;
   limit: number;
-  activeJobs: Job[];
+  activeJobs: ListedJob[];
   waiting: PendingAutoStart[];
 }) {
   if (limit <= 1 || (activeJobs.length === 0 && waiting.length === 0)) return null;
@@ -903,8 +903,8 @@ function AutomationNote({
   activeJob,
 }: {
   waiting: PendingAutoStart | undefined;
-  jobs: Job[];
-  activeJob: Job | undefined;
+  jobs: ListedJob[];
+  activeJob: ListedJob | undefined;
 }) {
   const automatic = jobs.filter(
     (j) =>
@@ -956,9 +956,9 @@ function NextStepNew({
 }: {
   item: WorkItem;
   project: Project | undefined;
-  activeJob: Job | undefined;
+  activeJob: ListedJob | undefined;
   lastSpec: WorkDetail["specItem"];
-  lastShapeJob: Job | undefined;
+  lastShapeJob: ListedJob | undefined;
   onStarted: () => void;
 }) {
   const [budget, setBudget] = useState("2");
@@ -1052,9 +1052,9 @@ function NextStepBuild({
 }: {
   item: WorkItem;
   project: Project | undefined;
-  activeJob: Job | undefined;
+  activeJob: ListedJob | undefined;
   lastChange: WorkDetail["changeItem"];
-  lastBuildJob: Job | undefined;
+  lastBuildJob: ListedJob | undefined;
   onStarted: () => void;
 }) {
   const [budget, setBudget] = useState("5");
@@ -1401,7 +1401,7 @@ function ReshapeForm({ item, onStarted }: { item: WorkItem; onStarted: () => voi
  * The last build failed its checks after its repair rounds: the command, the part of its output where
  * it fails, the kept local branch and commit, the whole output, and a way for the owner to remove the branch.
  */
-function FailedBuildPanel({ item, jobs, onRemoved }: { item: WorkItem; jobs: Job[]; onRemoved: () => void }) {
+function FailedBuildPanel({ item, jobs, onRemoved }: { item: WorkItem; jobs: ListedJob[]; onRemoved: () => void }) {
   const failed = item.failedBuild!;
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);

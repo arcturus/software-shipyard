@@ -1,8 +1,8 @@
 import { Button, Table } from "@mantine/core";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import type { ChangeTask, GithubCheck, Job, Project, QueueItem, WorkChange, WorkItem } from "../../../src/core/types";
-import { api } from "../api";
+import type { ChangeTask, GithubCheck, Project, QueueItem, WorkChange, WorkItem } from "../../../src/core/types";
+import { api, type ListedJob } from "../api";
 import type { Tone } from "../theme";
 import {
   CHANGE_TASK_HELP,
@@ -55,12 +55,12 @@ export interface PipelineRow {
   /** Replaces the default label of the state, e.g. "Cancelled" or "Changes requested". */
   stateLabel?: string;
   detail?: ReactNode;
-  job?: Job;
+  job?: ListedJob;
   free: boolean;
 }
 
 /** The jobs of the current attempt: from the last build onwards. Earlier ones belong to discarded changes. */
-export function splitAttempts(jobs: Job[]): { current: Job[]; earlier: Job[] } {
+export function splitAttempts(jobs: ListedJob[]): { current: ListedJob[]; earlier: ListedJob[] } {
   const steps = jobs.filter((j) => isStep(j.type));
   let start = -1;
   steps.forEach((j, i) => {
@@ -77,7 +77,7 @@ export function splitAttempts(jobs: Job[]): { current: Job[]; earlier: Job[] } {
 export function pipelineRows(
   item: WorkItem,
   change: WorkChange | undefined,
-  jobs: Job[],
+  jobs: ListedJob[],
   changeItem: QueueItem | undefined,
 ): PipelineRow[] {
   const rows: PipelineRow[] = [];
@@ -224,11 +224,11 @@ export function ChangePipeline({
   item: WorkItem;
   change: WorkChange | undefined;
   /** This work item's jobs, oldest first. */
-  jobs: Job[];
+  jobs: ListedJob[];
   changeItem: QueueItem | undefined;
   project: Project | undefined;
   /** The job that stops a start now: one of this item's, or any when the project's jobs at a time are all in use. */
-  activeJob: Job | undefined;
+  activeJob: ListedJob | undefined;
   onStarted: () => void;
 }) {
   const { current, earlier } = splitAttempts(jobs);
@@ -498,7 +498,7 @@ function StartTask({
   item: WorkItem;
   change: WorkChange;
   task: ChangeTask;
-  activeJob: Job | undefined;
+  activeJob: ListedJob | undefined;
   onStarted: () => void;
 }) {
   const free = FREE_JOB_TYPES.includes(task);

@@ -452,6 +452,16 @@ describe("jobs", () => {
     expect(one.jobs.map((j: { id: string }) => j.id)).toEqual(["job-demo"]);
   });
 
+  it("lists jobs without their logs, and gets one job with its whole log", async () => {
+    const job = core.jobs.find((j) => j.id === "job-demo")!;
+    job.log = [{ at: NOW, message: "mapped 3 files" }];
+    const { log, ...rest } = job;
+    const listed = (await (await call("GET", "/api/jobs?projectId=demo")).json()).jobs[0];
+    expect(listed).not.toHaveProperty("log");
+    expect(listed).toEqual(rest);
+    expect((await (await call("GET", "/api/jobs/job-demo")).json()).job.log).toEqual(log);
+  });
+
   it("starts a job with 202 and the owner as actor", async () => {
     const res = await call("POST", "/api/projects/demo/jobs", { type: "relearn-map", budgetUsd: 3 });
     expect(res.status).toBe(202);

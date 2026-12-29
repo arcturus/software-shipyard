@@ -572,7 +572,9 @@ export function createApp(options: AppOptions): Hono {
 
   api.get("/jobs", async (c) => {
     const { projectId } = query(c, "projectId");
-    return c.json({ jobs: await core.listJobs(projectId !== undefined ? { projectId } : undefined) });
+    const jobs = await core.listJobs(projectId !== undefined ? { projectId } : undefined);
+    // The list leaves out each job's log; GET /api/jobs/:id has it.
+    return c.json({ jobs: jobs.map(({ log, ...job }) => job) });
   });
 
   api.post("/projects/:id/jobs", async (c) => {

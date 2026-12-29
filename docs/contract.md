@@ -65,6 +65,7 @@ The yard is a git repository. The core creates it (and runs `git init`) if it do
 - Ids: queue items `q-<yyyymmdd>-<6 random base36>`; memory entries are a slug of the title, with `-2`, `-3` added on a clash; jobs `job-<yyyymmdd>-<6 random base36>`.
 - Decided queue items stay in `queue/` with their new status.
 - Memory files must be pleasant for a person or an agent to read directly.
+- Kept copies: the yard's `readYaml`, `readDoc` and `readJson` keep each file's parsed content in memory, keyed by path, with the file's size and modification time. A read whose file has the same size and mtime reuses the kept copy instead of parsing again; any other read parses the file and keeps the new result (a parse error still throws and is not kept). A write through the yard, or `remove`, drops the copy for that file, so the next read parses the new content. A file changed outside the shipyard (by hand, by `git pull`) changes its size or mtime and is read again. Every read returns its own copy, so a caller that changes it changes nothing kept. Nothing is kept on disk and there is no size limit; an outside edit that keeps the same size within one mtime tick is missed.
 
 ## Rules the core enforces
 
@@ -120,7 +121,7 @@ All routes under `/api` need `Authorization: Bearer <ownerToken>`. JSON in and o
 | `POST /api/projects/:id/queue/:itemId/decision` | `DecideInput` | `{ item: QueueItem }` |
 | `GET /api/projects/:id/memory?kind=&areaId=&q=` | | `{ entries: MemoryEntry[] }` |
 | `GET /api/projects/:id/memory/:kind/:entryId` | | `{ entry: MemoryEntry }` |
-| `GET /api/jobs?projectId=` | | `{ jobs: Job[] }` |
+| `GET /api/jobs?projectId=` | | `{ jobs: Omit<Job, "log">[] }`: each job without its `log`; `GET /api/jobs/:jobId` has it |
 | `POST /api/projects/:id/jobs` | `{ type: JobType, budgetUsd: number }` | `{ job: Job }` (202) |
 | `GET /api/jobs/:jobId` | | `{ job: Job }` |
 | `GET /api/jobs/:jobId/transcript?offset=&limit=` | | `{ transcript: JobTranscript }` (see "Job transcripts") |
@@ -158,7 +159,7 @@ Management (need `manage: true`):
 - `get_project` `{ projectId }` — project, policy and counts
 - `create_project` — `CreateProjectInput`
 - `start_job` `{ projectId, type, budgetUsd }`
-- `get_job` `{ jobId }`, `list_jobs` `{ projectId? }`
+- `get_job` `{ jobId }`, `list_jobs` `{ projectId? }` — `list_jobs` returns each job without its `log`; `get_job` has it
 - `list_queue` `{ projectId?, status?, kind? }` — each item includes whether this agent may decide it
 - `get_queue_item` `{ projectId, itemId }` — for a pending change, also its `branchState`, read as for the web API
 - `decide_queue_item` `{ projectId, itemId, decision, note? }` — the description must say: only call this when the owner has told you to decide this specific item; policy items can only be decided in the web app.

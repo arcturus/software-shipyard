@@ -1,9 +1,9 @@
 import { Button, Group, Select, Table, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
-import { firstReadJobId, startingTierAreaIds, type CodeArea, type Job, type JobType, type MemoryKind, type PendingAutoStart, type Policy, type Project, type WorkItem } from "../../../src/core/types";
+import { firstReadJobId, startingTierAreaIds, type CodeArea, type JobType, type MemoryKind, type PendingAutoStart, type Policy, type Project, type WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
-import { api } from "../api";
+import { api, type ListedJob } from "../api";
 import {
   BudgetInput,
   Empty,
@@ -117,7 +117,7 @@ export function ProjectPage() {
   const limit = project.concurrency ?? 1;
   const full = activeJobs.length >= limit;
   // What stops a project-wide job of this type from starting now: a full project, or one of the same type.
-  const blockerOf = (type: JobType): Job | undefined =>
+  const blockerOf = (type: JobType): ListedJob | undefined =>
     full ? activeJobs[0] : activeJobs.find((j) => j.type === type && j.params?.["workItemId"] === undefined);
   const waiting = detail.data.waiting ?? [];
   const openWork = (work.data ?? []).filter((w) => isWorkOpen(w.status));
@@ -414,7 +414,7 @@ const JOBS_PAGE_SIZE = 5;
  * The project's jobs, five at a time. The list comes newest first, so the first page holds the most
  * recent jobs. The parent gives it `key={project.id}`, so another project starts on its first page.
  */
-function JobsTable({ jobs }: { jobs: Job[] }) {
+function JobsTable({ jobs }: { jobs: ListedJob[] }) {
   const [page, setPage] = useState(0);
   const lastPage = Math.max(0, Math.ceil(jobs.length / JOBS_PAGE_SIZE) - 1);
   // If the list shrank under the page shown, stay on the last page that still exists.
@@ -494,7 +494,7 @@ function RunningNow({
   titles,
 }: {
   project: Project;
-  activeJobs: Job[];
+  activeJobs: ListedJob[];
   waiting: PendingAutoStart[];
   titles: Map<string, string>;
 }) {
@@ -779,8 +779,8 @@ function Intake({
 }: {
   project: Project;
   githubRepos: string[];
-  jobs: Job[];
-  activeJob: Job | undefined;
+  jobs: ListedJob[];
+  activeJob: ListedJob | undefined;
   onStarted: () => void;
 }) {
   const [startedId, setStartedId] = useState<string | undefined>(undefined);

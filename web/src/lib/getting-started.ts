@@ -1,4 +1,5 @@
 import { AUTOMATION_SETTINGS, isNoCodePath, startingTierAreaIds, type Job, type Policy, type Project, type QueueItem, type TierPayload, type UnmappedFiles } from "../../../src/core/types";
+import type { ListedJob } from "../api";
 import { isJobActive, issuesLastReadAt } from "./model";
 
 /** The steps of the project page's Getting started list, in order. */
@@ -47,7 +48,7 @@ function tierAreaOf(item: QueueItem): string | undefined {
 export function gettingStartedSteps(input: {
   project: Project;
   policy: Policy;
-  jobs: readonly Job[];
+  jobs: readonly ListedJob[];
   items: readonly QueueItem[];
   noCode: boolean;
 }): GettingStartedStep[] {
