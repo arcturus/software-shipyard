@@ -37,7 +37,7 @@ After every merge, the shipyard adds up, for each code area at tier 1 or 2, the 
 - It proposes raising that area's tier by one, with the bugs as evidence (title, issue, merge commit, date and weight). The item waits in the review queue. **Only the owner, in the web app, can accept or reject it.** Agents and MCP are refused.
 - Accepting changes the tier. Rejecting changes nothing, and the signal stays quiet for that area for `quietDays`.
 - The signal never changes a tier by itself and never proposes a lower one. Tier 3 cannot go higher, and tier 0 is left alone.
-- With the tier proposal, it proposes a **hotspot** memory entry naming the area, the count and the bugs. The hotspot stands on its own, whatever the owner decides on the tier.
+- It also proposes a **hotspot** memory entry naming the area, the count, the period and the bugs. The hotspot is counted and decided on its own: deciding the tier proposal leaves it as it is, and the other way round. While it is pending, a further bug rewrites it instead of adding a second one. A rejected hotspot also waits `quietDays`.
 - A failure of the signal is logged and never undoes the merge.
 
 See [Proposal](contract.md#proposal-core).
