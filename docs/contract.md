@@ -52,6 +52,7 @@ The yard is a git repository. The core creates it (and runs `git init`) if it do
     jobs/<jobId>.transcript.jsonl # the job's agent transcript, one TranscriptLine per line (see "Job transcripts")
     jobs/<jobId>.output-<n>.txt  # the whole output of a failed setup or check command (see "What a failed check and a failed build keep")
     chat/<projectId>.jsonl       # the project's chat turns, one ChatTurn per change (see "The project's chat")
+    intake.json                  # each project's last intake run, { [projectId]: IntakeState } (see "Scheduled intake runs that found nothing")
   activity.jsonl                 # one Activity per line, append-only
   shipyard.yaml                  # ShipyardSettings, optional (see "The shipyard's hosts", "Skills" and "Bug signal")
   projects/<projectId>/
@@ -129,16 +130,21 @@ All routes under `/api` need `Authorization: Bearer <ownerToken>`. JSON in and o
 | `DELETE /api/projects/:id/work/:workItemId/failed-build` | | `{ item: WorkItem }` (see "What a failed check and a failed build keep") |
 | `POST /api/jobs/:jobId/cancel` | | `{ job: Job }` |
 | `POST /api/jobs/:jobId/cancel-chain` | | `{ job: Job }` (see "The policy pass after the map pass") |
-| `GET /api/activity?projectId=&limit=&offset=&hideQuiet=` | | `{ activity: Activity[] }` (see "Quiet jobs in the activity list") |
+| `GET /api/activity?projectId=&limit=&offset=` | | `{ activity: Activity[] }` (see "Scheduled intake runs that found nothing") |
+| `GET /api/projects/:id/intake-state` | | `{ intakeState: IntakeState \| null }` (see "Scheduled intake runs that found nothing") |
 
 The server also serves `web/dist` at `/` (falling back to `index.html` for unknown non-API paths) when that folder exists.
 
-### Quiet jobs in the activity list
+### Scheduled intake runs that found nothing
 
-- A job handler may return `{ summary, quiet: true }` when its run found nothing worth showing. `finishJob` then writes `"quiet": true` on that job's `job.succeeded` line. Only a successful job can be quiet. Every job is still written to `activity.jsonl` in full; nothing is removed or backfilled, so older lines carry no flag and stay visible.
-- Intake is quiet when the run created no work item, left no issue for people because of a label, recorded no pull request merged or closed on GitHub, could read the pull requests, and had no note (such as the issue limit). A project with no GitHub signal is never quiet. `schedule.skipped` lines are never hidden.
-- `listActivity` (and `GET /api/activity`) take `hideQuiet` and `offset`. `hideQuiet` (`true` or `false`; only `true` filters) drops quiet `job.succeeded` lines and the `job.started` line of the same job, matched by `ref.id`. While such a job is still running its `job.started` line is listed. `offset` (an integer of 0 or more, otherwise 400) skips that many matching entries, newest first, after every filter; `limit` still defaults to 200 and is at most 1000. With neither set the result is as before, so MCP `list_activity` is unchanged.
-- The Activity page asks for `hideQuiet=true` unless "Show all, including checks that found nothing" is ticked, pages at 10 (default), 20 or 50 entries, and asks for one row more than it shows to know whether a next page exists. It keeps `size`, `page` and `all` in the address.
+- A job handler may return `{ summary, foundNothing: true }` when its run found nothing. Intake does so when the run created no work item, left no issue for people because of a label, recorded no pull request merged or closed on GitHub, could read the pull requests, and had no note (such as the issue limit). A project with no GitHub signal always has a note.
+- `startScheduledIntake` creates its job with `deferRecord`: the job file is saved and the job is in the running set, so `getJob` and `listJobs` show it as running and it holds the project's slot, but its `job.started` line and commit are held back in memory. `finishJob` then either leaves no record (the run succeeded with `foundNothing`: the job file is deleted and no line or commit is written), or writes the held-back `job.started` line, with the time the job started, and the usual finish line, in one commit. `cancelJob` writes the held-back line before `job.cancelled`. A scheduled intake interrupted by a restart gets a `job.started` line before its `job.failed`.
+- A run started by a person or an agent (the web app's button, MCP) is always recorded in full, whatever it found, as is a scheduled run that found something or failed. `schedule.skipped` lines and the merge rechecks the scheduler starts are recorded as before.
+- Every finished intake run, recorded or not, writes `.state/intake.json`, `{ [projectId]: { at, status, summary? } }` (`IntakeState`; `summary` is the run's summary or its error), never committed. `getIntakeState(projectId)` (`GET /api/projects/:id/intake-state`, owner only, not on MCP) returns `{ intakeState: IntakeState | null }`, 404 for an unknown project. The web app's "Issues last read" line and the Getting started step "issues" use the newer of the latest succeeded intake job and a succeeded intake state.
+- `firstReadJobId` reads only work items, so a first read that creates nothing changes nothing.
+- `listActivity` (and `GET /api/activity`) take `offset`: an integer of 0 or more, otherwise 400, that skips that many matching entries, newest first; `limit` still defaults to 200 and is at most 1000. An unknown query parameter, such as the old `hideQuiet`, is ignored.
+- The Activity page pages at 10 (default), 20 or 50 entries and asks for one row more than it shows to know whether a next page exists. It keeps `size` and `page` in the address; an old address with `all` still opens it.
+- `npm run yard:prune-intake` (`src/server/prune-intake.ts`) clears the records written before this rule. It counts a run as empty when it is an `intake` job that `succeeded`, was started by the scheduler, has empty `itemIds`, is not a project's `firstReadJobId` run, and either its `job.succeeded` line carries the old `"quiet": true` flag or its summary matches `^Checked .+: 0 work items created, 0 issues left for people because of a label, \d+ already known\.$`. By default it is a dry run that prints the counts, changes nothing and says the server must be stopped first. With `-- --apply` it removes those job files and their `job.started` and `job.succeeded` lines from `activity.jsonl` in one commit that says how many it removed. It does not rewrite the yard's git history. There is no lock: a server running meanwhile could lose activity lines it writes.
 
 ### Job transcripts
 

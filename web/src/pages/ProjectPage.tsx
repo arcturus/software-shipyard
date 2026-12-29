@@ -1,7 +1,7 @@
 import { Button, Group, Select, Table, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
-import { firstReadJobId, startingTierAreaIds, type CodeArea, type JobType, type MemoryKind, type PendingAutoStart, type Policy, type Project, type WorkItem } from "../../../src/core/types";
+import { firstReadJobId, startingTierAreaIds, type CodeArea, type IntakeState, type JobType, type MemoryKind, type PendingAutoStart, type Policy, type Project, type WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api, type ListedJob } from "../api";
 import {
@@ -57,7 +57,9 @@ export function ProjectPage() {
   const memory = useAsync(() => api.listMemory(projectId), [projectId]);
   const chat = useAsync(() => api.listChat(projectId), [projectId]);
   const work = useAsync(() => api.listWork(projectId), [projectId]);
-  const activity = useAsync(() => api.listActivity({ projectId, limit: 10, hideQuiet: true }), [projectId]);
+  const activity = useAsync(() => api.listActivity({ projectId, limit: 10 }), [projectId]);
+  // When the issues were last read, also by scheduled runs that left no job record.
+  const intakeState = useAsync(() => api.getIntakeState(projectId), [projectId]);
   // For Getting started and the starting-tier line: every tier item, and the areas waiting for review.
   const policyItems = useAsync(async () => {
     const [tiers, areas] = await Promise.all([
@@ -78,6 +80,7 @@ export function ProjectPage() {
   const reloadMemory = memory.reload;
   const reloadWork = work.reload;
   const reloadActivity = activity.reload;
+  const reloadIntakeState = intakeState.reload;
   const reloadPolicyItems = policyItems.reload;
   useEffect(() => {
     if (jobs.data === undefined) return;
@@ -89,10 +92,11 @@ export function ProjectPage() {
     void reloadMemory();
     void reloadWork();
     void reloadActivity();
+    void reloadIntakeState();
     void reloadPolicyItems();
     // The sidebar's pending and open-work counts may have changed too.
     window.dispatchEvent(new Event(PENDING_CHANGED_EVENT));
-  }, [projectId, jobSignature, jobs.data, reloadDetail, reloadMemory, reloadWork, reloadActivity, reloadPolicyItems]);
+  }, [projectId, jobSignature, jobs.data, reloadDetail, reloadMemory, reloadWork, reloadActivity, reloadIntakeState, reloadPolicyItems]);
 
   if (detail.error) {
     return (
@@ -127,7 +131,7 @@ export function ProjectPage() {
   const startingCount = policyItems.data ? startingTierAreaIds(policy, policyItems.data).length : 0;
   const steps =
     policyItems.data && jobs.data && (!readCheckout || unmapped.data || unmapped.error)
-      ? gettingStartedSteps({ project, policy, jobs: jobs.data, items: policyItems.data, noCode: hasNoCode(unmapped.data) })
+      ? gettingStartedSteps({ project, policy, jobs: jobs.data, items: policyItems.data, noCode: hasNoCode(unmapped.data), intakeState: intakeState.data })
       : undefined;
   const showSteps = !project.gettingStartedHidden && steps !== undefined && steps.some((step) => step.state !== "done");
 
@@ -232,6 +236,7 @@ export function ProjectPage() {
           project={project}
           githubRepos={githubSignals.map((sig) => sig.ref)}
           jobs={jobs.data ?? []}
+          intakeState={intakeState.data}
           activeJob={blockerOf("intake")}
           onStarted={() => void jobs.reload()}
         />
@@ -774,12 +779,14 @@ function Intake({
   project,
   githubRepos,
   jobs,
+  intakeState,
   activeJob,
   onStarted,
 }: {
   project: Project;
   githubRepos: string[];
   jobs: ListedJob[];
+  intakeState: IntakeState | null | undefined;
   activeJob: ListedJob | undefined;
   onStarted: () => void;
 }) {
@@ -800,7 +807,7 @@ function Intake({
 
   const mine = startedId ? jobs.find((j) => j.id === startedId) : undefined;
   const latest = latestFinishedJob(jobs, "intake");
-  const lastRead = issuesLastReadAt(jobs);
+  const lastRead = issuesLastReadAt(jobs, intakeState);
   const schedule = project.schedule?.intake?.enabled ? project.schedule.intake : undefined;
   const running = busy || (mine !== undefined && isJobActive(mine.status));
 

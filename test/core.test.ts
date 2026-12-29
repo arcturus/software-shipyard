@@ -80,7 +80,7 @@ const fakeWorker: Worker = {
 
 let yardPath: string;
 let repoPath: string;
-let run: (ctx: JobContext) => Promise<{ summary: string }>;
+let run: (ctx: JobContext) => Promise<{ summary: string; foundNothing?: true }>;
 let core: ShipyardCore;
 
 const handler: JobHandler = { type: "relearn-map", run: (ctx) => run(ctx) };
@@ -538,7 +538,7 @@ describe("records", () => {
   });
 });
 
-describe("quiet jobs in the activity list", () => {
+describe("intake runs started by a person in the activity list", () => {
   let openIssues: Issue[];
 
   /** The real intake handler, reading `openIssues` instead of GitHub. */
@@ -569,23 +569,17 @@ describe("quiet jobs in the activity list", () => {
       .map((line) => JSON.parse(line) as Activity);
   const ofJob = (entries: Activity[], jobId: string) => entries.filter((entry) => entry.ref?.type === "job" && entry.ref.id === jobId);
 
-  it("hides an intake run that created nothing only when asked, and still writes both its lines with quiet on the success", async () => {
+  it("records an intake run the owner started that found nothing, with its job file and both lines", async () => {
+    const commits = commitCount();
     const job = await waitForJob((await core.startJob({ projectId: "demo", type: "intake" }, owner)).id);
     expect(job.status).toBe("succeeded");
+    expect(job.summary).toMatch(/0 work items created/);
 
-    expect(ofJob(await core.listActivity(), job.id).map((entry) => entry.action)).toEqual(["job.succeeded", "job.started"]);
-    expect(ofJob(await core.listActivity({ projectId: "demo" }), job.id)).toHaveLength(2);
-    expect(ofJob(await core.listActivity({ hideQuiet: true }), job.id)).toEqual([]);
-    expect(ofJob(await core.listActivity({ projectId: "demo", hideQuiet: true }), job.id)).toEqual([]);
-    // Other lines are still listed.
-    expect((await core.listActivity({ hideQuiet: true })).some((entry) => entry.action === "project.created")).toBe(true);
-
-    const written = ofJob(fileLines(), job.id);
-    expect(written.map((entry) => entry.action)).toEqual(["job.started", "job.succeeded"]);
-    expect(written[0]?.quiet).toBeUndefined();
-    expect(written[1]?.quiet).toBe(true);
-    const raw = fs.readFileSync(path.join(yardPath, "activity.jsonl"), "utf8").split("\n");
-    expect(raw.find((line) => line.includes('"action":"job.succeeded"') && line.includes(job.id))).toContain('"quiet":true');
+    expect(fs.existsSync(path.join(yardPath, ".state", "jobs", `${job.id}.json`))).toBe(true);
+    expect(ofJob(await core.listActivity({ projectId: "demo" }), job.id).map((entry) => entry.action)).toEqual(["job.succeeded", "job.started"]);
+    expect(ofJob(fileLines(), job.id).map((entry) => entry.action)).toEqual(["job.started", "job.succeeded"]);
+    expect(commitCount()).toBe(commits + 2);
+    expect(await core.getIntakeState("demo")).toEqual({ at: job.finishedAt, status: "succeeded", summary: job.summary });
   });
 
   it("still lists an intake run that created a work item", async () => {
@@ -594,23 +588,22 @@ describe("quiet jobs in the activity list", () => {
     expect(job.status).toBe("succeeded");
     expect(await core.listWorkItems("demo")).toHaveLength(1);
 
-    expect(ofJob(await core.listActivity({ hideQuiet: true }), job.id).map((entry) => entry.action)).toEqual(["job.succeeded", "job.started"]);
-    expect(ofJob(fileLines(), job.id).every((entry) => entry.quiet === undefined)).toBe(true);
+    expect(ofJob(await core.listActivity(), job.id).map((entry) => entry.action)).toEqual(["job.succeeded", "job.started"]);
   });
 
   it("still lists an intake run that left issues for people, or found no GitHub signal", async () => {
     openIssues = [{ number: 5, title: "Hard", body: "b", url: "https://github.com/acme/demo/issues/5", labels: ["human-needed"] }];
     const labelled = await waitForJob((await core.startJob({ projectId: "demo", type: "intake" }, owner)).id);
     expect(labelled.summary).toContain("1 issue left for people");
-    expect(ofJob(await core.listActivity({ hideQuiet: true }), labelled.id)).toHaveLength(2);
+    expect(ofJob(await core.listActivity(), labelled.id)).toHaveLength(2);
 
     await core.updateProject("demo", { signals: [] }, owner);
     const bare = await waitForJob((await core.startJob({ projectId: "demo", type: "intake" }, owner)).id);
     expect(bare.summary).toMatch(/no GitHub signal/);
-    expect(ofJob(await core.listActivity({ hideQuiet: true }), bare.id)).toHaveLength(2);
+    expect(ofJob(await core.listActivity(), bare.id)).toHaveLength(2);
   });
 
-  it("skips `offset` matching entries, newest first, after filtering", async () => {
+  it("skips `offset` matching entries, newest first", async () => {
     for (const title of ["one", "two", "three", "four"]) await core.createWorkItem("demo", { title, intent: "x" }, owner);
     const all = await core.listActivity();
     expect(all.length).toBeGreaterThanOrEqual(5);
@@ -618,11 +611,11 @@ describe("quiet jobs in the activity list", () => {
     expect(page).toHaveLength(2);
     expect(page).toEqual(all.slice(2, 4));
     expect(await core.listActivity({ offset: all.length })).toEqual([]);
+  });
 
-    // The offset counts only entries that pass the filters.
-    const quiet = await waitForJob((await core.startJob({ projectId: "demo", type: "intake" }, owner)).id);
-    expect(ofJob(await core.listActivity({ limit: 2 }), quiet.id)).toHaveLength(2);
-    expect(await core.listActivity({ hideQuiet: true, offset: 2, limit: 2 })).toEqual(all.slice(2, 4));
+  it("keeps no intake state for a project before its first finished run, and refuses an unknown project", async () => {
+    expect(await core.getIntakeState("demo")).toBeUndefined();
+    await expectCode(core.getIntakeState("nope"), "not_found");
   });
 });
 
@@ -3563,6 +3556,70 @@ describe("schedule", () => {
     expect((await startMinutes("beta")).map((m) => m % 60)).toEqual([offsets.beta, offsets.beta]);
   });
 
+  const jobFiles = (): number => fs.readdirSync(path.join(yardPath, ".state", "jobs")).filter((file) => file.endsWith(".json")).length;
+  const activityLines = (): number => fs.readFileSync(path.join(yardPath, "activity.jsonl"), "utf8").split("\n").filter(Boolean).length;
+  const nothing = "Checked acme/demo: 0 work items created, 0 issues left for people because of a label, 0 already known.";
+
+  /** Moves on to the project's next turn and waits until that run has ended and given back its slot. */
+  async function nextTurnEnded(everyMinutes: number): Promise<void> {
+    const offset = scheduleOffset("demo", everyMinutes);
+    do await minute();
+    while ((clock - START) / MINUTE % everyMinutes !== offset);
+    const at = new Date(clock).toISOString();
+    for (let i = 0; i < 400 && (await core.getIntakeState("demo"))?.at !== at; i++) await sleep(10);
+    expect((await core.getIntakeState("demo"))?.at).toBe(at);
+    await sleep(50);
+  }
+
+  it("leaves no job file, activity line or commit for ten scheduled runs that found nothing, and advances the intake state", async () => {
+    await makeProject();
+    await core.updateProject("demo", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
+    run = async () => ({ summary: nothing, foundNothing: true });
+    const before = { files: jobFiles(), lines: activityLines(), commits: commitCount() };
+    const times: string[] = [];
+    for (let turn = 0; turn < 10; turn++) {
+      await nextTurnEnded(5);
+      times.push((await core.getIntakeState("demo"))!.at);
+    }
+    expect({ files: jobFiles(), lines: activityLines(), commits: commitCount() }).toEqual(before);
+    expect(new Set(times).size).toBe(10);
+    expect([...times].sort()).toEqual(times);
+    expect(await core.getIntakeState("demo")).toEqual({ at: times.at(-1), status: "succeeded", summary: nothing });
+    expect(await core.listJobs()).toEqual([]);
+    expect(fs.existsSync(path.join(yardPath, ".state", "intake.json"))).toBe(true);
+    expect(execFileSync("git", ["status", "--porcelain"], { cwd: yardPath }).toString().trim()).toBe("");
+  });
+
+  it("records a scheduled run that created a work item, and one that failed, with a job file and both lines", async () => {
+    await makeProject();
+    await core.updateProject("demo", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
+    run = async (ctx) => {
+      await ctx.createWorkItem({ title: "From an issue", intent: "x" });
+      return { summary: "Checked acme/demo: 1 work item created, 0 issues left for people because of a label, 0 already known." };
+    };
+    await nextTurnEnded(5);
+    run = async () => {
+      throw new Error("GitHub could not be read");
+    };
+    await nextTurnEnded(5);
+
+    const [failed, created] = await scheduled("demo");
+    expect(created).toMatchObject({ status: "succeeded", startedBy: schedulerActor });
+    expect(await core.listWorkItems("demo")).toHaveLength(1);
+    expect(failed).toMatchObject({ status: "failed", error: "GitHub could not be read", startedBy: schedulerActor });
+    expect(await core.getIntakeState("demo")).toMatchObject({ status: "failed", summary: "GitHub could not be read" });
+    const activity = await core.listActivity({ projectId: "demo" });
+    for (const [job, end] of [[created!, "job.succeeded"], [failed!, "job.failed"]] as const) {
+      expect(fs.existsSync(path.join(yardPath, ".state", "jobs", `${job.id}.json`))).toBe(true);
+      const lines = activity.filter((entry) => entry.ref?.type === "job" && entry.ref.id === job.id);
+      expect(lines.map((entry) => entry.action)).toEqual([end, "job.started"]);
+      expect(lines[1]).toMatchObject({ actor: schedulerActor, at: job.createdAt });
+      expect(lines[1]!.detail).toContain("schedule.intake");
+    }
+    expect(lastCommit()).toContain(`job.failed demo/${failed!.id}`);
+    expect(execFileSync("git", ["status", "--porcelain"], { cwd: yardPath }).toString().trim()).toBe("");
+  });
+
   it("skips a turn while the project's intake is still running, and logs schedule.skipped", async () => {
     await makeProject();
     await core.updateProject("demo", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
@@ -3570,7 +3627,7 @@ describe("schedule", () => {
     const held = new Promise<void>((resolve) => (release = resolve));
     run = async () => {
       await held;
-      return { summary: "checked" };
+      return { summary: nothing, foundNothing: true };
     };
     const offset = scheduleOffset("demo", 5);
     for (let m = 1; m <= (offset === 0 ? 5 : offset); m++) await minute();
@@ -3589,11 +3646,16 @@ describe("schedule", () => {
     }
     expect(skipped).toMatchObject({ actor: schedulerActor, projectId: "demo", action: "schedule.skipped" });
     expect(skipped!.detail).toContain(first!.id);
-    expect((await core.listJobs({ projectId: "demo" })).filter((job) => job.type === "intake")).toHaveLength(1);
+    // While it runs, the run that will find nothing is listed as running and holds its slot.
+    const listed = (await core.listJobs({ projectId: "demo" })).filter((job) => job.type === "intake");
+    expect(listed).toMatchObject([{ id: first!.id, status: "running", startedBy: schedulerActor }]);
+    await expectCode(core.startJob({ projectId: "demo", type: "intake" }, owner), "conflict");
 
     release();
-    expect(await waitForJob(first!.id)).toMatchObject({ status: "succeeded", startedBy: schedulerActor });
-    expect((await core.listJobs({ projectId: "demo" })).filter((job) => job.type === "intake")).toHaveLength(1);
+    for (let i = 0; i < 400 && (await core.listJobs()).length > 0; i++) await sleep(10);
+    expect((await core.listJobs({ projectId: "demo" })).filter((job) => job.type === "intake")).toEqual([]);
+    await expectCode(core.getJob(first!.id), "not_found");
+    expect((await core.listActivity({ projectId: "demo" })).filter((entry) => entry.ref?.id === first!.id && entry.action.startsWith("job."))).toEqual([]);
   });
 
   it("never starts a job for a project without a schedule, or with its schedule off", async () => {

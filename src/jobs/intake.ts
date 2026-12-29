@@ -17,7 +17,7 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
     usesWorker: false,
     needsCheckout: false,
 
-    async run(ctx: JobContext): Promise<{ summary: string; quiet?: boolean }> {
+    async run(ctx: JobContext): Promise<{ summary: string; foundNothing?: true }> {
       // Pull requests the shipyard opened: were any merged or closed on GitHub, outside the shipyard?
       // Any text here (a recorded change or a read error) makes the run worth showing.
       let pullRequests = "";
@@ -130,10 +130,10 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
         ...notes,
       ].join(" ") + pullRequests;
       ctx.log(summary);
-      // Quiet: nothing created, no issue left for people, no pull request change, no error or note.
-      // The job is still logged in full; only the Activity page hides it by default.
-      const quiet = created === 0 && skippedForLabel === 0 && pullRequests === "" && notes.length === 0;
-      return quiet ? { summary, quiet: true } : { summary };
+      // Found nothing: nothing created, no issue left for people, no pull request change, no error or note.
+      // The core then leaves no record of a run the scheduler started.
+      const foundNothing = created === 0 && skippedForLabel === 0 && pullRequests === "" && notes.length === 0;
+      return foundNothing ? { summary, foundNothing: true } : { summary };
     },
   };
 }

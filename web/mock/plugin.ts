@@ -1281,6 +1281,15 @@ function createApi(state: MockState, options: { now?: string; signedIn?: boolean
       return [200, { project: p }];
     }
 
+    // shortcut: the latest finished intake job stands in for `.state/intake.json`.
+    if (a === "projects" && b && c === "intake-state" && !d && method === "GET") {
+      project(b);
+      const last = state.jobs
+        .filter((j) => j.projectId === b && j.type === "intake" && j.finishedAt)
+        .sort((x, y) => y.finishedAt!.localeCompare(x.finishedAt!))[0];
+      return [200, { intakeState: last ? { at: last.finishedAt, status: last.status, summary: last.summary ?? last.error } : null }];
+    }
+
     // Tracked files in no area. The checkouts are invented: paperboat has a few, lantern more than the limit.
     if (a === "projects" && b && c === "unmapped-files" && !d && method === "GET") {
       const p = project(b);
@@ -1784,21 +1793,7 @@ function createApi(state: MockState, options: { now?: string; signedIn?: boolean
       const projectId = q.get("projectId");
       const limit = Number(q.get("limit")) || 50;
       const offset = Math.max(0, Math.floor(Number(q.get("offset")) || 0));
-      const hideQuiet = q.get("hideQuiet") === "true";
-      // As in the core: a quiet job hides its start line and its quiet success line.
-      const quietJobs = new Set(
-        state.activity.filter((x) => x.quiet && x.action === "job.succeeded" && x.ref?.type === "job").map((x) => x.ref!.id),
-      );
-      const matching = state.activity.filter(
-        (x) =>
-          (!projectId || x.projectId === projectId) &&
-          !(
-            hideQuiet &&
-            x.ref?.type === "job" &&
-            quietJobs.has(x.ref.id) &&
-            (x.action === "job.started" || x.action === "job.succeeded")
-          ),
-      );
+      const matching = state.activity.filter((x) => !projectId || x.projectId === projectId);
       return [200, { activity: matching.slice(offset, offset + limit) }];
     }
 

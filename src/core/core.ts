@@ -151,6 +151,7 @@ import {
   specQuestions,
   type Activity,
   type ActivityFilter,
+  type IntakeState,
   type Actor,
   type AddGuideInput,
   type AreaChange,
@@ -390,6 +391,10 @@ export class Core implements ShipyardCore {
   private readonly handlers: Map<string, JobHandler>;
   private readonly now: () => Date;
   private readonly active = new Map<string, { job: Job; controller: AbortController }>();
+  /** The `job.started` line of each running job whose record waits for its end (`deferRecord`), by job id. */
+  private readonly heldStarts = new Map<string, Activity>();
+  /** Jobs that ended leaving no record: their file is gone and must not be written again. */
+  private readonly unrecorded = new Set<string>();
   /** Each scheduled job's run, from `schedule` until it has ended. `shutdown` waits for them. */
   private readonly running = new Set<Promise<void>>();
   /** The running chat turn of each project, by project id: one at a time, as each continues the same session. */
@@ -454,6 +459,19 @@ export class Core implements ShipyardCore {
     if (interrupted.length > 0) {
       await this.yard.exclusive(async () => {
         for (const job of interrupted) {
+          if (job.type === "intake" && job.startedBy.kind === "system" && job.startedBy.id === SCHEDULER_ACTOR.id) {
+            // A scheduled intake holds back its start line until it ends; the restart ended it.
+            const start: Activity = clean({
+              at: job.createdAt,
+              actor: job.startedBy,
+              projectId: job.projectId,
+              action: "job.started",
+              subject: job.id,
+              ref: { type: "job" as const, id: job.id },
+              detail: "intake, no cost, started by the schedule",
+            });
+            this.yard.appendLine(JSON.stringify(start), "activity.jsonl");
+          }
           this.record({
             actor: { kind: "system", id: "shipyard", via: "job", jobId: job.id },
             projectId: job.projectId,
@@ -619,8 +637,10 @@ export class Core implements ShipyardCore {
           return undefined;
         }
         const checked = this.checkJobInput({ projectId, type: "intake" });
+        // Its record is held back: a run that finds nothing leaves none.
         const job = await this.createJob(checked.project, checked.input, SCHEDULER_ACTOR, {
           detail: `started by the schedule (schedule.intake, every ${everyMinutes} minutes)`,
+          deferRecord: true,
         });
         return { job, project: checked.project, handler: checked.handler };
       });
@@ -6190,7 +6210,7 @@ export class Core implements ShipyardCore {
     project: Project,
     input: CheckedJobInput,
     actor: Actor,
-    options: { after?: string; manual?: boolean; detail?: string } = {},
+    options: { after?: string; manual?: boolean; detail?: string; deferRecord?: boolean } = {},
   ): Promise<Job> {
     // A chained task takes over the slot of the job that just ended (`after`).
     this.assertProjectFree(project.id, input, options.after);
@@ -6220,17 +6240,23 @@ export class Core implements ShipyardCore {
     };
     this.saveJob(created);
     this.active.set(created.id, { job: created, controller: new AbortController() });
+    const start: Omit<Activity, "at"> = {
+      actor,
+      projectId: project.id,
+      action: "job.started",
+      subject: created.id,
+      ref: { type: "job", id: created.id },
+      detail:
+        (created.budgetUsd > 0 ? `${created.type}, budget $${created.budgetUsd}` : `${created.type}, no cost`) +
+        (options.detail ? `, ${options.detail}` : ""),
+    };
+    if (options.deferRecord) {
+      // finishJob writes this line, or drops it with the job file when the run found nothing.
+      this.heldStarts.set(created.id, clean({ at: this.iso(), ...start }));
+      return created;
+    }
     try {
-      this.record({
-        actor,
-        projectId: project.id,
-        action: "job.started",
-        subject: created.id,
-        ref: { type: "job", id: created.id },
-        detail:
-          (created.budgetUsd > 0 ? `${created.type}, budget $${created.budgetUsd}` : `${created.type}, no cost`) +
-          (options.detail ? `, ${options.detail}` : ""),
-      });
+      this.record(start);
       await this.yard.commit(`job.started ${project.id}/${created.id} by ${describe(actor)}`);
     } catch (error) {
       // Nothing will run this job, so it must not keep the project's slot.
@@ -6343,6 +6369,7 @@ export class Core implements ShipyardCore {
       this.saveJob(job);
       running.controller.abort();
       // The slot stays taken until the handler has actually returned; runJob frees it.
+      this.writeHeldStart(job.id);
       this.record({ actor, projectId: job.projectId, action: "job.cancelled", subject: job.id, ref: { type: "job", id: job.id } });
       await this.yard.commit(`job.cancelled ${job.projectId}/${job.id} by ${describe(actor)}`);
       return structuredClone(job);
@@ -6386,18 +6413,7 @@ export class Core implements ShipyardCore {
         // A damaged line must not hide the rest of the log.
       }
     }
-    let filtered = filter.projectId ? all.filter((entry) => entry.projectId === filter.projectId) : all;
-    if (filter.hideQuiet) {
-      // A quiet job hides both its lines: the start and the quiet success.
-      const quietJobs = new Set<string>();
-      for (const entry of filtered) {
-        if (entry.quiet === true && entry.action === "job.succeeded" && entry.ref?.type === "job") quietJobs.add(entry.ref.id);
-      }
-      filtered = filtered.filter((entry) => {
-        if (entry.ref?.type !== "job" || !quietJobs.has(entry.ref.id)) return true;
-        return entry.action !== "job.started" && entry.action !== "job.succeeded";
-      });
-    }
+    const filtered = filter.projectId ? all.filter((entry) => entry.projectId === filter.projectId) : all;
     return filtered.reverse().slice(offset, offset + limit);
   }
 
@@ -7255,11 +7271,11 @@ export class Core implements ShipyardCore {
         ...(guides.length > 0 ? { guides } : {}),
       };
 
-      let outcome: { status: JobStatus; summary?: string; error?: string; quiet?: boolean };
+      let outcome: { status: JobStatus; summary?: string; error?: string; foundNothing?: true };
       let failure: unknown;
       try {
-        const { summary, quiet } = await handler.run(ctx);
-        outcome = { status: "succeeded", summary, ...(quiet === true ? { quiet: true } : {}) };
+        const { summary, foundNothing } = await handler.run(ctx);
+        outcome = { status: "succeeded", summary, ...(foundNothing === true ? { foundNothing } : {}) };
       } catch (error) {
         failure = error;
         outcome = { status: isBudgetStop(error) ? "stopped-budget" : "failed", error: errorText(error) };
@@ -7321,10 +7337,12 @@ export class Core implements ShipyardCore {
       }
     } finally {
       try {
-        this.saveJob(job);
+        // A job that ended leaving no record stays without a file.
+        if (!this.unrecorded.delete(job.id)) this.saveJob(job);
       } catch (error) {
         console.warn(`shipyard: could not save job ${job.id}: ${errorText(error)}`);
       }
+      this.heldStarts.delete(job.id);
       this.active.delete(job.id);
       for (const dir of staged) fs.rmSync(dir, { recursive: true, force: true });
       this.pruneTranscripts(job.projectId);
@@ -7382,27 +7400,73 @@ export class Core implements ShipyardCore {
     }
   }
 
-  private async finishJob(job: Job, status: JobStatus, result: { summary?: string; error?: string; quiet?: boolean }): Promise<void> {
+  private async finishJob(job: Job, status: JobStatus, result: { summary?: string; error?: string; foundNothing?: true }): Promise<void> {
     await this.yard.exclusive(async () => {
       if (TERMINAL.includes(job.status)) return; // cancelled while it ran
-      // Log and commit first, so a caller that sees the final status also sees the record.
-      this.record({
-        actor: { kind: "system", id: job.type, via: "job", jobId: job.id },
-        projectId: job.projectId,
-        action: `job.${status}`,
-        subject: job.id,
-        ref: { type: "job", id: job.id },
-        detail: result.summary ?? result.error,
-        // Only a successful job can be quiet: a failure is always worth showing.
-        ...(status === "succeeded" && result.quiet === true ? { quiet: true } : {}),
-      });
-      await this.yard.commit(`job.${status} ${job.projectId}/${job.id}`);
+      const leaveNoRecord = this.heldStarts.has(job.id) && status === "succeeded" && result.foundNothing === true;
+      if (leaveNoRecord) {
+        // A deferred run that found nothing: no job file, no activity line, no commit.
+        this.heldStarts.delete(job.id);
+        this.unrecorded.add(job.id);
+        this.yard.remove(".state", "jobs", `${job.id}.json`);
+      } else {
+        // Log and commit first, so a caller that sees the final status also sees the record.
+        this.writeHeldStart(job.id);
+        this.record({
+          actor: { kind: "system", id: job.type, via: "job", jobId: job.id },
+          projectId: job.projectId,
+          action: `job.${status}`,
+          subject: job.id,
+          ref: { type: "job", id: job.id },
+          detail: result.summary ?? result.error,
+        });
+        await this.yard.commit(`job.${status} ${job.projectId}/${job.id}`);
+      }
       job.status = status;
       job.finishedAt = this.iso();
       if (result.summary !== undefined) job.summary = result.summary;
       if (result.error !== undefined) job.error = result.error;
-      this.saveJob(job);
+      if (!leaveNoRecord) this.saveJob(job);
+      if (job.type === "intake") this.saveIntakeState(job.projectId, clean({ at: job.finishedAt, status, summary: result.summary ?? result.error }));
     });
+  }
+
+  /** Appends the held-back `job.started` line of a deferred job, if it still has one. The caller commits. */
+  private writeHeldStart(jobId: string): void {
+    const start = this.heldStarts.get(jobId);
+    if (!start) return;
+    this.heldStarts.delete(jobId);
+    this.yard.appendLine(JSON.stringify(start), "activity.jsonl");
+  }
+
+  // ----------------------------------------------------------- intake state
+  //
+  // When each project's issues were last read, and with what result: `.state/intake.json`, keyed
+  // by project id. Runtime state, never committed; written for every finished intake run.
+
+  private readIntakeStates(): Record<string, IntakeState> {
+    if (!this.yard.exists(".state", "intake.json")) return {};
+    try {
+      return this.yard.readJson<Record<string, IntakeState>>(".state", "intake.json");
+    } catch {
+      return {}; // a damaged file is replaced by the next run
+    }
+  }
+
+  /** Call only while holding the yard's lock. Never throws: the run's own record matters more. */
+  private saveIntakeState(projectId: string, state: IntakeState): void {
+    try {
+      this.yard.writeJson({ ...this.readIntakeStates(), [projectId]: state }, ".state", "intake.json");
+    } catch (error) {
+      console.warn(`shipyard: could not save the intake state of ${projectId}: ${errorText(error)}`);
+    }
+  }
+
+  /** When the project's issues were last read, and with what result. Undefined before the first finished run. */
+  async getIntakeState(projectId: string): Promise<IntakeState | undefined> {
+    const project = this.loadProject(projectId);
+    const state = this.readIntakeStates()[project.id];
+    return state ? { ...state } : undefined;
   }
 
   private saveJob(job: Job): void {

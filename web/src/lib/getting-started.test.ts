@@ -54,6 +54,10 @@ describe("gettingStartedSteps", () => {
     expect(states({ project: project(github), jobs: [job("intake", "running")] }).issues).toBe("running");
     expect(states({ project: project(github), jobs: [job("intake", "succeeded", "2026-12-01T00:00:00Z")] }).issues).toBe("done");
     expect(states({ project: project({ ...github, schedule: { intake: { enabled: true, everyMinutes: 5 } } }) }).issues).toBe("done");
+    // Scheduled runs that found nothing leave no job record, only the intake state.
+    expect(states({ project: project(github), intakeState: { at: "2026-12-01T00:00:00Z", status: "succeeded" } }).issues).toBe("done");
+    expect(states({ project: project(github), intakeState: { at: "2026-12-01T00:00:00Z", status: "failed", summary: "no access" } }).issues).toBe("todo");
+    expect(states({ project: project(github), intakeState: null }).issues).toBe("todo");
   });
 
   it("the checks step stays open until the project has a check command", () => {

@@ -1,5 +1,6 @@
 import type {
   Activity,
+  IntakeState,
   Actor,
   AddGuideInput,
   AreaChange,
@@ -422,6 +423,9 @@ export const api = {
   retireMemoryEntry: (projectId: string, kind: MemoryKind, entryId: string, input: { reason: string }) =>
     request<void>("DELETE", `/api/projects/${enc(projectId)}/memory/${enc(kind)}/${enc(entryId)}`, input),
 
+  /** When the project's issues were last read, and with what result; null before the first read. */
+  getIntakeState: (projectId: string) =>
+    request<{ intakeState: IntakeState | null }>("GET", `/api/projects/${enc(projectId)}/intake-state`).then((r) => r.intakeState),
   listChat: (projectId: string) =>
     request<{ turns: ChatTurn[] }>("GET", `/api/projects/${enc(projectId)}/chat`).then((r) => r.turns),
   sendChat: streamChat,
@@ -450,15 +454,14 @@ export const api = {
       (r) => r.transcript,
     ),
 
-  /** `hideQuiet` leaves out jobs that found nothing; `offset` skips that many matching entries, newest first. */
-  listActivity: (filter: { projectId?: string; limit?: number; offset?: number; hideQuiet?: boolean } = {}) =>
+  /** `offset` skips that many matching entries, newest first. */
+  listActivity: (filter: { projectId?: string; limit?: number; offset?: number } = {}) =>
     request<{ activity: Activity[] }>(
       "GET",
       `/api/activity${query({
         projectId: filter.projectId,
         limit: filter.limit,
         offset: filter.offset || undefined,
-        hideQuiet: filter.hideQuiet ? "true" : undefined,
       })}`,
     ).then((r) => r.activity),
 
