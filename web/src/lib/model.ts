@@ -4,7 +4,6 @@ import type {
   ChangeTask,
   ChatTurn,
   GuideRole,
-  Job,
   JobStatus,
   JobType,
   KnowledgeKind,
@@ -22,6 +21,7 @@ import type {
   WorkStatus,
 } from "../../../src/core/types";
 import type { ReasonRowCode } from "../../../src/server/metrics";
+import type { ListedJob } from "../api";
 
 // Kept as local lists (the contract file is imported for types only). The
 // `satisfies` checks fail the build if the contract gains or loses a kind.
@@ -371,8 +371,8 @@ export function isJobActive(status: JobStatus): boolean {
 }
 
 /** The job of this type that finished last, whatever its outcome, or undefined when none has finished. */
-export function latestFinishedJob(jobs: readonly Job[], type: JobType): Job | undefined {
-  let latest: Job | undefined;
+export function latestFinishedJob(jobs: readonly ListedJob[], type: JobType): ListedJob | undefined {
+  let latest: ListedJob | undefined;
   for (const j of jobs) {
     if (j.type !== type || isJobActive(j.status) || !j.finishedAt) continue;
     if (!latest || j.finishedAt > latest.finishedAt!) latest = j;
@@ -381,7 +381,7 @@ export function latestFinishedJob(jobs: readonly Job[], type: JobType): Job | un
 }
 
 /** When issues were last read: the finish time of the latest intake job that succeeded. */
-export function issuesLastReadAt(jobs: readonly Job[]): string | undefined {
+export function issuesLastReadAt(jobs: readonly ListedJob[]): string | undefined {
   return latestFinishedJob(
     jobs.filter((j) => j.status === "succeeded"),
     "intake",
@@ -493,7 +493,7 @@ export const TIER_REASON_LABELS: Record<ReasonRowCode, string> = {
  * the core rounds spend. Only jobs and turns are added up: a change's spentUsd is already the sum of
  * its jobs, and a turn from before turns were kept is a chat job, counted once.
  */
-export function totalSpentUsd(jobs: readonly Job[], chat: readonly ChatTurn[] = []): number {
+export function totalSpentUsd(jobs: readonly ListedJob[], chat: readonly ChatTurn[] = []): number {
   const jobIds = new Set(jobs.map((job) => job.id));
   const costs = [...jobs, ...chat.filter((turn) => !jobIds.has(turn.id))].map((one) => one.spentUsd);
   return Math.round(costs.reduce((sum, usd) => sum + usd, 0) * 1e6) / 1e6;
@@ -503,7 +503,7 @@ export function totalSpentUsd(jobs: readonly Job[], chat: readonly ChatTurn[] = 
  * One line on the skills some jobs' agents loaded, as a union of their names. Undefined when none
  * was offered; "not recorded" when a job was recorded before loading was kept and none shows as loaded.
  */
-export function skillsUsedLine(jobs: readonly Job[]): string | undefined {
+export function skillsUsedLine(jobs: readonly ListedJob[]): string | undefined {
   const records = jobs.flatMap((job) => job.skills ?? []);
   if (records.length === 0) return undefined;
   const used = [...new Set(records.filter((record) => record.loaded === true).map((record) => record.name))];

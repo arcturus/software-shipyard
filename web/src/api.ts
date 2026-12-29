@@ -47,6 +47,9 @@ import type {
 import type { MetricsDays, ProjectMetrics } from "../../src/server/metrics";
 import type { SetupReport } from "../../src/server/setup";
 
+/** A job as the job list sends it: without its log, which only `getJob` returns. */
+export type ListedJob = Omit<Job, "log">;
+
 const TOKEN_KEY = "shipyard.ownerToken";
 export const UNAUTHORIZED_EVENT = "shipyard:unauthorized";
 
@@ -425,7 +428,7 @@ export const api = {
   cancelChat: (projectId: string) =>
     request<{ turn: ChatTurn }>("POST", `/api/projects/${enc(projectId)}/chat/cancel`).then((r) => r.turn),
   listJobs: (projectId?: string) =>
-    request<{ jobs: Job[] }>("GET", `/api/jobs${query({ projectId })}`).then((r) => r.jobs),
+    request<{ jobs: ListedJob[] }>("GET", `/api/jobs${query({ projectId })}`).then((r) => r.jobs),
   startJob: (projectId: string, input: { type: JobType; budgetUsd?: number; params?: Record<string, unknown> }) =>
     request<{ job: Job }>("POST", `/api/projects/${enc(projectId)}/jobs`, input).then((r) => r.job),
   /** The job with a summary of each item it proposed, in the order it proposed them. */

@@ -359,7 +359,8 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
         run(async () => {
           if (projectId !== undefined) assertVisible(projectId);
           const jobs = await core.listJobs(projectId !== undefined ? { projectId } : undefined);
-          return { jobs: jobs.filter((job) => canSee(job.projectId)) };
+          // The list leaves out each job's log; get_job has it.
+          return { jobs: jobs.filter((job) => canSee(job.projectId)).map(({ log, ...job }) => job) };
         }),
     );
 

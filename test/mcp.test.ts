@@ -235,6 +235,17 @@ describe("management tools", () => {
     expect((await callTool(client, "list_jobs", { projectId: "shipyard" })).data.jobs).toHaveLength(1);
   });
 
+  it("lists jobs without their logs; get_job keeps the log", async () => {
+    const client = await connect(MANAGER_TOKEN);
+    const job = core.jobs.find((j) => j.id === "job-demo")!;
+    job.log = [{ at: job.createdAt, message: "mapped 3 files" }];
+    const { log, ...rest } = job;
+    const listed = (await callTool(client, "list_jobs", { projectId: "demo" })).data.jobs[0];
+    expect(listed).not.toHaveProperty("log");
+    expect(listed).toEqual(rest);
+    expect((await callTool(client, "get_job", { jobId: "job-demo" })).data.job.log).toEqual(log);
+  });
+
   it("lists the queue with whether this agent may decide each item", async () => {
     const client = await connect(MANAGER_TOKEN);
     const list = await callTool(client, "list_queue", { projectId: "demo", status: "pending" });

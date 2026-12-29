@@ -46,6 +46,8 @@ export class Yard {
   private pushTimer: NodeJS.Timeout | undefined;
   private pushing = false;
   private pushAgain = false;
+  /** Parsed copies of yard files, kept while a file's size and mtime are unchanged. */
+  private kept = new Map<string, { size: number; mtimeMs: number; value: unknown }>();
 
   constructor(public readonly root: string) {}
 
@@ -148,7 +150,7 @@ export class Yard {
   }
 
   readYaml<T>(...parts: string[]): T {
-    return parse(fs.readFileSync(this.path(...parts), "utf8")) as T;
+    return this.readParsed(this.path(...parts), (text) => parse(text) as T);
   }
 
   writeYaml(value: unknown, ...parts: string[]): void {
@@ -157,7 +159,7 @@ export class Yard {
 
   readDoc<M>(...parts: string[]): Doc<M> {
     const file = this.path(...parts);
-    return parseDoc<M>(fs.readFileSync(file, "utf8"), file);
+    return this.readParsed(file, (text) => parseDoc<M>(text, file));
   }
 
   writeDoc(meta: Record<string, unknown>, body: string, ...parts: string[]): void {
@@ -165,7 +167,7 @@ export class Yard {
   }
 
   readJson<T>(...parts: string[]): T {
-    return JSON.parse(fs.readFileSync(this.path(...parts), "utf8")) as T;
+    return this.readParsed(this.path(...parts), (text) => JSON.parse(text) as T);
   }
 
   writeJson(value: unknown, ...parts: string[]): void {
@@ -183,7 +185,9 @@ export class Yard {
 
   /** Deletes a file. Git keeps its history. */
   remove(...parts: string[]): void {
-    fs.rmSync(this.path(...parts), { force: true });
+    const file = this.path(...parts);
+    fs.rmSync(file, { force: true });
+    this.kept.delete(file);
   }
 
   appendLine(line: string, ...parts: string[]): void {
@@ -208,6 +212,21 @@ export class Yard {
     const temp = `${file}.tmp-${process.pid}`;
     fs.writeFileSync(temp, text);
     fs.renameSync(temp, file);
+    this.kept.delete(file);
+  }
+
+  /**
+   * Parses a file once and reuses the result while its size and mtime stay the same, so files changed
+   * outside the yard (by hand, by `git pull`) are read again. Callers get their own copy.
+   */
+  private readParsed<T>(file: string, parseText: (text: string) => T): T {
+    const { size, mtimeMs } = fs.statSync(file);
+    const hit = this.kept.get(file);
+    if (hit && hit.size === size && hit.mtimeMs === mtimeMs) return structuredClone(hit.value) as T;
+    this.kept.delete(file);
+    const value = parseText(fs.readFileSync(file, "utf8"));
+    this.kept.set(file, { size, mtimeMs, value });
+    return structuredClone(value);
   }
 }
 

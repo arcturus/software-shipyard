@@ -1,8 +1,8 @@
 import { Button, Checkbox } from "@mantine/core";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import type { Job, JobType, Project } from "../../../src/core/types";
-import { api } from "../api";
+import type { JobType, Project } from "../../../src/core/types";
+import { api, type ListedJob } from "../api";
 import { STEP_STATE_LABEL, type GettingStartedStep, type StepState } from "../lib/getting-started";
 import { AUTOMATION_DOCS_URL, LEVEL_HELP } from "../lib/automation";
 import { formatUsd, isJobActive } from "../lib/model";
@@ -115,7 +115,7 @@ export const MAP_PASS_DEFAULT_BUDGET = "3";
  * One line per map pass whose policy pass is still to start by itself, and per policy pass that
  * started by itself and still runs. Nothing when there is none.
  */
-export function PolicyChainNotes({ projectId, jobs }: { projectId: string; jobs: Job[] }) {
+export function PolicyChainNotes({ projectId, jobs }: { projectId: string; jobs: ListedJob[] }) {
   const base = `/projects/${projectId}/jobs`;
   const byId = new Map(jobs.map((job) => [job.id, job]));
   const lines = jobs.flatMap((job) => {
@@ -174,9 +174,9 @@ export function GettingStarted({
   /** Confirmed code areas: the policy pass needs at least one. */
   areaCount: number;
   steps: GettingStartedStep[];
-  activeJobs: Job[];
+  activeJobs: ListedJob[];
   /** What stops a project-wide job of this type from starting now, if anything. */
-  blockerOf: (type: JobType) => Job | undefined;
+  blockerOf: (type: JobType) => ListedJob | undefined;
   onStarted: () => void;
   onHide: () => Promise<void>;
 }) {
