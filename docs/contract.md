@@ -258,7 +258,7 @@ Work item ids: `w-<yyyymmdd>-<6 random base36>`.
 
 ### Core
 
-- **`updateProject`**: a `human` via `web` only. Validates like creation (`repo.path` absolute). Logs `project.updated` with the changed field names in `detail`.
+- **`updateProject`**: a `human` via `web` only. Validates like creation (`repo.path` absolute). Logs `project.updated` with the changed field names in `detail`, and `project.trusted-authors-changed` when a github signal's `trustedAuthors` changed (see "Automation: trusted GitHub authors").
 - **Access mode.** With `mode.access: "observe"` agents never write to the project, whatever the tiers say. Tiers take effect only in `act` mode. Changing a tier while in observe mode is allowed and normal.
 - **`spec` items** are always tier 3 (`OWNER_ONLY_KINDS`). Their payload must be a valid `SpecPayload` whose `workItemId` exists (`invalid` otherwise). Proposing one sets the work item to `spec-review` and its `specItemId`. Accepting writes `spec.md` (using edited body/payload if given) and sets the work item to `ready`. Rejecting sets it back to `new`. A spec for a `dropped` or already `ready` (or later) work item is `conflict`.
 - **Work items.** `createWorkItem`: a human via web or an agent via MCP (and jobs through the context). For a `github-issue` source, a second work item for the same `repo` and `number` is a `conflict`. `dropWorkItem`: owner in web only, needs a reason, not allowed when `done`; a pending spec item for it is rejected automatically with the note "work item dropped". `restoreWorkItem`: owner in web only, only for a `dropped` item (otherwise `conflict`, with the reason). The status comes from what the drop left: a spec item rejected with the note "work item dropped" goes back to `pending` (its decision removed; questions, answers and assumptions as they were) and the item to `spec-review`; otherwise an existing `spec.md` gives `ready`; otherwise `new`. `dropReason` is removed; the reason stays in the `work.dropped` line. A discarded change stays discarded (`change.yaml` keeps `next: null`, its pull request stays closed). Restoring starts no job, puts back no waiting automatic start, accepts no spec automatically and calls nothing on GitHub; it writes one `work.restored` line (detail: `dropped -> <status>`) and one commit `work.restored <project>/<id> by <owner>`. `restorePreview` (owner only, reads only) returns `RestorePreview`: the target `status`, `pendingSpec`, the discarded change's `prUrl`, and for an issue work item `issueState` (`open`, `closed`, or `unknown` when the issue could not be read or there is no issue source). The issue is never reopened. Activity: `work.created`, `work.status` (detail: old -> new), `work.dropped`, `work.restored`, `work.reshaped`, with `ref: { type: "work", id }`.
@@ -583,6 +583,26 @@ This overrides anything above that disagrees, in particular "only the owner acce
 - **Project page**: the state of the three automatic steps.
 - **Work item page**: "Spec accepted automatically" with the time and the setting.
 - **Review item**: a spec that waited although the switch was on shows the one-line reason.
+
+## Automation: trusted GitHub authors
+
+This overrides anything above that disagrees. It limits which GitHub issues may start work by themselves; intake itself is unchanged. Type: `Signal.trustedAuthors`.
+
+### Contract
+
+- `Signal.trustedAuthors?: string[]`, on a `github` signal only (`invalid` on any other kind). `checkSignals` trims each name, strips one leading `@`, makes it lower-case and drops duplicates; a name not in GitHub's username format (1 to 39 letters, digits or single dashes, not starting or ending with a dash) is `invalid`. Absent: every author is trusted and nothing is written to `project.yaml`. An empty list trusts nobody.
+- Only a `human` via `web` sets it: `updateProject` is owner-only, and `createProject` refuses with `forbidden` any signal carrying `trustedAuthors` from anyone else (so an agent registering a project over MCP cannot set it). No MCP tool changes it.
+- A change to the list (also when a project is registered with one) logs `project.trusted-authors-changed` (subject the project, detail `owner/repo: @a, @b`, or `everyone is trusted` when removed) in the same commit as the project change.
+
+### Rules (core)
+
+- A work item is trusted unless it comes from a GitHub issue (`source.type: "github-issue"`) and the github signal whose `ref` matches its `source.repo` (ignoring case) has `trustedAuthors`. Then it is trusted only when `source.author` is present, is not `ghost`, and is on the list, compared without case. Hand-made items are always trusted.
+- **Shape on arrival.** With `shapeOnArrival` on, an untrusted new work item gets no shape job and no waiting start. It stays `new`, and `automation.skipped` is logged with detail `shape was not started (Shape on arrival): not shaped automatically: @x is not a trusted author` (or `the issue's author is unknown, ...` when there is no author). The owner can still shape it by hand.
+- **Automatic acceptance.** `acceptTier1Specs` never accepts a spec of an untrusted work item, even one the owner shaped by hand; `autoAcceptSkipped` reads `Not accepted automatically: @x is not a trusted author; its specs wait for the owner.`
+
+### Web
+
+- **Edit project**: a "Trusted authors" field on each GitHub signal (comma-separated usernames; empty means no list). With "Shape new work items as they arrive" on, a warning names each GitHub signal without a list whose repository GitHub's public API reports as public (read by the browser, without a token).
 
 ## Several jobs at a time
 

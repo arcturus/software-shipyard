@@ -59,6 +59,20 @@ Only the owner, in the web app: on the registration form, or later under **Edit 
 1. **Nothing runs by itself on a new project until you choose a level.** A project registered with **By hand** waits for a click at every step. It is not stuck.
 2. **Tier 1 automation does nothing until tiers are accepted.** On a project with no confirmed code areas, every file is in no area, so every change counts as tier 3. An accepted area starts at tier 0. Until you map the project and accept a tier 1 for some areas, **Accept specs that stay in tier 1 areas** accepts nothing.
 
+## Trusted authors, for public repositories
+
+On a public repository anyone can open an issue. With **Shape new work items as they arrive** on, each of those issues would start a shaping job at your cost and put a stranger's text in front of an agent. With **Accept specs that stay in tier 1 areas** and **Build when a spec is accepted** also on, a stranger's issue could go all the way to a merged change.
+
+Under **Edit project**, in **Signals**, each GitHub signal has a **Trusted authors** field: GitHub usernames, separated by commas. Case does not matter and a leading `@` is dropped. Only you, in the web app, can change it; each change is logged and committed in the yard. When the list is set:
+
+- Every open issue still becomes a work item, so you see everything.
+- An issue whose author is on the list is shaped on arrival as before.
+- An issue from anyone else, or with no known author (a deleted account shows as `ghost`), stays `new`. The activity log says "not shaped automatically: @someone is not a trusted author". You can shape it by hand.
+- A spec for such an issue is never accepted automatically, even when you shaped it by hand and every area it names is at tier 1. The review item says why. Accepting it is your decision.
+- Work items you or an agent create by hand are not affected.
+
+With the field empty, every author is trusted, as before. When shaping on arrival is on, no list is set and GitHub reports the repository as public, Edit project shows a warning.
+
 ## Issues that were already open
 
 The first time the shipyard reads a project's GitHub issues, every open issue becomes a work item. These are not shaped by themselves, whatever the level, so turning on Assisted on a project with a long backlog does not start one job per old issue. **Shape new work items as they arrive** applies to work items created after that first read. If the first read found no issues, the next read that finds some counts as the first.

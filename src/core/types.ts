@@ -44,6 +44,11 @@ export interface Signal {
    * never become work items. Default when absent: ["human-needed"].
    */
   excludeLabels?: string[];
+  /**
+   * github only, owner only: lower-case GitHub logins whose issues may start work by themselves
+   * (`shapeOnArrival`, `acceptTier1Specs`). Absent: every author is trusted.
+   */
+  trustedAuthors?: string[];
 }
 
 export const DEFAULT_EXCLUDE_LABELS = ["human-needed"];

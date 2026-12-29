@@ -697,13 +697,31 @@ export function checkSignals(signals: unknown): Signal[] {
     if (labels !== undefined && (!Array.isArray(labels) || !labels.every((label) => typeof label === "string"))) {
       throw new ShipyardError("invalid", "A signal's excludeLabels must be a list of text.");
     }
+    if (signal.trustedAuthors !== undefined && signal.kind !== "github") {
+      throw new ShipyardError("invalid", "Only a github signal can have trustedAuthors.");
+    }
     return clean({
       kind: signal.kind as Signal["kind"],
       ref: signal.ref.trim(),
       note: isText(signal.note) ? signal.note.trim() : undefined,
       excludeLabels: labels?.map((label) => label.trim()).filter(Boolean),
+      trustedAuthors: signal.trustedAuthors === undefined ? undefined : checkTrustedAuthors(signal.trustedAuthors),
     });
   });
+}
+
+/** GitHub's username format: 1 to 39 letters, digits or single dashes, not starting or ending with a dash. */
+const GITHUB_LOGIN = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$/;
+
+/** A github signal's `trustedAuthors`: trimmed, without `@`, lower-case, without duplicates. */
+function checkTrustedAuthors(authors: unknown): string[] {
+  if (!Array.isArray(authors)) throw new ShipyardError("invalid", "A signal's trustedAuthors must be a list of GitHub usernames.");
+  const logins = authors.map((author) => {
+    const login = typeof author === "string" ? author.trim().replace(/^@/, "").toLowerCase() : "";
+    if (!GITHUB_LOGIN.test(login)) throw new ShipyardError("invalid", `"${String(author)}" is not a GitHub username.`);
+    return login;
+  });
+  return [...new Set(logins)];
 }
 
 export function checkMode(mode: { storage?: unknown; access?: unknown }): Project["mode"] {

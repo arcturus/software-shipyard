@@ -234,6 +234,7 @@ import {
   type SettleAssumptionInput,
   type SettleQuestionInput,
   type ShipyardSettings,
+  type Signal,
   type ShipyardCore,
   type SkippedImage,
   type SkillRole,
@@ -721,6 +722,9 @@ export class Core implements ShipyardCore {
     if (input.build !== undefined && !isOwnerOnWeb) {
       throw new ShipyardError("forbidden", "Only the owner can set setup and check commands, in the web app.");
     }
+    if (signals.some((signal) => signal.trustedAuthors !== undefined) && !isOwnerOnWeb) {
+      throw new ShipyardError("forbidden", "Only the owner can choose trusted authors, in the web app.");
+    }
     const build = input.build !== undefined ? checkBuild(input.build) : undefined;
     const automation = input.automation !== undefined ? checkAutomation(input.automation) : undefined;
     const mode = checkMode({
@@ -770,6 +774,7 @@ export class Core implements ShipyardCore {
         ref: { type: "project", id: project.id },
         detail: project.name,
       });
+      this.recordTrustedAuthors(project.id, [], signals, actor);
       await this.yard.commit(`project.created ${project.id} by ${describe(actor)}`);
       return project;
     });
@@ -858,6 +863,7 @@ export class Core implements ShipyardCore {
         ref: { type: "project", id: projectId },
         detail: changed.join(", "),
       });
+      this.recordTrustedAuthors(projectId, JSON.parse(before).signals, project.signals, actor);
       await this.yard.commit(`project.updated ${projectId} by ${describe(actor)}`);
       return project;
     });
@@ -872,6 +878,26 @@ export class Core implements ShipyardCore {
     // nothing that runs; only new starts wait.
     if (concurrency !== undefined) void this.startPending(projectId);
     return updated;
+  }
+
+  /** Logs `project.trusted-authors-changed` for each github signal whose trusted authors changed. Call inside the commit that saves them. */
+  private recordTrustedAuthors(projectId: string, before: Signal[], after: Signal[], actor: Actor): void {
+    const lists = (signals: Signal[]): Map<string, string> =>
+      new Map(signals.filter((signal) => signal.kind === "github").map((signal) => [signal.ref.toLowerCase(), JSON.stringify(signal.trustedAuthors ?? null)]));
+    const old = lists(before);
+    for (const signal of after) {
+      if (signal.kind !== "github") continue;
+      const now = JSON.stringify(signal.trustedAuthors ?? null);
+      if ((old.get(signal.ref.toLowerCase()) ?? "null") === now) continue;
+      this.record({
+        actor,
+        projectId,
+        action: "project.trusted-authors-changed",
+        subject: projectId,
+        ref: { type: "project", id: projectId },
+        detail: signal.trustedAuthors ? `${signal.ref}: ${signal.trustedAuthors.map((login) => `@${login}`).join(", ") || "nobody"}` : `${signal.ref}: everyone is trusted`,
+      });
+    }
   }
 
   /**
@@ -2589,7 +2615,14 @@ export class Core implements ShipyardCore {
         detail: source.type === "github-issue" ? `${item.title} (${source.repo}#${source.number})${skipped}` : item.title,
       });
       await this.yard.commit(`work.created ${projectId}/${item.id} by ${describe(actor)}`);
-      if (!firstRead) await this.requestAutoStart(this.loadProject(projectId), "shape", item.id, "shapeOnArrival");
+      if (!firstRead) {
+        const project = this.loadProject(projectId);
+        const untrusted = untrustedAuthor(project, item);
+        if (untrusted === undefined) await this.requestAutoStart(project, "shape", item.id, "shapeOnArrival");
+        else if (project.automation?.shapeOnArrival?.enabled) {
+          await this.recordSkipped(projectId, item.id, "shape", "shapeOnArrival", `not shaped automatically: ${untrusted}`);
+        }
+      }
       return item;
     });
   }
@@ -8334,6 +8367,8 @@ function autoAcceptProblem(project: Project, policy: Policy, work: WorkItem, spe
   if (work.specNeedsOwner === true) {
     return `${not} the owner reshaped this work item, or rejected a change built from an automatically accepted spec of it, so its specs wait for the owner.`;
   }
+  const untrusted = untrustedAuthor(project, work);
+  if (untrusted !== undefined) return `${not} ${untrusted}; its specs wait for the owner.`;
   if (spec.openQuestions.length > 0) {
     return `${not} the spec has ${spec.openQuestions.length} open question${spec.openQuestions.length === 1 ? "" : "s"}.`;
   }
@@ -8344,6 +8379,22 @@ function autoAcceptProblem(project: Project, policy: Policy, work: WorkItem, spe
   if (other.length > 0) {
     return `${not} not every area it names is at tier 1 (${other.map((area) => `${area.id} is at tier ${area.tierInEffect}`).join(", ")}).`;
   }
+  return undefined;
+}
+
+/**
+ * Why a work item may not start work by itself, in words, or undefined when it may. Only items
+ * from a GitHub issue are checked, against the `trustedAuthors` of the github signal of their
+ * repository; with no list every author is trusted. A missing or deleted (`ghost`) author is not.
+ */
+function untrustedAuthor(project: Project, work: WorkItem): string | undefined {
+  if (work.source.type !== "github-issue") return undefined;
+  const repo = work.source.repo.toLowerCase();
+  const signal = project.signals.find((candidate) => candidate.kind === "github" && candidate.ref.toLowerCase() === repo && candidate.trustedAuthors);
+  if (!signal?.trustedAuthors) return undefined;
+  const author = work.source.author?.toLowerCase();
+  if (!author) return "the issue's author is unknown, so not a trusted author";
+  if (author === "ghost" || !signal.trustedAuthors.includes(author)) return `@${work.source.author} is not a trusted author`;
   return undefined;
 }
 

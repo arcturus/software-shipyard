@@ -25,7 +25,7 @@ import { RECORDED_ONLY_HINT } from "./ProjectNewPage";
 import { ACCESS_LABEL, STORAGE_LABEL } from "./ProjectsPage";
 
 type Person = { name: string; role: string };
-type SignalRow = { kind: Signal["kind"]; ref: string; note: string; excludeLabels: string };
+type SignalRow = { kind: Signal["kind"]; ref: string; note: string; excludeLabels: string; trustedAuthors: string };
 
 const SIGNAL_KINDS: Signal["kind"][] = ["github", "jira", "sentry", "other"];
 const SIGNAL_LABEL: Record<Signal["kind"], string> = {
@@ -71,6 +71,33 @@ function parseLabels(text: string): string[] {
     .split(",")
     .map((l) => l.trim())
     .filter(Boolean);
+}
+
+/**
+ * Which of these `owner/repo` names GitHub says are public, read without a token from GitHub's
+ * public API. A repository that cannot be read (private, missing, offline) counts as not public.
+ */
+function usePublicRepos(refs: string[]): Set<string> {
+  const [found, setFound] = useState<Set<string>>(new Set());
+  const key = refs.join(" ");
+  useEffect(() => {
+    let live = true;
+    void Promise.all(
+      refs.map((ref) =>
+        fetch(`https://api.github.com/repos/${ref}`, { credentials: "omit" })
+          .then((response) => (response.ok ? response.json() : undefined))
+          .then((repo: { private?: boolean } | undefined) => (repo?.private === false ? ref : undefined))
+          .catch(() => undefined),
+      ),
+    ).then((list) => {
+      if (live) setFound(new Set(list.filter((ref): ref is string => ref !== undefined)));
+    });
+    return () => {
+      live = false;
+    };
+  }, [key]); // `key` stands for the list
+
+  return found;
 }
 
 export function ProjectEditPage() {
@@ -137,6 +164,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
       ref: s.ref,
       note: s.note ?? "",
       excludeLabels: (s.excludeLabels ?? DEFAULT_EXCLUDE_LABELS).join(", "),
+      trustedAuthors: (s.trustedAuthors ?? []).join(", "),
     })),
   );
   const [storage, setStorage] = useState(project.mode.storage);
@@ -198,6 +226,11 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
   const autoShapeUsd = parseBudget(autoShapeBudget);
   const autoBuildError = autoBuild && autoBuildUsd === undefined ? "Give a budget in dollars, greater than 0." : undefined;
   const autoShapeError = autoShape && autoShapeUsd === undefined ? "Give a budget in dollars, greater than 0." : undefined;
+  const untrustedRefs = signals
+    .filter((s) => s.kind === "github" && GITHUB_REPO_PATTERN.test(s.ref.trim()) && parseLabels(s.trustedAuthors).length === 0)
+    .map((s) => s.ref.trim());
+  const publicRepos = usePublicRepos(autoShape ? untrustedRefs : []);
+  const untrustedPublic = untrustedRefs.filter((ref) => publicRepos.has(ref));
   const autoLearnUsd = parseBudget(autoLearnBudget);
   const autoLearnError = autoLearn && autoLearnUsd === undefined ? "Give a budget in dollars, greater than 0." : undefined;
   const nextAutomation: AutomationSettings = {
@@ -312,6 +345,9 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
           const signal: Signal = { kind: s.kind, ref: s.ref.trim() };
           if (s.note.trim()) signal.note = s.note.trim();
           if (s.kind === "github") signal.excludeLabels = parseLabels(s.excludeLabels);
+          // An empty field means no list: every author is trusted.
+          const trusted = parseLabels(s.trustedAuthors);
+          if (s.kind === "github" && trusted.length > 0) signal.trustedAuthors = trusted;
           return signal;
         }),
       mode: { storage, access },
@@ -517,11 +553,26 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
                     spellCheck={false}
 />
               ) : null}
+              {signal.kind === "github" ? (
+                <TextInput
+                  label="Trusted authors"
+                  description={
+                    parseLabels(signal.trustedAuthors).length === 0
+                      ? "No list: every author's issue can start work by itself. Comma-separated GitHub usernames."
+                      : "Comma-separated GitHub usernames. Only their issues are shaped on arrival or have specs accepted automatically; the others still become work items and wait for you."
+                  }
+                  aria-label={`Signal ${i + 1} trusted authors`}
+                  value={signal.trustedAuthors}
+                  onChange={(e) => setSignal(i, { trustedAuthors: e.target.value })}
+                  placeholder="your-github-login"
+                  spellCheck={false}
+                />
+              ) : null}
             </div>
           ))}
           <Button variant="default"
             onClick={() =>
-              setSignals([...signals, { kind: "github", ref: "", note: "", excludeLabels: DEFAULT_EXCLUDE_LABELS.join(", ") }])
+              setSignals([...signals, { kind: "github", ref: "", note: "", excludeLabels: DEFAULT_EXCLUDE_LABELS.join(", "), trustedAuthors: "" }])
             }
           >
             Add a signal
@@ -782,6 +833,16 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
                   else. Use the labels left for people under Signals to keep issues out.
                 </p>
               </Note>
+              {untrustedPublic.length > 0 ? (
+                <Note tone="warn" role="alert">
+                  <p>
+                    <strong>Anyone can start a shaping job here.</strong> {untrustedPublic.join(", ")}{" "}
+                    {untrustedPublic.length === 1 ? "is a public repository" : "are public repositories"} with no trusted
+                    authors, so every stranger's issue is shaped at your cost and put in front of an agent. List the
+                    GitHub users you trust under Signals.
+                  </p>
+                </Note>
+              ) : null}
             </>
           ) : null}
           <Checkbox
