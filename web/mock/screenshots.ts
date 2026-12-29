@@ -47,8 +47,8 @@ export const SHOTS: Shot[] = [
     file: "01-register.png",
     stage: "register",
     path: "/projects/new",
-    // Repository, Signals and What runs by itself.
-    target: "form > fieldset:nth-of-type(n+4):nth-of-type(-n+6)",
+    // Repository, Signals, Build and checks, and What runs by itself.
+    target: "form > fieldset:nth-of-type(n+4):nth-of-type(-n+7)",
     prepare: async (p) => {
       await p.type("Name", "Lantern Notes");
       await p.type("Description (optional)", "A small note-taking app: notes written in Markdown, kept in sync between a writer's devices.");

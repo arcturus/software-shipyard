@@ -13,15 +13,17 @@ Open the address the server prints and choose **Add a project**. Give a name, th
 
 A signal is read only at certain times. One check runs as soon as the project is added. After that, open issues are read on the schedule (**Check GitHub on a schedule**, on by default, every 5 minutes) or when you press **Check GitHub** on the project page. **Map the project after registering** is not ticked by default. If you tick it, the map pass starts as soon as the project is added, within its budget (default $3).
 
+**Build and checks** takes the project's setup commands, which prepare a fresh working copy (for example `npm ci`), and its check commands, which test a change before it reaches you or merges (for example `npm test`). Both are optional, one per line, at most 10 of each, and you can change them later under **Build and sandbox** in **Edit project**. Lantern Notes adds them later, in step 7. With no check commands, nothing tests a change before it reaches you, and changes in tier 1 areas wait for you instead of merging on their own. When the level you choose builds by itself (**Hands-off for tier 1**) and there are no check commands, the form says so under the level; it does not stop you saving. Edit project shows the same notice under **Build when a spec is accepted**.
+
 **What runs by itself** decides what starts without your click. **By hand**, the default, starts nothing: every step waits for you. **Assisted** shapes new work items and learns after a merge, each job within its budget (default $5 each). **Hands-off for tier 1** also builds accepted specs and accepts specs that stay in tier 1 areas (a build's default budget is $100). You can change the level later under **Automatic steps** in **Edit project**. See [`automation.md`](automation.md).
 
-![The Add a project form, filled in for Lantern Notes: a local checkout path, the "Map the project after registering" box unticked, a GitHub signal for example_invalid_owner/lantern-notes, "Check GitHub on a schedule" ticked with a check every 5 minutes, and "What runs by itself" set to By hand.](images/first-project/01-register.png)
+![The Add a project form, filled in for Lantern Notes: a local checkout path, the "Map the project after registering" box unticked, a GitHub signal for example_invalid_owner/lantern-notes, "Check GitHub on a schedule" ticked with a check every 5 minutes, an empty "Build and checks" section with npm ci and npm test as placeholders, and "What runs by itself" set to By hand.](images/first-project/01-register.png)
 
 ## 2. Read the Getting started list
 
 After **Add project**, the project page shows a **Getting started** list. Each step is marked to do, running, waiting for you or done, and the step you can take now has a button or a link. Paid steps start only when you press their button. Here **Read issues** is already done, because the schedule is on. The first check found no open issue.
 
-![The Getting started list of the new project. Map the project is to do, with a Map pass form, a budget of 3 dollars and a highlighted "Start the map pass" button. Review the proposed code areas, Propose tiers, Review the proposed tiers and Let agents work are to do. Read issues is done.](images/first-project/02-getting-started.png)
+![The Getting started list of the new project. Map the project is to do, with a Map pass form, a budget of 3 dollars and a highlighted "Start the map pass" button. Review the proposed code areas, Propose tiers, Review the proposed tiers, Let agents work and Add check commands (optional) are to do. Read issues is done.](images/first-project/02-getting-started.png)
 
 ## 3. Run the map pass and see what it proposes
 
@@ -57,7 +59,7 @@ Tiers come from the policy pass, not from the map pass. The policy pass proposes
 
 Once you accept them, the tiers are in effect. The project page's **Autonomy policy** tab lists each code area with its paths and its tier. Tier 1: an agent's change merges by itself once its checks and the agent review pass. Tier 2: an agent proposes and you accept. Tier 3: only you accept, in the web app. In `observe` mode agents still write nothing, whatever the tiers say.
 
-To let agents work, open **Edit project**. On the **Build and sandbox** tab, add the commands that prepare and check a change (here `npm ci`, then `npm run typecheck` and `npm test`), and consider the sandbox. On the **Agents** tab, under **What agents may do**, switch the project from `observe` to `act`. That was the last step of the Getting started list, so the list goes away.
+To let agents work, open **Edit project**. On the **Build and sandbox** tab, add the commands that prepare and check a change (here `npm ci`, then `npm run typecheck` and `npm test`), and consider the sandbox. On the **Agents** tab, under **What agents may do**, switch the project from `observe` to `act`. Those were the last steps of the Getting started list (Let agents work, and Add check commands), so the list goes away.
 
 ![The Autonomy policy tab of Lantern Notes: a note that the project is observe-only, and the code areas Editor at tier 2 (Agent proposes), Sync at tier 3 (Human-led) and Documentation at tier 1 (Agent alone).](images/first-project/07-policy-tab.png)
 

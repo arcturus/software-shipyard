@@ -200,6 +200,20 @@ describe("projects", () => {
     await expectCode(core.createProject({ id: "other", name: "X", owner: { name: " " }, entry: "shape" }, owner), "invalid");
     await expectCode(core.getProject("nope"), "not_found");
   });
+
+  it("takes setup and check commands at creation only from the owner in the web app", async () => {
+    const build = { setup: [" npm ci "], checks: ["npm test"] };
+    await expectCode(core.createProject({ id: "sneaky", name: "S", owner: { name: "F" }, entry: "shape", build }, agent), "forbidden");
+    expect(await core.listProjects()).toHaveLength(0);
+    expect(fs.existsSync(path.join(yardPath, "projects/sneaky"))).toBe(false);
+
+    const tooMany = { setup: [], checks: Array.from({ length: 11 }, (_, i) => `check ${i}`) };
+    await expectCode(core.createProject({ id: "many", name: "M", owner: { name: "F" }, entry: "shape", build: tooMany }, owner), "invalid");
+
+    const project = await core.createProject({ id: "checked", name: "C", owner: { name: "F" }, entry: "shape", build }, owner);
+    expect(project.build).toEqual({ setup: ["npm ci"], checks: ["npm test"] });
+    expect(parseYaml(fs.readFileSync(path.join(yardPath, "projects/checked/project.yaml"), "utf8")).build).toEqual(project.build);
+  });
 });
 
 describe("proposing", () => {

@@ -18,7 +18,7 @@ function states(input: Partial<Parameters<typeof gettingStartedSteps>[0]>): Part
 
 describe("gettingStartedSteps", () => {
   it("a new project has every step to do, and no issues step without a GitHub signal", () => {
-    expect(states({})).toEqual({ map: "todo", "review-areas": "todo", "propose-tiers": "todo", "review-tiers": "todo", act: "todo" });
+    expect(states({})).toEqual({ map: "todo", "review-areas": "todo", "propose-tiers": "todo", "review-tiers": "todo", act: "todo", checks: "todo" });
   });
 
   it("follows the map pass: running, then areas waiting, then confirmed", () => {
@@ -56,9 +56,15 @@ describe("gettingStartedSteps", () => {
     expect(states({ project: project({ ...github, schedule: { intake: { enabled: true, everyMinutes: 5 } } }) }).issues).toBe("done");
   });
 
+  it("the checks step stays open until the project has a check command", () => {
+    expect(states({}).checks).toBe("todo");
+    expect(states({ project: project({ build: { setup: ["npm ci"], checks: [] } }) }).checks).toBe("todo");
+    expect(states({ project: project({ build: { setup: [], checks: ["npm test"] } }) }).checks).toBe("done");
+  });
+
   it("a project whose areas all have an accepted or owner-set tier shows nothing unfinished, whatever is proposed later", () => {
     const steps = gettingStartedSteps({
-      project: project({ mode: { storage: "overlay", access: "act" } }),
+      project: project({ mode: { storage: "overlay", access: "act" }, build: { setup: [], checks: ["npm test"] } }),
       policy: policy(area("core", 3), area("locked", 0)),
       jobs: [job("relearn-map", "running")],
       // locked was kept at tier 0 by the owner: an accepted tier item from 0 to 0.
@@ -72,7 +78,7 @@ describe("gettingStartedSteps", () => {
     const steps = gettingStartedSteps({ project: project(), policy: policy(), jobs: [], items: [], noCode: true });
     expect(steps[0]).toEqual({ key: "map", state: "done", nothingToMap: true });
     expect(steps[1]!.state).toBe("done");
-    expect(steps.slice(2).map((step) => step.state)).toEqual(["todo", "todo", "todo"]);
+    expect(steps.slice(2).map((step) => step.state)).toEqual(["todo", "todo", "todo", "todo"]);
   });
 });
 

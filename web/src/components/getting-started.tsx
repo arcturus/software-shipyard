@@ -311,6 +311,25 @@ export function GettingStarted({
             </p>
           ),
         };
+      case "checks":
+        return {
+          title: "Add check commands (optional)",
+          body: (
+            <p className="muted">
+              {todo ? (
+                <>
+                  Check commands, such as the tests, are what test a change before it reaches you. Without them, changes
+                  in tier 1 areas wait for you. <Link to={`${base}/edit?tab=build`}>Add setup and check commands</Link>, or
+                  skip this if the project relies on CI only.
+                </>
+              ) : (
+                <>
+                  Check commands are set. <Link to={`${base}/edit?tab=build`}>Build and sandbox</Link>
+                </>
+              )}
+            </p>
+          ),
+        };
       case "issues":
         return {
           title: "Read issues",

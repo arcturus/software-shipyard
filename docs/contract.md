@@ -335,7 +335,7 @@ A new path in no area can inherit a tier from the rest of its change. `classifyP
 
 ### Core
 
-- **Project.** `build` can be set only through `updateProject` (owner in the web app). `createProject` ignores `build` and, when the actor is not a human via web, forces `mode.access` to `observe`. Each command is a non-empty string; at most 10 of each.
+- **Project.** `build` can be set only by the owner in the web app, through `createProject` or `updateProject` (`forbidden` for any other actor, and `createProject` then creates no project). `createProject`, when the actor is not a human via web, forces `mode.access` to `observe`. The MCP `create_project` tool does not take `build`. Each command is a non-empty string; at most 10 of each.
 - **`startJob` for `build`**: `params.workItemId` must name a work item in `ready` with a spec (`invalid` / `conflict`), the project must be in `act` mode (`forbidden`, with a message that says how to change it) and its checkout must be a git repository (`invalid`).
 - **`openWorkspace`**: re-checks the above, creates the worktree, sets the work item to `building` (`work.status` activity).
 - **`commitWorkspace`**: `git add -A` and commit in the worktree if anything changed; then list the files that differ between `baseCommit` and the new head (`git diff --name-status -M`) and classify them with `classifyPaths` against the policy as it is now. `blocked` = files at tier 0. `ignored` = paths git reports as ignored in the worktree (`git status --porcelain --ignored`); the job calls this before running setup, so anything listed was written by the agent.
@@ -1445,7 +1445,8 @@ Each step is **to do**, **running**, **waiting for you** or **done**. Once there
 | 3. Propose tiers | a `relearn-policy` job queued or running | | every area at its starting tier 0 has a pending `tier` item | the policy pass, with a budget (default $2); refused until there is a confirmed area |
 | 4. Review the proposed tiers | | pending `tier` items for areas at their starting tier 0, with the count | no area at its starting tier 0 | a link to the queue, `?kind=tier`, and to Code area tiers |
 | 5. Let agents work | | | `mode.access` is `act` | links to the mode and to the sandbox in Edit project |
-| 6. Read issues (only with a GitHub signal) | an `intake` job queued or running | | the scheduled check is on, or an intake job has succeeded | a link to the schedule in Edit project |
+| 6. Add check commands (optional) | | | `build.checks` has at least one command | a link to Build and sandbox in Edit project |
+| 7. Read issues (only with a GitHub signal) | an `intake` job queued or running | | the scheduled check is on, or an intake job has succeeded | a link to the schedule in Edit project |
 
 The list starts nothing by itself: each paid step is a form with a budget and a button.
 
@@ -1459,6 +1460,8 @@ The list starts nothing by itself: each paid step is a form with a budget and a 
 ### Registration
 
 - With a checkout path or a remote, the form offers "Map the project after registering", not ticked, with a budget field (default $3, same limits as the map pass on the project page). Ticked, the form starts one `relearn-map` job after the project is added (and cloned), before the first GitHub check. A failure to start does not undo the project: the reason is shown on the project page with the other steps after registration. A remote cannot be read before it is cloned, so the box is shown whenever there is a path or a remote; a checkout with no code shows step 1 as nothing to map. Registration through MCP does not change.
+- "Build and checks" takes setup and check commands, one per line, with the same limit (10 each) and error as Edit project (`web/src/lib/build.ts`). `build` is sent only when at least one command was entered.
+- `noChecksWarning(buildOnSpecAccepted, checkCount)`: true only when automatic build is on and there are no check commands. Then the registration form (under "What runs by itself", for a level that builds by itself) and Edit project (under "Build when a spec is accepted") say that nothing tests a change before it reaches the owner and that changes in tier 1 areas wait instead of merging on their own. It never blocks saving.
 
 ### Web
 
