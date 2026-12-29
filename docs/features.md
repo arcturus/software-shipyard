@@ -47,7 +47,7 @@ An optional sandbox gives build and revise agents a shell that writes only in th
 
 ## The yard
 
-The yard is where the shipyard keeps everything it knows about your projects. It is a private git repository on your machine, separate from the shipyard's code (the kit) and from your projects' repositories. The shipyard creates it on first start, in `~/.shipyard/yard` or where `SHIPYARD_YARD` points.
+The yard is where the shipyard keeps everything it knows about your projects. It is a private git repository on your machine, separate from the shipyard's code and from your projects' repositories. The shipyard creates it on first start, in `~/.shipyard/yard` or where `SHIPYARD_YARD` points.
 
 What you get from it:
 

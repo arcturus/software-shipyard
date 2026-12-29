@@ -16,7 +16,7 @@
 
 A software factory produces code, and producing code is no longer the hard part. Software in use has to be run, repaired and changed for years, by people who still understand what they own.
 
-Software Shipyard takes a piece of work from a GitHub issue to a merged pull request with Claude agents. Around that pipeline sits a harness that says what an agent may do alone and what needs a person. Three things set it apart from a plain pipeline:
+Shipyard takes a piece of work from a GitHub issue to a merged pull request with Claude agents. Around that pipeline sits a harness that says what an agent may do alone and what needs a person. Three things set it apart from a plain pipeline:
 
 - **A collective memory.** Every stage reads from it and writes to it, so knowledge lasts longer than a conversation.
 - **An autonomy policy.** Each area of the code has a tier that says whether an agent may merge alone, must propose, or must leave the decision to a person.
