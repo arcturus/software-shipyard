@@ -18,7 +18,7 @@ function states(input: Partial<Parameters<typeof gettingStartedSteps>[0]>): Part
 
 describe("gettingStartedSteps", () => {
   it("a new project has every step to do, and no issues step without a GitHub signal", () => {
-    expect(states({})).toEqual({ map: "todo", "review-areas": "todo", "propose-tiers": "todo", "review-tiers": "todo", act: "todo", checks: "todo" });
+    expect(states({})).toEqual({ map: "todo", "review-areas": "todo", "propose-tiers": "todo", "review-tiers": "todo", act: "todo", checks: "todo", automation: "todo" });
   });
 
   it("follows the map pass: running, then areas waiting, then confirmed", () => {
@@ -64,7 +64,11 @@ describe("gettingStartedSteps", () => {
 
   it("a project whose areas all have an accepted or owner-set tier shows nothing unfinished, whatever is proposed later", () => {
     const steps = gettingStartedSteps({
-      project: project({ mode: { storage: "overlay", access: "act" }, build: { setup: [], checks: ["npm test"] } }),
+      project: project({
+        mode: { storage: "overlay", access: "act" },
+        build: { setup: [], checks: ["npm test"] },
+        automation: { shapeOnArrival: { enabled: true, budgetUsd: 5 } },
+      }),
       policy: policy(area("core", 3), area("locked", 0)),
       jobs: [job("relearn-map", "running")],
       // locked was kept at tier 0 by the owner: an accepted tier item from 0 to 0.
@@ -78,7 +82,51 @@ describe("gettingStartedSteps", () => {
     const steps = gettingStartedSteps({ project: project(), policy: policy(), jobs: [], items: [], noCode: true });
     expect(steps[0]).toEqual({ key: "map", state: "done", nothingToMap: true });
     expect(steps[1]!.state).toBe("done");
-    expect(steps.slice(2).map((step) => step.state)).toEqual(["todo", "todo", "todo", "todo"]);
+    expect(steps.slice(2).map((step) => step.state)).toEqual(["todo", "todo", "todo", "todo", "todo"]);
+  });
+
+  describe("the automation step", () => {
+    const act = { storage: "overlay" as const, access: "act" as const };
+    const accepted = policy(area("core", 2));
+    const acceptedItems = [tierItem("core", "accepted")];
+    const automationStep = (input: Partial<Parameters<typeof gettingStartedSteps>[0]>) => {
+      const steps = gettingStartedSteps({ project: project(), policy: policy(), jobs: [], items: [], noCode: false, ...input });
+      expect(steps.at(-1)!.key).toBe("automation");
+      return steps.at(-1)!;
+    };
+
+    it("is last and not yet reachable in observe mode, with no confirmed area, or with an area at its starting tier", () => {
+      expect(automationStep({ policy: accepted, items: acceptedItems })).toEqual({ key: "automation", state: "todo", notYet: true });
+      expect(automationStep({ project: project({ mode: act }) })).toMatchObject({ notYet: true });
+      expect(automationStep({ project: project({ mode: act }), policy: policy(area("core", 2), area("web", 0)), items: acceptedItems })).toMatchObject({
+        notYet: true,
+      });
+      const github = project({ mode: act, signals: [{ kind: "github", ref: "o/r" }] });
+      expect(automationStep({ project: github, policy: accepted, items: acceptedItems })).toEqual({ key: "automation", state: "todo" });
+    });
+
+    it("is open with act mode, accepted tiers and every switch off, and done once one switch is on", () => {
+      const off = { shapeOnArrival: { enabled: false, budgetUsd: 0 }, buildOnSpecAccepted: { enabled: false, budgetUsd: 0 } };
+      expect(automationStep({ project: project({ mode: act }), policy: accepted, items: acceptedItems })).toEqual({ key: "automation", state: "todo" });
+      expect(automationStep({ project: project({ mode: act, automation: off }), policy: accepted, items: acceptedItems })).toEqual({
+        key: "automation",
+        state: "todo",
+      });
+      const on = { ...off, learnAfterMerge: { enabled: true, budgetUsd: 5 } };
+      expect(automationStep({ project: project({ mode: act, automation: on }), policy: accepted, items: acceptedItems })).toEqual({
+        key: "automation",
+        state: "done",
+      });
+    });
+
+    it("changes no setting of the project", () => {
+      const automation = { shapeOnArrival: { enabled: false, budgetUsd: 0 } };
+      const mode = { storage: "overlay" as const, access: "observe" as const };
+      const p = project({ mode, automation });
+      const before = structuredClone({ automation, mode });
+      gettingStartedSteps({ project: p, policy: accepted, jobs: [], items: acceptedItems, noCode: false });
+      expect({ automation: p.automation, mode: p.mode }).toEqual(before);
+    });
   });
 });
 

@@ -59,7 +59,7 @@ Tiers come from the policy pass, not from the map pass. The policy pass proposes
 
 Once you accept them, the tiers are in effect. The project page's **Autonomy policy** tab lists each code area with its paths and its tier. Tier 1: an agent's change merges by itself once its checks and the agent review pass. Tier 2: an agent proposes and you accept. Tier 3: only you accept, in the web app. In `observe` mode agents still write nothing, whatever the tiers say.
 
-To let agents work, open **Edit project**. On the **Build and sandbox** tab, add the commands that prepare and check a change (here `npm ci`, then `npm run typecheck` and `npm test`), and consider the sandbox. On the **Agents** tab, under **What agents may do**, switch the project from `observe` to `act`. Those were the last steps of the Getting started list (Let agents work, and Add check commands), so the list goes away.
+To let agents work, open **Edit project**. On the **Build and sandbox** tab, add the commands that prepare and check a change (here `npm ci`, then `npm run typecheck` and `npm test`), and consider the sandbox. On the **Agents** tab, under **What agents may do**, switch the project from `observe` to `act`. That finishes Let agents work and Add check commands. The last step, **Choose what runs by itself**, is now open: it recommends **Assisted** next, and **Hands-off for tier 1** once a few changes have gone through, with a link to **Automatic steps** in Edit project and to [`automation.md`](automation.md). Lantern Notes stays **By hand** for this walkthrough, so press **Hide this list**; you can bring it back under **Edit project**.
 
 ![The Autonomy policy tab of Lantern Notes: a note that the project is observe-only, and the code areas Editor at tier 2 (Agent proposes), Sync at tier 3 (Human-led) and Documentation at tier 1 (Agent alone).](images/first-project/07-policy-tab.png)
 
@@ -91,7 +91,7 @@ The build agent can also hand over screenshots as proof of work, each under the 
 
 ![The work item after the merge: every step ticked through Done, a Done box saying the change was merged into the default branch of the local checkout and nothing was pushed, and a Learn box with a budget of 1 dollar.](images/first-project/10-merged.png)
 
-The project page shows no Getting started list now, because every step is done. If you hid the list earlier, you can bring it back under **Edit project**.
+The project page shows no Getting started list, because it was hidden in step 7. A project kept by hand keeps **Choose what runs by itself** open, so its list stays until it is hidden; you can bring it back under **Edit project**.
 
 ![The Lantern Notes project page after the merge: 0 pending review, 3 memory entries, 0 open work items, 3 code areas and 4.65 dollars spent so far, with no Getting started list.](images/first-project/10-project-page.png)
 

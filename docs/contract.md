@@ -1444,9 +1444,12 @@ Each step is **to do**, **running**, **waiting for you** or **done**. Once there
 | 2. Review the proposed code areas | | pending `area` items, with the count | a confirmed area, or nothing to map | a link to the queue, `?kind=area` |
 | 3. Propose tiers | a `relearn-policy` job queued or running | | every area at its starting tier 0 has a pending `tier` item | the policy pass, with a budget (default $2); refused until there is a confirmed area |
 | 4. Review the proposed tiers | | pending `tier` items for areas at their starting tier 0, with the count | no area at its starting tier 0 | a link to the queue, `?kind=tier`, and to Code area tiers |
-| 5. Let agents work | | | `mode.access` is `act` | links to the mode and to the sandbox in Edit project |
+| 5. Let agents work | | | `mode.access` is `act` | links to the mode and to the sandbox in Edit project, and to step 6 in the list (`#step-checks`; each row's `li` has `id="step-<key>"`) |
 | 6. Add check commands (optional) | | | `build.checks` has at least one command | a link to Build and sandbox in Edit project |
 | 7. Read issues (only with a GitHub signal) | an `intake` job queued or running | | the scheduled check is on, or an intake job has succeeded | a link to the schedule in Edit project |
+| 8. Choose what runs by itself (always last) | | | any `AUTOMATION_SETTINGS` switch has `enabled` | the Assisted and Hands-off for tier 1 descriptions from `LEVEL_HELP`, a link to Automatic steps in Edit project (`?tab=agents`) and to `docs/automation.md` |
+
+Step 8 is marked **not yet** (`notYet: true`, shown as a "Not yet" tag with a line saying why) unless `mode.access` is `act`, there is a confirmed area and none is at its starting tier 0: before that, the automatic steps have no effect. It cannot be dismissed and nothing is stored for it, so a project kept by hand keeps the list until the owner hides it.
 
 The list starts nothing by itself: each paid step is a form with a budget and a button.
 

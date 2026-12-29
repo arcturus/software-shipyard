@@ -201,7 +201,7 @@ Then restart the shipyard and reload the page. `npm run update` runs `npm ci`, `
 
    The form also asks **What runs by itself**, with three levels: **By hand** (the default: every step waits for your click and nothing is spent without one), **Assisted** (new work items are shaped and learning runs after a merge, each job within a budget) and **Hands-off for tier 1** (all five automatic steps, including building and accepting specs that stay in tier 1 areas). A level only sets the switches; the project page shows the current level, and you change it later under **Automatic steps** in **Edit project**. Issues already open at the first read of GitHub are never shaped by themselves; the project page offers to shape them. See [`docs/automation.md`](docs/automation.md).
 
-The project page then shows a **Getting started** list with the same steps as below, each marked to do, running, waiting for you or done, with a button or link for the next one. Paid steps start only when you press their button. The list goes away once every step is done; you can hide it, and bring it back, under **Edit project**.
+The project page then shows a **Getting started** list with the same steps as below, each marked to do, running, waiting for you, done or not yet, with a button or link for the next one. Paid steps start only when you press their button. The list goes away once every step is done; you can hide it, and bring it back, under **Edit project**.
 
 ![The Getting started list of a new project: Map the project to do, with a budget and a "Start the map pass" button, then the review, tier, act and check command steps to do, and Read issues done.](docs/images/first-project/02-getting-started.png)
 
@@ -209,9 +209,10 @@ The project page then shows a **Getting started** list with the same steps as be
 3. **Review the proposed code areas** in the queue. An accepted area starts at tier 0: agents cannot change its files. The map pass proposes no tiers.
 4. **Propose tiers**: the policy pass starts by itself once the last area the map pass proposed has been decided, with at least one area confirmed, when you started the map pass under **Relearn and jobs** with **Then propose tiers** ticked, as it is by default (its budget is set next to it, default $5). Untick it to run the policy pass yourself. You can cancel it from the map pass's job page before it starts, and run the policy pass by hand at any time. Every tier it proposes still waits for you.
 5. **Review the proposed tiers**: accept or change each, or set them by hand under **Code area tiers** in Edit project. To create, edit, split or delete areas yourself, use the **Code areas** tab there. Until then the project page counts the areas still at their starting tier 0, and a build that touches one of their files is refused with a pointer to the policy pass. To keep an area at tier 0 on purpose, tick **Keep it at tier 0 on purpose** there.
-6. **Let agents work**: consider the sandbox, and switch the project from `observe` to `act`.
-7. **Add check commands (optional)**: done once the project has at least one check command. Skip it if the project relies on CI only, and hide the list.
+6. **Let agents work**: consider the sandbox, and switch the project from `observe` to `act`. The step points to the check commands in the next step.
+7. **Add check commands (optional)**: done once the project has at least one check command. Skip it if the project relies on CI only.
 8. **Read issues** (with a GitHub signal): open issues become work items at each check, or when you choose **Check GitHub**. Shape one.
+9. **Choose what runs by itself**: shown as "Not yet" until the project is in `act` mode and no confirmed area is at its starting tier 0. It recommends **Assisted** next, and **Hands-off for tier 1** once a few changes have gone through, with a link to **Automatic steps** in Edit project and to [`docs/automation.md`](docs/automation.md). Done once any automatic step is on. To stay by hand, hide the list.
 
 Only GitHub signals are read. Jira, Sentry and other signals are recorded only.
 

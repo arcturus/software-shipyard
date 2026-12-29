@@ -4,6 +4,7 @@ import { Link, useNavigate } from "react-router-dom";
 import type { Job, JobType, Project } from "../../../src/core/types";
 import { api } from "../api";
 import { STEP_STATE_LABEL, type GettingStartedStep, type StepState } from "../lib/getting-started";
+import { AUTOMATION_DOCS_URL, LEVEL_HELP } from "../lib/automation";
 import { formatUsd, isJobActive } from "../lib/model";
 import { BudgetInput, ErrorNote, isBudget, Note, Tag } from "./ui";
 import type { Tone } from "../theme";
@@ -305,9 +306,10 @@ export function GettingStarted({
                 </>
               ) : (
                 <>
-                  Act mode is on. <Link to={`${base}/edit?tab=build#sandbox`}>Sandbox for build agents</Link>
+                  Act mode is on. <Link to={`${base}/edit?tab=build#sandbox`}>Sandbox for build agents</Link>.
                 </>
-              )}
+              )}{" "}
+              Builds are tested by <a href="#step-checks">the check commands in the next step</a>.
             </p>
           ),
         };
@@ -348,6 +350,39 @@ export function GettingStarted({
             </p>
           ),
         };
+      case "automation":
+        return {
+          title: "Choose what runs by itself",
+          body: step.notYet ? (
+            <p className="muted">
+              Not reachable yet: the automatic steps have no effect until act mode is on and every confirmed code area has a
+              tier you accepted or set.
+            </p>
+          ) : (
+            <>
+              {todo ? (
+                <>
+                  <p className="muted">
+                    Every step still waits for your click. The next level is <strong>Assisted</strong>.{" "}
+                    {LEVEL_HELP.Assisted.runs} Each job it starts spends from the budget set for that switch.
+                  </p>
+                  <p className="muted">
+                    Once a few changes have gone through, move to <strong>Hands-off for tier 1</strong>.{" "}
+                    {LEVEL_HELP["Hands-off for tier 1"].runs}
+                  </p>
+                </>
+              ) : (
+                <p className="muted">Some steps run by themselves.</p>
+              )}
+              <p className="muted">
+                Choose under <Link to={`${base}/edit?tab=agents`}>Automatic steps</Link> in Edit project.{" "}
+                <a href={AUTOMATION_DOCS_URL} target="_blank" rel="noreferrer">
+                  What each switch does
+                </a>
+              </p>
+            </>
+          ),
+        };
     }
   };
 
@@ -379,10 +414,12 @@ export function GettingStarted({
         {steps.map((step) => {
           const { title, body } = row(step);
           return (
-            <li key={step.key} className={`getting-started-step state-${step.state}`}>
+            <li key={step.key} id={`step-${step.key}`} className={`getting-started-step state-${step.state}`}>
               <div className="getting-started-head">
                 <strong>{title}</strong>{" "}
-                <Tag tone={STATE_TONE[step.state]}>{step.nothingToMap ? "Nothing to map" : STEP_STATE_LABEL[step.state]}</Tag>
+                <Tag tone={step.notYet ? "neutral" : STATE_TONE[step.state]}>
+                  {step.nothingToMap ? "Nothing to map" : step.notYet ? "Not yet" : STEP_STATE_LABEL[step.state]}
+                </Tag>
               </div>
               {body}
             </li>

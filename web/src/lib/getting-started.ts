@@ -1,8 +1,8 @@
-import { isNoCodePath, startingTierAreaIds, type Job, type Policy, type Project, type QueueItem, type TierPayload, type UnmappedFiles } from "../../../src/core/types";
+import { AUTOMATION_SETTINGS, isNoCodePath, startingTierAreaIds, type Job, type Policy, type Project, type QueueItem, type TierPayload, type UnmappedFiles } from "../../../src/core/types";
 import { isJobActive, issuesLastReadAt } from "./model";
 
 /** The steps of the project page's Getting started list, in order. */
-export type StepKey = "map" | "review-areas" | "propose-tiers" | "review-tiers" | "act" | "checks" | "issues";
+export type StepKey = "map" | "review-areas" | "propose-tiers" | "review-tiers" | "act" | "checks" | "issues" | "automation";
 export type StepState = "todo" | "running" | "waiting" | "done";
 
 export interface GettingStartedStep {
@@ -12,6 +12,8 @@ export interface GettingStartedStep {
   count?: number;
   /** map only: the checkout has no code (see `hasNoCode`), so there is nothing to map yet. */
   nothingToMap?: boolean;
+  /** automation only: not reachable until the project is in act mode and every confirmed area has an accepted tier. */
+  notYet?: true;
 }
 
 export const STEP_STATE_LABEL: Record<StepState, string> = {
@@ -91,5 +93,11 @@ export function gettingStartedSteps(input: {
       state: project.schedule?.intake?.enabled || issuesLastReadAt(jobs) ? "done" : running("intake") ? "running" : "todo",
     });
   }
+  const automationOn = AUTOMATION_SETTINGS.some((key) => project.automation?.[key]?.enabled);
+  steps.push({
+    key: "automation",
+    state: automationOn ? "done" : "todo",
+    ...(project.mode.access === "act" && mapped ? {} : { notYet: true as const }),
+  });
   return steps;
 }

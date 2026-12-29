@@ -284,7 +284,8 @@ export function firstProjectState(stage: Stage): MockState {
     signals: [{ kind: "github", ref: FIRST_PROJECT_REPO }],
     schedule: { intake: { enabled: true, everyMinutes: 5 } },
     mode: { storage: "overlay", access: reached("spec") ? "act" : "observe" },
-    ...(reached("spec") ? { build: { setup: ["npm ci"], checks: ["npm run typecheck", "npm test"] } } : {}),
+    // Lantern Notes stays by hand, so the owner hides the list at step 7 of docs/first-project.md.
+    ...(reached("spec") ? { build: { setup: ["npm ci"], checks: ["npm run typecheck", "npm test"] }, gettingStartedHidden: true } : {}),
     entry: "relearn",
     createdAt: at("09:00:00"),
     createdBy: OWNER,
