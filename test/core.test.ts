@@ -7045,7 +7045,35 @@ describe("the project's chat acting through its tools", () => {
 
     expect(outcomes[0]).toEqual({ isError: false, data: { issue: { number: 7, url: "https://github.com/acme/demo/issues/7" } } });
     expect(issues).toEqual([{ repo: "acme/demo", title: "Fill the list", body: "Details." }]);
-    expect((await core.listActivity({ projectId: "demo" }))[0]).toMatchObject({ action: "issue.created", actor: chatActor, subject: "acme/demo#7" });
+    expect((await core.listActivity({ projectId: "demo" }))[0]).toMatchObject({ action: "issue.created", actor: chatActor, subject: "acme/demo#7", detail: "Fill the list (https://github.com/acme/demo/issues/7)" });
+  });
+
+  it("passes trimmed, deduplicated labels to the host and names them in issue.created", async () => {
+    issues.length = 0;
+    await reopen(fakeWorker, issueHost);
+    await makeProject();
+    await core.updateProject("demo", { repo: { path: repoPath, remote: "https://github.com/acme/demo" }, mode: { access: "act" } }, owner);
+
+    await core.createGithubIssue("demo", { title: "Plan", body: "B", labels: [" human-needed ", "planning", "human-needed"] }, agent);
+    await core.createGithubIssue("demo", { title: "No labels", body: "B", labels: [] }, agent);
+
+    expect(issues).toEqual([
+      { repo: "acme/demo", title: "Plan", body: "B", labels: ["human-needed", "planning"] },
+      { repo: "acme/demo", title: "No labels", body: "B" },
+    ]);
+    const created = (await core.listActivity({ projectId: "demo" })).filter((entry) => entry.action === "issue.created").map((entry) => entry.detail);
+    expect(created).toContain("Plan (https://github.com/acme/demo/issues/7); labels: human-needed, planning");
+    expect(created).toContain("No labels (https://github.com/acme/demo/issues/7)");
+  });
+
+  it("refuses invalid labels with invalid before calling the host", async () => {
+    issues.length = 0;
+    await reopen(fakeWorker, issueHost);
+    await makeProject();
+    await core.updateProject("demo", { repo: { path: repoPath, remote: "https://github.com/acme/demo" }, mode: { access: "act" } }, owner);
+    const bad: unknown[] = [[" "], ["x".repeat(51)], ["a,b"], ["a\nb"], [7], Array.from({ length: 11 }, (_, i) => `l${i}`), "human-needed"];
+    for (const labels of bad) await expectCode(core.createGithubIssue("demo", { title: "T", body: "B", labels: labels as string[] }, agent), "invalid");
+    expect(issues).toEqual([]);
   });
 
   it("opens no issue without a host, a GitHub remote or act access", async () => {

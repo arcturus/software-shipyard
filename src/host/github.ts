@@ -216,10 +216,18 @@ export function issueCommentArgs(repo: string, issue: number): string[] {
   return ["issue", "comment", String(issue), "--repo", repo, "--body-file", "-"];
 }
 
-/** Opens an issue; its body goes through standard input. */
-export function issueCreateArgs(repo: string, title: string): string[] {
+/** Opens an issue; its body goes through standard input. Labels are added in the same call, so the issue never exists unlabelled. */
+export function issueCreateArgs(repo: string, title: string, labels: string[] = []): string[] {
   assertRepo(repo);
-  return ["issue", "create", "--repo", repo, `--title=${assertText(title, "issue title", 240)}`, "--body-file", "-"];
+  return ["issue", "create", "--repo", repo, `--title=${assertText(title, "issue title", 240)}`, ...labels.map((label) => `--label=${label}`), "--body-file", "-"];
+}
+
+/** Creates a label; without `--force`, so an existing label (its colour and description) is never changed. */
+export function labelCreateArgs(repo: string, name: string): string[] {
+  assertRepo(repo);
+  // The name is a positional argument: one starting with "-" would be read by gh as an option.
+  if (name.startsWith("-")) throw new ShipyardError("invalid", `"${name}" cannot be a label: it starts with "-".`);
+  return ["label", "create", name, "--repo", repo];
 }
 
 /** Closes an issue; its comment is posted first, through standard input, with `issueCommentArgs`. */
@@ -519,9 +527,16 @@ export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
     },
 
     async createIssue(repo, input) {
-      const args = issueCreateArgs(repo, input.title);
+      const labels = input.labels ?? [];
+      const args = issueCreateArgs(repo, input.title, labels);
       let created: string;
       try {
+        // gh issue create fails on an unknown label, so each one is created first; gh's wording for one that is already there is matched.
+        for (const label of labels) {
+          await gh(labelCreateArgs(repo, label)).catch((error: unknown) => {
+            if (!/already exists/i.test(message(error))) throw error;
+          });
+        }
         created = (await gh(args, input.body)).stdout;
       } catch (error) {
         throw refused(`open an issue on ${repo}`, error);

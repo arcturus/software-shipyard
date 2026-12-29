@@ -1143,6 +1143,13 @@ describe("the chat's own tools", () => {
     expect(core.calls.length).toBe(before);
   });
 
+  it("passes create_github_issue's labels on to createGithubIssue", async () => {
+    const client = await chatClient();
+    const created = await callTool(client, "create_github_issue", { projectId: "demo", title: "Plan", body: "B", labels: ["human-needed"] });
+    expect(created.isError, created.text).toBe(false);
+    expect(lastCall("createGithubIssue")?.args).toEqual(["demo", { title: "Plan", body: "B", labels: ["human-needed"] }, { kind: "agent", id: "chat", via: "mcp" }]);
+  });
+
   const READ_TOOLS = ["list_pull_requests", "get_pull_request", "list_ci_runs", "get_ci_run", "list_issues", "list_commits"];
 
   it("offers the GitHub read tools to the chat only, none taking a repository", async () => {

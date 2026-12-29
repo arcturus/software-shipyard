@@ -2657,8 +2657,8 @@ export interface ChangeHost {
   commentWithImages?(pr: PullRequestRef, body: string, images: { path: string; alt: string }[]): Promise<void>;
   /** Posts a comment on an issue. A host without it posts nothing on issues. */
   commentOnIssue?(repo: string, issue: number, body: string): Promise<void>;
-  /** Opens an issue. A host without it opens no issues. */
-  createIssue?(repo: string, input: { title: string; body: string }): Promise<{ number: number; url: string }>;
+  /** Opens an issue, with the labels (already checked by the core) creating any the repository lacks. A host without it opens no issues. */
+  createIssue?(repo: string, input: { title: string; body: string; labels?: string[] }): Promise<{ number: number; url: string }>;
   /** Closes an issue with a comment. A host without it closes no issues. */
   closeIssue?(repo: string, issue: number, comment: string): Promise<void>;
   getState(pr: PullRequestRef): Promise<{ state: "open" | "merged" | "closed"; mergeCommit?: string }>;
@@ -2895,8 +2895,9 @@ export interface ShipyardCore {
   /**
    * Opens an issue in the project's GitHub repository (`repo.remote`), through the change host.
    * Needs a host that can open issues, a GitHub remote and `mode.access` "act". Logs `issue.created`.
+   * `labels`: at most 10, each 1–50 characters after trimming, with no comma or line break.
    */
-  createGithubIssue(projectId: string, input: { title: string; body: string }, actor: Actor): Promise<{ number: number; url: string }>;
+  createGithubIssue(projectId: string, input: { title: string; body: string; labels?: string[] }, actor: Actor): Promise<{ number: number; url: string }>;
   /**
    * Reads the project's own GitHub repository (`repo.remote`) through the GitHub reader, for the
    * chat. Allowed in observe mode. Lists and text are capped (`GITHUB_READ_LIMITS`) and the

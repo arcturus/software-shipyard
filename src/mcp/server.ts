@@ -257,17 +257,18 @@ export function buildMcpServer(core: ShipyardCore, agent: Omit<AgentToken, "toke
         "create_github_issue",
         {
           description:
-            "Open an issue in the project's GitHub repository (its repo.remote), only when the owner asked you to. The project must be in act mode and the shipyard must be allowed to write to GitHub. Returns the issue's number and address.",
+            "Open an issue in the project's GitHub repository (its repo.remote), only when the owner asked you to. The project must be in act mode and the shipyard must be allowed to write to GitHub. Returns the issue's number and address. When the owner says an issue is for people only, add the project's excluded labels (its GitHub signal's excludeLabels, by default human-needed) so intake leaves it alone; a label the repository lacks is created.",
           inputSchema: {
             projectId: projectIdField,
             title: z.string().trim().min(1),
             body: z.string().describe("Markdown."),
+            labels: z.array(z.string()).max(10).optional().describe("Labels to add, each 1 to 50 characters with no comma."),
           },
         },
-        ({ projectId, title, body }) =>
+        ({ projectId, title, body, labels }) =>
           run(async () => {
             assertVisible(projectId);
-            return { issue: await core.createGithubIssue(projectId, { title, body }, actor) };
+            return { issue: await core.createGithubIssue(projectId, { title, body, ...(labels ? { labels } : {}) }, actor) };
           }),
       );
 
