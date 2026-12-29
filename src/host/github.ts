@@ -202,6 +202,12 @@ export function issueCommentArgs(repo: string, issue: number): string[] {
   return ["issue", "comment", String(issue), "--repo", repo, "--body-file", "-"];
 }
 
+/** Opens an issue; its body goes through standard input. */
+export function issueCreateArgs(repo: string, title: string): string[] {
+  assertRepo(repo);
+  return ["issue", "create", "--repo", repo, `--title=${assertText(title, "issue title", 240)}`, "--body-file", "-"];
+}
+
 /** Closes an issue; its comment is posted first, through standard input, with `issueCommentArgs`. */
 export function closeIssueArgs(repo: string, issue: number): string[] {
   issueCommentArgs(repo, issue);
@@ -434,6 +440,20 @@ export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
       } catch (error) {
         throw refused(`comment on issue #${issue} of ${repo}`, error);
       }
+    },
+
+    async createIssue(repo, input) {
+      const args = issueCreateArgs(repo, input.title);
+      let created: string;
+      try {
+        created = (await gh(args, input.body)).stdout;
+      } catch (error) {
+        throw refused(`open an issue on ${repo}`, error);
+      }
+      // gh prints the new issue's address.
+      const match = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/issues\/(\d+)/.exec(created);
+      if (!match) throw new ShipyardError("conflict", `GitHub: an issue was opened on ${repo}, but gh did not print its address: ${created.trim().slice(0, 200)}`);
+      return { number: Number(match[1]), url: match[0] };
     },
 
     async closeIssue(repo, issue, comment) {

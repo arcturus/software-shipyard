@@ -7,6 +7,7 @@ import { serve } from "@hono/node-server";
 import { createCore, shutdownCore } from "../core/index.js";
 import { createGhChangeHost, createGhGuideSource } from "../host/github.js";
 import { handlers } from "../jobs/index.js";
+import { buildMcpServer } from "../mcp/server.js";
 import { createGhIssueReader } from "../jobs/issue-reader.js";
 import { createClaudeWorker } from "../worker/claude.js";
 import { createFakeWorker } from "../worker/fake.js";
@@ -100,6 +101,8 @@ async function main(): Promise<void> {
     guideSource: createGhGuideSource(),
     // Issues are read again only when the owner asks, and only read.
     issueSource: createGhIssueReader(),
+    // The project's chat acts as agent "chat" through MCP tools, limited to its own project.
+    chatTools: (shipyard, projectId) => buildMcpServer(shipyard, { id: "chat", manage: true, projects: [projectId] }, { githubIssues: true }),
   });
   const tokens = await loadOrCreateTokens(config.yardPath);
 

@@ -201,6 +201,20 @@ describe("gh change host", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("opens an issue with its body through standard input, and returns its number and address", async () => {
+    const { exec, calls } = recorder(() => "https://github.com/acme/demo/issues/42\n");
+    const host = createGhChangeHost({ exec });
+    expect(await host.createIssue!("acme/demo", { title: "Add a list\nof things", body: "Why it matters." })).toEqual({ number: 42, url: "https://github.com/acme/demo/issues/42" });
+    expect(calls).toEqual([
+      { file: "gh", args: ["issue", "create", "--repo", "acme/demo", "--title=Add a list of things", "--body-file", "-"], options: { cwd: tmpdir(), input: "Why it matters." } },
+    ]);
+    await expect(host.createIssue!("acme/demo/x", { title: "T", body: "" })).rejects.toBeInstanceOf(ShipyardError);
+    await expect(host.createIssue!("acme/demo", { title: " ", body: "" })).rejects.toBeInstanceOf(ShipyardError);
+    expect(calls).toHaveLength(1);
+    const failing = recorder(() => new Error("HTTP 403"));
+    await expect(createGhChangeHost({ exec: failing.exec }).createIssue!("acme/demo", { title: "T", body: "" })).rejects.toThrow(/open an issue on acme\/demo/);
+  });
+
   it("closes an issue after posting its comment through standard input, and refuses a bad issue number", async () => {
     const { exec, calls } = recorder();
     const host = createGhChangeHost({ exec });

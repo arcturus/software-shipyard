@@ -9,7 +9,8 @@ import { createCore, shutdownCore } from "../src/core/index.js";
 import type { ChangePayload } from "../src/core/types.js";
 import { handlers } from "../src/jobs/index.js";
 import { createFakeWorker } from "../src/worker/fake.js";
-import { matchArea } from "../src/mcp/server.js";
+import { buildMcpServer, matchArea } from "../src/mcp/server.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createApp } from "../src/server/app.js";
 import { MANAGER_TOKEN, OWNER_TOKEN, SCOPED_TOKEN, TOKENS, seedChange, seedPipeline, seededCore, type StubCore } from "./server.stub.js";
 
@@ -1113,6 +1114,33 @@ describe("the project's chat", () => {
       await shutdownCore(real);
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("the chat's own tools", () => {
+  async function chatClient(): Promise<Client> {
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await buildMcpServer(core, { id: "chat", manage: true, projects: ["demo"] }, { githubIssues: true }).connect(serverSide);
+    const client = new Client({ name: "chat-test", version: "0.0.0" });
+    await client.connect(clientSide);
+    clients.push(client);
+    return client;
+  }
+
+  it("offers create_github_issue to the chat only, as agent chat via mcp, for its own project", async () => {
+    const http = await connect(MANAGER_TOKEN);
+    expect((await http.listTools()).tools.map((tool) => tool.name)).not.toContain("create_github_issue");
+    const client = await chatClient();
+    const created = await callTool(client, "create_github_issue", { projectId: "demo", title: "Fill the list", body: "Details." });
+    expect(created.isError, created.text).toBe(false);
+    expect(created.data.issue).toEqual({ number: 1, url: "https://github.com/acme/demo/issues/1" });
+    expect(lastCall("createGithubIssue")?.args).toEqual(["demo", { title: "Fill the list", body: "Details." }, { kind: "agent", id: "chat", via: "mcp" }]);
+    const before = core.calls.length;
+    const hidden = await callTool(client, "create_github_issue", { projectId: "other", title: "T", body: "" });
+    expect(hidden.data.error.code).toBe("not_found");
+    const refused = await callTool(client, "create_project", { id: "new-one", name: "New", owner: { name: "O" }, entry: "shape" });
+    expect(refused.data.error.code).toBe("forbidden");
+    expect(core.calls.length).toBe(before);
   });
 });
 

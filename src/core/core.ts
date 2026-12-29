@@ -100,6 +100,7 @@ import {
 } from "./proof.js";
 import { chatInstructions } from "../jobs/chat.js";
 import { SANDBOX_HOME_ROOT } from "../worker/sandbox.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   BudgetStop,
   WorkerError,
@@ -287,7 +288,16 @@ export interface CoreOptions {
   now?: () => Date;
   /** Where installed Claude skills are found. For tests; the default is `~/.claude`. */
   claudeDir?: string;
+  /**
+   * Makes the tools a chat turn may call: an MCP server scoped to the one project, given to the
+   * worker as `WorkerTask.tools`. Called once per turn. Without it a turn has no tools. The core
+   * does not know the MCP layer; the process entry point supplies this.
+   */
+  chatTools?: (core: ShipyardCore, projectId: string) => McpServer;
 }
+
+/** The name a chat turn's tool server is mounted under, apart from the worker's own `shipyard` server. */
+const CHAT_TOOL_SERVER = "project";
 
 /** Runs git with `args`, in `cwd` when given. Resolves with stdout; rejects with git's message. */
 export type GitExecutor = (args: string[], options?: { cwd?: string; timeoutMs?: number }) => Promise<string>;
@@ -419,6 +429,7 @@ export class Core implements ShipyardCore {
   private readonly cloning = new Set<string>();
   /** Where installed Claude skills are found (`CoreOptions.claudeDir`). */
   private readonly claudeDir: string;
+  private readonly chatTools: CoreOptions["chatTools"];
 
   constructor(options: CoreOptions) {
     this.yard = new Yard(options.yardPath);
@@ -431,6 +442,7 @@ export class Core implements ShipyardCore {
     this.issueSource = options.issueSource;
     this.git = options.git ?? defaultGit;
     this.claudeDir = options.claudeDir ?? path.join(os.homedir(), ".claude");
+    this.chatTools = options.chatTools;
     if (options.checkoutsRoot !== undefined) {
       const root = path.resolve(options.checkoutsRoot);
       const yard = path.resolve(options.yardPath);
@@ -2569,6 +2581,24 @@ export class Core implements ShipyardCore {
       await this.yard.commit(`work.created ${projectId}/${item.id} by ${describe(actor)}`);
       if (!firstRead) await this.requestAutoStart(this.loadProject(projectId), "shape", item.id, "shapeOnArrival");
       return item;
+    });
+  }
+
+  async createGithubIssue(projectId: string, input: { title: string; body: string }, actor: Actor): Promise<{ number: number; url: string }> {
+    const project = this.loadProject(projectId);
+    if (!input || typeof input !== "object" || !isText(input.title)) throw new ShipyardError("invalid", "An issue needs a title.");
+    if (input.body !== undefined && typeof input.body !== "string") throw new ShipyardError("invalid", "The issue body must be text.");
+    const host = this.changeHost;
+    const repo = this.hostRepo(project);
+    if (!host?.createIssue) throw new ShipyardError("conflict", "The shipyard does not write to GitHub here (SHIPYARD_GITHUB_WRITE is off), so it cannot open issues.");
+    if (!repo) throw new ShipyardError("conflict", "The project's repo.remote is not a GitHub repository, so there is nowhere to open the issue.");
+    // The same rule as comments on issues: in observe mode nothing is written to GitHub.
+    if (project.mode.access !== "act") throw new ShipyardError("forbidden", "The project is in observe mode, so the shipyard writes nothing to GitHub. Only the owner can switch it to act.");
+    const created = await host.createIssue(repo, { title: input.title.trim(), body: input.body ?? "" });
+    return this.yard.exclusive(async () => {
+      this.record({ actor, projectId: project.id, action: "issue.created", subject: `${repo}#${created.number}`, detail: `${input.title.trim()} (${created.url})` });
+      await this.yard.commit(`issue.created ${project.id} ${repo}#${created.number} by ${describe(actor)}`);
+      return created;
     });
   }
 
@@ -5644,6 +5674,8 @@ export class Core implements ShipyardCore {
         cwd,
         access: "read-only",
         session: resume ? { resume } : {},
+        // The agent acts for this project only, as any MCP agent would: its actions are recorded, the turn is not.
+        ...(this.chatTools ? { tools: { name: CHAT_TOOL_SERVER, instance: this.chatTools(this, turn.projectId) } } : {}),
         outputSchema: {},
         // No spending cap: only the turn limit and the owner's cancel stop a turn. Its cost is recorded.
         budgetUsd: Infinity,

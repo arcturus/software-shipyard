@@ -4,6 +4,8 @@
  * yard's files and the HTTP API mirror them.
  */
 
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+
 // ---------------------------------------------------------------- actors
 
 /** Who did something. Recorded on every action and in the activity log. */
@@ -2229,6 +2231,12 @@ export interface WorkerTask {
    * output, and it streams the reply to `onText`. Every other task keeps no session.
    */
   session?: { resume?: string };
+  /**
+   * A chat turn only: an MCP server of tools the agent may call, mounted under `name` (never
+   * `shipyard`). The server holds its own scope and rules; the worker allows its tools and nothing
+   * more. Every other task leaves it unset.
+   */
+  tools?: { name: string; instance: McpServer };
   /** JSON Schema the final output must match. Ignored for a task with `session`, whose output is text. */
   outputSchema: Record<string, unknown>;
   budgetUsd: number;
@@ -2510,6 +2518,8 @@ export interface ChangeHost {
   commentWithImages?(pr: PullRequestRef, body: string, images: { path: string; alt: string }[]): Promise<void>;
   /** Posts a comment on an issue. A host without it posts nothing on issues. */
   commentOnIssue?(repo: string, issue: number, body: string): Promise<void>;
+  /** Opens an issue. A host without it opens no issues. */
+  createIssue?(repo: string, input: { title: string; body: string }): Promise<{ number: number; url: string }>;
   /** Closes an issue with a comment. A host without it closes no issues. */
   closeIssue?(repo: string, issue: number, comment: string): Promise<void>;
   getState(pr: PullRequestRef): Promise<{ state: "open" | "merged" | "closed"; mergeCommit?: string }>;
@@ -2743,6 +2753,11 @@ export interface ShipyardCore {
   skipIncidentReview(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<IncidentReview>;
   /** A human in the web app or an agent through MCP. */
   createWorkItem(projectId: string, input: CreateWorkItemInput, actor: Actor): Promise<WorkItem>;
+  /**
+   * Opens an issue in the project's GitHub repository (`repo.remote`), through the change host.
+   * Needs a host that can open issues, a GitHub remote and `mode.access` "act". Logs `issue.created`.
+   */
+  createGithubIssue(projectId: string, input: { title: string; body: string }, actor: Actor): Promise<{ number: number; url: string }>;
   /** Owner in the web app only. Not allowed once the item is done. */
   dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem>;
   /**
