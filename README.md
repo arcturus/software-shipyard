@@ -47,6 +47,8 @@ To update: `git pull`, then `npm run update`, then restart. [`docs/configuration
 
 ## How it works
 
+### From an issue to a merge
+
 ```mermaid
 flowchart TD
   I[GitHub issue] --> S["Shape<br/>draft a spec, ask open questions"]
@@ -67,7 +69,27 @@ flowchart TD
   O -- "reject, with a note" --> B
 ```
 
-Every agent in this path reads the project's memory. A change that touches a tier 0 path is refused: nobody can accept it. After a merge, the shipyard proposes what to remember, counts bugs per code area and reviews incidents; nothing reaches the memory or the policy without a decision. [`docs/learning.md`](docs/learning.md) has that half of the picture.
+Every agent in this path reads the project's memory. A change that touches a tier 0 path is refused: nobody can accept it.
+
+### Learning from what was merged
+
+```mermaid
+flowchart LR
+  G[Merged change] --> L["Learn<br/>from what the owner said"]
+  G -- "issue labelled bug or incident" --> N[Bug count per area]
+  G -- "issue labelled incident" --> W["Incident review<br/>five whys, the owner validates"]
+  RL["Relearn<br/>an existing code base"] --> Q
+  L --> Q{"Review queue<br/>each item decided at its tier"}
+  N -- "threshold reached" --> Q
+  W -- "tier action" --> Q
+  W -- accepted --> K
+  Q --> K[("Memory<br/>system map, decisions,<br/>hotspots, incidents")]
+  Q --> Y["Policy<br/>areas and their tiers"]
+  K --> S[Read by the next Shape, Build and Review]
+  Y --> T[Tier of the next change]
+```
+
+Nothing reaches the memory or the policy without a decision. Learn runs when its switch is on and the owner said something while settling the work. [`docs/learning.md`](docs/learning.md) has the details.
 
 <a id="tiers"></a>The tier of a change comes from the code areas it touches. The highest tier wins.
 
