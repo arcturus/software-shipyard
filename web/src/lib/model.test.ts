@@ -219,4 +219,13 @@ describe("issuesLastReadAt", () => {
   it("is undefined when no intake job has succeeded", () => {
     expect(issuesLastReadAt([intake("b", "failed", "2026-12-27T11:00:00.000Z")])).toBeUndefined();
   });
+
+  it("takes the newer of the jobs and a successful intake state, which counts runs that left no job record", () => {
+    const jobs = [intake("a", "succeeded", "2026-12-27T10:00:00.000Z")];
+    expect(issuesLastReadAt(jobs, { at: "2026-12-27T12:00:00.000Z", status: "succeeded" })).toBe("2026-12-27T12:00:00.000Z");
+    expect(issuesLastReadAt(jobs, { at: "2026-12-27T08:00:00.000Z", status: "succeeded" })).toBe("2026-12-27T10:00:00.000Z");
+    expect(issuesLastReadAt([], { at: "2026-12-27T12:00:00.000Z", status: "succeeded" })).toBe("2026-12-27T12:00:00.000Z");
+    expect(issuesLastReadAt(jobs, { at: "2026-12-27T12:00:00.000Z", status: "failed", summary: "no access" })).toBe("2026-12-27T10:00:00.000Z");
+    expect(issuesLastReadAt([], null)).toBeUndefined();
+  });
 });

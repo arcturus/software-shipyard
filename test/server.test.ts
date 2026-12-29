@@ -614,17 +614,27 @@ describe("activity", () => {
     expect((await call("GET", "/api/activity?limit=lots")).status).toBe(400);
   });
 
-  it("passes hideQuiet and offset to the core", async () => {
-    const res = await call("GET", "/api/activity?hideQuiet=true&offset=10&limit=20");
+  it("passes offset to the core, and no longer takes hideQuiet", async () => {
+    const res = await call("GET", "/api/activity?offset=10&limit=20");
     expect(res.status).toBe(200);
-    expect(lastCall("listActivity")!.args[0]).toEqual({ hideQuiet: true, offset: 10, limit: 20 });
+    expect(lastCall("listActivity")!.args[0]).toEqual({ offset: 10, limit: 20 });
 
-    await call("GET", "/api/activity?hideQuiet=false");
+    // An old address with hideQuiet is still answered, with every line.
+    expect((await call("GET", "/api/activity?hideQuiet=true")).status).toBe(200);
     expect(lastCall("listActivity")!.args[0]).toEqual({});
 
     expect((await call("GET", "/api/activity?offset=-1")).status).toBe(400);
     expect((await call("GET", "/api/activity?offset=1.5")).status).toBe(400);
-    expect((await call("GET", "/api/activity?hideQuiet=maybe")).status).toBe(400);
+  });
+});
+
+describe("intake state", () => {
+  it("returns the project's last intake read, or null before the first", async () => {
+    expect(await (await call("GET", "/api/projects/demo/intake-state")).json()).toEqual({ intakeState: null });
+    const state = { at: "2026-12-29T10:00:00.000Z", status: "succeeded" as const, summary: "Checked acme/demo: 0 work items created." };
+    core.intakeStates.set("demo", state);
+    expect(await (await call("GET", "/api/projects/demo/intake-state")).json()).toEqual({ intakeState: state });
+    expect((await call("GET", "/api/projects/nope/intake-state")).status).toBe(404);
   });
 });
 

@@ -1,4 +1,4 @@
-import { AUTOMATION_SETTINGS, isNoCodePath, startingTierAreaIds, type Job, type Policy, type Project, type QueueItem, type TierPayload, type UnmappedFiles } from "../../../src/core/types";
+import { AUTOMATION_SETTINGS, isNoCodePath, startingTierAreaIds, type IntakeState, type Job, type Policy, type Project, type QueueItem, type TierPayload, type UnmappedFiles } from "../../../src/core/types";
 import type { ListedJob } from "../api";
 import { isJobActive, issuesLastReadAt } from "./model";
 
@@ -51,6 +51,8 @@ export function gettingStartedSteps(input: {
   jobs: readonly ListedJob[];
   items: readonly QueueItem[];
   noCode: boolean;
+  /** When the issues were last read, also by scheduled runs that left no job record. */
+  intakeState?: IntakeState | null;
 }): GettingStartedStep[] {
   const { project, policy, jobs, items } = input;
   const running = (type: Job["type"]) => jobs.some((job) => job.type === type && isJobActive(job.status));
@@ -91,7 +93,7 @@ export function gettingStartedSteps(input: {
   if (project.signals.some((signal) => signal.kind === "github")) {
     steps.push({
       key: "issues",
-      state: project.schedule?.intake?.enabled || issuesLastReadAt(jobs) ? "done" : running("intake") ? "running" : "todo",
+      state: project.schedule?.intake?.enabled || issuesLastReadAt(jobs, input.intakeState) ? "done" : running("intake") ? "running" : "todo",
     });
   }
   const automationOn = AUTOMATION_SETTINGS.some((key) => project.automation?.[key]?.enabled);

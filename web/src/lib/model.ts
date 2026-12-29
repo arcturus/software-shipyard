@@ -4,6 +4,7 @@ import type {
   ChangeTask,
   ChatTurn,
   GuideRole,
+  IntakeState,
   JobStatus,
   JobType,
   KnowledgeKind,
@@ -380,12 +381,17 @@ export function latestFinishedJob(jobs: readonly ListedJob[], type: JobType): Li
   return latest;
 }
 
-/** When issues were last read: the finish time of the latest intake job that succeeded. */
-export function issuesLastReadAt(jobs: readonly ListedJob[]): string | undefined {
-  return latestFinishedJob(
+/**
+ * When issues were last read: the newer of the latest intake job that succeeded and the project's
+ * intake state, which also counts scheduled runs that found nothing and left no job record.
+ */
+export function issuesLastReadAt(jobs: readonly ListedJob[], intakeState?: IntakeState | null): string | undefined {
+  const fromJobs = latestFinishedJob(
     jobs.filter((j) => j.status === "succeeded"),
     "intake",
   )?.finishedAt;
+  const fromState = intakeState?.status === "succeeded" ? intakeState.at : undefined;
+  return fromJobs && fromState ? (fromJobs > fromState ? fromJobs : fromState) : (fromJobs ?? fromState);
 }
 
 export const ACCEPTANCE_LABEL: Record<NonNullable<QueueItem["decision"]>["mode"], string> = {

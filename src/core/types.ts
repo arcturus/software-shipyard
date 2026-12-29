@@ -2106,18 +2106,23 @@ export interface Activity {
   /** What the action was about, so interfaces can link to it. */
   ref?: { type: "project" | "item" | "job" | "memory" | "work"; id: string; kind?: MemoryKind };
   detail?: string;
-  /**
-   * Set on the `job.succeeded` line of a job that found nothing (for example an intake run that
-   * created no work item). The Activity page hides such jobs unless asked to show all.
-   */
-  quiet?: boolean;
+}
+
+/**
+ * The end of a project's last intake run, kept in `.state/intake.json` (`{ [projectId]: IntakeState }`),
+ * never committed. Written for every finished run, including a scheduled one that left no record.
+ */
+export interface IntakeState {
+  /** When the run ended. */
+  at: string;
+  status: JobStatus;
+  /** The run's summary, or its error. */
+  summary?: string;
 }
 
 export interface ActivityFilter {
   projectId?: string;
   limit?: number;
-  /** Drops quiet `job.succeeded` lines and the `job.started` line of the same job. */
-  hideQuiet?: boolean;
   /** Skips this many matching entries, newest first, after the other filters. */
   offset?: number;
 }
@@ -2523,10 +2528,10 @@ export interface JobHandler {
   /** Default true. When true the project must have a checkout at `repo.path`. */
   needsCheckout?: boolean;
   /**
-   * Returns a one-paragraph summary. Set `quiet` when the run found nothing worth showing by
-   * default; the job is still logged. Throw `BudgetStop` to end as stopped-budget.
+   * Returns a one-paragraph summary. Set `foundNothing` when the run found nothing: a run the
+   * scheduler started then leaves no job record, activity line or commit. Throw `BudgetStop` to end as stopped-budget.
    */
-  run(ctx: JobContext): Promise<{ summary: string; quiet?: boolean }>;
+  run(ctx: JobContext): Promise<{ summary: string; foundNothing?: true }>;
 }
 
 /**
@@ -2819,6 +2824,8 @@ export interface ShipyardCore {
   cancelChat(projectId: string, actor: Actor): Promise<ChatTurn>;
 
   listActivity(filter?: ActivityFilter): Promise<Activity[]>;
+  /** When the project's issues were last read, and with what result. Undefined before the first finished intake run. */
+  getIntakeState(projectId: string): Promise<IntakeState | undefined>;
 
   /** The yard's guides, by id. None of the guide methods is exposed through MCP. */
   listGuides(): Promise<Guide[]>;

@@ -1,4 +1,4 @@
-import { Button, Checkbox, Group, Select } from "@mantine/core";
+import { Button, Group, Select } from "@mantine/core";
 import { useParams, useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { ActivityTable } from "../components/activity";
@@ -16,7 +16,6 @@ export function ActivityPage() {
   const size = PAGE_SIZES.includes(sizeParam) ? sizeParam : DEFAULT_PAGE_SIZE;
   const pageParam = Number(search.get("page"));
   const page = Number.isInteger(pageParam) && pageParam > 1 ? pageParam : 1;
-  const showAll = search.get("all") === "1";
 
   const projects = useAsync(() => api.listProjects(), []);
   // One row more than the page shows, to know whether there is a next page.
@@ -26,9 +25,8 @@ export function ActivityPage() {
         projectId: projectId || undefined,
         limit: size + 1,
         offset: (page - 1) * size,
-        hideQuiet: !showAll,
       }),
-    [projectId, size, page, showAll],
+    [projectId, size, page],
   );
   const rows = activity.data?.slice(0, size);
   const hasNext = (activity.data?.length ?? 0) > size;
@@ -80,22 +78,13 @@ export function ActivityPage() {
           allowDeselect={false}
           w={120}
         />
-        <Checkbox
-          label="Show all, including checks that found nothing"
-          checked={showAll}
-          onChange={(e) => setParam("all", e.currentTarget.checked ? "1" : "")}
-          mb={8}
-        />
       </Group>
 
       {activity.error ? <ErrorNote error={activity.error} onRetry={() => void activity.reload()} /> : null}
       {activity.loading && !activity.data ? <Loading what="Loading activity" /> : null}
       {rows && rows.length === 0 && page === 1 ? (
         <Empty title="Nothing has happened yet">
-          <p>
-            Actions appear here once a project is added.
-            {showAll ? null : " Scheduled checks that found nothing are hidden; tick Show all to see them."}
-          </p>
+          <p>Actions appear here once a project is added.</p>
         </Empty>
       ) : null}
       {rows && rows.length === 0 && page > 1 ? (

@@ -166,11 +166,6 @@ const memoryQuerySchema = z.object({
 const activityQuerySchema = z.object({
   projectId: z.string().min(1).optional(),
   limit: z.coerce.number().int().positive().max(1000).optional(),
-  /** A flag: `true` hides jobs that found nothing; `false` or absent shows everything. */
-  hideQuiet: z
-    .enum(["true", "false"])
-    .transform((value) => (value === "true" ? true : undefined))
-    .optional(),
   offset: z.coerce.number().int().min(0).optional(),
 });
 
@@ -584,6 +579,7 @@ export function createApp(options: AppOptions): Hono {
   });
 
   // The project's chat: turns, not jobs. The history lists the chat jobs from before turns too, oldest first.
+  api.get("/projects/:id/intake-state", async (c) => c.json({ intakeState: (await core.getIntakeState(c.req.param("id"))) ?? null }));
   api.get("/projects/:id/chat", async (c) => c.json({ turns: await core.listChat(c.req.param("id")) }));
 
   // Starts a turn and streams it as server-sent events: progress, text, then done with the turn.
@@ -644,7 +640,7 @@ export function createApp(options: AppOptions): Hono {
   api.post("/jobs/:jobId/cancel-chain", async (c) => c.json({ job: await core.cancelChain(c.req.param("jobId"), OWNER) }));
 
   api.get("/activity", async (c) => {
-    const filter = parse(activityQuerySchema, query(c, "projectId", "limit", "hideQuiet", "offset"));
+    const filter = parse(activityQuerySchema, query(c, "projectId", "limit", "offset"));
     return c.json({ activity: await core.listActivity(compact(filter)) });
   });
 

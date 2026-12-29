@@ -7,6 +7,7 @@ import {
   specAssumptions,
   specQuestions,
   type Activity,
+  type IntakeState,
   type Actor,
   type AreaChange,
   type ChatTurn,
@@ -54,6 +55,8 @@ export interface StubCore extends ShipyardCore {
   memory: MemoryEntry[];
   jobs: Job[];
   activity: Activity[];
+  /** The intake state of each project, by project id. */
+  intakeStates: Map<string, IntakeState>;
   work: WorkItem[];
   specs: Map<string, WorkSpec>;
   /** Diffs of change items, by `<projectId>/<itemId>`. A change item with none has lost its commits. */
@@ -161,6 +164,7 @@ export function createStubCore(): StubCore {
   const memory: MemoryEntry[] = [];
   const jobs: Job[] = [];
   const activity: Activity[] = [];
+  const intakeStates = new Map<string, IntakeState>();
   const work: WorkItem[] = [];
   const specs = new Map<string, WorkSpec>();
   const diffs = new Map<string, string>();
@@ -243,6 +247,7 @@ export function createStubCore(): StubCore {
     memory,
     jobs,
     activity,
+    intakeStates,
     work,
     specs,
     diffs,
@@ -914,11 +919,15 @@ export function createStubCore(): StubCore {
 
     async listActivity(filter) {
       record("listActivity", filter);
-      const matching = activity.filter(
-        (a) => (!filter?.projectId || a.projectId === filter.projectId) && !(filter?.hideQuiet && a.quiet),
-      );
+      const matching = activity.filter((a) => !filter?.projectId || a.projectId === filter.projectId);
       const offset = filter?.offset ?? 0;
       return filter?.limit ? matching.slice(offset, offset + filter.limit) : matching.slice(offset);
+    },
+
+    async getIntakeState(projectId) {
+      record("getIntakeState", projectId);
+      needProject(projectId);
+      return intakeStates.get(projectId);
     },
 
     async listGuides() {

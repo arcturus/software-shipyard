@@ -196,6 +196,11 @@ export class Yard {
     fs.appendFileSync(file, `${line}\n`);
   }
 
+  /** Replaces the file with these lines, through a temporary file like every other write. */
+  writeLines(lines: readonly string[], ...parts: string[]): void {
+    this.write(lines.map((line) => `${line}\n`).join(""), ...parts);
+  }
+
   readLines(...parts: string[]): string[] {
     const file = this.path(...parts);
     if (!fs.existsSync(file)) return [];
