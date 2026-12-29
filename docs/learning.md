@@ -6,25 +6,7 @@ The shipyard learns from three things: what the owner said while settling a piec
 
 The screenshots come from the web app's mock data (`SHIPYARD_MOCK=1`), not from a real yard.
 
-## At a glance
-
-```mermaid
-flowchart LR
-  G[Merged change] --> L["Learn<br/>from what the owner said"]
-  G -- "issue labelled bug or incident" --> N[Bug count per area]
-  G -- "issue labelled incident" --> W["Incident review<br/>five whys, the owner validates"]
-  RL["Relearn<br/>an existing code base"] --> Q
-  L --> Q{"Review queue<br/>each item decided at its tier"}
-  N -- "threshold reached" --> Q
-  W -- "tier action" --> Q
-  W -- accepted --> K
-  Q --> K[("Memory<br/>system map, decisions,<br/>hotspots, incidents")]
-  Q --> Y["Policy<br/>areas and their tiers"]
-  K --> S[Read by the next Shape, Build and Review]
-  Y --> T[Tier of the next change]
-```
-
-Nothing reaches the memory or the policy without a decision. Learn runs when its switch is on and the owner said something while settling the work.
+The README has [a diagram of the whole loop](../README.md#learning-from-what-was-merged).
 
 ## Learn after merge
 
