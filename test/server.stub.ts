@@ -659,6 +659,31 @@ export function createStubCore(): StubCore {
       needProject(projectId);
       return { number: 1, url: "https://github.com/acme/demo/issues/1" };
     },
+    async commentGithubIssue(projectId, input, actor) {
+      record("commentGithubIssue", projectId, input, actor);
+      needProject(projectId);
+      return { repo: "acme/demo", number: input.number };
+    },
+    async editGithubIssue(projectId, input, actor) {
+      record("editGithubIssue", projectId, input, actor);
+      needProject(projectId);
+      return { repo: "acme/demo", number: input.number };
+    },
+    async labelGithubIssue(projectId, input, actor) {
+      record("labelGithubIssue", projectId, input, actor);
+      needProject(projectId);
+      return { repo: "acme/demo", number: input.number };
+    },
+    async closeGithubIssue(projectId, input, actor) {
+      record("closeGithubIssue", projectId, input, actor);
+      needProject(projectId);
+      return { repo: "acme/demo", number: input.number };
+    },
+    async reopenGithubIssue(projectId, input, actor) {
+      record("reopenGithubIssue", projectId, input, actor);
+      needProject(projectId);
+      return { repo: "acme/demo", number: input.number };
+    },
     async readGithub(projectId, request, actor) {
       record("readGithub", projectId, request, actor);
       needProject(projectId);

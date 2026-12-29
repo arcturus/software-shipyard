@@ -120,6 +120,7 @@ import {
   MAX_TRANSCRIPT_PAGE,
   TRANSCRIPT_KEEP,
   DEFAULT_EXCLUDE_LABELS,
+  ISSUE_CLOSE_REASONS,
   MEMORY_KINDS,
   MIN_CONCURRENCY,
   WORK_STATUSES,
@@ -186,6 +187,8 @@ import {
   type GithubReader,
   type GithubReadRequest,
   type GithubReadResult,
+  type GithubIssueChange,
+  type IssueCloseReason,
   type GithubCheck,
   type GithubChecksState,
   type GuideVersion,
@@ -2654,15 +2657,7 @@ export class Core implements ShipyardCore {
     const project = this.loadProject(projectId);
     if (!input || typeof input !== "object" || !isText(input.title)) throw new ShipyardError("invalid", "An issue needs a title.");
     if (input.body !== undefined && typeof input.body !== "string") throw new ShipyardError("invalid", "The issue body must be text.");
-    if (input.labels !== undefined && !Array.isArray(input.labels)) throw new ShipyardError("invalid", "The issue's labels must be a list.");
-    if ((input.labels?.length ?? 0) > 10) throw new ShipyardError("invalid", "An issue can have at most 10 labels.");
-    const labels: string[] = [];
-    for (const raw of input.labels ?? []) {
-      const label = typeof raw === "string" ? raw.trim() : "";
-      // gh splits --label values on commas, and a label name is at most 50 characters on GitHub.
-      if (!label || label.length > 50 || /[,\r\n]/.test(label)) throw new ShipyardError("invalid", `"${String(raw)}" is not a label: it must be 1 to 50 characters, with no comma or line break.`);
-      if (!labels.includes(label)) labels.push(label);
-    }
+    const labels = this.issueLabels(input.labels, "The issue's labels");
     const host = this.changeHost;
     const repo = this.hostRepo(project);
     if (!host?.createIssue) throw new ShipyardError("conflict", "The shipyard does not write to GitHub here (SHIPYARD_GITHUB_WRITE is off), so it cannot open issues.");
@@ -2676,6 +2671,145 @@ export class Core implements ShipyardCore {
       await this.yard.commit(`issue.created ${project.id} ${repo}#${created.number} by ${describe(actor)}`);
       return created;
     });
+  }
+
+  /** Labels for an issue: at most 10, trimmed and without repeats, each 1 to 50 characters with no comma or line break. */
+  private issueLabels(raw: unknown, what: string): string[] {
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw)) throw new ShipyardError("invalid", `${what} must be a list.`);
+    if (raw.length > 10) throw new ShipyardError("invalid", "An issue can have at most 10 labels.");
+    const labels: string[] = [];
+    for (const value of raw) {
+      const label = typeof value === "string" ? value.trim() : "";
+      // gh splits --label values on commas, and a label name is at most 50 characters on GitHub.
+      if (!label || label.length > 50 || /[,\r\n]/.test(label)) throw new ShipyardError("invalid", `"${String(value)}" is not a label: it must be 1 to 50 characters, with no comma or line break.`);
+      if (!labels.includes(label)) labels.push(label);
+    }
+    return labels;
+  }
+
+  /**
+   * What every chat action on an existing issue needs, checked before anything is written: the
+   * same host, remote and mode rules as createGithubIssue, then a read of the number, refused when
+   * it is a pull request (those belong to the pipeline).
+   */
+  private async githubIssueTarget<K extends "commentOnIssue" | "editIssue" | "labelIssue" | "closeIssue" | "reopenIssue">(
+    projectId: string,
+    number: unknown,
+    method: K,
+    what: string,
+  ) {
+    const project = this.loadProject(projectId);
+    if (typeof number !== "number" || !Number.isInteger(number) || number < 1) throw new ShipyardError("invalid", `"${String(number)}" is not an issue number.`);
+    const host = this.changeHost;
+    const repo = this.hostRepo(project);
+    if (!host?.[method] || !host.issueKind) throw new ShipyardError("conflict", `The shipyard does not write to GitHub here (SHIPYARD_GITHUB_WRITE is off), so it cannot ${what}.`);
+    if (!repo) throw new ShipyardError("conflict", "The project's repo.remote is not a GitHub repository, so there is no issue to change.");
+    if (project.mode.access !== "act") throw new ShipyardError("forbidden", "The project is in observe mode, so the shipyard writes nothing to GitHub. Only the owner can switch it to act.");
+    const subject = `${repo}#${number}`;
+    const issue = await host.issueKind(repo, number);
+    if (issue.pullRequest) throw new ShipyardError("invalid", `${subject} is a pull request. Pull requests belong to the pipeline, so the chat does not change them.`);
+    const secrets = (this.readSecrets()[project.id] ?? []).map(({ name, value }) => ({ name, value }));
+    return {
+      project,
+      host: host as ChangeHost & Required<Pick<ChangeHost, K>>,
+      repo,
+      number,
+      issue,
+      subject,
+      hide: (text: string): string => redactSecrets(text, secrets),
+    };
+  }
+
+  private async recordIssueAction(projectId: string, actor: Actor, action: string, subject: string, detail: string): Promise<void> {
+    await this.yard.exclusive(async () => {
+      this.record({ actor, projectId, action, subject, detail });
+      await this.yard.commit(`${action} ${projectId} ${subject} by ${describe(actor)}`);
+    });
+  }
+
+  async commentGithubIssue(projectId: string, input: { number: number; body: string }, actor: Actor): Promise<GithubIssueChange> {
+    if (!input || typeof input !== "object" || !isText(input.body)) throw new ShipyardError("invalid", "A comment needs text.");
+    const target = await this.githubIssueTarget(projectId, input.number, "commentOnIssue", "comment on issues");
+    const body = target.hide(input.body);
+    await target.host.commentOnIssue(target.repo, target.number, body);
+    await this.recordIssueAction(projectId, actor, "issue.commented", target.subject, `comment: ${preview(body)}`);
+    return { repo: target.repo, number: target.number };
+  }
+
+  async editGithubIssue(projectId: string, input: { number: number; title?: string; body?: string }, actor: Actor): Promise<GithubIssueChange> {
+    if (!input || typeof input !== "object") throw new ShipyardError("invalid", "Say which issue to edit.");
+    if (input.title !== undefined && !isText(input.title)) throw new ShipyardError("invalid", "An issue's title cannot be empty.");
+    if (input.body !== undefined && typeof input.body !== "string") throw new ShipyardError("invalid", "The issue body must be text.");
+    if (input.title === undefined && input.body === undefined) throw new ShipyardError("invalid", "Give a new title, a new body or both.");
+    const target = await this.githubIssueTarget(projectId, input.number, "editIssue", "edit issues");
+    const title = input.title !== undefined ? target.hide(input.title.trim()) : undefined;
+    const body = input.body !== undefined ? target.hide(input.body) : undefined;
+    await target.host.editIssue(target.repo, target.number, { ...(title !== undefined ? { title } : {}), ...(body !== undefined ? { body } : {}) });
+    const changes = [...(title !== undefined ? [`title set to "${title}"`] : []), ...(body !== undefined ? ["body changed"] : [])];
+    await this.recordIssueAction(projectId, actor, "issue.edited", target.subject, changes.join("; "));
+    const repo = target.repo.toLowerCase();
+    const work = this.allWork(projectId).find((item) => item.source.type === "github-issue" && item.source.repo.toLowerCase() === repo && item.source.number === target.number);
+    if (!work) return { repo: target.repo, number: target.number };
+    const reshape =
+      work.status === "spec-review"
+        ? " Its pending spec was drafted from the old text. To discard it and reshape from the new text, the owner rejects the spec in the web app, which sends the work item back to new, then reads the issue again from the work item and starts shape."
+        : "";
+    return {
+      repo: target.repo,
+      number: target.number,
+      note: `${target.subject} is work item ${work.id}, which is ${work.status}. The work item keeps the issue's old text until the owner reads the issue again from the work item in the web app.${reshape}`,
+    };
+  }
+
+  async labelGithubIssue(projectId: string, input: { number: number; add?: string[]; remove?: string[] }, actor: Actor): Promise<GithubIssueChange> {
+    if (!input || typeof input !== "object") throw new ShipyardError("invalid", "Say which issue to label.");
+    const add = this.issueLabels(input.add, "Labels to add");
+    const remove = this.issueLabels(input.remove, "Labels to remove");
+    if (add.length === 0 && remove.length === 0) throw new ShipyardError("invalid", "Give labels to add, to remove or both.");
+    const both = add.filter((label) => remove.some((other) => other.toLowerCase() === label.toLowerCase()));
+    if (both.length > 0) throw new ShipyardError("invalid", `${both.join(", ")} cannot be both added and removed.`);
+    const target = await this.githubIssueTarget(projectId, input.number, "labelIssue", "change issue labels");
+    // The same excluded labels as rereadIssue reads; with no GitHub signal for the repository, the default ones.
+    const signals = target.project.signals.filter((signal) => signal.kind === "github" && signal.ref.trim().toLowerCase() === target.repo.toLowerCase());
+    const excluded = new Set(
+      (signals.length > 0 ? signals.flatMap((signal) => signal.excludeLabels ?? DEFAULT_EXCLUDE_LABELS) : DEFAULT_EXCLUDE_LABELS).map((label) => label.trim().toLowerCase()),
+    );
+    const loosening = remove.filter((label) => excluded.has(label.toLowerCase()));
+    if (loosening.length > 0) {
+      throw new ShipyardError(
+        "forbidden",
+        `Removing ${loosening.join(", ")} from ${target.subject} would hand the issue to agents: intake leaves issues with it to people. That stays a person's act: the owner removes the label on the issue's page on GitHub.`,
+      );
+    }
+    await target.host.labelIssue(target.repo, target.number, { add, remove });
+    const changes = [...(add.length > 0 ? [`added: ${add.join(", ")}`] : []), ...(remove.length > 0 ? [`removed: ${remove.join(", ")}`] : [])];
+    await this.recordIssueAction(projectId, actor, "issue.labelled", target.subject, changes.join("; "));
+    return { repo: target.repo, number: target.number };
+  }
+
+  async closeGithubIssue(projectId: string, input: { number: number; reason: IssueCloseReason; comment?: string }, actor: Actor): Promise<GithubIssueChange> {
+    if (!input || typeof input !== "object" || !ISSUE_CLOSE_REASONS.includes(input.reason)) {
+      throw new ShipyardError("invalid", `An issue is closed as ${ISSUE_CLOSE_REASONS.map((reason) => `"${reason}"`).join(" or ")}.`);
+    }
+    if (input.comment !== undefined && typeof input.comment !== "string") throw new ShipyardError("invalid", "The comment must be text.");
+    const target = await this.githubIssueTarget(projectId, input.number, "closeIssue", "close issues");
+    if (target.issue.state === "closed") throw new ShipyardError("conflict", `${target.subject} is already closed.`);
+    const comment = target.hide(input.comment ?? "");
+    await target.host.closeIssue(target.repo, target.number, comment, input.reason);
+    await this.recordIssueAction(projectId, actor, "issue.closed", target.subject, `closed as ${input.reason}${comment.trim() ? `, with a comment: ${preview(comment)}` : ""}`);
+    return { repo: target.repo, number: target.number };
+  }
+
+  async reopenGithubIssue(projectId: string, input: { number: number; comment?: string }, actor: Actor): Promise<GithubIssueChange> {
+    if (!input || typeof input !== "object") throw new ShipyardError("invalid", "Say which issue to reopen.");
+    if (input.comment !== undefined && typeof input.comment !== "string") throw new ShipyardError("invalid", "The comment must be text.");
+    const target = await this.githubIssueTarget(projectId, input.number, "reopenIssue", "reopen issues");
+    if (target.issue.state === "open") throw new ShipyardError("conflict", `${target.subject} is already open.`);
+    const comment = target.hide(input.comment ?? "");
+    await target.host.reopenIssue(target.repo, target.number, comment);
+    await this.recordIssueAction(projectId, actor, "issue.reopened", target.subject, `reopened${comment.trim() ? `, with a comment: ${preview(comment)}` : ""}`);
+    return { repo: target.repo, number: target.number };
   }
 
   async readGithub(projectId: string, request: GithubReadRequest, _actor: Actor): Promise<GithubReadResult> {
@@ -8147,6 +8281,12 @@ export class Core implements ShipyardCore {
 }
 
 // ------------------------------------------------------------ free helpers
+
+/** Text sent to GitHub, as one line of at most 120 characters for an activity entry. */
+function preview(text: string): string {
+  const flat = oneLine(text);
+  return flat.length > 120 ? `${flat.slice(0, 119)}…` : flat;
+}
 
 function isBugSignalItem(item: QueueItem, kind: "tier" | "hotspot"): boolean {
   return item.kind === kind && item.proposedBy.kind === "system" && item.proposedBy.id === BUG_SIGNAL_ACTOR.id;
