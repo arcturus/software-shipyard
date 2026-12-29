@@ -2,6 +2,7 @@ import {
   bugWeight,
   roundsUsed,
   type Activity,
+  type CiWatch,
   type CodeArea,
   type Job,
   type QueueItem,
@@ -88,6 +89,20 @@ export interface ProjectMetrics {
   weeks: WeekRow[];
   /** The bug signal's count per code area for the period, highest first. Only areas with a bug. */
   bugsByArea: BugAreaRow[];
+  /** The default-branch watch's merges of the period (by merge time). Empty without `automation.watchDefaultBranch`. */
+  defaultBranch: DefaultBranchMetrics;
+}
+
+export interface DefaultBranchMetrics {
+  /** Red on the default branch: watched merges with a red run, of the watched merges. `share` is `red / watched`. */
+  watched: number;
+  red: number;
+  share: number | null;
+  /**
+   * Time back to green: from the first red run after a merge to the next watched merge whose runs all
+   * passed. Covers the red merges that went green again (`of`), of all red merges (`total`).
+   */
+  timeBackToGreenMs: Coverage & { median: number | null };
 }
 
 /** Merged fixes of `bug` (1) and `incident` (2) issues whose change touched the area. */
@@ -112,6 +127,8 @@ export interface MetricsRecords {
   activity: Activity[];
   /** The policy's code areas, for the names and tiers of `bugsByArea`. */
   areas?: CodeArea[];
+  /** The default-branch watch's records, for `defaultBranch`. */
+  ciWatches?: CiWatch[];
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -275,6 +292,27 @@ function bugsByAreaOf(finished: Finished[], areas: CodeArea[]): BugAreaRow[] {
     .sort((a, b) => b.count - a.count || a.areaId.localeCompare(b.areaId));
 }
 
+function defaultBranchOf(watches: CiWatch[], from: number | undefined, to: number): DefaultBranchMetrics {
+  const sorted = [...watches].sort((a, b) => a.mergedAt.localeCompare(b.mergedAt));
+  const inPeriod = sorted.filter((watch) => {
+    const at = time(watch.mergedAt);
+    return at !== undefined && at <= to && (from === undefined || at > from);
+  });
+  const red = inPeriod.filter((watch) => watch.runs.some((run) => run.class !== undefined));
+  const back = red.flatMap((watch) => {
+    const firstRed = Math.min(...watch.runs.filter((run) => run.class !== undefined).flatMap((run) => time(run.at) ?? []));
+    const green = sorted.find((later) => later.mergedAt > watch.mergedAt && (time(later.greenAt) ?? -Infinity) > firstRed);
+    const greenAt = time(green?.greenAt);
+    return greenAt === undefined || !Number.isFinite(firstRed) ? [] : [greenAt - firstRed];
+  });
+  return {
+    watched: inPeriod.length,
+    red: red.length,
+    share: inPeriod.length ? red.length / inPeriod.length : null,
+    timeBackToGreenMs: { median: median(back), of: back.length, total: red.length },
+  };
+}
+
 /** Monday 00:00 UTC of the week holding `t`. */
 function weekStartOf(t: number): number {
   const d = new Date(t);
@@ -358,17 +396,19 @@ export function computeMetrics(records: MetricsRecords, days: MetricsDays, now: 
     sendBacks: sendBacksOf(current),
     weeks: current.length === 0 ? [] : weeksOf(current, facts, weeksFrom, to),
     bugsByArea: bugsByAreaOf(current, records.areas ?? []),
+    defaultBranch: defaultBranchOf(records.ciWatches ?? [], from, to),
   };
 }
 
 /** Reads every record the metrics need through the core. Details are read for finished work items only. */
 export async function loadMetricsRecords(core: ShipyardCore, projectId: string): Promise<MetricsRecords> {
-  const [items, queue, jobs, activity, policy] = await Promise.all([
+  const [items, queue, jobs, activity, policy, ciWatches] = await Promise.all([
     core.listWorkItems(projectId),
     core.listQueue({ projectId }),
     core.listJobs({ projectId }),
     core.listActivity({ projectId, limit: Number.MAX_SAFE_INTEGER }),
     core.getPolicy(projectId),
+    core.listCiWatches(projectId),
   ]);
   const finished = items.filter((item) => item.status === "done" || item.status === "dropped" || item.status === "incident-review");
   const work = await Promise.all(
@@ -377,5 +417,5 @@ export async function loadMetricsRecords(core: ShipyardCore, projectId: string):
       return { item, ...(spec ? { spec } : {}), ...(change ? { change } : {}) };
     }),
   );
-  return { work, queue, jobs, activity: activity.filter((a) => a.action === "work.dropped"), areas: policy.codeAreas };
+  return { work, queue, jobs, activity: activity.filter((a) => a.action === "work.dropped"), areas: policy.codeAreas, ciWatches };
 }

@@ -72,7 +72,9 @@ import {
   accountsBody,
   reviewComment,
   describe,
+  acceptedOnRedLine,
 } from "./cards.js";
+import { classifyRun, groupPatterns, redRunDetail, runCancelled, runPassed, signatureOf, watchedRuns } from "./ci-watch.js";
 import {
   isCommit,
   firstLine,
@@ -185,6 +187,9 @@ import {
   GITHUB_RUN_STATUSES,
   type GithubReadData,
   type GithubReader,
+  type GithubRun,
+  type GithubRunDetail,
+  type WorkSource,
   type GithubReadRequest,
   type GithubReadResult,
   type GithubIssueChange,
@@ -255,6 +260,11 @@ import {
   type SubmitOptions,
   type Tier,
   type BugEvidence,
+  type AcceptedOnRed,
+  type AutomationSettings,
+  type CiWatch,
+  type WatchedRun,
+  FLAKY_REPEATS_DEFAULT,
   type TierPayload,
   type TierReason,
   type TranscriptLine,
@@ -382,6 +392,14 @@ const NO_MAPPED_AREA = "no-mapped";
 const AUTOMATION_ACTOR: Actor = { kind: "system", id: "automation", via: "job" };
 /** Who proposes the bug signal's `tier` and `hotspot` items. Marks a `tier` item as the bug signal's. */
 const BUG_SIGNAL_ACTOR: Actor = { kind: "system", id: "bug-signal", via: "job" };
+/** Who records the default-branch watch's runs and proposes its hotspots and work items. */
+const CI_WATCH_ACTOR: Actor = { kind: "system", id: "ci-watch", via: "job" };
+/** The code area that takes the hotspots of flaky CI patterns. The owner creates it; the watch never does. */
+const CI_WATCH_AREA = "run";
+/** How long after a merge the watch waits for its runs to appear and finish before it stops reading. */
+const CI_WATCH_LIMIT_MS = 3 * 60 * 60_000;
+/** How many runs of the default branch one watch tick lists, newest first. */
+const CI_WATCH_RUNS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Who starts a job when a project's schedule does, not a person. */
 const SCHEDULER_ACTOR: Actor = { kind: "system", id: "scheduler", via: "job" };
@@ -604,6 +622,7 @@ export class Core implements ShipyardCore {
       await this.startScheduledIntake(project.id, intake.everyMinutes);
     }
     await this.recheckGithubChecks();
+    await this.recheckMergeRuns();
   }
 
   /**
@@ -842,7 +861,14 @@ export class Core implements ShipyardCore {
       if (next.repo !== undefined) set("repo", next.repo);
       if (next.signals !== undefined) set("signals", next.signals);
       if (next.build !== undefined) set("build", next.build);
-      if (automation !== undefined) set("automation", { ...project.automation, ...automation });
+      if (automation !== undefined) {
+        const merged: AutomationSettings = { ...project.automation, ...automation };
+        // Off, and the default number of repeats, are stored as no value: given so, they remove a stored one.
+        const given = input.automation as Record<string, unknown>;
+        if ("watchDefaultBranch" in given && automation.watchDefaultBranch === undefined) delete merged.watchDefaultBranch;
+        if ("flakyRepeats" in given && automation.flakyRepeats === undefined) delete merged.flakyRepeats;
+        set("automation", merged);
+      }
       // 1 is the default, so it is stored as no value and project files stay as they were.
       if (concurrency !== undefined) set("concurrency", concurrency === MIN_CONCURRENCY ? undefined : concurrency);
       if (schedule !== undefined) {
@@ -1774,6 +1800,7 @@ export class Core implements ShipyardCore {
           throw new ShipyardError("conflict", "This change is no longer the one waiting for a decision. It can be rejected.");
         }
         if (input.confirmChecks !== true) await this.refuseUnconfirmedChecks(projectId, item, change);
+        else await this.noteAcceptedOnRed(projectId, change);
         const merged: QueueItem = { ...item, status: "accepted", decision: clean({ by: actor, at, note, edited: false, mode }) };
         // A conflict recorded by an earlier attempt does not describe what merges now.
         const recorded = change.conflict;
@@ -5263,6 +5290,7 @@ export class Core implements ShipyardCore {
       });
       this.mapNewFiles(project.id, policy, change);
       this.checkBugSignal(project.id);
+      if (project.automation?.watchDefaultBranch === true) this.startCiWatch(project.id, work.id, mergeCommit);
     } catch (error) {
       await undo?.();
       throw error;
@@ -5395,24 +5423,31 @@ export class Core implements ShipyardCore {
     });
   }
 
-  /**
-   * Writes the bug signal's `hotspot` item for `area` at the knowledge policy's tier, or rewrites
-   * `pending`, the area's pending one, with the bugs now counted. An unchanged item is left alone.
-   */
+  /** The bug signal's `hotspot` item for `area`: the bugs counted, with their dates. */
   private writeBugSignalHotspot(policy: Policy, area: CodeArea, bugs: BugEvidence[], count: number, windowDays: number, pending?: QueueItem): void {
-    const at = this.iso();
     const text = bugSignalText(area, bugs, count, windowDays);
     const dates = bugs.map((bug) => bug.mergedAt.slice(0, 10)).sort();
     const title = `${area.name}: ${count} bugs in ${windowDays} days`;
     const body = `${text.counted}, from ${dates[0]} to ${dates[dates.length - 1]}:\n\n${text.lines}`;
+    this.writeHotspot(policy, area, { title, body, evidence: text.evidence }, BUG_SIGNAL_ACTOR, pending);
+  }
+
+  /**
+   * Writes a signal's `hotspot` item for `area` at the knowledge policy's tier, proposed by `actor`, or
+   * rewrites `pending`, the signal's pending one, with the new text and evidence. An unchanged item is
+   * left alone. Shared by the bug signal and the default-branch watch.
+   */
+  private writeHotspot(policy: Policy, area: CodeArea, text: { title: string; body: string; evidence: string[] }, actor: Actor, pending?: QueueItem): void {
+    const { title, body, evidence } = text;
     if (pending) {
       if (pending.title === title && pending.body === body) return;
-      Object.assign(pending, { title, body, evidence: text.evidence });
+      Object.assign(pending, { title, body, evidence });
       this.saveItem(pending);
       const ref = { type: "item" as const, id: pending.id };
-      this.record({ actor: BUG_SIGNAL_ACTOR, projectId: policy.projectId, action: "item.updated", subject: pending.id, ref, detail: `hotspot: ${title}` });
+      this.record({ actor, projectId: policy.projectId, action: "item.updated", subject: pending.id, ref, detail: `hotspot: ${title}` });
       return;
     }
+    const at = this.iso();
     this.proposeBugSignalItem(policy, {
       id: this.newId("q", (id) => this.yard.exists("projects", policy.projectId, "queue", `${id}.md`)),
       projectId: policy.projectId,
@@ -5421,26 +5456,312 @@ export class Core implements ShipyardCore {
       body,
       areaId: area.id,
       anchor: { date: at.slice(0, 10) },
-      evidence: text.evidence,
+      evidence,
       status: "pending",
       tier: tierFor(policy, "hotspot"),
-      proposedBy: BUG_SIGNAL_ACTOR,
+      proposedBy: actor,
       createdAt: at,
     });
   }
 
-  /** Logs and saves a new bug-signal item, accepting it at once when its kind is at tier 1. */
+  /** Logs and saves a new signal item as its `proposedBy`, accepting it at once when its kind is at tier 1. */
   private proposeBugSignalItem(policy: Policy, item: QueueItem): void {
+    const actor = item.proposedBy;
     const ref = { type: "item" as const, id: item.id };
-    this.record({ actor: BUG_SIGNAL_ACTOR, projectId: item.projectId, action: "item.proposed", subject: item.id, ref, detail: `${item.kind}: ${item.title}` });
+    this.record({ actor, projectId: item.projectId, action: "item.proposed", subject: item.id, ref, detail: `${item.kind}: ${item.title}` });
     if (item.tier === 1) {
       // As `proposeItem` does: a kind at tier 1 is accepted at once.
       item.status = "accepted";
-      item.decision = { by: BUG_SIGNAL_ACTOR, at: item.createdAt, edited: false, mode: "auto", note: "Accepted automatically: this kind is at tier 1." };
+      item.decision = { by: actor, at: item.createdAt, edited: false, mode: "auto", note: "Accepted automatically: this kind is at tier 1." };
       this.applyAccepted(policy, item);
-      this.record({ actor: BUG_SIGNAL_ACTOR, projectId: item.projectId, action: "item.accepted", subject: item.id, ref, detail: `auto: ${item.title}` });
+      this.record({ actor, projectId: item.projectId, action: "item.accepted", subject: item.id, ref, detail: `auto: ${item.title}` });
     }
     this.saveItem(item);
+  }
+
+  // ------------------------------------------------------ default-branch watch
+
+  async listCiWatches(projectId: string): Promise<CiWatch[]> {
+    this.loadProject(projectId);
+    return this.ciWatches(projectId);
+  }
+
+  /** The project's watch records, oldest merge first. */
+  private ciWatches(projectId: string): CiWatch[] {
+    return this.yard
+      .list("projects", projectId, "ci-watch")
+      .filter((file) => file.endsWith(".yaml"))
+      .map((file) => this.yard.readYaml<CiWatch>("projects", projectId, "ci-watch", file))
+      .sort((a, b) => a.mergedAt.localeCompare(b.mergedAt));
+  }
+
+  private saveCiWatch(watch: CiWatch): void {
+    this.yard.writeYaml(clean({ ...watch }), "projects", watch.projectId, "ci-watch", `${watch.commit}.yaml`);
+  }
+
+  /** After a merge with `automation.watchDefaultBranch` on: the watch record the schedule's tick reads runs for. Hold the lock; the caller commits. */
+  private startCiWatch(projectId: string, workItemId: string, commit: string): void {
+    // The commit names the file: only a commit id is taken.
+    if (!/^[0-9a-f]{7,64}$/i.test(commit)) {
+      console.warn(`shipyard: not watching the default branch after ${workItemId}: "${commit}" is not a commit id`);
+      return;
+    }
+    this.saveCiWatch({ projectId, workItemId, commit, mergedAt: this.iso(), runs: [] });
+  }
+
+  /** The project's secrets, to hide in text read from CI. */
+  private secretsOf(projectId: string): { name: string; value: string }[] {
+    return (this.readSecrets()[projectId] ?? []).map(({ name, value }) => ({ name, value }));
+  }
+
+  /**
+   * The default-branch watch's tick: for each project with `automation.watchDefaultBranch` on, reads the
+   * runs of every watched merge commit that has not finished, records each finished run once, and acts
+   * on the red ones. Reads GitHub outside the yard's lock. Never throws.
+   */
+  private async recheckMergeRuns(): Promise<void> {
+    const reader = this.githubReader;
+    if (!reader) return;
+    let projects: Project[] = [];
+    try {
+      projects = await this.listProjects();
+    } catch (error) {
+      console.warn(`shipyard: the default-branch watch could not list projects: ${errorText(error)}`);
+    }
+    for (const project of projects) {
+      const repo = githubRepo(project.repo.remote);
+      if (project.automation?.watchDefaultBranch !== true || !repo) continue;
+      try {
+        await this.watchMergeRuns(project, repo, reader);
+      } catch (error) {
+        console.warn(`shipyard: the default-branch watch of ${project.id} failed: ${errorText(error)}`);
+      }
+    }
+  }
+
+  private async watchMergeRuns(project: Project, repo: string, reader: GithubReader): Promise<void> {
+    const open = this.ciWatches(project.id).filter((watch) => !watch.finishedAt);
+    if (open.length === 0) return;
+    const branch = project.repo.defaultBranch;
+    const listed = await reader.listRuns(repo, { ...(branch ? { branch } : {}), limit: CI_WATCH_RUNS });
+    const secrets = this.secretsOf(project.id);
+    // A cancelled run (a later push superseded it) is neither red nor green: it is not recorded or classified.
+    const ofCommit = (watch: CiWatch) => listed.filter((run) => sameCommit(run.commit, watch.commit));
+    const cancelled = (run: GithubRun) => run.status === "completed" && runCancelled(run.conclusion);
+    const runsOf = (watch: CiWatch) => ofCommit(watch).filter((run) => !cancelled(run));
+    const details = new Map<string, GithubRunDetail>();
+    for (const watch of open) {
+      for (const run of runsOf(watch)) {
+        if (run.status !== "completed" || runPassed(run.conclusion) || watch.runs.some((seen) => seen.id === run.id)) continue;
+        details.set(run.id, redactSecrets(await reader.getRun(repo, run.id), secrets));
+      }
+    }
+    await this.yard.exclusive(async () => {
+      let changed = false;
+      for (const { commit } of open) {
+        if (!this.yard.exists("projects", project.id, "ci-watch", `${commit}.yaml`)) continue;
+        const watch = this.yard.readYaml<CiWatch>("projects", project.id, "ci-watch", `${commit}.yaml`);
+        if (watch.finishedAt) continue;
+        const runs = runsOf(watch);
+        let touched = false;
+        for (const run of runs) {
+          if (run.status !== "completed" || watch.runs.some((seen) => seen.id === run.id)) continue;
+          const detail = details.get(run.id);
+          if (runPassed(run.conclusion)) {
+            watch.runs.push({ id: run.id, url: run.url, workflow: run.workflow, commit: run.commit, at: run.createdAt, conclusion: run.conclusion, failedJobs: [], evidence: [] });
+          } else if (detail) {
+            this.recordRedRun(project, watch, detail, runs);
+          } else continue;
+          touched = true;
+        }
+        const finished = runs.length > 0 && runs.every((run) => run.status === "completed" && watch.runs.some((seen) => seen.id === run.id));
+        if (finished) {
+          watch.finishedAt = this.iso();
+          if (watch.runs.every((run) => runPassed(run.conclusion))) watch.greenAt = watch.finishedAt;
+          touched = true;
+        } else if (runs.length === 0 && ofCommit(watch).some(cancelled)) {
+          // Every run was cancelled: finished with no verdict, so no `greenAt`.
+          watch.finishedAt = this.iso();
+          touched = true;
+        } else if (this.now().getTime() - Date.parse(watch.mergedAt) > CI_WATCH_LIMIT_MS) {
+          watch.finishedAt = this.iso();
+          touched = true;
+          this.record({
+            actor: CI_WATCH_ACTOR,
+            projectId: project.id,
+            action: "ci-watch.stopped",
+            subject: watch.workItemId,
+            ref: { type: "work", id: watch.workItemId },
+            detail: `stopped reading the runs of ${watch.commit.slice(0, 12)}: ${runs.length === 0 ? "none appeared" : "they did not finish"} within ${CI_WATCH_LIMIT_MS / 3_600_000} hours of the merge`,
+          });
+        }
+        if (touched) {
+          this.saveCiWatch(watch);
+          changed = true;
+        }
+      }
+      if (changed) await this.yard.commit(`ci-watch ${project.id}`);
+    });
+  }
+
+  /** Classifies a finished red run of `watch`, adds it, logs it and acts on it. Hold the lock; the caller saves and commits. Mutates `watch`. */
+  private recordRedRun(project: Project, watch: CiWatch, detail: GithubRunDetail, sameCommitRuns: GithubRun[]): void {
+    const others = this.ciWatches(project.id).filter((other) => other.commit !== watch.commit);
+    const earlierRed = watchedRuns([...others, watch]).filter((run) => run.class !== undefined && run.at < detail.createdAt);
+    // A merge that finished with no runs (all cancelled, or none appeared) says nothing: compare with the one before it.
+    const before = others.filter((other) => other.mergedAt < watch.mergedAt && !(other.finishedAt && other.runs.length === 0)).at(-1);
+    const firstRedAfterMerge = !watch.runs.some((run) => run.class !== undefined) && (before === undefined || before.greenAt !== undefined);
+    const result = classifyRun(detail, { sameCommit: sameCommitRuns, earlierRed, firstRedAfterMerge, merged: { workItemId: watch.workItemId, commit: watch.commit } });
+    const failedJobs = detail.jobs.filter((job) => job.conclusion !== "" && !runPassed(job.conclusion) && !runCancelled(job.conclusion)).map((job) => job.name);
+    const run: WatchedRun = clean({
+      id: detail.id,
+      url: detail.url,
+      workflow: detail.workflow,
+      commit: detail.commit,
+      at: detail.createdAt,
+      conclusion: detail.conclusion,
+      failedJobs,
+      signature: result.signature,
+      class: result.class,
+      evidence: result.evidence,
+    });
+    watch.runs.push(run);
+    const ref = { type: "work" as const, id: watch.workItemId };
+    this.record({ actor: CI_WATCH_ACTOR, projectId: project.id, action: "ci-watch.red", subject: watch.workItemId, ref, detail: redRunDetail(run) });
+    if (run.class === "broken" && !watch.incidentWorkItemId) watch.incidentWorkItemId = this.openBrokenIncident(project, watch, run).id;
+    if (run.class === "flaky" && run.signature) this.actOnFlakyPattern(project, run.signature.key, watchedRuns([...others, watch]));
+  }
+
+  /** A work item made by the watch, logged; it waits for the owner like any new item. Hold the lock; the caller commits. */
+  private createWatchWork(projectId: string, title: string, intent: string, source: WorkSource): WorkItem {
+    const at = this.iso();
+    const item: WorkItem = {
+      id: this.newId("w", (id) => this.yard.exists("projects", projectId, "work", id)),
+      projectId,
+      title,
+      intent,
+      source,
+      status: "new",
+      createdAt: at,
+      createdBy: CI_WATCH_ACTOR,
+      updatedAt: at,
+    };
+    this.saveWork(item);
+    this.record({ actor: CI_WATCH_ACTOR, projectId, action: "work.created", subject: item.id, ref: { type: "work", id: item.id }, detail: title });
+    return item;
+  }
+
+  /** The incident for a default branch broken by a merged change, naming that change and its commit. */
+  private openBrokenIncident(project: Project, watch: CiWatch, run: WatchedRun): WorkItem {
+    const merged = this.workExists(project.id, watch.workItemId) ? this.readWork(project.id, watch.workItemId).title : undefined;
+    const named = `work item ${watch.workItemId}${merged ? ` ("${oneLine(merged)}")` : ""}`;
+    const intent = [
+      `The CI run ${run.url} on the default branch failed after the shipyard merged ${named} as \`${watch.commit.slice(0, 12)}\`. The watch classified it likely broken by that change.`,
+      "",
+      "Evidence:",
+      "",
+      ...run.evidence.map((line) => `- ${oneLine(line)}`),
+      "",
+      `CI runs: ${run.url}`,
+    ].join("\n");
+    return this.createWatchWork(project.id, `Default branch broken after merging ${watch.workItemId} (${watch.commit.slice(0, 12)})`, intent, {
+      type: "ci-watch",
+      kind: "broken",
+      runs: [run.url],
+    });
+  }
+
+  /**
+   * After a likely-flaky run of pattern `key`: once the pattern's runs since its last decided hotspot reach
+   * `automation.flakyRepeats`, writes its hotspot in the `run` area through the shared hotspot writer (a
+   * pending one is rewritten), and, once its runs since its last improvement item reach the same number
+   * and none is open, one improvement work item. Flaky runs count in no bug signal. Hold the lock.
+   */
+  private actOnFlakyPattern(project: Project, key: string, runs: WatchedRun[]): void {
+    const pattern = groupPatterns(runs).find((entry) => entry.key === key);
+    if (!pattern) return;
+    const repeats = project.automation?.flakyRepeats ?? FLAKY_REPEATS_DEFAULT;
+    const ref = { type: "project" as const, id: project.id };
+    const runLine = (run: WatchedRun) =>
+      `- ${run.url} on ${run.commit.slice(0, 12)}, ${run.at.slice(0, 10)}${run.failedJobs.length ? ` (${run.failedJobs.join(", ")})` : ""}${run.signature?.tests.length ? `: ${run.signature.tests.join(", ")}` : ""}`;
+
+    // One pending hotspot per pattern, found by its title.
+    const prefix = `Flaky CI pattern ${key}`;
+    const hotspots = this.allItems(project.id).filter(
+      (item) => item.kind === "hotspot" && item.proposedBy.kind === "system" && item.proposedBy.id === CI_WATCH_ACTOR.id && item.title.startsWith(`${prefix}:`),
+    );
+    const pending = hotspots.find((item) => item.status === "pending");
+    const decidedAt = Math.max(...hotspots.flatMap((item) => (item.decision ? [Date.parse(item.decision.at)] : [])));
+    const counted = pattern.runs.filter((run) => Date.parse(run.at) > decidedAt);
+    if (pending || counted.length >= repeats) {
+      const policy = this.loadPolicy(project.id);
+      const area = policy.codeAreas.find((entry) => entry.id === CI_WATCH_AREA);
+      if (!area) {
+        this.record({
+          actor: CI_WATCH_ACTOR,
+          projectId: project.id,
+          action: "ci-watch.no-hotspot",
+          subject: key,
+          ref,
+          detail: `no hotspot for the flaky pattern ${key} (${counted.length} runs): the code area "${CI_WATCH_AREA}" does not exist. The owner creates it; the watch never uses another area.`,
+        });
+      } else {
+        const text = {
+          title: `${prefix}: ${counted.length} likely-flaky runs`,
+          body: [
+            `${counted.length} red runs of the default branch failed with the same cause, ${key}, and were classified likely flaky:`,
+            "",
+            ...counted.map(runLine),
+            "",
+            "Flaky runs do not count as bugs in any area's bug signal.",
+          ].join("\n"),
+          evidence: counted.map((run) => run.url),
+        };
+        this.writeHotspot(policy, area, text, CI_WATCH_ACTOR, pending);
+      }
+    }
+
+    const improvements = this.allWork(project.id).filter((work) => work.source.type === "ci-watch" && work.source.kind === "flaky" && work.source.pattern === key);
+    if (improvements.some((work) => work.status !== "done" && work.status !== "dropped")) return;
+    const since = Math.max(...improvements.map((work) => Date.parse(work.createdAt)));
+    const repeated = pattern.runs.filter((run) => Date.parse(run.at) > since);
+    if (repeated.length < repeats) return;
+    const intent = [
+      `The same failure, ${key}, made ${repeated.length} runs of the default branch red, each classified likely flaky.`,
+      "",
+      "Intent: find why it is slow or unstable; raising a time limit or adding retries needs a stated reason.",
+      "",
+      "CI runs:",
+      "",
+      ...repeated.map(runLine),
+    ].join("\n");
+    this.createWatchWork(project.id, `Find why CI fails intermittently: ${key}`, intent, { type: "ci-watch", kind: "flaky", runs: repeated.map((run) => run.url), pattern: key });
+  }
+
+  /**
+   * When a person accepts a change with `confirmChecks` over failed checks on GitHub: records them as
+   * `acceptedOnRed`, with the known flaky pattern their logs match, if any, and adds that line to the
+   * card. Checks that cannot be read change nothing. Hold the lock; the merge saves the change. Mutates `change`.
+   */
+  private async noteAcceptedOnRed(projectId: string, change: WorkChange): Promise<void> {
+    const host = this.changeHost;
+    if (!change.pr || !host?.getChecks) return;
+    const read = await host.getChecks(change.pr).catch(() => undefined);
+    if (!read || read.headCommit !== change.headCommit) return;
+    const failed = read.checks.filter((check) => check.state === "failed");
+    if (failed.length === 0) return;
+    const secrets = this.secretsOf(projectId);
+    const signatures: string[] = [];
+    for (const check of failed) {
+      const log = check.logTail ?? (host.failedLog ? await host.failedLog(change.pr, check).catch(() => undefined) : undefined);
+      const key = signatureOf(redactSecrets(log ?? "", secrets))?.key;
+      if (key && !signatures.includes(key)) signatures.push(key);
+    }
+    const known = groupPatterns(watchedRuns(this.ciWatches(projectId))).map((pattern) => pattern.key);
+    const red: AcceptedOnRed = clean({ at: this.iso(), checks: failed.map(({ name, url }) => ({ name, url })), signatures, pattern: signatures.find((key) => known.includes(key)) });
+    change.acceptedOnRed = red;
+    change.githubChecks = { headCommit: read.headCommit, checks: read.checks };
+    if (change.card) change.card = { ...change.card, attention: [...change.card.attention, acceptedOnRedLine(red)] };
   }
 
   /** After a merge on GitHub: fast-forwards the local default branch when that is safe. Returns why not, if not. */
@@ -8440,6 +8761,7 @@ function changePayload(change: WorkChange): ChangePayload {
     lengthOverruns: change.lengthOverruns,
     tierReasons: change.tierReasons,
     githubChecks: change.githubChecks,
+    acceptedOnRed: change.acceptedOnRed,
   });
 }
 
@@ -8532,6 +8854,12 @@ async function scratchRepository(repoPath: string): Promise<string> {
     fs.rmSync(dir, { recursive: true, force: true });
     throw error;
   }
+}
+
+/** Whether two commit ids name the same commit, either possibly shortened. */
+function sameCommit(a: string, b: string): boolean {
+  const [x, y] = [a.toLowerCase(), b.toLowerCase()];
+  return Math.min(x.length, y.length) >= 7 && (x.startsWith(y) || y.startsWith(x));
 }
 
 /** `owner/repo` for a GitHub remote, or undefined for anything else. */

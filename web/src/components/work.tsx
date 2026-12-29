@@ -49,6 +49,7 @@ export function WorkStatusBadge({ status }: { status: WorkStatus }) {
 
 /** Where a work item came from. An issue links to GitHub. */
 export function WorkSourceText({ source }: { source: WorkItem["source"] }) {
+  if (source.type === "ci-watch") return <span>From the default-branch watch</span>;
   if (source.type !== "github-issue") return <span>Added by hand</span>;
   return (
     <a href={source.url} target="_blank" rel="noreferrer noopener">

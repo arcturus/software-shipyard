@@ -1,6 +1,6 @@
 import path from "node:path";
 import { z } from "zod";
-import { GUIDE_ROLES, INCIDENT_ACTION_KINDS, JOB_TYPES, MAX_INCIDENT_WHYS, MEMORY_KINDS, MAX_CONCURRENCY, MIN_CONCURRENCY, MIN_SCHEDULE_MINUTES, SKILL_ROLES, WORK_STATUSES } from "../core/types.js";
+import { FLAKY_REPEATS_MAX, GUIDE_ROLES, INCIDENT_ACTION_KINDS, JOB_TYPES, MAX_INCIDENT_WHYS, MEMORY_KINDS, MAX_CONCURRENCY, MIN_CONCURRENCY, MIN_SCHEDULE_MINUTES, SKILL_ROLES, WORK_STATUSES } from "../core/types.js";
 
 /**
  * Input shapes shared by the web API and the MCP layer. They check form only
@@ -67,6 +67,9 @@ export const automationSchema = z.strictObject({
   acceptTier1Specs: budgetlessSwitchSchema.optional(),
   assumeInTier1: budgetlessSwitchSchema.optional(),
   learnAfterMerge: automationSwitchSchema.optional(),
+  // The watch only reads, so it has no budget.
+  watchDefaultBranch: z.boolean().optional(),
+  flakyRepeats: z.number().int().min(1).max(FLAKY_REPEATS_MAX).optional(),
 });
 
 /** Form only; the core checks it again and decides who may set it. Only intake can be scheduled. */

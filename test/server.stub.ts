@@ -689,6 +689,11 @@ export function createStubCore(): StubCore {
       needProject(projectId);
       return { source: "GitHub, read at 2026-01-01T00:00:00.000Z; not shipyard memory", truncated: [], data: [] };
     },
+    async listCiWatches(projectId) {
+      record("listCiWatches", projectId);
+      needProject(projectId);
+      return [];
+    },
     async removeFailedBuild(projectId, workItemId, actor) {
       record("removeFailedBuild", projectId, workItemId, actor);
       const item = needWork(projectId, workItemId);
