@@ -17,6 +17,7 @@ import { basename, join } from "node:path";
 import { z } from "zod";
 import {
   GITHUB_RUN_STATUSES,
+  ISSUE_CLOSE_REASONS,
   NoAttachError,
   ShipyardError,
   type ChangeHost,
@@ -27,6 +28,7 @@ import {
   type GithubRunDetail,
   type GithubRunStatus,
   type GuideSource,
+  type IssueCloseReason,
   type PullRequestRef,
 } from "../core/types.js";
 
@@ -231,9 +233,42 @@ export function labelCreateArgs(repo: string, name: string): string[] {
 }
 
 /** Closes an issue; its comment is posted first, through standard input, with `issueCommentArgs`. */
-export function closeIssueArgs(repo: string, issue: number): string[] {
+export function closeIssueArgs(repo: string, issue: number, reason?: IssueCloseReason): string[] {
   issueCommentArgs(repo, issue);
-  return ["issue", "close", String(issue), "--repo", repo];
+  if (reason !== undefined) assertOneOf(reason, ISSUE_CLOSE_REASONS, "reason to close an issue");
+  return ["issue", "close", String(issue), "--repo", repo, ...(reason !== undefined ? [`--reason=${reason}`] : [])];
+}
+
+/** Reopens an issue; a comment is posted after it, through standard input, with `issueCommentArgs`. */
+export function reopenIssueArgs(repo: string, issue: number): string[] {
+  issueCommentArgs(repo, issue);
+  return ["issue", "reopen", String(issue), "--repo", repo];
+}
+
+/** Reads one issue through the REST API, which also answers for a pull request's number (it then has `pull_request`). */
+export function issueKindArgs(repo: string, issue: number): string[] {
+  issueCommentArgs(repo, issue);
+  return ["api", "-X", "GET", `repos/${repo}/issues/${issue}`];
+}
+
+/** Changes an issue's title and/or body; the body goes through standard input. */
+export function issueEditArgs(repo: string, issue: number, input: { title?: string; body?: boolean }): string[] {
+  issueCommentArgs(repo, issue);
+  return [
+    "issue",
+    "edit",
+    String(issue),
+    "--repo",
+    repo,
+    ...(input.title !== undefined ? [`--title=${assertText(input.title, "issue title", 240)}`] : []),
+    ...(input.body ? ["--body-file", "-"] : []),
+  ];
+}
+
+/** Adds and removes labels on an issue, in one call. */
+export function issueLabelArgs(repo: string, issue: number, input: { add: string[]; remove: string[] }): string[] {
+  issueCommentArgs(repo, issue);
+  return ["issue", "edit", String(issue), "--repo", repo, ...input.add.map((label) => `--add-label=${label}`), ...input.remove.map((label) => `--remove-label=${label}`)];
 }
 
 export function mergeArgs(pr: PullRequestRef, title: string): string[] {
@@ -392,7 +427,13 @@ const rollupSchema = z.object({
     .nullish(),
 });
 
-type RollupEntry = NonNullable<z.infer<typeof rollupSchema>["statusCheckRollup"]>[number];
+const issueKindSchema = z.object({
+  state: z.string(),
+  labels: z.array(z.union([z.string(), z.object({ name: z.string() })])),
+  pull_request: z.unknown().optional(),
+});
+
+type RollupEntry =NonNullable<z.infer<typeof rollupSchema>["statusCheckRollup"]>[number];
 
 /** Skipped and neutral count as passed; cancelled, timed out and anything else that ended badly, as failed. */
 function checkOf(entry: RollupEntry, fallbackUrl: string): GithubCheck {
@@ -547,13 +588,61 @@ export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
       return { number: Number(match[1]), url: match[0] };
     },
 
-    async closeIssue(repo, issue, comment) {
-      const args = closeIssueArgs(repo, issue);
+    async closeIssue(repo, issue, comment, reason) {
+      const args = closeIssueArgs(repo, issue, reason);
       try {
         if (comment.trim()) await gh(issueCommentArgs(repo, issue), comment);
         await gh(args);
       } catch (error) {
         throw refused(`close issue #${issue} of ${repo}`, error);
+      }
+    },
+
+    async issueKind(repo, issue) {
+      const args = issueKindArgs(repo, issue);
+      try {
+        const parsed = issueKindSchema.parse(JSON.parse((await gh(args)).stdout));
+        return {
+          pullRequest: parsed.pull_request != null,
+          labels: parsed.labels.map((label) => (typeof label === "string" ? label : label.name)),
+          state: parsed.state.toLowerCase() === "closed" ? "closed" : "open",
+        };
+      } catch (error) {
+        throw refused(`read issue #${issue} of ${repo}`, error);
+      }
+    },
+
+    async editIssue(repo, issue, input) {
+      const args = issueEditArgs(repo, issue, { ...(input.title !== undefined ? { title: input.title } : {}), body: input.body !== undefined });
+      try {
+        await gh(args, input.body);
+      } catch (error) {
+        throw refused(`edit issue #${issue} of ${repo}`, error);
+      }
+    },
+
+    async labelIssue(repo, issue, input) {
+      const args = issueLabelArgs(repo, issue, input);
+      try {
+        // As for createIssue: gh fails on an unknown label, so each one to add is created first.
+        for (const label of input.add) {
+          await gh(labelCreateArgs(repo, label)).catch((error: unknown) => {
+            if (!/already exists/i.test(message(error))) throw error;
+          });
+        }
+        await gh(args);
+      } catch (error) {
+        throw refused(`change the labels of issue #${issue} of ${repo}`, error);
+      }
+    },
+
+    async reopenIssue(repo, issue, comment) {
+      const args = reopenIssueArgs(repo, issue);
+      try {
+        await gh(args);
+        if (comment.trim()) await gh(issueCommentArgs(repo, issue), comment);
+      } catch (error) {
+        throw refused(`reopen issue #${issue} of ${repo}`, error);
       }
     },
 

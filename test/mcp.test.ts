@@ -1150,7 +1150,34 @@ describe("the chat's own tools", () => {
     expect(lastCall("createGithubIssue")?.args).toEqual(["demo", { title: "Plan", body: "B", labels: ["human-needed"] }, { kind: "agent", id: "chat", via: "mcp" }]);
   });
 
-  const READ_TOOLS = ["list_pull_requests", "get_pull_request", "list_ci_runs", "get_ci_run", "list_issues", "list_commits"];
+  it("offers the five issue tools to the chat only, and passes each call on to the core as agent chat via mcp", async () => {
+    const names = ["comment_github_issue", "edit_github_issue", "label_github_issue", "close_github_issue", "reopen_github_issue"];
+    const http = (await (await connect(MANAGER_TOKEN)).listTools()).tools.map((tool) => tool.name);
+    for (const name of names) expect(http).not.toContain(name);
+    const client = await chatClient();
+    const offered = (await client.listTools()).tools.map((tool) => tool.name);
+    for (const name of names) expect(offered).toContain(name);
+    const chat = { kind: "agent", id: "chat", via: "mcp" };
+    const calls: [string, string, Record<string, unknown>, unknown][] = [
+      ["comment_github_issue", "commentGithubIssue", { number: 5, body: "Update." }, { number: 5, body: "Update." }],
+      ["edit_github_issue", "editGithubIssue", { number: 5, title: "T" }, { number: 5, title: "T" }],
+      ["label_github_issue", "labelGithubIssue", { number: 5, add: ["planning"], remove: ["stale"] }, { number: 5, add: ["planning"], remove: ["stale"] }],
+      ["close_github_issue", "closeGithubIssue", { number: 5, reason: "not planned", comment: "Dropped." }, { number: 5, reason: "not planned", comment: "Dropped." }],
+      ["reopen_github_issue", "reopenGithubIssue", { number: 5 }, { number: 5 }],
+    ];
+    for (const [tool, method, input, passed] of calls) {
+      const result = await callTool(client, tool, { projectId: "demo", ...input });
+      expect(result.isError, result.text).toBe(false);
+      expect(result.data.issue).toEqual({ repo: "acme/demo", number: 5 });
+      expect(lastCall(method)?.args).toEqual(["demo", passed, chat]);
+    }
+    const before = core.calls.length;
+    expect((await callTool(client, "comment_github_issue", { projectId: "other", number: 5, body: "x" })).data.error.code).toBe("not_found");
+    expect((await callTool(client, "close_github_issue", { projectId: "demo", number: 5, reason: "wontfix" })).isError).toBe(true);
+    expect(core.calls.length).toBe(before);
+  });
+
+  const READ_TOOLS = ["list_pull_requests","get_pull_request", "list_ci_runs", "get_ci_run", "list_issues", "list_commits"];
 
   it("offers the GitHub read tools to the chat only, none taking a repository", async () => {
     const http = (await (await connect(MANAGER_TOKEN)).listTools()).tools.map((tool) => tool.name);

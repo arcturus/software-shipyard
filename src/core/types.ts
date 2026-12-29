@@ -53,6 +53,17 @@ export interface Signal {
 
 export const DEFAULT_EXCLUDE_LABELS = ["human-needed"];
 
+/** The reasons GitHub takes for closing an issue, as `gh issue close --reason` spells them. */
+export const ISSUE_CLOSE_REASONS = ["completed", "not planned"] as const;
+export type IssueCloseReason = (typeof ISSUE_CLOSE_REASONS)[number];
+
+/** What a chat action on a GitHub issue returns. `note`: something the owner should know, such as a work item linked to the issue. */
+export interface GithubIssueChange {
+  repo: string;
+  number: number;
+  note?: string;
+}
+
 export interface Project {
   /** Slug: lowercase letters, digits and dashes. Also the folder name in the yard. */
   id: string;
@@ -2680,8 +2691,16 @@ export interface ChangeHost {
   commentOnIssue?(repo: string, issue: number, body: string): Promise<void>;
   /** Opens an issue, with the labels (already checked by the core) creating any the repository lacks. A host without it opens no issues. */
   createIssue?(repo: string, input: { title: string; body: string; labels?: string[] }): Promise<{ number: number; url: string }>;
-  /** Closes an issue with a comment. A host without it closes no issues. */
-  closeIssue?(repo: string, issue: number, comment: string): Promise<void>;
+  /** Closes an issue with a comment, posted first when not blank, and an optional reason. A host without it closes no issues. */
+  closeIssue?(repo: string, issue: number, comment: string, reason?: IssueCloseReason): Promise<void>;
+  /** Reads whether a number of the repository is a pull request, and the issue's labels and state. Writes nothing. */
+  issueKind?(repo: string, issue: number): Promise<{ pullRequest: boolean; labels: string[]; state: "open" | "closed" }>;
+  /** Sets an issue's title and/or body. A host without it edits no issues. */
+  editIssue?(repo: string, issue: number, input: { title?: string; body?: string }): Promise<void>;
+  /** Adds and removes an issue's labels (already checked by the core), creating labels to add that the repository lacks. */
+  labelIssue?(repo: string, issue: number, input: { add: string[]; remove: string[] }): Promise<void>;
+  /** Reopens an issue, then posts the comment when not blank. A host without it reopens no issues. */
+  reopenIssue?(repo: string, issue: number, comment: string): Promise<void>;
   getState(pr: PullRequestRef): Promise<{ state: "open" | "merged" | "closed"; mergeCommit?: string }>;
   /** Merges with a merge commit and deletes the remote branch. */
   merge(pr: PullRequestRef, input: { title: string; body: string }): Promise<{ mergeCommit: string }>;
@@ -2919,6 +2938,25 @@ export interface ShipyardCore {
    * `labels`: at most 10, each 1–50 characters after trimming, with no comma or line break.
    */
   createGithubIssue(projectId: string, input: { title: string; body: string; labels?: string[] }, actor: Actor): Promise<{ number: number; url: string }>;
+  /**
+   * The five chat actions on an existing issue of the project's GitHub repository. Each needs what
+   * createGithubIssue needs (`conflict` without a writing host or a GitHub remote, `forbidden` in
+   * observe mode), refuses a pull request's number with `invalid`, hides the project's secrets in
+   * the text it sends, and logs `issue.commented`, `issue.edited`, `issue.labelled`, `issue.closed`
+   * or `issue.reopened` with subject `<repo>#<number>`. No deletion.
+   */
+  commentGithubIssue(projectId: string, input: { number: number; body: string }, actor: Actor): Promise<GithubIssueChange>;
+  /** Sets the title and/or body. When a work item came from the issue, `note` names it and its status. */
+  editGithubIssue(projectId: string, input: { number: number; title?: string; body?: string }, actor: Actor): Promise<GithubIssueChange>;
+  /**
+   * Adds and removes labels (each checked as for createGithubIssue). Removing a label of the GitHub
+   * signal's `excludeLabels` (default human-needed, any case) is `forbidden`: a person does it on GitHub.
+   */
+  labelGithubIssue(projectId: string, input: { number: number; add?: string[]; remove?: string[] }, actor: Actor): Promise<GithubIssueChange>;
+  /** Closes an open issue with a reason, posting the comment first when given. */
+  closeGithubIssue(projectId: string, input: { number: number; reason: IssueCloseReason; comment?: string }, actor: Actor): Promise<GithubIssueChange>;
+  /** Reopens a closed issue, then posts the comment when given. */
+  reopenGithubIssue(projectId: string, input: { number: number; comment?: string }, actor: Actor): Promise<GithubIssueChange>;
   /**
    * Reads the project's own GitHub repository (`repo.remote`) through the GitHub reader, for the
    * chat. Allowed in observe mode. Lists and text are capped (`GITHUB_READ_LIMITS`) and the

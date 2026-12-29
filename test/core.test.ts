@@ -7415,6 +7415,137 @@ describe("the project's chat acting through its tools", () => {
   });
 });
 
+describe("changing an existing GitHub issue from the chat", () => {
+  const SECRET = "s3cret-value-123456";
+  let writes: { method: string; args: unknown[] }[];
+  let kind: { pullRequest: boolean; labels: string[]; state: "open" | "closed" };
+  const write =
+    (method: string) =>
+    async (...args: unknown[]) => {
+      writes.push({ method, args });
+    };
+  const host = {
+    issueKind: async () => kind,
+    commentOnIssue: write("commentOnIssue"),
+    editIssue: write("editIssue"),
+    labelIssue: write("labelIssue"),
+    closeIssue: write("closeIssue"),
+    reopenIssue: write("reopenIssue"),
+  } as unknown as ChangeHost;
+
+  const calls = (n: number) =>
+    [
+      () => core.commentGithubIssue("demo", { number: n, body: "Status." }, agent),
+      () => core.editGithubIssue("demo", { number: n, body: "New text." }, agent),
+      () => core.labelGithubIssue("demo", { number: n, add: ["planning"] }, agent),
+      () => core.closeGithubIssue("demo", { number: n, reason: "completed" }, agent),
+      () => core.reopenGithubIssue("demo", { number: n }, agent),
+    ] as const;
+
+  async function useHost(changeHost?: ChangeHost): Promise<void> {
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: [], ...(changeHost ? { changeHost } : {}) });
+  }
+
+  beforeEach(async () => {
+    writes = [];
+    kind = { pullRequest: false, labels: [], state: "open" };
+    await useHost(host);
+    await makeProject();
+    await core.updateProject("demo", { repo: { path: repoPath, remote: "https://github.com/acme/demo" }, mode: { access: "act" } }, owner);
+  });
+
+  const issueEntries = async () => (await core.listActivity({ projectId: "demo" })).filter((entry) => entry.action.startsWith("issue."));
+
+  it("comments, edits, labels, closes and reopens an issue of the project's repository, and records each with subject repo#n", async () => {
+    expect(await core.commentGithubIssue("demo", { number: 5, body: "Plan updated." }, agent)).toEqual({ repo: "acme/demo", number: 5 });
+    await core.editGithubIssue("demo", { number: 5, title: " New title ", body: "New body." }, agent);
+    await core.labelGithubIssue("demo", { number: 5, add: ["planning", "human-needed"], remove: ["stale"] }, agent);
+    await core.closeGithubIssue("demo", { number: 5, reason: "not planned", comment: "Not doing it." }, agent);
+    kind.state = "closed";
+    await core.reopenGithubIssue("demo", { number: 5, comment: "Back on." }, agent);
+    expect(writes).toEqual([
+      { method: "commentOnIssue", args: ["acme/demo", 5, "Plan updated."] },
+      { method: "editIssue", args: ["acme/demo", 5, { title: "New title", body: "New body." }] },
+      { method: "labelIssue", args: ["acme/demo", 5, { add: ["planning", "human-needed"], remove: ["stale"] }] },
+      { method: "closeIssue", args: ["acme/demo", 5, "Not doing it.", "not planned"] },
+      { method: "reopenIssue", args: ["acme/demo", 5, "Back on."] },
+    ]);
+    const entries = (await issueEntries()).reverse();
+    expect(entries.map(({ action, subject, detail, actor }) => ({ action, subject, detail, actor }))).toEqual([
+      { action: "issue.commented", subject: "acme/demo#5", detail: "comment: Plan updated.", actor: agent },
+      { action: "issue.edited", subject: "acme/demo#5", detail: 'title set to "New title"; body changed', actor: agent },
+      { action: "issue.labelled", subject: "acme/demo#5", detail: "added: planning, human-needed; removed: stale", actor: agent },
+      { action: "issue.closed", subject: "acme/demo#5", detail: "closed as not planned, with a comment: Not doing it.", actor: agent },
+      { action: "issue.reopened", subject: "acme/demo#5", detail: "reopened, with a comment: Back on.", actor: agent },
+    ]);
+  });
+
+  it("refuses a pull request's number with invalid, and writes nothing", async () => {
+    kind.pullRequest = true;
+    for (const call of calls(7)) await expectCode(call(), "invalid");
+    expect(writes).toEqual([]);
+    expect(await issueEntries()).toEqual([]);
+  });
+
+  it("refuses removing an excluded label, in any case, with forbidden; adding one succeeds", async () => {
+    await expectCode(core.labelGithubIssue("demo", { number: 5, remove: ["Human-Needed"] }, agent), "forbidden");
+    await expect(core.labelGithubIssue("demo", { number: 5, add: ["planning"], remove: ["human-needed"] }, agent)).rejects.toThrow(/owner removes the label .* on GitHub/);
+    await core.updateProject("demo", { signals: [{ kind: "github", ref: "acme/demo", excludeLabels: ["later"] }] }, owner);
+    await expectCode(core.labelGithubIssue("demo", { number: 5, remove: [" LATER "] }, agent), "forbidden");
+    expect(writes).toEqual([]);
+    expect(await issueEntries()).toEqual([]);
+    await core.labelGithubIssue("demo", { number: 5, add: ["later"], remove: ["human-needed"] }, agent);
+    expect(writes).toEqual([{ method: "labelIssue", args: ["acme/demo", 5, { add: ["later"], remove: ["human-needed"] }] }]);
+  });
+
+  it("notes the work item made from an edited issue, with its id and status", async () => {
+    const item = await core.createWorkItem(
+      "demo",
+      { title: "From GitHub", intent: "x", source: { type: "github-issue", repo: "Acme/Demo", number: 5, url: "https://github.com/acme/demo/issues/5", labels: [] } },
+      system,
+    );
+    const edited = await core.editGithubIssue("demo", { number: 5, body: "Changed." }, agent);
+    expect(edited.note).toContain(`work item ${item.id}, which is ${item.status}`);
+    expect((await core.editGithubIssue("demo", { number: 6, body: "Changed." }, agent)).note).toBeUndefined();
+  });
+
+  it("is refused with forbidden in observe mode and conflict without a writing host, as create_github_issue is", async () => {
+    await core.updateProject("demo", { mode: { access: "observe" } }, owner);
+    for (const call of calls(5)) await expectCode(call(), "forbidden");
+    await useHost();
+    await core.updateProject("demo", { mode: { access: "act" } }, owner);
+    for (const call of calls(5)) await expectCode(call(), "conflict");
+    expect(writes).toEqual([]);
+    expect(await issueEntries()).toEqual([]);
+  });
+
+  it("hides a project secret in comments and bodies before they reach the host", async () => {
+    await core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [] } }, owner);
+    await core.setSecret("demo", { name: "API_KEY", value: SECRET }, owner);
+    await core.commentGithubIssue("demo", { number: 5, body: `token=${SECRET}` }, agent);
+    await core.editGithubIssue("demo", { number: 5, title: `T ${SECRET}`, body: `body ${SECRET}` }, agent);
+    await core.closeGithubIssue("demo", { number: 5, reason: "completed", comment: SECRET }, agent);
+    expect(JSON.stringify(writes)).not.toContain(SECRET);
+    expect(JSON.stringify(await issueEntries())).not.toContain(SECRET);
+    expect(writes).toHaveLength(3);
+  });
+
+  it("refuses bad input with invalid, and an issue already in the asked state with conflict", async () => {
+    await expectCode(core.commentGithubIssue("demo", { number: 5, body: " " }, agent), "invalid");
+    await expectCode(core.commentGithubIssue("demo", { number: 0, body: "x" }, agent), "invalid");
+    await expectCode(core.editGithubIssue("demo", { number: 5 }, agent), "invalid");
+    await expectCode(core.labelGithubIssue("demo", { number: 5 }, agent), "invalid");
+    await expectCode(core.labelGithubIssue("demo", { number: 5, add: ["a"], remove: ["A"] }, agent), "invalid");
+    await expectCode(core.labelGithubIssue("demo", { number: 5, add: ["a,b"] }, agent), "invalid");
+    await expectCode(core.closeGithubIssue("demo", { number: 5, reason: "wontfix" as "completed" }, agent), "invalid");
+    await expectCode(core.reopenGithubIssue("demo", { number: 5 }, agent), "conflict");
+    kind.state = "closed";
+    await expectCode(core.closeGithubIssue("demo", { number: 5, reason: "completed" }, agent), "conflict");
+    expect(writes).toEqual([]);
+  });
+});
+
 describe("reading the project's GitHub repository for the chat", () => {
   const SECRET = "s3cret-value-123456";
   const run = (failedLog: string): GithubRunDetail => ({

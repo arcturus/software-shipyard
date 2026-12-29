@@ -274,6 +274,58 @@ describe("gh change host", () => {
     await expect(createGhChangeHost({ exec: failing.exec }).closeIssue!("acme/demo", 3, "B")).rejects.toThrow(/close issue #3 of acme\/demo/);
   });
 
+  it("reads whether a number is a pull request, with the issue's labels and state", async () => {
+    const answers = [
+      JSON.stringify({ state: "open", labels: [{ name: "human-needed" }], pull_request: { url: "x" } }),
+      JSON.stringify({ state: "closed", labels: [] }),
+    ];
+    const { exec, calls } = recorder((_call, n) => answers[n - 1]!);
+    const host = createGhChangeHost({ exec });
+    expect(await host.issueKind!("acme/demo", 7)).toEqual({ pullRequest: true, labels: ["human-needed"], state: "open" });
+    expect(await host.issueKind!("acme/demo", 8)).toEqual({ pullRequest: false, labels: [], state: "closed" });
+    expect(calls[0]).toEqual({ file: "gh", args: ["api", "-X", "GET", "repos/acme/demo/issues/7"], options: { cwd: tmpdir() } });
+    await conflict(createGhChangeHost({ exec: recorder(() => "not json").exec }).issueKind!("acme/demo", 7), /read issue #7 of acme\/demo/);
+  });
+
+  it("edits, labels, closes with a reason and reopens issues, never deleting or touching a pull request", async () => {
+    const { exec, calls } = recorder((call) => (call.args[0] === "label" && call.args[2] === "old" ? new Error('label "old" already exists') : ""));
+    const host = createGhChangeHost({ exec });
+    await host.editIssue!("acme/demo", 12, { title: "New\ntitle", body: "New `body`" });
+    await host.editIssue!("acme/demo", 12, { body: "Only body" });
+    await host.labelIssue!("acme/demo", 12, { add: ["old", "planning"], remove: ["stale"] });
+    await host.closeIssue!("acme/demo", 12, "Done.", "not planned");
+    await host.closeIssue!("acme/demo", 12, " ", "completed");
+    await host.reopenIssue!("acme/demo", 12, "Back.");
+    await host.reopenIssue!("acme/demo", 12, "");
+    const o = { cwd: tmpdir() };
+    expect(calls).toEqual([
+      { file: "gh", args: ["issue", "edit", "12", "--repo", "acme/demo", "--title=New title", "--body-file", "-"], options: { ...o, input: "New `body`" } },
+      { file: "gh", args: ["issue", "edit", "12", "--repo", "acme/demo", "--body-file", "-"], options: { ...o, input: "Only body" } },
+      { file: "gh", args: ["label", "create", "old", "--repo", "acme/demo"], options: o },
+      { file: "gh", args: ["label", "create", "planning", "--repo", "acme/demo"], options: o },
+      { file: "gh", args: ["issue", "edit", "12", "--repo", "acme/demo", "--add-label=old", "--add-label=planning", "--remove-label=stale"], options: o },
+      { file: "gh", args: ["issue", "comment", "12", "--repo", "acme/demo", "--body-file", "-"], options: { ...o, input: "Done." } },
+      { file: "gh", args: ["issue", "close", "12", "--repo", "acme/demo", "--reason=not planned"], options: o },
+      { file: "gh", args: ["issue", "close", "12", "--repo", "acme/demo", "--reason=completed"], options: o },
+      { file: "gh", args: ["issue", "reopen", "12", "--repo", "acme/demo"], options: o },
+      { file: "gh", args: ["issue", "comment", "12", "--repo", "acme/demo", "--body-file", "-"], options: { ...o, input: "Back." } },
+      { file: "gh", args: ["issue", "reopen", "12", "--repo", "acme/demo"], options: o },
+    ]);
+    await host.issueKind!("acme/demo", 12).catch(() => undefined);
+    for (const call of calls) {
+      expect(call.args.join(" ")).not.toMatch(/delete/i);
+      expect(call.args[0]).not.toBe("pr");
+      expect(call.args).not.toContain("DELETE");
+    }
+    await expect(host.closeIssue!("acme/demo", 12, "", "wontfix" as "completed")).rejects.toBeInstanceOf(ShipyardError);
+    await expect(host.editIssue!("acme/demo", 0, { body: "B" })).rejects.toBeInstanceOf(ShipyardError);
+    await expect(host.labelIssue!("acme/demo/x", 3, { add: ["a"], remove: [] })).rejects.toBeInstanceOf(ShipyardError);
+    await expect(host.reopenIssue!("acme/demo", -1, "")).rejects.toBeInstanceOf(ShipyardError);
+    const failing = recorder(() => new Error("HTTP 403"));
+    await conflict(createGhChangeHost({ exec: failing.exec }).labelIssue!("acme/demo", 3, { add: ["a"], remove: [] }), /change the labels of issue #3 of acme\/demo.*HTTP 403/);
+    expect(failing.calls.some((call) => call.args[1] === "edit")).toBe(false);
+  });
+
   it("reads a pull request's state", async () => {
     const host = (answer: string) => createGhChangeHost({ exec: recorder(() => answer).exec });
     expect(await host(view("OPEN")).getState(pr)).toEqual({ state: "open" });
