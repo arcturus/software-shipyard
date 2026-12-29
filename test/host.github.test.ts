@@ -7,9 +7,17 @@ import {
   GIT_NETWORK_OPTIONS,
   assertBranch,
   assertRepo,
+  commitListArgs,
   createGhChangeHost,
+  createGhReader,
+  failedLogArgs,
   issueCreateArgs,
+  issueListArgs,
   labelCreateArgs,
+  prListArgs,
+  prViewDetailArgs,
+  runListArgs,
+  runViewArgs,
   type Exec,
   type ExecOptions,
 } from "../src/host/github.js";
@@ -474,5 +482,106 @@ describe("a signed-out gh", () => {
     // Another failure is left as it was.
     const other = await createGhChangeHost({ exec: recorder(() => new Error("HTTP 502")).exec }).comment(pr, "B").catch((e: unknown) => e);
     expect((other as Error).message).toBe("GitHub: could not comment on pull request #7 of acme/demo. HTTP 502");
+  });
+});
+
+describe("reading for the chat", () => {
+  const WRITES = ["create", "edit", "merge", "close", "comment", "delete", "--force"];
+  const builders: [string, string[]][] = [
+    ["prListArgs", prListArgs("acme/demo", { state: "all", limit: 21 })],
+    ["prViewDetailArgs", prViewDetailArgs("acme/demo", 7)],
+    ["runListArgs", runListArgs("acme/demo", { branch: "main", status: "failure", limit: 21 })],
+    ["runViewArgs", runViewArgs("acme/demo", "42")],
+    ["issueListArgs", issueListArgs("acme/demo", { state: "closed", limit: 21 })],
+    ["commitListArgs", commitListArgs("acme/demo", { limit: 21 })],
+    ["failedLogArgs", failedLogArgs("acme/demo", "42")],
+  ];
+
+  it.each(builders)("%s is read-only: no write subcommand or flag, and api only with -X GET", (_name, args) => {
+    // Subcommands are the leading words; flags start with -. A --json field list such as "comments" is neither.
+    const subcommands = args.slice(0, args[0] === "api" ? 1 : 2);
+    const flags = args.filter((arg) => arg.startsWith("-")).map((arg) => arg.replace(/=.*$/, ""));
+    for (const word of [...subcommands, ...flags]) expect(WRITES).not.toContain(word.replace(/^--?/, ""));
+    expect(flags).not.toContain("--force");
+    expect(["pr list", "pr view", "run list", "run view", "issue list", "api"]).toContain(args[0] === "api" ? "api" : `${args[0]} ${args[1]}`);
+    if (args[0] === "api") {
+      expect(args.slice(1, 3)).toEqual(["-X", "GET"]);
+      expect(args.filter((arg) => arg === "-X" || arg.startsWith("--method"))).toHaveLength(1);
+    }
+  });
+
+  it("checks what reaches the command line", () => {
+    expect(() => prListArgs("acme/demo; rm", { state: "open", limit: 5 })).toThrow(ShipyardError);
+    expect(() => runListArgs("acme/demo", { branch: "--force", limit: 5 })).toThrow(ShipyardError);
+    expect(() => runListArgs("acme/demo", { status: "deleted" as never, limit: 5 })).toThrow(ShipyardError);
+    expect(() => issueListArgs("acme/demo", { state: "open", limit: 0 })).toThrow(ShipyardError);
+    expect(() => runViewArgs("acme/demo", "42 --log")).toThrow(ShipyardError);
+  });
+
+  it("summarises a pull request's checks", async () => {
+    const { exec, calls } = recorder(() =>
+      JSON.stringify([
+        {
+          number: 7,
+          title: "T",
+          author: { login: "ada" },
+          headRefName: "feature",
+          baseRefName: "main",
+          isDraft: false,
+          state: "OPEN",
+          reviewDecision: "REVIEW_REQUIRED",
+          statusCheckRollup: [
+            { __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "FAILURE" },
+            { __typename: "CheckRun", name: "lint", status: "COMPLETED", conclusion: "SUCCESS" },
+            { __typename: "StatusContext", context: "deploy", state: "PENDING" },
+          ],
+          createdAt: "2026-12-01T00:00:00Z",
+          updatedAt: "2026-12-02T00:00:00Z",
+          url: pr.url,
+        },
+      ]),
+    );
+    const [found] = await createGhReader({ exec }).listPullRequests("acme/demo", { state: "open", limit: 21 });
+    expect(found).toMatchObject({ number: 7, author: "ada", branch: "feature", draft: false, reviewDecision: "REVIEW_REQUIRED", checks: { passed: 1, failed: 1, running: 1 } });
+    expect(calls[0]!.args).toEqual(prListArgs("acme/demo", { state: "open", limit: 21 }));
+  });
+
+  it("reads a failed run's whole failed log, and no log for a passed run", async () => {
+    const runJson = (conclusion: string) =>
+      JSON.stringify({
+        databaseId: 42,
+        workflowName: "CI",
+        displayTitle: "Fix",
+        headBranch: "main",
+        event: "push",
+        status: "completed",
+        conclusion,
+        headSha: SHA,
+        createdAt: "2026-12-01T00:00:00Z",
+        startedAt: "2026-12-01T00:00:00Z",
+        updatedAt: "2026-12-01T00:01:30Z",
+        url: "https://github.com/acme/demo/actions/runs/42",
+        jobs: [{ name: "test", status: "completed", conclusion, steps: [{ number: 1, name: "npm test", status: "completed", conclusion }] }],
+      });
+    const log = "z".repeat(9000);
+    const failed = recorder((call) => (call.args[0] === "run" && call.args.includes("--log-failed") ? log : runJson("failure")));
+    const run = await createGhReader({ exec: failed.exec }).getRun("acme/demo", "42");
+    expect(run).toMatchObject({ id: "42", conclusion: "failure", durationSeconds: 90, commit: SHA, jobs: [{ name: "test", steps: [{ name: "npm test" }] }] });
+    expect(run.failedLog).toBe(log);
+    expect(failed.calls.map((call) => call.args)).toEqual([runViewArgs("acme/demo", "42"), failedLogArgs("acme/demo", "42")]);
+
+    const passed = recorder(() => runJson("success"));
+    expect((await createGhReader({ exec: passed.exec }).getRun("acme/demo", "42")).failedLog).toBeUndefined();
+    expect(passed.calls).toHaveLength(1);
+  });
+
+  it("lists commits through gh api with -X GET", async () => {
+    const { exec, calls } = recorder(() =>
+      JSON.stringify([{ sha: SHA, html_url: "https://github.com/acme/demo/commit/a", author: null, commit: { message: "First line\n\nMore", author: { name: "Ada", date: "2026-12-01T00:00:00Z" } } }]),
+    );
+    expect(await createGhReader({ exec }).listCommits("acme/demo", { limit: 3 })).toEqual([
+      { sha: SHA, message: "First line", author: "Ada", date: "2026-12-01T00:00:00Z", url: "https://github.com/acme/demo/commit/a" },
+    ]);
+    expect(calls[0]!.args).toEqual(["api", "-X", "GET", "repos/acme/demo/commits", "-f", "per_page=3"]);
   });
 });

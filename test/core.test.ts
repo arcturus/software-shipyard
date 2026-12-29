@@ -41,6 +41,8 @@ import {
   type IssueSnapshot,
   type ChangeHost,
   type ChangePayload,
+  type GithubReader,
+  type GithubRunDetail,
   type CheckResult,
   type Job,
   type JobContext,
@@ -7098,6 +7100,114 @@ describe("the project's chat acting through its tools", () => {
     await client.connect(clientSide);
     expect((await client.listTools()).tools.map((tool) => tool.name)).not.toContain("create_github_issue");
     await client.close();
+  });
+});
+
+describe("reading the project's GitHub repository for the chat", () => {
+  const SECRET = "s3cret-value-123456";
+  const run = (failedLog: string): GithubRunDetail => ({
+    id: "42",
+    workflow: "CI",
+    title: "Fix it",
+    branch: "main",
+    event: "push",
+    status: "completed",
+    conclusion: "failure",
+    commit: "a".repeat(40),
+    createdAt: "2026-12-01T00:00:00Z",
+    url: "https://github.com/acme/demo/actions/runs/42",
+    jobs: [],
+    failedLog,
+  });
+  const commit = (n: number) => ({ sha: String(n).padStart(40, "0"), message: `Commit ${n}`, author: "ada", date: "2026-12-01T00:00:00Z", url: "" });
+  let log: string;
+  const asked: { repo: string; limit?: number }[] = [];
+  const reader: GithubReader = {
+    listPullRequests: async () => [],
+    getPullRequest: async () => {
+      throw new Error("unused");
+    },
+    listRuns: async () => [],
+    getRun: async () => run(log),
+    listIssues: async () => [],
+    // GitHub gives as many as asked for, out of 80.
+    listCommits: async (repo, input) => (asked.push({ repo, limit: input.limit }), Array.from({ length: Math.min(input.limit, 80) }, (_, i) => commit(i))),
+  };
+
+  beforeEach(async () => {
+    log = "";
+    asked.length = 0;
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: [], githubReader: reader });
+    await makeProject();
+  });
+
+  it("refuses a project whose repo.remote is not on GitHub, through every chat tool", async () => {
+    await core.updateProject("demo", { repo: { path: repoPath, remote: "https://gitlab.com/acme/demo" } }, owner);
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await buildMcpServer(core, { id: "chat", manage: true, projects: ["demo"] }, { githubIssues: true }).connect(serverSide);
+    const client = new Client({ name: "t", version: "0" });
+    await client.connect(clientSide);
+    try {
+      for (const [name, args] of [
+        ["list_pull_requests", {}],
+        ["get_pull_request", { number: 1 }],
+        ["list_ci_runs", {}],
+        ["get_ci_run", { runId: "42" }],
+        ["list_issues", {}],
+        ["list_commits", {}],
+      ] as const) {
+        const result = await client.callTool({ name, arguments: { projectId: "demo", ...args } });
+        expect(result.isError, name).toBe(true);
+        expect((result.content as { text: string }[])[0]!.text, name).toMatch(/has no GitHub repository/);
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("works in observe mode, says what it is, and records no activity and no yard commit", async () => {
+    await core.updateProject("demo", { repo: { path: repoPath, remote: "https://github.com/acme/demo" } }, owner);
+    expect((await core.getProject("demo")).mode.access).toBe("observe");
+    const [activity, commits] = [activityCount(), commitCount()];
+    const result = await core.readGithub("demo", { tool: "list_commits", limit: 2 }, agent);
+    expect(result.source).toMatch(/^GitHub, read at \d{4}-\d\d-\d\dT[^;]+; not shipyard memory$/);
+    expect(asked).toEqual([{ repo: "acme/demo", limit: 3 }]);
+    expect(activityCount()).toBe(activity);
+    expect(commitCount()).toBe(commits);
+  });
+
+  it("hides a project secret in a failed CI log", async () => {
+    await core.updateProject("demo", { repo: { path: repoPath, remote: "https://github.com/acme/demo" } }, owner);
+    await core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [] } }, owner);
+    await core.setSecret("demo", { name: "API_KEY", value: SECRET }, owner);
+    log = `step 3 failed: token=${SECRET} rejected`;
+    const result = await core.readGithub("demo", { tool: "get_ci_run", runId: "42" }, agent);
+    expect((result.data as GithubRunDetail).failedLog).toBe("step 3 failed: token=[secret API_KEY] rejected");
+    expect(JSON.stringify(result)).not.toContain(SECRET);
+  });
+
+  it("cuts a list longer than its maximum and a log longer than 4000 characters, and names what it cut", async () => {
+    await core.updateProject("demo", { repo: { path: repoPath, remote: "https://github.com/acme/demo" } }, owner);
+    const commits = await core.readGithub("demo", { tool: "list_commits", limit: 50 }, agent);
+    expect(commits.data).toHaveLength(50);
+    expect(commits.truncated).toEqual(["commits"]);
+    const few = await core.readGithub("demo", { tool: "list_commits" }, agent);
+    expect(few.data).toHaveLength(20);
+    await expectCode(core.readGithub("demo", { tool: "list_commits", limit: 51 }, agent), "invalid");
+
+    await core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [] } }, owner);
+    await core.setSecret("demo", { name: "API_KEY", value: SECRET }, owner);
+    // The secret straddles the cut: it is hidden before cutting, so no part of it is left.
+    log = `${"x".repeat(5000)}${SECRET}${"y".repeat(3990)}`;
+    const result = await core.readGithub("demo", { tool: "get_ci_run", runId: "42" }, agent);
+    const failedLog = (result.data as GithubRunDetail).failedLog!;
+    expect(failedLog).toHaveLength(4000);
+    expect(failedLog.endsWith("y".repeat(3990))).toBe(true);
+    expect(failedLog).not.toContain(SECRET.slice(-8));
+    expect(result.truncated).toEqual(["failedLog"]);
+    const short = await core.readGithub("demo", { tool: "list_ci_runs" }, agent);
+    expect(short.truncated).toEqual([]);
   });
 });
 

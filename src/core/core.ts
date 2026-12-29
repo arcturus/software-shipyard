@@ -179,6 +179,12 @@ import {
   type GuidePayload,
   type GuideRole,
   type GuideSource,
+  GITHUB_READ_LIMITS,
+  GITHUB_RUN_STATUSES,
+  type GithubReadData,
+  type GithubReader,
+  type GithubReadRequest,
+  type GithubReadResult,
   type GithubCheck,
   type GithubChecksState,
   type GuideVersion,
@@ -277,6 +283,8 @@ export interface CoreOptions {
   guideSource?: GuideSource;
   /** Where a work item's GitHub issue is read again from. Read-only. Without one, issues cannot be reread. */
   issueSource?: IssueReader;
+  /** Where the chat reads the project's pull requests, CI runs, issues and commits. Read-only. Without one, it cannot. */
+  githubReader?: GithubReader;
   /**
    * Absolute folder the shipyard clones projects into, as `<checkoutsRoot>/<id>`, when a project
    * has a remote and no `repo.path`. Must be outside the yard. Without one, nothing is cloned.
@@ -413,6 +421,7 @@ export class Core implements ShipyardCore {
   private readonly publicUrl: string | undefined;
   private readonly guideSource: GuideSource | undefined;
   private readonly issueSource: IssueReader | undefined;
+  private readonly githubReader: GithubReader | undefined;
   /** Build jobs that submitted a change in this process, so their cost and the chain go to that change. */
   private readonly submitted = new Set<string>();
   /** One merge at a time per project: the tail of each project's chain of merges. */
@@ -440,6 +449,7 @@ export class Core implements ShipyardCore {
     this.publicUrl = isText(options.publicUrl) ? options.publicUrl.trim().replace(/\/+$/, "") : undefined;
     this.guideSource = options.guideSource;
     this.issueSource = options.issueSource;
+    this.githubReader = options.githubReader;
     this.git = options.git ?? defaultGit;
     this.claudeDir = options.claudeDir ?? path.join(os.homedir(), ".claude");
     this.chatTools = options.chatTools;
@@ -2610,6 +2620,96 @@ export class Core implements ShipyardCore {
       await this.yard.commit(`issue.created ${project.id} ${repo}#${created.number} by ${describe(actor)}`);
       return created;
     });
+  }
+
+  async readGithub(projectId: string, request: GithubReadRequest, _actor: Actor): Promise<GithubReadResult> {
+    const project = this.loadProject(projectId);
+    // Not hostRepo: that needs the change host, and reading works when SHIPYARD_GITHUB_WRITE is off. No mode check: nothing is written.
+    const repo = githubRepo(project.repo.remote);
+    if (!repo) throw new ShipyardError("conflict", "The project has no GitHub repository (its repo.remote is not on GitHub), so there is nothing to read.");
+    const reader = this.githubReader;
+    if (!reader) throw new ShipyardError("conflict", "This shipyard has no way to read GitHub.");
+    if (!request || typeof request !== "object") throw new ShipyardError("invalid", "Say what to read from GitHub.");
+    const source = `GitHub, read at ${this.iso()}; not shipyard memory`;
+    const secrets = (this.readSecrets()[project.id] ?? []).map(({ name, value }) => ({ name, value }));
+    const limits = GITHUB_READ_LIMITS;
+    const truncated: string[] = [];
+    const list = <T>(items: T[], max: number, name: string): T[] => {
+      if (items.length <= max) return items;
+      truncated.push(name);
+      return items.slice(0, max);
+    };
+    const text = (value: string, max: number, name: string, fromEnd = false): string => {
+      if (value.length <= max) return value;
+      truncated.push(name);
+      return fromEnd ? value.slice(-max) : value.slice(0, max);
+    };
+    const limit = (() => {
+      const asked = "limit" in request ? request.limit : undefined;
+      if (asked === undefined) return limits.defaultItems;
+      if (!Number.isInteger(asked) || asked < 1 || asked > limits.maxItems) {
+        throw new ShipyardError("invalid", `limit must be a whole number from 1 to ${limits.maxItems}.`);
+      }
+      return asked;
+    })();
+    const oneOf = <T extends string>(value: T | undefined, allowed: readonly T[], fallback: T, what: string): T => {
+      if (value === undefined) return fallback;
+      if (!allowed.includes(value)) throw new ShipyardError("invalid", `${what} must be one of ${allowed.join(", ")}.`);
+      return value;
+    };
+    // One more than the limit is asked for, so a longer list is seen and reported as cut.
+    const more = limit + 1;
+    // Secrets are hidden before anything is cut, so a cut can never leave part of a value behind.
+    const hidden = <T>(value: T): T => redactSecrets(value, secrets);
+
+    let data: GithubReadData;
+    switch (request.tool) {
+      case "list_pull_requests": {
+        const state = oneOf(request.state, ["open", "closed", "merged", "all"] as const, "open", "state");
+        data = list(hidden(await reader.listPullRequests(repo, { state, limit: more })), limit, "pullRequests");
+        break;
+      }
+      case "get_pull_request": {
+        if (!Number.isInteger(request.number) || request.number < 1) throw new ShipyardError("invalid", "number must be a pull request number.");
+        const pr = hidden(await reader.getPullRequest(repo, request.number));
+        data = {
+          ...pr,
+          body: text(pr.body, limits.text, "body"),
+          files: list(pr.files, limits.maxItems, "files"),
+          reviews: list(pr.reviews, limits.maxItems, "reviews").map((review, i) => ({ ...review, body: text(review.body, limits.comment, `reviews[${i}].body`) })),
+          comments: list(pr.comments, limits.maxItems, "comments").map((comment, i) => ({ ...comment, body: text(comment.body, limits.comment, `comments[${i}].body`) })),
+          checkResults: list(pr.checkResults, limits.maxItems, "checkResults"),
+        };
+        break;
+      }
+      case "list_ci_runs": {
+        const status = request.status;
+        if (status !== undefined && !GITHUB_RUN_STATUSES.includes(status)) throw new ShipyardError("invalid", `status must be one of ${GITHUB_RUN_STATUSES.join(", ")}.`);
+        const runs = await reader.listRuns(repo, { ...(request.branch !== undefined ? { branch: request.branch } : {}), ...(status ? { status } : {}), limit: more });
+        data = list(hidden(runs), limit, "runs");
+        break;
+      }
+      case "get_ci_run": {
+        const run = hidden(await reader.getRun(repo, request.runId));
+        data = {
+          ...run,
+          jobs: list(run.jobs, limits.maxItems, "jobs"),
+          ...(run.failedLog !== undefined ? { failedLog: text(run.failedLog, limits.text, "failedLog", true) } : {}),
+        };
+        break;
+      }
+      case "list_issues": {
+        const state = oneOf(request.state, ["open", "closed", "all"] as const, "open", "state");
+        data = list(hidden(await reader.listIssues(repo, { state, limit: more })), limit, "issues");
+        break;
+      }
+      case "list_commits":
+        data = list(hidden(await reader.listCommits(repo, { limit: more })), limit, "commits");
+        break;
+      default:
+        throw new ShipyardError("invalid", "Unknown GitHub read.");
+    }
+    return { source, truncated, data };
   }
 
   /**

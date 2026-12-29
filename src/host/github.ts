@@ -6,15 +6,29 @@
  * names are checked against strict patterns before they reach a command line, and long text
  * (pull request bodies, comments) is sent on standard input, never as an argument.
  *
- * It is also where guides are read from (`createGhGuideSource`). That part only reads, so it is
- * used whatever SHIPYARD_GITHUB_WRITE says.
+ * It is also where guides are read from (`createGhGuideSource`), and where the project's chat
+ * reads pull requests, CI runs, issues and commits (`createGhReader`). Those parts only read, so
+ * they are used whatever SHIPYARD_GITHUB_WRITE says.
  */
 import { spawn } from "node:child_process";
 import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { NoAttachError, ShipyardError, type ChangeHost, type GithubCheck, type GuideSource, type PullRequestRef } from "../core/types.js";
+import {
+  GITHUB_RUN_STATUSES,
+  NoAttachError,
+  ShipyardError,
+  type ChangeHost,
+  type GithubCheck,
+  type GithubPullRequest,
+  type GithubReader,
+  type GithubRun,
+  type GithubRunDetail,
+  type GithubRunStatus,
+  type GuideSource,
+  type PullRequestRef,
+} from "../core/types.js";
 
 // ------------------------------------------------------------- validation
 
@@ -285,6 +299,68 @@ export function actionsRunId(repo: string, url: string): string | undefined {
 
 /** The failed log tail kept per check, as for the output of a check command. */
 export const FAILED_LOG_CHARS = 4000;
+
+// ---------------------------------------------------- reading, for the chat
+
+function assertLimit(limit: number): string {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new ShipyardError("invalid", `"${String(limit)}" is not a list length from 1 to 100.`);
+  return String(limit);
+}
+
+function assertOneOf<T extends string>(value: T, allowed: readonly T[], what: string): T {
+  if (!allowed.includes(value)) throw new ShipyardError("invalid", `"${String(value)}" is not a ${what}.`);
+  return value;
+}
+
+const PR_FIELDS = "number,title,author,headRefName,baseRefName,isDraft,state,reviewDecision,statusCheckRollup,createdAt,updatedAt,url";
+const RUN_FIELDS = "databaseId,workflowName,displayTitle,headBranch,event,status,conclusion,headSha,createdAt,startedAt,updatedAt,url";
+
+export function prListArgs(repo: string, input: { state: "open" | "closed" | "merged" | "all"; limit: number }): string[] {
+  assertRepo(repo);
+  const state = assertOneOf(input.state, ["open", "closed", "merged", "all"], "pull request state");
+  return ["pr", "list", "--repo", repo, "--state", state, "--limit", assertLimit(input.limit), "--json", PR_FIELDS];
+}
+
+export function prViewDetailArgs(repo: string, number: number): string[] {
+  assertPr({ repo, number, url: "" });
+  return ["pr", "view", String(number), "--repo", repo, "--json", `${PR_FIELDS},body,files,reviews,comments`];
+}
+
+export function runListArgs(repo: string, input: { branch?: string; status?: GithubRunStatus; limit: number }): string[] {
+  assertRepo(repo);
+  if (input.branch !== undefined) assertBranch(input.branch);
+  if (input.status !== undefined) assertOneOf(input.status, GITHUB_RUN_STATUSES, "workflow run status");
+  return [
+    "run",
+    "list",
+    "--repo",
+    repo,
+    "--limit",
+    assertLimit(input.limit),
+    ...(input.branch !== undefined ? ["--branch", input.branch] : []),
+    ...(input.status !== undefined ? ["--status", input.status] : []),
+    "--json",
+    RUN_FIELDS,
+  ];
+}
+
+export function runViewArgs(repo: string, runId: string): string[] {
+  assertRepo(repo);
+  assertRunId(runId);
+  return ["run", "view", runId, "--repo", repo, "--json", `${RUN_FIELDS},jobs`];
+}
+
+export function issueListArgs(repo: string, input: { state: "open" | "closed" | "all"; limit: number }): string[] {
+  assertRepo(repo);
+  const state = assertOneOf(input.state, ["open", "closed", "all"], "issue state");
+  return ["issue", "list", "--repo", repo, "--state", state, "--limit", assertLimit(input.limit), "--json", "number,title,author,labels,state,createdAt,closedAt,url"];
+}
+
+/** Recent commits on the default branch. */
+export function commitListArgs(repo: string, input: { limit: number }): string[] {
+  assertRepo(repo);
+  return ["api", "-X", "GET", `repos/${repo}/commits`, "-f", `per_page=${assertLimit(input.limit)}`];
+}
 
 // ------------------------------------------------------------------- host
 
@@ -570,6 +646,217 @@ export function createGhChangeHost(options: { exec?: Exec } = {}): ChangeHost {
       } catch (error) {
         throw refused(`read the failed log of ${check.name} on pull request #${pr.number} of ${pr.repo}`, error);
       }
+    },
+  };
+}
+
+// ----------------------------------------------------------------- reader
+
+const login = z.object({ login: z.string() }).nullish();
+const text = z.string().nullish();
+
+const prSchema = z.object({
+  number: z.number().int(),
+  title: z.string(),
+  author: login,
+  headRefName: text,
+  baseRefName: text,
+  isDraft: z.boolean().nullish(),
+  state: text,
+  reviewDecision: text,
+  statusCheckRollup: rollupSchema.shape.statusCheckRollup,
+  createdAt: text,
+  updatedAt: text,
+  url: z.string(),
+});
+
+const prDetailSchema = prSchema.extend({
+  body: text,
+  files: z.array(z.object({ path: z.string(), additions: z.number().nullish(), deletions: z.number().nullish() })).nullish(),
+  reviews: z.array(z.object({ author: login, state: text, body: text, submittedAt: text })).nullish(),
+  comments: z.array(z.object({ author: login, body: text, createdAt: text })).nullish(),
+});
+
+const runSchema = z.object({
+  databaseId: z.number().int(),
+  workflowName: text,
+  displayTitle: text,
+  headBranch: text,
+  event: text,
+  status: text,
+  conclusion: text,
+  headSha: text,
+  createdAt: text,
+  startedAt: text,
+  updatedAt: text,
+  url: z.string(),
+});
+
+const runDetailSchema = runSchema.extend({
+  jobs: z
+    .array(
+      z.object({
+        name: text,
+        status: text,
+        conclusion: text,
+        startedAt: text,
+        completedAt: text,
+        url: text,
+        steps: z.array(z.object({ number: z.number().int(), name: text, status: text, conclusion: text })).nullish(),
+      }),
+    )
+    .nullish(),
+});
+
+const issueSchema = z.object({
+  number: z.number().int(),
+  title: z.string(),
+  author: login,
+  labels: z.array(z.object({ name: z.string() })).nullish(),
+  state: text,
+  createdAt: text,
+  closedAt: text,
+  url: z.string(),
+});
+
+const commitListSchema = z.array(
+  z.object({
+    sha: z.string(),
+    html_url: text,
+    author: login,
+    commit: z.object({ message: z.string(), author: z.object({ name: text, date: text }).nullish() }),
+  }),
+);
+
+function pullRequestOf(pr: z.infer<typeof prSchema>): GithubPullRequest {
+  const checks = (pr.statusCheckRollup ?? []).map((entry) => checkOf(entry, `${pr.url}/checks`));
+  const count = (state: GithubCheck["state"]) => checks.filter((check) => check.state === state).length;
+  return {
+    number: pr.number,
+    title: pr.title,
+    author: pr.author?.login ?? "",
+    branch: pr.headRefName ?? "",
+    base: pr.baseRefName ?? "",
+    draft: pr.isDraft === true,
+    state: pr.state ?? "",
+    reviewDecision: pr.reviewDecision ?? "",
+    checks: { passed: count("passed"), failed: count("failed"), running: count("running") },
+    createdAt: pr.createdAt ?? "",
+    updatedAt: pr.updatedAt ?? "",
+    url: pr.url,
+  };
+}
+
+function runOf(run: z.infer<typeof runSchema>): GithubRun {
+  const seconds = run.status === "completed" && run.startedAt && run.updatedAt ? Math.round((Date.parse(run.updatedAt) - Date.parse(run.startedAt)) / 1000) : NaN;
+  return {
+    id: String(run.databaseId),
+    workflow: run.workflowName ?? "",
+    title: run.displayTitle ?? "",
+    branch: run.headBranch ?? "",
+    event: run.event ?? "",
+    status: run.status ?? "",
+    conclusion: run.conclusion ?? "",
+    commit: run.headSha ?? "",
+    createdAt: run.createdAt ?? "",
+    ...(Number.isFinite(seconds) && seconds >= 0 ? { durationSeconds: seconds } : {}),
+    url: run.url,
+  };
+}
+
+/**
+ * Reads a project's own repository for the chat, through `gh`. It only reads: every command is
+ * a list or view, or `gh api -X GET`. Lengths are GitHub's; the core cuts them.
+ */
+export function createGhReader(options: { exec?: Exec } = {}): GithubReader {
+  const exec = options.exec ?? execCommand;
+  // As for pull requests: gh runs outside any checkout.
+  const read = async <T>(args: string[], schema: z.ZodType<T>, what: string): Promise<T> => {
+    try {
+      return schema.parse(JSON.parse((await exec("gh", args, { cwd: tmpdir() })).stdout));
+    } catch (error) {
+      throw refused(what, error);
+    }
+  };
+
+  return {
+    async listPullRequests(repo, input) {
+      const args = prListArgs(repo, input);
+      return (await read(args, z.array(prSchema), `list the pull requests of ${repo}`)).map(pullRequestOf);
+    },
+
+    async getPullRequest(repo, number) {
+      const args = prViewDetailArgs(repo, number);
+      const pr = await read(args, prDetailSchema, `read pull request #${number} of ${repo}`);
+      return {
+        ...pullRequestOf(pr),
+        body: pr.body ?? "",
+        files: (pr.files ?? []).map((file) => ({ path: file.path, additions: file.additions ?? 0, deletions: file.deletions ?? 0 })),
+        reviews: (pr.reviews ?? []).map((review) => ({
+          author: review.author?.login ?? "",
+          state: review.state ?? "",
+          body: review.body ?? "",
+          submittedAt: review.submittedAt ?? "",
+        })),
+        comments: (pr.comments ?? []).map((comment) => ({ author: comment.author?.login ?? "", body: comment.body ?? "", createdAt: comment.createdAt ?? "" })),
+        checkResults: (pr.statusCheckRollup ?? []).map((entry) => checkOf(entry, `${pr.url}/checks`)),
+      };
+    },
+
+    async listRuns(repo, input) {
+      const args = runListArgs(repo, input);
+      return (await read(args, z.array(runSchema), `list the workflow runs of ${repo}`)).map(runOf);
+    },
+
+    async getRun(repo, runId) {
+      const args = runViewArgs(repo, runId);
+      const run = await read(args, runDetailSchema, `read workflow run ${runId} of ${repo}`);
+      const detail: GithubRunDetail = {
+        ...runOf(run),
+        jobs: (run.jobs ?? []).map((job) => ({
+          name: job.name ?? "",
+          status: job.status ?? "",
+          conclusion: job.conclusion ?? "",
+          startedAt: job.startedAt ?? "",
+          completedAt: job.completedAt ?? "",
+          url: job.url ?? "",
+          steps: (job.steps ?? []).map((step) => ({ number: step.number, name: step.name ?? "", status: step.status ?? "", conclusion: step.conclusion ?? "" })),
+        })),
+      };
+      if (["failure", "timed_out", "startup_failure"].includes(detail.conclusion)) {
+        // The whole log: the core hides secrets in it before cutting it to its end.
+        try {
+          detail.failedLog = (await exec("gh", failedLogArgs(repo, runId), { cwd: tmpdir() })).stdout;
+        } catch (error) {
+          detail.failedLogError = withGhLoginHint(message(error)).slice(0, 500);
+        }
+      }
+      return detail;
+    },
+
+    async listIssues(repo, input) {
+      const args = issueListArgs(repo, input);
+      return (await read(args, z.array(issueSchema), `list the issues of ${repo}`)).map((issue) => ({
+        number: issue.number,
+        title: issue.title,
+        author: issue.author?.login ?? "",
+        labels: (issue.labels ?? []).map((label) => label.name),
+        state: issue.state ?? "",
+        createdAt: issue.createdAt ?? "",
+        closedAt: issue.closedAt ?? "",
+        url: issue.url,
+      }));
+    },
+
+    async listCommits(repo, input) {
+      const args = commitListArgs(repo, input);
+      return (await read(args, commitListSchema, `list the commits of ${repo}`)).map((entry) => ({
+        sha: entry.sha,
+        message: entry.commit.message.split("\n")[0] ?? "",
+        author: entry.author?.login ?? entry.commit.author?.name ?? "",
+        date: entry.commit.author?.date ?? "",
+        url: entry.html_url ?? "",
+      }));
     },
   };
 }
