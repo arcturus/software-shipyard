@@ -28,6 +28,8 @@ export const signalSchema = z
     ref: z.string().trim().min(1),
     note: z.string().optional(),
     excludeLabels: z.array(z.string().trim().min(1)).optional(),
+    /** Owner only; the core cleans the names and refuses anyone else. */
+    trustedAuthors: z.array(z.string()).optional(),
   })
   .superRefine((signal, ctx) => {
     if (signal.kind === "github" && !GITHUB_REPO_PATTERN.test(signal.ref)) {
@@ -35,6 +37,9 @@ export const signalSchema = z
     }
     if (signal.kind !== "github" && signal.excludeLabels !== undefined) {
       ctx.addIssue({ code: "custom", path: ["excludeLabels"], message: "only a github signal has excluded labels" });
+    }
+    if (signal.kind !== "github" && signal.trustedAuthors !== undefined) {
+      ctx.addIssue({ code: "custom", path: ["trustedAuthors"], message: "only a github signal has trusted authors" });
     }
   });
 

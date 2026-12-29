@@ -129,6 +129,8 @@ Register a project with its GitHub repository, let an agent map it into code are
 
 [`docs/first-project.md`](docs/first-project.md) walks through every step with a picture, and [`docs/automation.md`](docs/automation.md) explains what can run by itself.
 
+On a public repository, anyone can open an issue. Before you let new issues be shaped by themselves, list the GitHub users you trust under **Trusted authors** on the project's GitHub signal: issues from anyone else still become work items, but wait for you. See [trusted authors](docs/automation.md#trusted-authors-for-public-repositories).
+
 ## Platforms
 
 | Platform | The shipyard | The sandbox |

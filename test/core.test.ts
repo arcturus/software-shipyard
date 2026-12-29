@@ -2756,6 +2756,35 @@ describe("automation", () => {
       expect(await jobsOf(workId)).toEqual([]);
     });
 
+    it("a spec for an untrusted author's issue, shaped by hand, waits for the owner; a trusted author's is accepted", async () => {
+      await core.updateProject(
+        "demo",
+        { mode: { access: "act" }, automation: acceptOn, signals: [{ kind: "github", ref: "acme/demo", trustedAuthors: ["alice"] }] },
+        owner,
+      );
+      const fromIssue = async (number: number, author?: string) => {
+        const work = await core.createWorkItem(
+          "demo",
+          {
+            title: `Issue ${number}`,
+            intent: "x",
+            source: { type: "github-issue", repo: "acme/demo", number, url: `https://github.com/acme/demo/issues/${number}`, labels: [], ...(author ? { author } : {}) },
+          },
+          system,
+        );
+        return core.propose("demo", { kind: "spec", title: `Spec ${number}`, body: "b", payload: specPayload(work.id, tier1Spec) }, system);
+      };
+      const stranger = await fromIssue(1, "Mallory");
+      expect(stranger.status).toBe("pending");
+      expect(stranger.autoAcceptSkipped).toBe("Not accepted automatically: @Mallory is not a trusted author; its specs wait for the owner.");
+      expect((await core.getQueueItem("demo", stranger.id)).autoAcceptSkipped).toMatch(/not a trusted author/);
+      expect((await fromIssue(2)).autoAcceptSkipped).toMatch(/author is unknown, so not a trusted author/);
+      expect((await fromIssue(3, "ghost")).autoAcceptSkipped).toMatch(/@ghost is not a trusted author/);
+      expect((await fromIssue(4, "ALICE")).status).toBe("accepted");
+      // A hand-made work item has no GitHub author and keeps today's behaviour.
+      expect((await proposeSpec(tier1Spec, "By hand")).item.status).toBe("accepted");
+    });
+
     it("a spec a job stored over the length limit is kept from automatic acceptance and waits for the owner", async () => {
       await core.updateProject("demo", { mode: { access: "act" }, automation: acceptOn }, owner);
       const work = await core.createWorkItem("demo", { title: "Long", intent: "x" }, owner);
@@ -3269,6 +3298,81 @@ describe("automation", () => {
       const job = shapes.find((candidate) => candidate.params?.workItemId === id);
       expect(job, id).toMatchObject({ type: "shape", budgetUsd: 2, startedBy: automationActor, status: "succeeded" });
     }
+  });
+
+  describe("trusted authors", () => {
+    const github = (trustedAuthors?: string[]) => [{ kind: "github" as const, ref: "acme/demo", ...(trustedAuthors ? { trustedAuthors } : {}) }];
+    const fromIssue = (number: number, author?: string) =>
+      core.createWorkItem(
+        "demo",
+        {
+          title: `Issue ${number}`,
+          intent: "x",
+          source: { type: "github-issue", repo: "acme/demo", number, url: `https://github.com/acme/demo/issues/${number}`, labels: [], ...(author ? { author } : {}) },
+        },
+        system,
+      );
+    const projectFile = () => fs.readFileSync(path.join(yardPath, "projects/demo/project.yaml"), "utf8");
+
+    it("only the owner in the web app sets the list, at registration too; it is stored clean, logged and committed", async () => {
+      await expectCode(core.updateProject("demo", { signals: github(["alice"]) }, agent), "forbidden");
+      await expectCode(core.updateProject("demo", { signals: github(["alice"]) }, system), "forbidden");
+      await expectCode(
+        core.createProject({ id: "other", name: "Other", owner: { name: "Ada" }, entry: "shape", signals: github(["alice"]) }, agent),
+        "forbidden",
+      );
+      await expectCode(
+        core.createProject({ id: "other", name: "Other", owner: { name: "Ada" }, entry: "shape", signals: github(["alice"]) }, system),
+        "forbidden",
+      );
+      // A signal without a list stays open to agents, as before.
+      await core.createProject({ id: "other", name: "Other", owner: { name: "Ada" }, entry: "shape", signals: github() }, agent);
+
+      await expectCode(core.updateProject("demo", { signals: github(["not_a_name"]) }, owner), "invalid");
+      await expectCode(core.updateProject("demo", { signals: github(["-alice"]) }, owner), "invalid");
+      await expectCode(core.updateProject("demo", { signals: github(["a".repeat(40)]) }, owner), "invalid");
+      await expectCode(core.updateProject("demo", { signals: [{ kind: "jira", ref: "APP", trustedAuthors: ["alice"] }] }, owner), "invalid");
+
+      const commits = commitCount();
+      const project = await core.updateProject("demo", { signals: github([" @Alice", "alice", "Bob"]) }, owner);
+      expect(project.signals).toEqual([{ kind: "github", ref: "acme/demo", trustedAuthors: ["alice", "bob"] }]);
+      expect(commitCount()).toBe(commits + 1);
+      const changed = (await core.listActivity({ projectId: "demo" })).find((entry) => entry.action === "project.trusted-authors-changed");
+      expect(changed).toMatchObject({ actor: owner, subject: "demo", detail: "acme/demo: @alice, @bob" });
+
+      await core.createProject({ id: "third", name: "Third", owner: { name: "Ada" }, entry: "shape", signals: github(["Carol"]) }, owner);
+      expect((await core.listActivity({ projectId: "third" })).some((entry) => entry.action === "project.trusted-authors-changed")).toBe(true);
+    });
+
+    it("with a list, shapes on arrival only issues from listed authors and hand-made items; the others stay new and the reason is logged", async () => {
+      await core.updateProject("demo", { signals: github(["alice"]), automation: { shapeOnArrival: { enabled: true, budgetUsd: 2 } } }, owner);
+      run = async () => ({ summary: "shaped" });
+      const listed = await fromIssue(1, "ALICE");
+      const byHand = await core.createWorkItem("demo", { title: "By hand", intent: "x" }, owner);
+      const others = [await fromIssue(2, "mallory"), await fromIssue(3), await fromIssue(4, "ghost")];
+      await finished("shape", [listed.id, byHand.id]);
+      await sleep(30);
+      for (const item of others) {
+        expect(await jobsOf(item.id)).toEqual([]);
+        expect((await core.getWorkItem("demo", item.id)).item.status).toBe("new");
+      }
+      const skipped = (await core.listActivity({ projectId: "demo" })).filter((entry) => entry.action === "automation.skipped");
+      const reason = (id: string) => skipped.find((entry) => entry.subject === id)?.detail;
+      expect(reason(others[0]!.id)).toMatch(/not shaped automatically: @mallory is not a trusted author/);
+      expect(reason(others[1]!.id)).toMatch(/not shaped automatically: the issue's author is unknown, so not a trusted author/);
+      expect(reason(others[2]!.id)).toMatch(/not shaped automatically: @ghost is not a trusted author/);
+      expect(reason(listed.id)).toBeUndefined();
+    });
+
+    it("with no list, every issue is shaped on arrival and project.yaml gains no key", async () => {
+      await core.updateProject("demo", { signals: github(), automation: { shapeOnArrival: { enabled: true, budgetUsd: 2 } } }, owner);
+      run = async () => ({ summary: "shaped" });
+      const stranger = await fromIssue(1, "mallory");
+      const unknown = await fromIssue(2);
+      await finished("shape", [stranger.id, unknown.id]);
+      expect(projectFile()).not.toContain("trustedAuthors");
+      expect((await core.listActivity({ projectId: "demo" })).some((entry) => entry.action === "automation.skipped")).toBe(false);
+    });
   });
 
   describe("issues open at the first read", () => {

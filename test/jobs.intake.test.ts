@@ -83,6 +83,22 @@ describe("intake handler", () => {
     expect(summary).toContain("0 issues left for people");
   });
 
+  it("still turns every issue into a work item with its author when the signal has trusted authors; the core decides what starts", async () => {
+    const issues = source({ "acme/app": [issue(1, { author: "Alice" }), issue(2, { author: "mallory" }), issue(3)] });
+    const { ctx, workItems } = stubContext(createFakeWorker(), {
+      type: "intake",
+      project: { signals: [github("acme/app", { trustedAuthors: ["alice"] })] },
+    });
+
+    await createIntakeHandler({ issues }).run(ctx);
+
+    expect(workItems.map((item) => (item.source.type === "github-issue" ? [item.source.number, item.source.author] : []))).toEqual([
+      [1, "Alice"],
+      [2, "mallory"],
+      [3, undefined],
+    ]);
+  });
+
   it("leaves issues with an excluded label for people, whatever the case of the label", async () => {
     const issues = source({
       "acme/app": [issue(1, { labels: ["Human-Needed"] }), issue(2, { labels: ["bug"] }), issue(3, { labels: ["HUMAN-NEEDED", "bug"] })],
