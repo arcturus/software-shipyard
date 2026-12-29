@@ -45,6 +45,24 @@ An optional sandbox gives build and revise agents a shell that writes only in th
 - A chat with an agent for each project, and browser notifications while the app is open.
 - Claude skills installed on the machine can be enabled for shaping, build and review agents, once for the whole shipyard.
 
+## The yard
+
+The yard is where the shipyard keeps everything it knows about your projects. It is a private git repository on your machine, separate from the shipyard's code (the kit) and from your projects' repositories. The shipyard creates it on first start, in `~/.shipyard/yard` or where `SHIPYARD_YARD` points.
+
+What you get from it:
+
+- **A history of who did what.** Every action is one commit whose message names the action and the actor, for example `item.accepted demo/q-20261205-ab12 by human:owner via web`. `git log` in the yard is the audit trail, for people and agents alike.
+- **For each project:** its settings, its autonomy policy (the code areas and their tiers), its memory entries by kind, such as the system map, decisions and incidents, and every work item with its intent, its accepted spec and the record of its change.
+- **Every proposal and its decision.** Queue items stay in the yard after they are accepted, edited or rejected, with the note that was given.
+- **For the whole shipyard:** the guides with each accepted version, the shipyard's settings, and an activity log with one line per event.
+- **Plain files.** Everything is Markdown and YAML, written to be pleasant to read directly, so you can search it with `grep`, open it in an editor or point another agent at it.
+- **Yours to back up and move.** It is an ordinary git repository: add a private remote and push it, or copy the folder to another machine.
+- **Nothing in your project's repository.** The shipyard writes its files to the yard only; your repository receives branches and pull requests with the change itself.
+
+What is kept on the machine but not committed, in the yard's `.state` folder: the tokens, the values of project secrets, job records with their transcripts and the output of failed checks, chat history, proof of work screenshots, and the working copies builds run in. A backup of the yard's git history does not include these.
+
+[`contract.md`](contract.md#the-yard-private-data) has the exact file layout.
+
 ## Learning from bugs and incidents
 
 [`docs/learning.md`](learning.md) explains everything the shipyard learns from, with screenshots.

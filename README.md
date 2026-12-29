@@ -16,7 +16,7 @@
 
 A software factory produces code, and producing code is no longer the hard part. Software in use has to be run, repaired and changed for years, by people who still understand what they own.
 
-On paper, the Shipyard takes a piece of work from a GitHub issue to a merged pull request with Claude agents. This action is wrapped in a harness that provides information about what an agent can do by themselves. Three things set it apart from a plain pipeline:
+Software Shipyard takes a piece of work from a GitHub issue to a merged pull request with Claude agents. Around that pipeline sits a harness that says what an agent may do alone and what needs a person. Three things set it apart from a plain pipeline:
 
 - **A collective memory.** Every stage reads from it and writes to it, so knowledge lasts longer than a conversation.
 - **An autonomy policy.** Each area of the code has a tier that says whether an agent may merge alone, must propose, or must leave the decision to a person.
@@ -24,12 +24,12 @@ On paper, the Shipyard takes a piece of work from a GitHub issue to a merged pul
 
 ![A change waiting for the owner in the review queue: the files changed, the code areas and tier that govern it, the checks that passed and the agent review.](docs/images/first-project/09-change-review.png)
 
-## Note
-This is a proof of concept. It runs on one machine as one Node process, and it's extremely opinionated about how to implement a software factory. Uses Claude only as agent, takes work from GitHub issues only as input signals, and notifies you only in the web app. It is not a hosted service and not a team tool yet.
+> [!NOTE]
+> This is a proof of concept, and an extremely opinionated one about how to build a software factory. It runs on one machine as one Node process, uses Claude as its only agent, takes work only from GitHub issues, and notifies you only in the web app. It is not a hosted service and not a team tool yet.
 
 ## Quick start
 
-You need [Node.js](https://nodejs.org) 22 or later, a working [Claude Code](https://claude.com/claude-code) login (working subscription), and the [GitHub CLI](https://cli.github.com) (`gh`), logged in. For the sandbox on Linux, also `sudo apt install bubblewrap socat ripgrep`. [`docs/platforms.md`](docs/platforms.md) has the full list.
+You need [Node.js](https://nodejs.org) 22 or later, a working [Claude Code](https://claude.com/claude-code) login, and the [GitHub CLI](https://cli.github.com) (`gh`), logged in. For the sandbox on Linux, also `sudo apt install bubblewrap socat ripgrep`. [`docs/platforms.md`](docs/platforms.md) has the full list.
 
 ```bash
 npm install
@@ -46,8 +46,7 @@ On start the server prints the web app's address, which carries your owner token
 To update: `git pull`, then `npm run update`, then restart. [`docs/configuration.md`](docs/configuration.md) covers the setup check, updating and every setting.
 
 > [!NOTE]
-> You will see budgets for jobs across the whole Shipyard. No worries, the Shipyard uses your Claude subscription, the budget is used as a spending cap to avoid keep an agent looping on a task. Also, gives you an idea of how much the Shipyard will cost you using Anthropic's API.
-
+> You will see a budget in dollars on every job. With a Claude subscription login nothing is billed per job: the budget is a cap that stops an agent from looping on a task, and the figures show what the same work would cost through Anthropic's API. If you set `ANTHROPIC_API_KEY` instead, the figures are real spending.
 
 ## How it works
 
@@ -73,7 +72,7 @@ flowchart TD
   O -- "reject, with a note" --> B
 ```
 
-Every agent in this path reads the project's memory. It uses the tiers defined in the project and the blast radius of the change to decide the level of autonomy.
+Every agent in this path reads the project's memory. How much the shipyard does alone depends on the blast radius of the change: the tiers of the code areas it touches. A change that touches a tier 0 path is refused: nobody can accept it.
 
 ### Learning from what was merged
 
@@ -95,8 +94,11 @@ flowchart LR
 
 Nothing reaches the memory or the policy without a decision. Learn runs when its switch is on and the owner said something while settling the work. [`docs/learning.md`](docs/learning.md) has the details.
 
+<a id="tiers"></a>
+
 ### Tiers
-<a id="tiers"></a>The tier of a change comes from the code areas it touches. The highest tier wins. They are defined in the system and different paths of the code base will get assigned one, automatically or manually by the user.
+
+Each code area, a set of paths in the code base, has a tier. An agent proposes the areas and their tiers when it maps the project, and the owner accepts or changes them. The tier of a change comes from the code areas it touches. The highest tier wins.
 
 | Tier | Who decides a change | Typical use |
 |---|---|---|
@@ -117,7 +119,7 @@ Some facts raise a tier 1 change to the owner whatever its paths say, such as a 
 - **A review queue** where every proposal is accepted, edited or rejected, and **flow metrics** per project.
 - **Learning from merged work, bugs and incidents,** always as proposals the owner decides.
 - **Spending caps** on every job, and five automatic steps you switch on when you trust them.
-- **The yard**, a place where all the jobs are logged, all the actions and knowledge are generated automatically across all the software projects run by the Shipyard.
+- **The yard:** a private git repository, separate from this code and from your projects, that holds every project's policy, memory, specs and decisions as plain files, with one commit per action naming who did it. [What is in it](docs/features.md#the-yard).
 
 [`docs/features.md`](docs/features.md) has the full list, and [`docs/sandbox.md`](docs/sandbox.md) everything about the sandbox, secrets and proof of work.
 
@@ -131,10 +133,10 @@ Register a project with its GitHub repository, let an agent map it into code are
 
 | Platform | The shipyard | The sandbox |
 |---|---|---|
-| Linux x64 | Working | Working |
-| macOS | Working | Partially working; Chrome cannot start in it yet |
-| Docker | Working; toolchain for Node projects | Not supported: leave it off |
-| Linux ARM64 | Expected to work, not tried | Expected to work, not tried |
+| Linux x64 | Tried | Tried |
+| macOS | Tried | Tried; Chrome cannot start in it yet |
+| Docker | Tried, with the tools for Node projects | Not supported: leave it off |
+| Linux ARM64 | Expected to work, not tried | Not tried |
 | Windows | Not supported | Not supported |
 
 [`docs/platforms.md`](docs/platforms.md) says exactly what was run on each.
@@ -147,7 +149,7 @@ The Docker image is a quick way to try the shipyard with projects whose setup an
 docker compose up --build
 ```
 
-This starts the Shipyard with the free `fake` worker. [`docs/docker.md`](docs/docker.md) covers logging in to Claude and GitHub with tokens, the data volume, adding tools to the image, and what the container does and does not protect.
+This starts the shipyard with the free `fake` worker. [`docs/docker.md`](docs/docker.md) covers logging in to Claude and GitHub with tokens, the data volume, adding tools to the image, and what the container does and does not protect.
 
 ## Configuration
 
@@ -163,16 +165,19 @@ The main environment variables, read when the server starts:
 
 Everything else is set in the web app by the owner. [`docs/configuration.md`](docs/configuration.md) has every variable and setting.
 
+> [!WARNING]
+> `SHIPYARD_HOST=0.0.0.0` makes the shipyard reachable from your network over plain HTTP, with only the tokens as protection. Put it behind a proxy with TLS, or keep it on `127.0.0.1`.
+
 ## Development
 
-`npm test` runs the unit tests without any agent call, and `npm run typecheck` checks the types; CI runs both and builds the web app on Node 22 and 26 for every pull request. 
+`npm test` runs the unit tests without any agent call, and `npm run typecheck` checks the types; CI runs both and builds the web app on Node 22 and 26 for every pull request.
 
 [`docs/development.md`](docs/development.md) has the project structure, the commands and the opt-in tests that make real agent calls.
 
 ## Known limits
 
 > [!CAUTION]
-> - In a project with the sandbox off, the setup and check commands run code an agent wrote, on your machine and with your rights, before you have reviewed it. Turn the sandbox on to confine them.
+> - In a project with the sandbox off, the setup and check commands run code an agent wrote, on your machine and with your rights, before you have reviewed it. Turn the sandbox on to confine them. Only the owner can set them.
 > - An agent running as the same operating-system user can read the owner's token.
 > - Secrets are hidden only as exact values. An encoded value or a screenshot is not caught, and a command can send a value to any allowed host. Use test accounts and keys with a spending limit.
 > - [`SECURITY.md`](SECURITY.md) lists what is protected, what is not, and how to report a security problem.
@@ -182,9 +187,10 @@ Everything else is set in the web app by the owner. [`docs/configuration.md`](do
 
 Not built yet:
 
+- The Run and Improve stages.
 - Depth passes of Relearn and the drift report.
 - Live signals: webhooks, error monitors, and sources other than GitHub issues. Bugs and incidents are known only from labelled GitHub issues.
-- Automatic tightening: today the shipyard will make a recommendation of tightening a tier after an incident or observing an increase number of bugs in a specific area. The user still needs to approve the recommendation.
+- Automatic tightening: no tier changes by itself. Today the shipyard recommends a tighter tier when the bugs in an area add up, an incident review can propose one, and the owner decides each.
 - Scheduling of any job other than intake.
 
 ## Documentation
