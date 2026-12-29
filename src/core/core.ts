@@ -854,7 +854,11 @@ export class Core implements ShipyardCore {
           failures.push(`${url}: ${firstLine(errorText(error))}`);
         }
       }
-      throw new ShipyardError("invalid", `Could not clone the repository into ${target}. ${failures.join(" ")}`);
+      const hint =
+        !github && failures[0]?.includes("does not exist")
+          ? " A GitHub repository can be given as owner/name, https://github.com/owner/name or git@github.com:owner/name.git."
+          : "";
+      throw new ShipyardError("invalid", `Could not clone the repository into ${target}. ${failures.join(" ")}${hint}`);
     } finally {
       this.cloning.delete(projectId);
     }

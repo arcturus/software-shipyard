@@ -288,6 +288,9 @@ export function nextScheduledTurn(projectId: string, everyMinutes: number, now: 
 /** `owner/repo` when a remote address is a GitHub repository, as the core reads it. */
 export function githubRepoOf(remote: string | undefined): string | undefined {
   if (!remote) return undefined;
+  // owner/name is stored as https://github.com/owner/name, so it counts before saving too.
+  const short = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(remote.trim());
+  if (short) return short[1] === "." || short[1] === ".." || short[2] === "." || short[2] === ".." ? undefined : `${short[1]}/${short[2]}`;
   const match = /^(?:https:\/\/github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(remote.trim());
   return match?.[1];
 }

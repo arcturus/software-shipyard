@@ -257,6 +257,7 @@ export function ProjectNewPage() {
             <TextInput label="Remote (optional)" classNames={{ input: "mono" }}
                 value={repoRemote}
                 onChange={(e) => setRepoRemote(e.target.value)}
+                placeholder="owner/name or https://github.com/owner/name"
                 spellCheck={false}
 />
             <TextInput label="Default branch (optional)" classNames={{ input: "mono" }}

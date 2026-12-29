@@ -462,7 +462,8 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
               spellCheck={false}
 />
           <div className="form-row">
-            <TextInput label="Remote (optional)" classNames={{ input: "mono" }} value={repoRemote} onChange={(e) => setRepoRemote(e.target.value)} spellCheck={false}
+            <TextInput label="Remote (optional)" classNames={{ input: "mono" }} value={repoRemote} onChange={(e) => setRepoRemote(e.target.value)}
+                placeholder="owner/name or https://github.com/owner/name" spellCheck={false}
 />
             <TextInput label="Default branch (optional)" classNames={{ input: "mono" }}
                 value={repoBranch}
