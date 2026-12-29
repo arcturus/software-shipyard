@@ -1327,11 +1327,11 @@ A bug says the area it was fixed in was less safe than its tier assumed. The cor
 
 ### Proposal (core)
 
-- `checkBugSignal(projectId)` runs right after `mapNewFiles` in both merge paths (the shipyard's merge, and `syncPullRequests` for a pull request merged on GitHub). For each code area at tier 1 or 2 (tier 3 cannot go higher; tier 0 plus one would loosen it), it sums the weights of the bugs merged in `(now - windowDays, now]` and after the `decision.at` of the area's latest decided bug-signal item.
-- It skips an area that has a pending bug-signal item, or whose latest bug-signal item was rejected less than `quietDays` ago.
+- `checkBugSignal(projectId)` runs right after `mapNewFiles` in both merge paths (the shipyard's merge, and `syncPullRequests` for a pull request merged on GitHub). For each code area at tier 1 or 2 (tier 3 cannot go higher; tier 0 plus one would loosen it), it makes two independent checks, one for the signal's `tier` items and one for its `hotspot` items. Each sums the weights of the bugs merged in `(now - windowDays, now]` and after the `decision.at` of the area's latest decided bug-signal item of its own kind.
+- The tier check skips an area that has a pending bug-signal `tier` item. Each check skips an area with no pending item of its kind whose latest one of that kind was rejected less than `quietDays` ago.
 - When the sum reaches `threshold`, it writes one pending `tier` item, proposed by `{ kind: "system", id: "bug-signal", via: "job" }` (that actor marks the item as the signal's), at tier 3 like every policy item: payload `{ target: { type: "code", areaId }, from, to: from + 1, bugs }`, where each of `bugs` is `{ workItemId, title, issueUrl?, mergeCommit?, mergedAt, weight }`. The body lists the same evidence. Only the owner, in the web app, decides it; an agent or MCP is refused (`forbidden`). Accepting applies it like any `tier` item (`policy.tier-changed`); rejecting changes nothing.
-- With it, it proposes a `hotspot` item for the area naming the count and the bugs, at the tier the knowledge policy gives hotspots (accepted at once at tier 1, as for any proposal). It stands on its own, whatever is decided on the tier item.
-- Both are logged as `item.proposed` and committed with the merge. A failure of the signal is written to the server's log (`console.warn`) and never throws, so it can never undo a merge.
+- When the hotspot check's sum reaches `threshold`, it proposes a `hotspot` item for the area naming the count, the period (first to last merge date) and the bugs, with their issue links or work item ids as `evidence`, at the tier the knowledge policy gives hotspots (accepted at once at tier 1, as for any proposal). If a bug-signal hotspot for the area is pending, it rewrites that item's `title`, `body` and `evidence` instead, when they changed, and logs `item.updated`. Deciding either item leaves the other as it is.
+- New items are logged as `item.proposed` and committed with the merge. A failure of the signal is written to the server's log (`console.warn`) and never throws, so it can never undo a merge.
 
 ### Settings
 

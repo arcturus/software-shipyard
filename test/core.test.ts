@@ -5388,11 +5388,61 @@ describe("mapping new files after a merge", () => {
       const hotspot = (await core.listQueue({ projectId: "ship" })).find((entry) => entry.kind === "hotspot");
       expect(hotspot).toMatchObject({ status: "pending", tier: 2, areaId: "web" });
       expect(hotspot!.body).toContain("3 bugs");
+      expect(hotspot!.body).toContain("from 2026-12-01 to 2026-12-03");
+      for (const id of ids) expect(hotspot!.body).toContain(id);
+      expect([...hotspot!.evidence!].sort()).toEqual([1, 2, 3].map((n) => `https://github.com/acme/ship/issues/${n}`));
       // A fourth bug while it is pending makes no second proposal; the area's tier is unchanged.
       await fixed(["bug"], ["web"]);
       expect(await signals()).toHaveLength(1);
       expect((await areaOf("web"))!.tierInEffect).toBe(1);
     }, 60_000);
+
+    const hotspots = async () => (await core.listQueue({ projectId: "ship" })).filter((item) => item.kind === "hotspot" && item.proposedBy.id === "bug-signal");
+
+    it("rewrites the pending hotspot with a further bug instead of adding one", async () => {
+      for (let i = 0; i < 3; i++) await fixed(["bug"], ["web"]);
+      const [first] = await hotspots();
+      const fourth = await fixed(["bug"], ["web"]);
+      const after = await hotspots();
+      expect(after).toHaveLength(1);
+      expect(after[0]).toMatchObject({ id: first!.id, status: "pending", title: "web: 4 bugs in 30 days" });
+      expect(after[0]!.body).toContain("4 bugs");
+      expect(after[0]!.body).toContain(fourth);
+      expect(after[0]!.body).toContain("from 2026-12-01 to 2026-12-04");
+      expect(after[0]!.evidence).toContain("https://github.com/acme/ship/issues/4");
+      const log = await core.listActivity({ projectId: "ship" });
+      expect(log.some((entry) => entry.action === "item.updated" && entry.subject === first!.id)).toBe(true);
+      // A merge that is no bug leaves it as it is.
+      await fixed([], ["web"]);
+      expect(await hotspots()).toEqual(after);
+    }, 60_000);
+
+    it("leaves the hotspot pending and unchanged when the tier item is rejected", async () => {
+      for (let i = 0; i < 3; i++) await fixed(["bug"], ["web"]);
+      const [before] = await hotspots();
+      const [tier] = await signals();
+      await core.decideQueueItem("ship", tier!.id, { decision: "reject", note: "Not yet" }, owner);
+      expect(await hotspots()).toEqual([before]);
+    }, 60_000);
+
+    it("keeps the pending tier item and the rejected hotspot independent", async () => {
+      setBugSignal({ windowDays: 60, quietDays: 30 });
+      for (let i = 0; i < 3; i++) await fixed(["bug"], ["web"]);
+      const [tier] = await signals();
+      const [hotspot] = await hotspots();
+      await core.decideQueueItem("ship", hotspot!.id, { decision: "reject", note: "Known" }, owner);
+      // Within the quiet period no hotspot comes back, and the tier item stays as it was.
+      await fixed(["bug"], ["web"]);
+      expect((await hotspots()).filter((item) => item.status === "pending")).toEqual([]);
+      expect(await signals()).toEqual([tier]);
+      // After it, a firing while the tier item is still pending proposes a hotspot from the bugs merged since the rejection.
+      clock += 30 * DAY;
+      for (let i = 0; i < 3; i++) await fixed(["bug"], ["web"]);
+      const pending = (await hotspots()).filter((item) => item.status === "pending");
+      expect(pending).toHaveLength(1);
+      expect(pending[0]!.body).toContain("3 bugs");
+      expect(await signals()).toEqual([tier]);
+    }, 90_000);
 
     it("counts a fix once in each area it touched, and an incident as two", async () => {
       await fixed(["bug"], ["web", "api"]);

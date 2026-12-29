@@ -5179,11 +5179,12 @@ export class Core implements ShipyardCore {
 
   /**
    * After a merge: for each tier 1 or 2 code area whose merged bugs reach the threshold, proposes one
-   * owner-only `tier` item raising it by one, and a `hotspot` entry. Counts are read from the yard's
-   * records each time (see `mergedBugs`). Only bugs merged after the area's latest decided bug-signal
-   * item count, none is made while one is pending, nor within `quietDays` of a rejection. Never throws:
-   * it runs inside the merge, which a failure here must not undo. Writes and logs; the caller commits.
-   * Hold the lock.
+   * owner-only `tier` item raising it by one, and, independently, a `hotspot` entry. Counts are read from
+   * the yard's records each time (see `mergedBugs`). For each kind, only bugs merged after the area's
+   * latest decided bug-signal item of that kind count, and none is proposed within `quietDays` of a
+   * rejection of that kind. While a tier item is pending no other is made; a pending hotspot is rewritten
+   * with the new bugs instead. Never throws: it runs inside the merge, which a failure here must not undo.
+   * Writes and logs; the caller commits. Hold the lock.
    */
   private checkBugSignal(projectId: string): void {
     try {
@@ -5195,16 +5196,22 @@ export class Core implements ShipyardCore {
       for (const area of policy.codeAreas) {
         // Tier 3 cannot go higher; raising tier 0 by one would loosen it.
         if (area.tierInEffect !== 1 && area.tierInEffect !== 2) continue;
-        const signals = queue.filter((item) => isBugSignalItem(item) && item.areaId === area.id);
-        if (signals.some((item) => item.status === "pending")) continue;
-        const decided = signals.flatMap((item) => (item.decision ? [{ at: Date.parse(item.decision.at), rejected: item.status === "rejected" }] : []));
-        const lastRejected = Math.max(...decided.filter((d) => d.rejected).map((d) => d.at));
-        if (now - lastRejected < quietDays * DAY_MS) continue;
-        const since = Math.max(now - windowDays * DAY_MS, ...decided.map((d) => d.at));
-        const counted = bugs.filter((bug) => bug.areas.includes(area.id) && bug.at > since && bug.at <= now).map((bug) => bug.evidence);
-        const count = counted.reduce((total, bug) => total + bug.weight, 0);
-        if (count < threshold) continue;
-        this.proposeBugSignal(policy, area, counted, count, windowDays);
+        /** The area's bug-signal items of `kind` and the bugs merged since the last decided one, or undefined within the quiet period. */
+        const due = (kind: "tier" | "hotspot") => {
+          const signals = queue.filter((item) => isBugSignalItem(item, kind) && item.areaId === area.id);
+          const pending = signals.find((item) => item.status === "pending");
+          const decided = signals.flatMap((item) => (item.decision ? [{ at: Date.parse(item.decision.at), rejected: item.status === "rejected" }] : []));
+          const lastRejected = Math.max(...decided.filter((d) => d.rejected).map((d) => d.at));
+          if (!pending && now - lastRejected < quietDays * DAY_MS) return undefined;
+          const since = Math.max(now - windowDays * DAY_MS, ...decided.map((d) => d.at));
+          const counted = bugs.filter((bug) => bug.areas.includes(area.id) && bug.at > since && bug.at <= now).map((bug) => bug.evidence);
+          const count = counted.reduce((total, bug) => total + bug.weight, 0);
+          return count < threshold ? undefined : { pending, counted, count };
+        };
+        const tier = due("tier");
+        if (tier && !tier.pending) this.proposeBugSignalTier(policy, area, tier.counted, tier.count, windowDays);
+        const hotspot = due("hotspot");
+        if (hotspot) this.writeBugSignalHotspot(policy, area, hotspot.counted, hotspot.count, windowDays, hotspot.pending);
       }
     } catch (error) {
       console.warn(`shipyard: the bug signal of ${projectId} failed: ${errorText(error)}`);
@@ -5231,60 +5238,75 @@ export class Core implements ShipyardCore {
     });
   }
 
-  /** Writes the bug signal's `tier` item for `area`, and its `hotspot` item at the knowledge policy's tier. */
-  private proposeBugSignal(policy: Policy, area: CodeArea, bugs: BugEvidence[], count: number, windowDays: number): void {
-    const projectId = policy.projectId;
+  /** Writes the bug signal's `tier` item for `area`. */
+  private proposeBugSignalTier(policy: Policy, area: CodeArea, bugs: BugEvidence[], count: number, windowDays: number): void {
     const at = this.iso();
     const from = area.tierInEffect;
     const to = (from + 1) as Tier;
-    const lines = bugs.map(
-      (bug) =>
-        `- ${bug.title} (work item ${bug.workItemId}${bug.issueUrl ? `, ${bug.issueUrl}` : ""}), merged${bug.mergeCommit ? ` as ${bug.mergeCommit.slice(0, 12)}` : ""} on ${bug.mergedAt.slice(0, 10)}${bug.weight === 2 ? " (incident, counts 2)" : ""}`,
-    );
-    const counted = `${count} bug${count === 1 ? " was" : "s were"} merged in ${area.name} (${area.id}) in the last ${windowDays} days`;
-    const evidence = bugs.map((bug) => bug.issueUrl ?? `work item ${bug.workItemId}`);
-    const newId = (taken?: string) => this.newId("q", (id) => id === taken || this.yard.exists("projects", projectId, "queue", `${id}.md`));
-    const tierItem: QueueItem = {
-      id: newId(),
-      projectId,
+    const text = bugSignalText(area, bugs, count, windowDays);
+    this.proposeBugSignalItem(policy, {
+      id: this.newId("q", (id) => this.yard.exists("projects", policy.projectId, "queue", `${id}.md`)),
+      projectId: policy.projectId,
       kind: "tier",
       title: `${area.name}: tier ${from} to ${to} after ${count} bugs`,
-      body: `${counted}:\n\n${lines.join("\n")}\n\nAccepting raises the area to tier ${to}. Rejecting changes nothing.`,
+      body: `${text.counted}:\n\n${text.lines}\n\nAccepting raises the area to tier ${to}. Rejecting changes nothing.`,
       areaId: area.id,
       anchor: { date: at.slice(0, 10) },
-      evidence,
+      evidence: text.evidence,
       payload: { target: { type: "code", areaId: area.id }, from, to, bugs },
       status: "pending",
       tier: tierFor(policy, "tier"),
       proposedBy: BUG_SIGNAL_ACTOR,
       createdAt: at,
-    };
-    const hotspot: QueueItem = {
-      id: newId(tierItem.id),
-      projectId,
+    });
+  }
+
+  /**
+   * Writes the bug signal's `hotspot` item for `area` at the knowledge policy's tier, or rewrites
+   * `pending`, the area's pending one, with the bugs now counted. An unchanged item is left alone.
+   */
+  private writeBugSignalHotspot(policy: Policy, area: CodeArea, bugs: BugEvidence[], count: number, windowDays: number, pending?: QueueItem): void {
+    const at = this.iso();
+    const text = bugSignalText(area, bugs, count, windowDays);
+    const dates = bugs.map((bug) => bug.mergedAt.slice(0, 10)).sort();
+    const title = `${area.name}: ${count} bugs in ${windowDays} days`;
+    const body = `${text.counted}, from ${dates[0]} to ${dates[dates.length - 1]}:\n\n${text.lines}`;
+    if (pending) {
+      if (pending.title === title && pending.body === body) return;
+      Object.assign(pending, { title, body, evidence: text.evidence });
+      this.saveItem(pending);
+      const ref = { type: "item" as const, id: pending.id };
+      this.record({ actor: BUG_SIGNAL_ACTOR, projectId: policy.projectId, action: "item.updated", subject: pending.id, ref, detail: `hotspot: ${title}` });
+      return;
+    }
+    this.proposeBugSignalItem(policy, {
+      id: this.newId("q", (id) => this.yard.exists("projects", policy.projectId, "queue", `${id}.md`)),
+      projectId: policy.projectId,
       kind: "hotspot",
-      title: `${area.name}: ${count} bugs in ${windowDays} days`,
-      body: `${counted}:\n\n${lines.join("\n")}`,
+      title,
+      body,
       areaId: area.id,
       anchor: { date: at.slice(0, 10) },
-      evidence,
+      evidence: text.evidence,
       status: "pending",
       tier: tierFor(policy, "hotspot"),
       proposedBy: BUG_SIGNAL_ACTOR,
       createdAt: at,
-    };
-    for (const item of [tierItem, hotspot]) {
-      const ref = { type: "item" as const, id: item.id };
-      this.record({ actor: BUG_SIGNAL_ACTOR, projectId, action: "item.proposed", subject: item.id, ref, detail: `${item.kind}: ${item.title}` });
-      if (item.tier === 1) {
-        // As `proposeItem` does: a kind at tier 1 is accepted at once.
-        item.status = "accepted";
-        item.decision = { by: BUG_SIGNAL_ACTOR, at, edited: false, mode: "auto", note: "Accepted automatically: this kind is at tier 1." };
-        this.applyAccepted(policy, item);
-        this.record({ actor: BUG_SIGNAL_ACTOR, projectId, action: "item.accepted", subject: item.id, ref, detail: `auto: ${item.title}` });
-      }
-      this.saveItem(item);
+    });
+  }
+
+  /** Logs and saves a new bug-signal item, accepting it at once when its kind is at tier 1. */
+  private proposeBugSignalItem(policy: Policy, item: QueueItem): void {
+    const ref = { type: "item" as const, id: item.id };
+    this.record({ actor: BUG_SIGNAL_ACTOR, projectId: item.projectId, action: "item.proposed", subject: item.id, ref, detail: `${item.kind}: ${item.title}` });
+    if (item.tier === 1) {
+      // As `proposeItem` does: a kind at tier 1 is accepted at once.
+      item.status = "accepted";
+      item.decision = { by: BUG_SIGNAL_ACTOR, at: item.createdAt, edited: false, mode: "auto", note: "Accepted automatically: this kind is at tier 1." };
+      this.applyAccepted(policy, item);
+      this.record({ actor: BUG_SIGNAL_ACTOR, projectId: item.projectId, action: "item.accepted", subject: item.id, ref, detail: `auto: ${item.title}` });
     }
+    this.saveItem(item);
   }
 
   /** After a merge on GitHub: fast-forwards the local default branch when that is safe. Returns why not, if not. */
@@ -8126,8 +8148,22 @@ export class Core implements ShipyardCore {
 
 // ------------------------------------------------------------ free helpers
 
-function isBugSignalItem(item: QueueItem): boolean {
-  return item.kind === "tier" && item.proposedBy.kind === "system" && item.proposedBy.id === BUG_SIGNAL_ACTOR.id;
+function isBugSignalItem(item: QueueItem, kind: "tier" | "hotspot"): boolean {
+  return item.kind === kind && item.proposedBy.kind === "system" && item.proposedBy.id === BUG_SIGNAL_ACTOR.id;
+}
+
+/** The parts the bug signal's tier and hotspot items share: the count sentence, one line per bug, and the evidence. */
+function bugSignalText(area: CodeArea, bugs: BugEvidence[], count: number, windowDays: number): { counted: string; lines: string; evidence: string[] } {
+  return {
+    counted: `${count} bug${count === 1 ? " was" : "s were"} merged in ${area.name} (${area.id}) in the last ${windowDays} days`,
+    lines: bugs
+      .map(
+        (bug) =>
+          `- ${bug.title} (work item ${bug.workItemId}${bug.issueUrl ? `, ${bug.issueUrl}` : ""}), merged${bug.mergeCommit ? ` as ${bug.mergeCommit.slice(0, 12)}` : ""} on ${bug.mergedAt.slice(0, 10)}${bug.weight === 2 ? " (incident, counts 2)" : ""}`,
+      )
+      .join("\n"),
+    evidence: bugs.map((bug) => bug.issueUrl ?? `work item ${bug.workItemId}`),
+  };
 }
 
 function noCheckoutReason(projectId: string): string {
