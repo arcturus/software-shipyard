@@ -187,9 +187,8 @@ Everything else is set in the web app by the owner. [`docs/configuration.md`](do
 
 Not built yet:
 
-- The Run and Improve stages.
+- Run and Improve as stages of their own. The shipyard does not watch a product in use: it learns of bugs and incidents only from labelled GitHub issues, with no webhooks, error monitors or other sources. Of Improve, two parts exist: when bugs add up in a code area the shipyard proposes a tighter tier for it, and an incident review proposes follow-up actions for the owner to pick. It does not yet propose the work that would make a weak area stronger.
 - Depth passes of Relearn and the drift report.
-- Live signals: webhooks, error monitors, and sources other than GitHub issues. Bugs and incidents are known only from labelled GitHub issues.
 - Automatic tightening: no tier changes by itself. Today the shipyard recommends a tighter tier when the bugs in an area add up, an incident review can propose one, and the owner decides each.
 - Scheduling of any job other than intake.
 
