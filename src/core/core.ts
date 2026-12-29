@@ -74,7 +74,7 @@ import {
   describe,
   acceptedOnRedLine,
 } from "./cards.js";
-import { classifyRun, groupPatterns, redRunDetail, runPassed, signatureOf, watchedRuns } from "./ci-watch.js";
+import { classifyRun, groupPatterns, redRunDetail, runCancelled, runPassed, signatureOf, watchedRuns } from "./ci-watch.js";
 import {
   isCommit,
   firstLine,
@@ -5545,7 +5545,10 @@ export class Core implements ShipyardCore {
     const branch = project.repo.defaultBranch;
     const listed = await reader.listRuns(repo, { ...(branch ? { branch } : {}), limit: CI_WATCH_RUNS });
     const secrets = this.secretsOf(project.id);
-    const runsOf = (watch: CiWatch) => listed.filter((run) => sameCommit(run.commit, watch.commit));
+    // A cancelled run (a later push superseded it) is neither red nor green: it is not recorded or classified.
+    const ofCommit = (watch: CiWatch) => listed.filter((run) => sameCommit(run.commit, watch.commit));
+    const cancelled = (run: GithubRun) => run.status === "completed" && runCancelled(run.conclusion);
+    const runsOf = (watch: CiWatch) => ofCommit(watch).filter((run) => !cancelled(run));
     const details = new Map<string, GithubRunDetail>();
     for (const watch of open) {
       for (const run of runsOf(watch)) {
@@ -5576,6 +5579,10 @@ export class Core implements ShipyardCore {
           watch.finishedAt = this.iso();
           if (watch.runs.every((run) => runPassed(run.conclusion))) watch.greenAt = watch.finishedAt;
           touched = true;
+        } else if (runs.length === 0 && ofCommit(watch).some(cancelled)) {
+          // Every run was cancelled: finished with no verdict, so no `greenAt`.
+          watch.finishedAt = this.iso();
+          touched = true;
         } else if (this.now().getTime() - Date.parse(watch.mergedAt) > CI_WATCH_LIMIT_MS) {
           watch.finishedAt = this.iso();
           touched = true;
@@ -5601,10 +5608,11 @@ export class Core implements ShipyardCore {
   private recordRedRun(project: Project, watch: CiWatch, detail: GithubRunDetail, sameCommitRuns: GithubRun[]): void {
     const others = this.ciWatches(project.id).filter((other) => other.commit !== watch.commit);
     const earlierRed = watchedRuns([...others, watch]).filter((run) => run.class !== undefined && run.at < detail.createdAt);
-    const before = others.filter((other) => other.mergedAt < watch.mergedAt).at(-1);
+    // A merge that finished with no runs (all cancelled, or none appeared) says nothing: compare with the one before it.
+    const before = others.filter((other) => other.mergedAt < watch.mergedAt && !(other.finishedAt && other.runs.length === 0)).at(-1);
     const firstRedAfterMerge = !watch.runs.some((run) => run.class !== undefined) && (before === undefined || before.greenAt !== undefined);
     const result = classifyRun(detail, { sameCommit: sameCommitRuns, earlierRed, firstRedAfterMerge, merged: { workItemId: watch.workItemId, commit: watch.commit } });
-    const failedJobs = detail.jobs.filter((job) => job.conclusion !== "" && !runPassed(job.conclusion)).map((job) => job.name);
+    const failedJobs = detail.jobs.filter((job) => job.conclusion !== "" && !runPassed(job.conclusion) && !runCancelled(job.conclusion)).map((job) => job.name);
     const run: WatchedRun = clean({
       id: detail.id,
       url: detail.url,

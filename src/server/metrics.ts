@@ -301,7 +301,7 @@ function defaultBranchOf(watches: CiWatch[], from: number | undefined, to: numbe
   const red = inPeriod.filter((watch) => watch.runs.some((run) => run.class !== undefined));
   const back = red.flatMap((watch) => {
     const firstRed = Math.min(...watch.runs.filter((run) => run.class !== undefined).flatMap((run) => time(run.at) ?? []));
-    const green = sorted.find((later) => later.mergedAt > watch.mergedAt && later.greenAt !== undefined);
+    const green = sorted.find((later) => later.mergedAt > watch.mergedAt && (time(later.greenAt) ?? -Infinity) > firstRed);
     const greenAt = time(green?.greenAt);
     return greenAt === undefined || !Number.isFinite(firstRed) ? [] : [greenAt - firstRed];
   });

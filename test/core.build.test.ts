@@ -2391,6 +2391,13 @@ describe("watching the default branch after a merge", () => {
       this.details.set(id, { ...run, jobs, ...(failed.length ? { failedLog: log } : {}) });
       return url;
     }
+    /** A run of `commit` that GitHub cancelled, as `cancel-in-progress` does when a later push starts. */
+    cancel(id: string, commit: string): void {
+      this.finish(id, commit, []);
+      this.runs = this.runs.map((run) => (run.id === id ? { ...run, conclusion: "cancelled" } : run));
+      const detail = this.details.get(id)!;
+      this.details.set(id, { ...detail, conclusion: "cancelled", jobs: detail.jobs.map((job) => ({ ...job, conclusion: "cancelled" })) });
+    }
   }
 
   const timeoutLog = (test: string) => `check (Node 26)\tRun the tests\t FAIL  ${test.replace(/:\d+$/, "")} > slow\nTestTimeoutError: Test timed out in 5000ms.\n ❯ ${test}:3`;
@@ -2505,6 +2512,22 @@ describe("watching the default branch after a merge", () => {
     expect(incident.title).toBe(`Default branch broken after merging ${workItemId} (${commit.slice(0, 12)})`);
     expect(incident.intent).toContain(`merged work item ${workItemId} ("Add a greeting") as \`${commit.slice(0, 12)}\``);
     expect((await activity("ci-watch.red"))[0]!.detail).toContain(`likely broken by a change (AssertionError in test/greet.test.ts): ${url}`);
+  });
+
+  it("does not count a cancelled run as red, and the next merge's consistent failure is still likely broken", async () => {
+    await withWatch(true);
+    const superseded = seedWatch(1);
+    reader.cancel("3", superseded);
+    const { workItemId, commit } = await merged();
+    const log = ["22", "26"].map((node) => `check (Node ${node})\tRun\tAssertionError: expected 'bye' to be 'hello'\n ❯ test/greet.test.ts:3:5`).join("\n");
+    reader.finish("4", commit, ["22", "26"], log);
+    await tick(async () => (await watches()).every((watch) => watch.finishedAt !== undefined));
+    const [first, second] = await watches();
+    expect(reader.reads).not.toContain("get 3");
+    expect(first).toMatchObject({ commit: superseded, runs: [] });
+    expect(first!.greenAt).toBeUndefined();
+    expect(second!.runs[0]).toMatchObject({ class: "broken", evidence: [`the first red run after merging work item ${workItemId} as ${commit.slice(0, 12)}`, "every job failed: check (Node 22), check (Node 26)", "failing: test/greet.test.ts:3"] });
+    expect((await core.listWorkItems("ship")).filter((item) => item.source.type === "ci-watch").map((item) => item.id)).toEqual([second!.incidentWorkItemId]);
   });
 
   it("writes a flaky pattern's hotspot to the run area through the shared writer, and a later repeat rewrites the pending one", async () => {

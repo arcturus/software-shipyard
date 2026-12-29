@@ -409,7 +409,7 @@ export function firstReadJobId(items: readonly WorkItem[]): string | undefined {
 
 export function isIncident(item: WorkItem): boolean {
   if (item.source.type === "ci-watch") return item.source.kind === "broken";
-  return item.source.type === "github-issue" &&item.source.labels.some((label) => label.trim().toLowerCase() === "incident");
+  return item.source.type === "github-issue" && item.source.labels.some((label) => label.trim().toLowerCase() === "incident");
 }
 
 /** The kinds of work a skill can be given to: shaping, build (and revise), and review. */

@@ -140,6 +140,14 @@ describe("classifyRun and groupPatterns", () => {
     ]);
   });
 
+  it("leaves cancelled jobs out: a cancelled matrix is not 'every job failed'", () => {
+    const detail = run("11", "deadbeef00000000000000000000000000000000", "2026-12-30T10:00:00Z", [], "");
+    const cancelled = { ...detail, conclusion: "cancelled", jobs: detail.jobs.map((job) => ({ ...job, conclusion: "cancelled" })) };
+    const result = classifyRun(cancelled, context([], detail.commit));
+    expect(result.class).toBe("unknown");
+    expect(result.evidence).toEqual(["no evidence of flakiness, and no failed job to show a consistent failure"]);
+  });
+
   it("calls a consistent failure unknown when the default branch was not green before the merge", () => {
     const log = "AssertionError: x\n ❯ test/greet.test.ts:3:5";
     const detail = run("10", "deadbeef00000000000000000000000000000000", "2026-12-30T10:00:00Z", [22, 26], log);
@@ -192,6 +200,17 @@ describe("the default branch in the flow metrics", () => {
     ];
     const metrics = computeMetrics({ work: [], queue: [], jobs: [], activity: [], ciWatches: watches }, 30, new Date("2026-12-30T00:00:00Z"));
     expect(metrics.defaultBranch).toEqual({ watched: 4, red: 2, share: 0.5, timeBackToGreenMs: { median: (90 + 30) * 30_000, of: 2, total: 2 } });
+  });
+
+  it("measures back to green from the first green after the red run, never a negative time", () => {
+    const red: WatchedRun = { id: "1", url: "u1", workflow: "CI", commit: "c", at: "2026-12-29T10:40:00Z", conclusion: "failure", failedJobs: [], class: "flaky", evidence: [] };
+    const watches: CiWatch[] = [
+      { projectId: "p", workItemId: "w1", commit: "a".repeat(40), mergedAt: "2026-12-29T10:00:00Z", runs: [red], finishedAt: "x" },
+      { projectId: "p", workItemId: "w2", commit: "b".repeat(40), mergedAt: "2026-12-29T10:05:00Z", runs: [], finishedAt: "x", greenAt: "2026-12-29T10:20:00Z" },
+      { projectId: "p", workItemId: "w3", commit: "c".repeat(40), mergedAt: "2026-12-29T11:00:00Z", runs: [], finishedAt: "x", greenAt: "2026-12-29T11:10:00Z" },
+    ];
+    const metrics = computeMetrics({ work: [], queue: [], jobs: [], activity: [], ciWatches: watches }, 30, new Date("2026-12-30T00:00:00Z"));
+    expect(metrics.defaultBranch.timeBackToGreenMs).toEqual({ median: 30 * 60_000, of: 1, total: 1 });
   });
 });
 

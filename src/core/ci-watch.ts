@@ -12,6 +12,11 @@ export function runPassed(conclusion: string): boolean {
   return PASSED.has(conclusion.toLowerCase());
 }
 
+/** GitHub cancelled it, e.g. a later push with `cancel-in-progress`: neither passed nor failed. */
+export function runCancelled(conclusion: string): boolean {
+  return conclusion.toLowerCase() === "cancelled";
+}
+
 /**
  * Reads a failed log: the error type and, for a timeout, its limit, and every `file:line` of a test
  * file it names. Grouped by cause: a timeout by type and limit (`TestTimeoutError@5000ms`), any other
@@ -54,7 +59,7 @@ export interface ClassifyContext {
  */
 export function classifyRun(run: GithubRunDetail, context: ClassifyContext): { class: CiRunClass; evidence: string[]; signature?: CiSignature } {
   const signature = signatureOf(run.failedLog);
-  const finished = run.jobs.filter((job) => job.conclusion !== "" && job.conclusion.toLowerCase() !== "skipped");
+  const finished = run.jobs.filter((job) => job.conclusion !== "" && job.conclusion.toLowerCase() !== "skipped" && !runCancelled(job.conclusion));
   const failed = finished.filter((job) => !runPassed(job.conclusion));
   const passed = finished.filter((job) => runPassed(job.conclusion));
   const flaky: string[] = [];
