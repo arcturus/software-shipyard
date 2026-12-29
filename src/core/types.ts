@@ -1593,6 +1593,145 @@ export interface GuideSource {
   latestCommit(repo: string, path: string): Promise<string>;
 }
 
+/** Counts of a pull request's checks by state. */
+export interface GithubCheckSummary {
+  passed: number;
+  failed: number;
+  running: number;
+}
+
+export interface GithubPullRequest {
+  number: number;
+  title: string;
+  author: string;
+  branch: string;
+  base: string;
+  draft: boolean;
+  /** GitHub's: OPEN, CLOSED or MERGED. */
+  state: string;
+  /** GitHub's, such as APPROVED, CHANGES_REQUESTED or REVIEW_REQUIRED; empty when none. */
+  reviewDecision: string;
+  checks: GithubCheckSummary;
+  createdAt: string;
+  updatedAt: string;
+  url: string;
+}
+
+export interface GithubPullRequestDetail extends GithubPullRequest {
+  body: string;
+  files: { path: string; additions: number; deletions: number }[];
+  reviews: { author: string; state: string; body: string; submittedAt: string }[];
+  comments: { author: string; body: string; createdAt: string }[];
+  checkResults: GithubCheck[];
+}
+
+export interface GithubRun {
+  id: string;
+  workflow: string;
+  title: string;
+  branch: string;
+  event: string;
+  status: string;
+  conclusion: string;
+  commit: string;
+  createdAt: string;
+  /** From start to last update, for a completed run. */
+  durationSeconds?: number;
+  url: string;
+}
+
+export interface GithubRunDetail extends GithubRun {
+  jobs: {
+    name: string;
+    status: string;
+    conclusion: string;
+    startedAt: string;
+    completedAt: string;
+    url: string;
+    steps: { number: number; name: string; status: string; conclusion: string }[];
+  }[];
+  /** For a failed run: the failed jobs' log, or its end. */
+  failedLog?: string;
+  /** Why the failed log could not be read. */
+  failedLogError?: string;
+}
+
+export interface GithubIssue {
+  number: number;
+  title: string;
+  author: string;
+  labels: string[];
+  state: string;
+  createdAt: string;
+  closedAt: string;
+  url: string;
+}
+
+export interface GithubCommit {
+  sha: string;
+  /** The first line of the message. */
+  message: string;
+  author: string;
+  date: string;
+  url: string;
+}
+
+/** Filters `list_ci_runs` takes, as `gh run list --status` names them. */
+export const GITHUB_RUN_STATUSES = [
+  "queued",
+  "in_progress",
+  "completed",
+  "requested",
+  "waiting",
+  "pending",
+  "action_required",
+  "cancelled",
+  "failure",
+  "neutral",
+  "skipped",
+  "stale",
+  "startup_failure",
+  "success",
+  "timed_out",
+] as const;
+export type GithubRunStatus = (typeof GITHUB_RUN_STATUSES)[number];
+
+/**
+ * Reads a project's own GitHub repository for the chat. Read-only, so it is there whatever
+ * SHIPYARD_GITHUB_WRITE says. `limit` is passed to GitHub as is; the core caps what it returns.
+ */
+export interface GithubReader {
+  listPullRequests(repo: string, input: { state: "open" | "closed" | "merged" | "all"; limit: number }): Promise<GithubPullRequest[]>;
+  getPullRequest(repo: string, number: number): Promise<GithubPullRequestDetail>;
+  listRuns(repo: string, input: { branch?: string; status?: GithubRunStatus; limit: number }): Promise<GithubRun[]>;
+  getRun(repo: string, runId: string): Promise<GithubRunDetail>;
+  listIssues(repo: string, input: { state: "open" | "closed" | "all"; limit: number }): Promise<GithubIssue[]>;
+  /** Recent commits on the default branch. */
+  listCommits(repo: string, input: { limit: number }): Promise<GithubCommit[]>;
+}
+
+/** What the chat asks `readGithub` for, one variant per MCP tool. */
+export type GithubReadRequest =
+  | { tool: "list_pull_requests"; state?: "open" | "closed" | "merged" | "all"; limit?: number }
+  | { tool: "get_pull_request"; number: number }
+  | { tool: "list_ci_runs"; branch?: string; status?: GithubRunStatus; limit?: number }
+  | { tool: "get_ci_run"; runId: string }
+  | { tool: "list_issues"; state?: "open" | "closed" | "all"; limit?: number }
+  | { tool: "list_commits"; limit?: number };
+
+export type GithubReadData = GithubPullRequest[] | GithubPullRequestDetail | GithubRun[] | GithubRunDetail | GithubIssue[] | GithubCommit[];
+
+export interface GithubReadResult {
+  /** "GitHub, read at <iso time>; not shipyard memory". */
+  source: string;
+  /** What was cut, such as "pullRequests" or "failedLog". Empty when nothing was. */
+  truncated: string[];
+  data: GithubReadData;
+}
+
+/** Caps on what `readGithub` returns. `text` is a log's or a pull request body's length, kept from the end for a log. */
+export const GITHUB_READ_LIMITS = { defaultItems: 20, maxItems: 50, text: 4000, comment: 1000 } as const;
+
 /** One GitHub issue as it is now. `state` is GitHub's, such as "OPEN" or "CLOSED". */
 export interface IssueSnapshot {
   number: number;
@@ -2758,6 +2897,12 @@ export interface ShipyardCore {
    * Needs a host that can open issues, a GitHub remote and `mode.access` "act". Logs `issue.created`.
    */
   createGithubIssue(projectId: string, input: { title: string; body: string }, actor: Actor): Promise<{ number: number; url: string }>;
+  /**
+   * Reads the project's own GitHub repository (`repo.remote`) through the GitHub reader, for the
+   * chat. Allowed in observe mode. Lists and text are capped (`GITHUB_READ_LIMITS`) and the
+   * project's secrets hidden. Writes no activity entry and makes no yard commit.
+   */
+  readGithub(projectId: string, request: GithubReadRequest, actor: Actor): Promise<GithubReadResult>;
   /** Owner in the web app only. Not allowed once the item is done. */
   dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem>;
   /**

@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { serve } from "@hono/node-server";
 import { createCore, shutdownCore } from "../core/index.js";
-import { createGhChangeHost, createGhGuideSource } from "../host/github.js";
+import { createGhChangeHost, createGhGuideSource, createGhReader } from "../host/github.js";
 import { handlers } from "../jobs/index.js";
 import { buildMcpServer } from "../mcp/server.js";
 import { createGhIssueReader } from "../jobs/issue-reader.js";
@@ -101,6 +101,8 @@ async function main(): Promise<void> {
     guideSource: createGhGuideSource(),
     // Issues are read again only when the owner asks, and only read.
     issueSource: createGhIssueReader(),
+    // The chat's GitHub tools only read, so the reader is there whatever SHIPYARD_GITHUB_WRITE says.
+    githubReader: createGhReader(),
     // The project's chat acts as agent "chat" through MCP tools, limited to its own project.
     chatTools: (shipyard, projectId) => buildMcpServer(shipyard, { id: "chat", manage: true, projects: [projectId] }, { githubIssues: true }),
   });

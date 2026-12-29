@@ -1142,6 +1142,34 @@ describe("the chat's own tools", () => {
     expect(refused.data.error.code).toBe("forbidden");
     expect(core.calls.length).toBe(before);
   });
+
+  const READ_TOOLS = ["list_pull_requests", "get_pull_request", "list_ci_runs", "get_ci_run", "list_issues", "list_commits"];
+
+  it("offers the GitHub read tools to the chat only, none taking a repository", async () => {
+    const http = (await (await connect(MANAGER_TOKEN)).listTools()).tools.map((tool) => tool.name);
+    for (const name of READ_TOOLS) expect(http).not.toContain(name);
+    const { tools } = await (await chatClient()).listTools();
+    for (const name of READ_TOOLS) {
+      const tool = tools.find((entry) => entry.name === name);
+      expect(tool, name).toBeDefined();
+      expect(Object.keys(tool!.inputSchema.properties ?? {}).some((key) => /repo/i.test(key)), name).toBe(false);
+    }
+  });
+
+  it("passes each read to the core as the chat, and hides other projects", async () => {
+    const client = await chatClient();
+    const chatActor = { kind: "agent", id: "chat", via: "mcp" };
+    const read = await callTool(client, "list_ci_runs", { projectId: "demo", branch: "main", status: "failure", limit: 5 });
+    expect(read.isError, read.text).toBe(false);
+    expect(read.data.source).toMatch(/not shipyard memory/);
+    expect(lastCall("readGithub")?.args).toEqual(["demo", { tool: "list_ci_runs", branch: "main", status: "failure", limit: 5 }, chatActor]);
+    await callTool(client, "get_ci_run", { projectId: "demo", runId: "42" });
+    expect(lastCall("readGithub")?.args).toEqual(["demo", { tool: "get_ci_run", runId: "42" }, chatActor]);
+    const before = core.calls.length;
+    const hidden = await callTool(client, "list_pull_requests", { projectId: "other" });
+    expect(hidden.data.error.code).toBe("not_found");
+    expect(core.calls.length).toBe(before);
+  });
 });
 
 describe("code area proposals, with the real core", () => {

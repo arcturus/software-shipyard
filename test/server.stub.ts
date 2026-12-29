@@ -659,6 +659,11 @@ export function createStubCore(): StubCore {
       needProject(projectId);
       return { number: 1, url: "https://github.com/acme/demo/issues/1" };
     },
+    async readGithub(projectId, request, actor) {
+      record("readGithub", projectId, request, actor);
+      needProject(projectId);
+      return { source: "GitHub, read at 2026-01-01T00:00:00.000Z; not shipyard memory", truncated: [], data: [] };
+    },
     async removeFailedBuild(projectId, workItemId, actor) {
       record("removeFailedBuild", projectId, workItemId, actor);
       const item = needWork(projectId, workItemId);
