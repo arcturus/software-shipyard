@@ -2584,19 +2584,29 @@ export class Core implements ShipyardCore {
     });
   }
 
-  async createGithubIssue(projectId: string, input: { title: string; body: string }, actor: Actor): Promise<{ number: number; url: string }> {
+  async createGithubIssue(projectId: string, input: { title: string; body: string; labels?: string[] }, actor: Actor): Promise<{ number: number; url: string }> {
     const project = this.loadProject(projectId);
     if (!input || typeof input !== "object" || !isText(input.title)) throw new ShipyardError("invalid", "An issue needs a title.");
     if (input.body !== undefined && typeof input.body !== "string") throw new ShipyardError("invalid", "The issue body must be text.");
+    if (input.labels !== undefined && !Array.isArray(input.labels)) throw new ShipyardError("invalid", "The issue's labels must be a list.");
+    if ((input.labels?.length ?? 0) > 10) throw new ShipyardError("invalid", "An issue can have at most 10 labels.");
+    const labels: string[] = [];
+    for (const raw of input.labels ?? []) {
+      const label = typeof raw === "string" ? raw.trim() : "";
+      // gh splits --label values on commas, and a label name is at most 50 characters on GitHub.
+      if (!label || label.length > 50 || /[,\r\n]/.test(label)) throw new ShipyardError("invalid", `"${String(raw)}" is not a label: it must be 1 to 50 characters, with no comma or line break.`);
+      if (!labels.includes(label)) labels.push(label);
+    }
     const host = this.changeHost;
     const repo = this.hostRepo(project);
     if (!host?.createIssue) throw new ShipyardError("conflict", "The shipyard does not write to GitHub here (SHIPYARD_GITHUB_WRITE is off), so it cannot open issues.");
     if (!repo) throw new ShipyardError("conflict", "The project's repo.remote is not a GitHub repository, so there is nowhere to open the issue.");
     // The same rule as comments on issues: in observe mode nothing is written to GitHub.
     if (project.mode.access !== "act") throw new ShipyardError("forbidden", "The project is in observe mode, so the shipyard writes nothing to GitHub. Only the owner can switch it to act.");
-    const created = await host.createIssue(repo, { title: input.title.trim(), body: input.body ?? "" });
+    const created = await host.createIssue(repo, { title: input.title.trim(), body: input.body ?? "", ...(labels.length ? { labels } : {}) });
     return this.yard.exclusive(async () => {
-      this.record({ actor, projectId: project.id, action: "issue.created", subject: `${repo}#${created.number}`, detail: `${input.title.trim()} (${created.url})` });
+      const named = labels.length ? `; labels: ${labels.join(", ")}` : "";
+      this.record({ actor, projectId: project.id, action: "issue.created", subject: `${repo}#${created.number}`, detail: `${input.title.trim()} (${created.url})${named}` });
       await this.yard.commit(`issue.created ${project.id} ${repo}#${created.number} by ${describe(actor)}`);
       return created;
     });

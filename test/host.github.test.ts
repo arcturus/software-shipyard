@@ -8,6 +8,8 @@ import {
   assertBranch,
   assertRepo,
   createGhChangeHost,
+  issueCreateArgs,
+  labelCreateArgs,
   type Exec,
   type ExecOptions,
 } from "../src/host/github.js";
@@ -213,6 +215,41 @@ describe("gh change host", () => {
     expect(calls).toHaveLength(1);
     const failing = recorder(() => new Error("HTTP 403"));
     await expect(createGhChangeHost({ exec: failing.exec }).createIssue!("acme/demo", { title: "T", body: "" })).rejects.toThrow(/open an issue on acme\/demo/);
+  });
+
+  it("builds one --label per label for gh issue create, and label create without --force", () => {
+    expect(issueCreateArgs("acme/demo", "T", ["human-needed"])).toContain("--label=human-needed");
+    expect(issueCreateArgs("acme/demo", "T")).toEqual(["issue", "create", "--repo", "acme/demo", "--title=T", "--body-file", "-"]);
+    expect(labelCreateArgs("acme/demo", "human-needed")).toEqual(["label", "create", "human-needed", "--repo", "acme/demo"]);
+    expect(() => labelCreateArgs("acme/demo/x", "a")).toThrow(ShipyardError);
+    expect(() => labelCreateArgs("acme/demo", "--force")).toThrow(ShipyardError);
+  });
+
+  it("creates each label first, goes on when it already exists, and opens the issue in one labelled call", async () => {
+    const { exec, calls } = recorder((call) =>
+      call.args[0] === "label" ? (call.args[2] === "human-needed" ? new Error('label with name "human-needed" already exists; use `--force` to update its color and description') : "") : "https://github.com/acme/demo/issues/42\n",
+    );
+    const host = createGhChangeHost({ exec });
+    expect(await host.createIssue!("acme/demo", { title: "Plan", body: "B", labels: ["human-needed", "planning"] })).toEqual({ number: 42, url: "https://github.com/acme/demo/issues/42" });
+    expect(calls).toEqual([
+      { file: "gh", args: ["label", "create", "human-needed", "--repo", "acme/demo"], options: { cwd: tmpdir() } },
+      { file: "gh", args: ["label", "create", "planning", "--repo", "acme/demo"], options: { cwd: tmpdir() } },
+      { file: "gh", args: ["issue", "create", "--repo", "acme/demo", "--title=Plan", "--label=human-needed", "--label=planning", "--body-file", "-"], options: { cwd: tmpdir(), input: "B" } },
+    ]);
+    expect(calls.filter((call) => call.args[0] === "issue" && call.args[1] === "create")).toHaveLength(1);
+    // Labels are only ever added: never forced, removed, edited or deleted.
+    for (const call of calls) {
+      const joined = call.args.join(" ");
+      expect(call.args).not.toContain("--force");
+      expect(call.args).not.toContain("--remove-label");
+      expect(joined).not.toMatch(/^issue edit|^label delete/);
+    }
+  });
+
+  it("refuses the issue when creating a label fails for another reason", async () => {
+    const { exec, calls } = recorder((call) => (call.args[0] === "label" ? new Error("HTTP 403: Resource not accessible") : "https://github.com/acme/demo/issues/42\n"));
+    await conflict(createGhChangeHost({ exec }).createIssue!("acme/demo", { title: "T", body: "", labels: ["x"] }), /open an issue on acme\/demo.*HTTP 403/);
+    expect(calls.some((call) => call.args[0] === "issue")).toBe(false);
   });
 
   it("closes an issue after posting its comment through standard input, and refuses a bad issue number", async () => {

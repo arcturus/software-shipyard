@@ -1142,6 +1142,13 @@ describe("the chat's own tools", () => {
     expect(refused.data.error.code).toBe("forbidden");
     expect(core.calls.length).toBe(before);
   });
+
+  it("passes create_github_issue's labels on to createGithubIssue", async () => {
+    const client = await chatClient();
+    const created = await callTool(client, "create_github_issue", { projectId: "demo", title: "Plan", body: "B", labels: ["human-needed"] });
+    expect(created.isError, created.text).toBe(false);
+    expect(lastCall("createGithubIssue")?.args).toEqual(["demo", { title: "Plan", body: "B", labels: ["human-needed"] }, { kind: "agent", id: "chat", via: "mcp" }]);
+  });
 });
 
 describe("code area proposals, with the real core", () => {
