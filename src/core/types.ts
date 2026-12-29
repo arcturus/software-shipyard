@@ -513,6 +513,18 @@ export const MEMORY_KINDS = ["system-map", "decision", "incident", "hotspot", "o
 export type MemoryKind = (typeof MEMORY_KINDS)[number];
 
 /**
+ * The payload of a memory item (of the entry's own kind) that changes an existing entry instead of
+ * creating one. `update` takes the item's title, body and `areaId` (the entry keeps its area when
+ * the item names none); for a decision it writes a new entry that `supersedes` the old one. `retire`
+ * deletes the entry and needs a `reason`. A memory item whose payload has no `action` creates a new entry.
+ */
+export interface MemoryChangePayload {
+  action: "update" | "retire";
+  entryId: string;
+  reason?: string;
+}
+
+/**
  * Kinds of review item.
  * - memory kinds: accepted items become memory entries.
  * - area: a proposed code area (a change to the policy).
@@ -1398,7 +1410,7 @@ export interface QueueItem {
   /** Why the proposer believes this: file paths, observations. */
   evidence: string[];
   /** Structured content for `area` and `tier` items. */
-  payload?: AreaPayload | TierPayload | BudgetPayload | SpecPayload | ChangePayload | GuidePayload | Record<string, unknown>;
+  payload?: AreaPayload | TierPayload | BudgetPayload | SpecPayload | ChangePayload | GuidePayload | MemoryChangePayload | Record<string, unknown>;
   status: QueueStatus;
   /** The tier that governed this item when it was proposed. */
   tier: Tier;
@@ -1488,6 +1500,10 @@ export interface MemoryEntry {
   /** How this entry was accepted. `auto` means no human reviewed it. */
   acceptance: { by: Actor; at: string; mode: "human-web" | "agent-on-instruction" | "auto"; edited: boolean };
   source: { itemId?: string; jobId?: string; proposedBy: Actor };
+  /** Decisions only: the id of the decision this one replaced. */
+  supersedes?: string;
+  /** Decisions only: the id of the decision that replaced this one. The entry is kept. */
+  supersededBy?: string;
   createdAt: string;
   updatedAt: string;
 }

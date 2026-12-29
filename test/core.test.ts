@@ -1177,6 +1177,164 @@ describe("after the first run", () => {
     expect(execFileSync("git", ["log", "--format=%s", "--", "projects/demo/memory/system-map/unreviewed.md"], { cwd: yardPath }).toString()).toContain("memory.retired");
   });
 
+  describe("proposals to update or retire a memory entry", () => {
+    const tierOf = async (kind: string) => (await core.getPolicy("demo")).knowledgeAreas.find((area) => area.kind === kind)?.tierInEffect;
+    async function seed(kind: QueueItem["kind"], title: string, body = "As it was."): Promise<void> {
+      const item = await core.propose("demo", { kind, title, body, areaId: "billing" }, system);
+      await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+    }
+    async function mcpPropose(args: Record<string, unknown>): Promise<{ item?: QueueItem; error?: { code: string } }> {
+      const client = new Client({ name: "t", version: "0" });
+      const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+      await buildMcpServer(core, { id: "local-agent", manage: true, projects: "*" }).connect(serverSide);
+      await client.connect(clientSide);
+      const result = await client.callTool({ name: "propose", arguments: { projectId: "demo", ...args } });
+      await client.close();
+      return JSON.parse((result.content as { text: string }[])[0]!.text);
+    }
+
+    it("an agent proposes them through MCP propose at the kind's tier; a missing entry or a retire without a reason is refused", async () => {
+      await makeProject();
+      await seed("system-map", "Backend");
+      const { item } = await mcpPropose({ kind: "system-map", title: "Backend", body: "Now Hono.", action: "update", entryId: "backend", evidence: ["src/server/app.ts"] });
+      expect(item).toMatchObject({ status: "pending", tier: 2, kind: "system-map", payload: { action: "update", entryId: "backend" }, proposedBy: { kind: "agent" } });
+      const retire = await mcpPropose({ kind: "system-map", title: "Backend", body: "Gone.", action: "retire", entryId: "backend", reason: "  The backend was removed. " });
+      expect(retire.item?.payload).toEqual({ action: "retire", entryId: "backend", reason: "The backend was removed." });
+
+      expect((await mcpPropose({ kind: "system-map", title: "X", body: "x", action: "update", entryId: "missing" })).error?.code).toBe("not_found");
+      // The entry exists, but under another kind.
+      expect((await mcpPropose({ kind: "hotspot", title: "X", body: "x", action: "update", entryId: "backend" })).error?.code).toBe("not_found");
+      expect((await mcpPropose({ kind: "system-map", title: "X", body: "x", action: "retire", entryId: "backend" })).error?.code).toBe("invalid");
+      expect((await mcpPropose({ kind: "system-map", title: "X", body: "x", entryId: "backend" })).error?.code).toBe("invalid");
+      expect((await mcpPropose({ kind: "drift", title: "X", body: "x", action: "update", entryId: "backend" })).error?.code).toBe("invalid");
+      await expectCode(core.propose("demo", { kind: "system-map", title: "X", body: "x", payload: { action: "retire", entryId: "backend", reason: " " } }, agent), "invalid");
+      // A memory item whose payload has no action still proposes a new entry, as the learn job does.
+      const learned = await core.propose("demo", { kind: "hotspot", title: "Learned", body: "b", payload: { workItemId: "w-1" } }, system);
+      expect(learned.status).toBe("pending");
+    });
+
+    it("accepting an update of a system map entry rewrites the file and its anchor in one yard commit, naming the actor", async () => {
+      await makeProject();
+      await seed("system-map", "Backend", "An Express API.");
+      const before = await core.getMemoryEntry("demo", "system-map", "backend");
+      const item = await core.propose(
+        "demo",
+        { kind: "system-map", title: "Backend API", body: "A Hono API.", anchor: { commit: "abc123", date: "2026-12-29" }, evidence: ["src/server/app.ts"], payload: { action: "update", entryId: "backend" } },
+        agent,
+      );
+      const commits = commitCount();
+      await core.decideQueueItem("demo", item.id, { decision: "accept" }, agent);
+      expect(commitCount()).toBe(commits + 1);
+      const after = await core.getMemoryEntry("demo", "system-map", "backend");
+      expect(after).toMatchObject({
+        id: "backend",
+        title: "Backend API",
+        body: "A Hono API.",
+        areaId: "billing",
+        anchor: { commit: "abc123", date: "2026-12-29" },
+        evidence: ["src/server/app.ts"],
+        acceptance: { by: agent, mode: "agent-on-instruction", edited: false },
+        source: { itemId: item.id, proposedBy: agent },
+        createdAt: before.createdAt,
+      });
+      expect(await core.listMemory("demo")).toHaveLength(1);
+      const [accepted, updated] = await core.listActivity({ limit: 2 });
+      expect(accepted).toMatchObject({ action: "item.accepted", subject: item.id });
+      expect(updated).toMatchObject({ action: "memory.updated", actor: agent, ref: { type: "memory", id: "backend", kind: "system-map" } });
+      expect(execFileSync("git", ["status", "--porcelain"], { cwd: yardPath }).toString().trim()).toBe("");
+    });
+
+    it("accepting an update of a decision supersedes it with a new decision and keeps the old one", async () => {
+      await makeProject();
+      await seed("decision", "Use Postgres", "Postgres for everything.");
+      const item = await core.propose("demo", { kind: "decision", title: "Use SQLite", body: "SQLite is enough.", payload: { action: "update", entryId: "use-postgres" } }, agent);
+      expect(item).toMatchObject({ status: "pending", tier: 3 });
+      await expectCode(core.decideQueueItem("demo", item.id, { decision: "accept" }, agent), "forbidden");
+      // The owner may edit the proposal before accepting it.
+      await core.decideQueueItem("demo", item.id, { decision: "accept", editedBody: "SQLite is enough for one host." }, owner);
+
+      const fresh = await core.getMemoryEntry("demo", "decision", "use-sqlite");
+      expect(fresh).toMatchObject({ title: "Use SQLite", body: "SQLite is enough for one host.", supersedes: "use-postgres", areaId: "billing", acceptance: { by: owner, mode: "human-web", edited: true } });
+      const old = await core.getMemoryEntry("demo", "decision", "use-postgres");
+      expect(old).toMatchObject({ title: "Use Postgres", body: "Postgres for everything.", supersededBy: "use-sqlite" });
+      expect(old.supersedes).toBeUndefined();
+      expect(fs.readFileSync(path.join(yardPath, "projects/demo/memory/decision/use-postgres.md"), "utf8")).toContain("supersededBy: use-sqlite");
+      // Both stay listed.
+      expect((await core.listMemory("demo", { kind: "decision" })).map((entry) => entry.id).sort()).toEqual(["use-postgres", "use-sqlite"]);
+      expect((await core.listActivity({ limit: 2 }))[1]).toMatchObject({ action: "memory.updated", actor: owner, subject: "decision/use-postgres" });
+    });
+
+    it("accepting a retire deletes the entry and logs the reason; an automatically accepted entry tightens its kind", async () => {
+      await makeProject();
+      // A reviewed hotspot, retired on an agent's decision: the tier is left alone.
+      await seed("hotspot", "Slow login");
+      const retire = await core.propose("demo", { kind: "hotspot", title: "Slow login", body: "b", payload: { action: "retire", entryId: "slow-login", reason: "Fixed in the new pool." } }, agent);
+      await core.decideQueueItem("demo", retire.id, { decision: "accept" }, agent);
+      await expectCode(core.getMemoryEntry("demo", "hotspot", "slow-login"), "not_found");
+      expect((await core.listActivity({ limit: 2 }))[1]).toMatchObject({ action: "memory.retired", actor: agent, detail: "Slow login: Fixed in the new pool." });
+      expect(await tierOf("hotspot")).toBe(2);
+
+      // System map at tier 1: the entry and its retire are both accepted automatically, and the kind tightens.
+      const loosen = await core.propose("demo", { kind: "tier", title: "System map to tier 1", body: "b", payload: { target: { type: "knowledge", kind: "system-map" }, from: 2, to: 1 } }, system);
+      await core.decideQueueItem("demo", loosen.id, { decision: "accept" }, owner);
+      await core.propose("demo", { kind: "system-map", title: "Unreviewed", body: "wrong" }, system);
+      const commits = commitCount();
+      const auto = await core.propose("demo", { kind: "system-map", title: "Unreviewed", body: "b", payload: { action: "retire", entryId: "unreviewed", reason: "It was wrong." } }, agent);
+      expect(auto.status).toBe("accepted");
+      expect(commitCount()).toBe(commits + 1);
+      expect(await core.listMemory("demo", { kind: "system-map" })).toHaveLength(0);
+      expect(await tierOf("system-map")).toBe(2);
+      const actions = (await core.listActivity({ limit: 4 })).map((entry) => entry.action);
+      expect(actions).toEqual(["item.accepted", "policy.tightened", "memory.retired", "item.proposed"]);
+      expect(execFileSync("git", ["status", "--porcelain"], { cwd: yardPath }).toString().trim()).toBe("");
+    });
+
+    it("an entry gone by the time of acceptance fails the decide with not_found and writes nothing", async () => {
+      await makeProject();
+      await seed("system-map", "Backend");
+      const item = await core.propose("demo", { kind: "system-map", title: "Backend", body: "New.", payload: { action: "update", entryId: "backend" } }, agent);
+      await core.retireMemoryEntry("demo", "system-map", "backend", { reason: "Gone." }, owner);
+      const commits = commitCount();
+      await expectCode(core.decideQueueItem("demo", item.id, { decision: "accept" }, owner), "not_found");
+      expect(commitCount()).toBe(commits);
+      expect((await core.getQueueItem("demo", item.id)).status).toBe("pending");
+      expect(await core.listMemory("demo")).toHaveLength(0);
+    });
+
+    it("each memory kind follows its tier; decisions and incidents are never accepted automatically and tier 3 refuses an agent", async () => {
+      await makeProject();
+      for (const kind of ["decision", "incident"] as const) {
+        const loosen = core.propose("demo", { kind: "tier", title: "To tier 1", body: "b", payload: { target: { type: "knowledge", kind }, from: 3, to: 1 } }, system);
+        await expectCode(loosen, "invalid");
+      }
+      // Decisions at their cap, tier 2: an update still waits for a decision.
+      const toTwo = await core.propose("demo", { kind: "tier", title: "Decisions to tier 2", body: "b", payload: { target: { type: "knowledge", kind: "decision" }, from: 3, to: 2 } }, system);
+      await core.decideQueueItem("demo", toTwo.id, { decision: "accept" }, owner);
+
+      const expected = { "system-map": 2, hotspot: 2, "open-question": 2, decision: 2, incident: 3 } as const;
+      for (const [kind, tier] of Object.entries(expected) as [keyof typeof expected, 2 | 3][]) {
+        await seed(kind, `Entry ${kind}`);
+        const id = `entry-${kind}`;
+        const update = await core.propose("demo", { kind, title: `Entry ${kind} v2`, body: "Corrected.", payload: { action: "update", entryId: id } }, agent);
+        expect(update, kind).toMatchObject({ status: "pending", tier });
+        if (tier === 3) {
+          await expectCode(core.decideQueueItem("demo", update.id, { decision: "accept" }, agent), "forbidden");
+          await core.decideQueueItem("demo", update.id, { decision: "accept" }, owner);
+        } else {
+          await core.decideQueueItem("demo", update.id, { decision: "accept" }, agent);
+        }
+        const kept = kind === "decision" ? `entry-${kind}-v2` : id;
+        expect((await core.getMemoryEntry("demo", kind, kept)).body, kind).toBe("Corrected.");
+
+        const retire = await core.propose("demo", { kind, title: "Retire", body: "b", payload: { action: "retire", entryId: kept, reason: "No longer true." } }, agent);
+        expect(retire, kind).toMatchObject({ status: "pending", tier });
+        if (tier === 3) await expectCode(core.decideQueueItem("demo", retire.id, { decision: "accept" }, agent), "forbidden");
+        await core.decideQueueItem("demo", retire.id, { decision: "accept" }, owner);
+        await expectCode(core.getMemoryEntry("demo", kind, kept), "not_found");
+      }
+    });
+  });
+
   it("counts pending items and memory entries per project", async () => {
     await makeProject();
     await core.createProject({ id: "empty", name: "Empty", owner: { name: "F" }, entry: "shape" }, owner);

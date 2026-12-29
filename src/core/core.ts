@@ -45,6 +45,7 @@ import {
   checkSignals,
   checkMode,
   checkMemoryKind,
+  memoryChangeOf,
   isText,
   clean,
 } from "./validate.js";
@@ -1300,6 +1301,16 @@ export class Core implements ShipyardCore {
 
   /** The body of `tighten`. Call only while holding the yard's lock. */
   private async tightenLocked(projectId: string, target: TierTarget, reason: string, actor: Actor, to?: Tier): Promise<Policy> {
+    const { policy, subject } = this.tightenWrite(projectId, target, reason, actor, to);
+    if (subject !== undefined) await this.yard.commit(`policy.tightened ${projectId}/${subject} by ${describe(actor)}`);
+    return policy;
+  }
+
+  /**
+   * Tightens and logs `policy.tightened` without committing; `subject` is set when the tier moved.
+   * Call only while holding the yard's lock.
+   */
+  private tightenWrite(projectId: string, target: TierTarget, reason: string, actor: Actor, to?: Tier): { policy: Policy; subject?: string } {
     {
       const policy = this.loadPolicy(projectId);
       const area = this.findTarget(policy, target);
@@ -1312,7 +1323,7 @@ export class Core implements ShipyardCore {
       if (isLoosening(from, next)) {
         throw new ShipyardError("invalid", "tighten can only make a tier more restrictive.");
       }
-      if (next === from) return policy;
+      if (next === from) return { policy };
       area.tierInEffect = next as never;
       policy.updatedAt = this.iso();
       this.yard.writeYaml(policy, "projects", projectId, "policy.yaml");
@@ -1325,8 +1336,7 @@ export class Core implements ShipyardCore {
         ref: { type: "project", id: projectId },
         detail: `tier ${from} to ${next}: ${reason}`,
       });
-      await this.yard.commit(`policy.tightened ${projectId}/${subject} by ${describe(actor)}`);
-      return policy;
+      return { policy, subject };
     }
   }
 
@@ -1359,6 +1369,13 @@ export class Core implements ShipyardCore {
       if (input.kind === "area") payload = checkAreaPayload(payload);
       if (input.kind === "tier") payload = this.checkTierPayload(policy, payload);
       if (input.kind === "budget" && payload !== undefined) payload = checkBudgetPayload(payload);
+      if ((MEMORY_KINDS as readonly string[]).includes(input.kind)) {
+        const change = memoryChangeOf(payload);
+        if (change) {
+          await this.getMemoryEntry(projectId, input.kind as MemoryKind, change.entryId); // not_found when it is gone
+          payload = change;
+        }
+      }
       let work: WorkItem | undefined;
       let overruns: LengthOverrun[] = [];
       if (input.kind === "change") {
@@ -2427,10 +2444,7 @@ export class Core implements ShipyardCore {
   async getMemoryEntry(projectId: string, kind: MemoryKind, entryId: string): Promise<MemoryEntry> {
     this.loadProject(projectId);
     checkMemoryKind(kind);
-    if (!SAFE_ID.test(entryId) || !this.yard.exists("projects", projectId, "memory", kind, `${entryId}.md`)) {
-      throw new ShipyardError("not_found", `No ${kind} entry "${entryId}" in project ${projectId}.`);
-    }
-    return this.readEntry(projectId, kind, entryId);
+    return this.readEntryOrNotFound(projectId, kind, entryId);
   }
 
   async searchMemory(projectId: string, query: string): Promise<MemoryEntry[]> {
@@ -2491,27 +2505,36 @@ export class Core implements ShipyardCore {
     const reason = input.reason.trim();
     await this.yard.exclusive(async () => {
       const entry = await this.getMemoryEntry(projectId, kind, entryId);
-      this.yard.remove("projects", projectId, "memory", kind, `${entryId}.md`);
-      this.record({
-        actor,
-        projectId,
-        action: "memory.retired",
-        subject: `${kind}/${entryId}`,
-        // The file is gone, so link to the item it came from when there is one.
-        ref: entry.source.itemId ? { type: "item", id: entry.source.itemId } : { type: "project", id: projectId },
-        detail: `${entry.title}: ${reason}`,
-      });
+      this.retireEntry(entry, reason, actor);
       await this.yard.commit(`memory.retired ${projectId}/${kind}/${entryId} by ${describe(actor)}`);
-      if (entry.acceptance.mode === "auto") {
-        // Nobody reviewed this entry and it was wrong: that kind loses a step of autonomy at once.
-        await this.tightenLocked(
-          projectId,
-          { type: "knowledge", kind },
-          `An automatically accepted entry was retired ("${entry.title}"): ${reason}`,
-          { kind: "system", id: "policy", via: "job" },
-        );
-      }
     });
+  }
+
+  /**
+   * Deletes an entry, logs `memory.retired` with the reason and, when nobody reviewed the entry,
+   * tightens its kind. Commits nothing. Call only while holding the yard's lock.
+   */
+  private retireEntry(entry: MemoryEntry, reason: string, actor: Actor): void {
+    const { projectId, kind, id } = entry;
+    this.yard.remove("projects", projectId, "memory", kind, `${id}.md`);
+    this.record({
+      actor,
+      projectId,
+      action: "memory.retired",
+      subject: `${kind}/${id}`,
+      // The file is gone, so link to the item it came from when there is one.
+      ref: entry.source.itemId ? { type: "item", id: entry.source.itemId } : { type: "project", id: projectId },
+      detail: `${entry.title}: ${reason}`,
+    });
+    if (entry.acceptance.mode === "auto") {
+      // Nobody reviewed this entry and it was wrong: that kind loses a step of autonomy at once.
+      this.tightenWrite(
+        projectId,
+        { type: "knowledge", kind },
+        `An automatically accepted entry was retired ("${entry.title}"): ${reason}`,
+        { kind: "system", id: "policy", via: "job" },
+      );
+    }
   }
 
   async countsByProject(): Promise<Record<string, { pending: number; memory: number; work: number }>> {
@@ -7749,10 +7772,40 @@ export class Core implements ShipyardCore {
       evidence: entry.evidence,
       acceptance: entry.acceptance,
       source: entry.source,
+      supersedes: entry.supersedes,
+      supersededBy: entry.supersededBy,
       createdAt: entry.createdAt,
       updatedAt: entry.updatedAt,
     });
     this.yard.writeDoc(meta, entry.body, "projects", entry.projectId, "memory", entry.kind, `${entry.id}.md`);
+  }
+
+  /** A free id for a new entry, from its title. */
+  private newEntryId(projectId: string, kind: MemoryKind, title: string): string {
+    const base = slug(title);
+    let id = base;
+    for (let n = 2; this.yard.exists("projects", projectId, "memory", kind, `${id}.md`); n++) {
+      id = `${base}-${n}`;
+    }
+    return id;
+  }
+
+  private readEntryOrNotFound(projectId: string, kind: MemoryKind, entryId: string): MemoryEntry {
+    if (!SAFE_ID.test(entryId) || !this.yard.exists("projects", projectId, "memory", kind, `${entryId}.md`)) {
+      throw new ShipyardError("not_found", `No ${kind} entry "${entryId}" in project ${projectId}.`);
+    }
+    return this.readEntry(projectId, kind, entryId);
+  }
+
+  private recordMemoryUpdated(entry: MemoryEntry, actor: Actor, detail: string): void {
+    this.record({
+      actor,
+      projectId: entry.projectId,
+      action: "memory.updated",
+      subject: `${entry.kind}/${entry.id}`,
+      ref: { type: "memory", id: entry.id, kind: entry.kind },
+      detail,
+    });
   }
 
   private workExists(projectId: string, workItemId: string): boolean {
@@ -7903,27 +7956,46 @@ export class Core implements ShipyardCore {
 
     if ((MEMORY_KINDS as readonly string[]).includes(item.kind)) {
       const kind = item.kind as MemoryKind;
-      const base = slug(item.title);
-      let id = base;
-      for (let n = 2; this.yard.exists("projects", item.projectId, "memory", kind, `${id}.md`); n++) {
-        id = `${base}-${n}`;
+      const change = memoryChangeOf(item.payload);
+      // Checked again now: the entry may have gone since the proposal. Nothing is written then.
+      const old = change ? this.readEntryOrNotFound(item.projectId, kind, change.entryId) : undefined;
+      if (change?.action === "retire" && old) {
+        this.retireEntry(old, change.reason ?? "", decision.by);
+        return undefined;
       }
-      const entry: MemoryEntry = {
-        id,
-        projectId: item.projectId,
-        kind,
+      const fresh = {
         title: item.title,
         body: item.body,
-        ...(item.areaId ? { areaId: item.areaId } : {}),
         anchor: item.anchor,
         evidence: item.evidence,
         // `outside` only ever applies to changes, never to memory.
-        acceptance: { by: decision.by, at: decision.at, mode: decision.mode === "outside" ? "human-web" : decision.mode, edited: decision.edited },
+        acceptance: { by: decision.by, at: decision.at, mode: decision.mode === "outside" ? ("human-web" as const) : decision.mode, edited: decision.edited },
         source: clean({ itemId: item.id, jobId: item.jobId, proposedBy: item.proposedBy }),
-        createdAt: decision.at,
         updatedAt: decision.at,
       };
+      if (old && kind !== "decision") {
+        // An update rewrites the entry in place, keeping its id, creation date and, unless named, its area.
+        const entry: MemoryEntry = { ...old, ...fresh, ...(item.areaId ? { areaId: item.areaId } : {}) };
+        this.saveEntry(entry);
+        this.recordMemoryUpdated(entry, decision.by, entry.title);
+        return undefined;
+      }
+      const areaId = item.areaId ?? old?.areaId;
+      const entry: MemoryEntry = clean({
+        id: this.newEntryId(item.projectId, kind, item.title),
+        projectId: item.projectId,
+        kind,
+        ...fresh,
+        areaId,
+        // A decision is never rewritten: the new one supersedes it, and the old one stays.
+        supersedes: old?.id,
+        createdAt: decision.at,
+      });
       this.saveEntry(entry);
+      if (old) {
+        this.saveEntry({ ...old, supersededBy: entry.id, updatedAt: decision.at });
+        this.recordMemoryUpdated(old, decision.by, `superseded by ${entry.id}: ${entry.title}`);
+      }
       return undefined;
     }
 

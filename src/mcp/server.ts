@@ -722,7 +722,7 @@ export function buildMcpServer(core: ShipyardCore, agent: Omit<AgentToken, "toke
     "propose",
     {
       description:
-        "Submit something you learned about a project as a proposal for its memory, or a drift finding (documents and code disagree). It goes to the review queue; it is not memory until accepted. Give evidence: file paths and what you observed.",
+        "Submit something you learned about a project as a proposal for its memory, or a drift finding (documents and code disagree). It goes to the review queue; it is not memory until accepted. Give evidence: file paths and what you observed. To correct an existing entry, give its kind, `entryId` and `action`: \"update\" (title, body and areaId are the new content; a decision is superseded by a new one, the old one is kept) or \"retire\" (with a `reason`).",
       inputSchema: {
         projectId: projectIdField,
         kind: z.enum(PROPOSABLE_KINDS),
@@ -730,11 +730,16 @@ export function buildMcpServer(core: ShipyardCore, agent: Omit<AgentToken, "toke
         body: z.string().min(1).describe("Markdown."),
         areaId: z.string().optional().describe("The code area this is about, if any."),
         evidence: z.array(z.string()).optional(),
+        action: z.enum(["update", "retire"]).optional().describe("Change the existing entry `entryId` instead of proposing a new one."),
+        entryId: z.string().optional().describe("The id of the existing entry, of this kind, to update or retire."),
+        reason: z.string().optional().describe("Why the entry should be retired. Required for a retire."),
       },
     },
-    ({ projectId, kind, title, body, areaId, evidence }) =>
+    ({ projectId, kind, title, body, areaId, evidence, action, entryId, reason }) =>
       run(async () => {
         assertVisible(projectId);
+        const changes = action !== undefined || entryId !== undefined;
+        if (changes && kind === "drift") throw new ShipyardError("invalid", "Only a memory entry can be updated or retired.");
         const item = await core.propose(
           projectId,
           {
@@ -743,6 +748,8 @@ export function buildMcpServer(core: ShipyardCore, agent: Omit<AgentToken, "toke
             body,
             ...(areaId !== undefined ? { areaId } : {}),
             ...(evidence !== undefined ? { evidence } : {}),
+            // An entryId without an action still reaches the core, which refuses it.
+            ...(changes ? { payload: { action, entryId, reason } } : {}),
           },
           actor,
         );
