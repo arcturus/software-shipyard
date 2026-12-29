@@ -1169,6 +1169,20 @@ describe("sandboxed shell: options and gate", () => {
     expect(noWrite.todo).toContain("bug in the shipyard");
     expect(noWrite.todo).toContain("report it");
     expect(noWrite.todo).not.toMatch(/turn the projects' sandbox off/);
+    // A namespace refusal (as in Docker with its default settings) gets only the namespace advice.
+    const noNamespace = await line(async (command) => ({
+      command,
+      ok: false,
+      exitCode: 1,
+      durationMs: 5,
+      outputTail: "bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.\n",
+    }));
+    expect(noNamespace).toMatchObject({ state: "missing", found: expect.stringContaining("No permissions to create a new namespace") });
+    expect(noNamespace.todo).toContain("In Docker, leave each project's sandbox off");
+    expect(noNamespace.todo).toContain("#running-with-docker");
+    expect(noNamespace.todo).not.toContain("outside the home folder");
+    expect(noNamespace.todo).not.toContain("bug in the shipyard");
+    expect(noWrite.todo).not.toContain("In Docker");
     const thrown = await line(async () => Promise.reject(new Error("bwrap: setting up uid map: Permission denied")));
     expect(thrown).toMatchObject({ state: "missing", found: expect.stringContaining("bwrap: setting up uid map") });
   });

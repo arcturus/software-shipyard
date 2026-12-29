@@ -261,7 +261,9 @@ export async function runSetupChecks(input: SetupInput): Promise<SetupCheck[]> {
           return {
             state: "missing",
             found: `The sandbox could not run git and write to its scratch home${result.exitCode !== null ? ` (exit code ${result.exitCode})` : ""}: ${output || "no output"}`,
-            todo: `Run the check again; if it still fails, fix what the error names (git must be installed outside the home folder). If the error names the scratch home (${SANDBOX_HOME_ROOT}), it is a bug in the shipyard: report it with the error shown here.`,
+            todo: /namespace/i.test(output)
+              ? "The kernel or the container does not allow the namespaces the sandbox needs. In Docker, leave each project's sandbox off: see https://github.com/arcturus/software-shipyard#running-with-docker."
+              : `Run the check again; if it still fails, fix what the error names (git must be installed outside the home folder). If the error names the scratch home (${SANDBOX_HOME_ROOT}), it is a bug in the shipyard: report it with the error shown here.`,
           };
         } finally {
           rmSync(cwd, { recursive: true, force: true });
@@ -300,7 +302,8 @@ export async function runSetupChecks(input: SetupInput): Promise<SetupCheck[]> {
       }
       const built = readBuildInfo(root);
       const current = built && (await webSources(root, exec));
-      if (!built || !current) return { state: "ok", found: "The web app is built; the shipyard could not tell how old it is." };
+      if (!built) return { state: "ok", found: "The web app is built but carries no build stamp, because it was built without git (as in the Docker image); the shipyard could not tell how old it is." };
+      if (!current) return { state: "ok", found: "The web app is built, but there is no git checkout to compare it with; the shipyard could not tell how old it is." };
       if (built.hash === current.hash) return { state: "ok", found: "The web app is built from the current sources." };
       return {
         state: "missing",

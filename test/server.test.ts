@@ -2149,9 +2149,13 @@ describe("setup check", () => {
     it("is ok but says it could not tell how old it is with no stamp or no git", async () => {
       const noStamp = await check(git());
       expect(noStamp).toMatchObject({ state: "ok", required: false, found: expect.stringContaining("could not tell how old it is") });
+      expect(noStamp.found).toContain("carries no build stamp");
+      expect(noStamp.found).toContain("as in the Docker image");
       await writeBuildInfo(root, git(OLD));
       const withoutGit = await check(noGit);
       expect(withoutGit).toMatchObject({ state: "ok", required: false, found: expect.stringContaining("could not tell how old it is") });
+      expect(withoutGit.found).toContain("no git checkout to compare it with");
+      expect(withoutGit.found).not.toContain("Docker");
     });
   });
 
