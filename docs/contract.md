@@ -182,7 +182,7 @@ Memory (any agent token, limited to its projects):
 - `read_memory` `{ projectId, kind, entryId }`
 - `search_memory` `{ projectId, query }`
 - `get_area_tier` `{ projectId, path }` — the code area a repo path falls in and its tier in effect
-- `propose` `{ projectId, kind, title, body, areaId?, evidence? }` — submit something learned; memory kinds and `drift` only
+- `propose` `{ projectId, kind, title, body, areaId?, evidence?, action?, entryId?, reason? }` — submit something learned; memory kinds and `drift` only. With `action` (`update` or `retire`) and `entryId` it proposes a change to an existing memory entry of that kind (see Proposals to update or retire a memory entry below); `drift` takes neither
 
 ## The relearn-map job
 
@@ -215,6 +215,10 @@ These override anything above that disagrees.
 - `JobContext.listQueue` lists the project's items.
 - `budget` items carry a `BudgetPayload`. Accepting one starts a new job of that type with that budget, started by the deciding actor; rejecting does nothing more. A re-run must not repeat what earlier runs proposed.
 - `updateMemoryEntry` and `retireMemoryEntry`: a `human` via `web` only (`forbidden` otherwise). Update sets `acceptance` to `{ by: actor, at: now, mode: "human-web", edited: true }` and `updatedAt`. Retire deletes the file, logs `memory.retired` with the reason, and if the entry's acceptance mode was `auto` it tightens that knowledge kind by one step (`policy.tightened`). Update logs `memory.updated`.
+- **Proposals to update or retire a memory entry.** A memory item (of the entry's own kind, so `tierFor` and the auto-accept at tier 1 apply unchanged) may carry the payload `MemoryChangePayload` `{ action: "update" | "retire", entryId, reason? }`. A memory payload without `action` (a learn job's, for example) still creates a new entry. `propose` refuses a payload whose entry does not exist in that kind (`not_found`), an unknown action or a bad `entryId` (`invalid`), and a retire without a reason (`invalid`). Accepting re-reads the entry inside the decide's one commit; if it has gone, the decide fails with `not_found` and writes nothing. The owner may edit the title and body before accepting, as for a new entry.
+  - **update**, any kind but `decision`: rewrites the file in place. The item's title, body, anchor, evidence and `source` replace the entry's, `areaId` too when the item names one (otherwise the entry keeps its area), `acceptance` is the decision's, `updatedAt` is the decision's time; `id` and `createdAt` stay. Logs `memory.updated` naming the deciding actor. It does not tighten the kind.
+  - **update** of a `decision`: a decision is superseded, never rewritten. It writes a new decision (id from its title) with `supersedes: <old id>`, and the old file stays with `supersededBy: <new id>`. Logs `memory.updated` on the old entry, naming the deciding actor. Superseded decisions stay in `listMemory`, search and briefings.
+  - **retire**, any kind including `decision`: shares its body with `retireMemoryEntry`: deletes the file, logs `memory.retired` with the reason (actor: the decider), and tightens the kind (`policy.tightened`) when the entry's acceptance mode was `auto`. `retireMemoryEntry` now makes one commit for both.
 - `countsByProject`.
 - Every activity line sets `ref` where there is something to link to.
 - Activity actions in use: `project.created`, `item.proposed`, `item.accepted`, `item.rejected`, `job.started`, `job.succeeded`, `job.failed`, `job.stopped-budget`, `job.cancelled`, `policy.area-added`, `policy.area-updated`, `policy.area-removed`, `policy.tier-changed`, `policy.loosened`, `policy.tightened`, `memory.updated`, `memory.retired`.
@@ -234,10 +238,11 @@ These override anything above that disagrees.
 **MCP**
 - `list_activity` for an agent limited to some projects must return that agent's entries up to the limit (filter before limiting).
 - `get_area_tier` resolves `.` and `..` segments first and returns no match for a path that escapes the repository.
-- No memory update or retire tools: those are owner-only.
+- No memory update or retire tools: `updateMemoryEntry` and `retireMemoryEntry` are owner-only. Agents propose such changes through `propose` with `action` and `entryId`, which go through the review queue at the kind's tier.
 
 **Web**
 - Pending items are shown oldest first, so an area comes before its system map entry.
+- A memory item that updates or retires an entry shows the current entry (from `GET /api/projects/:id/memory/:kind/:entryId`) next to the proposal or the reason to retire. A superseded entry links to the entry that replaced it.
 - Memory entry page: the owner can edit an entry and retire it (with a reason, and a clear warning that retiring an automatically accepted entry tightens that kind).
 - Activity: label every action above, highlight both `policy.tightened` and `policy.loosened`, and link `ref` to the item, job, memory entry or project.
 - Project list uses `counts`; job page uses `items`; the project page reloads its counts, policy and memory when a watched job finishes.

@@ -8,6 +8,8 @@ import type {
   ChangeConflict,
   ChangePayload,
   DecideInput,
+  MemoryChangePayload,
+  MemoryEntry,
   Permission,
   QueueItem,
   QueueStatus,
@@ -74,6 +76,7 @@ import {
   firstTierReason,
   formatUsd,
   isJobActive,
+  isMemoryKind,
   reviewFamilyOf,
   shortCommit,
   skillsUsedLine,
@@ -118,6 +121,21 @@ function isBudgetPayload(payload: QueueItem["payload"]): payload is BudgetPayloa
 function isTierPayload(payload: QueueItem["payload"]): payload is TierPayload {
   const p = payload as Partial<TierPayload> | undefined;
   return !!p && typeof p.target === "object" && p.target !== null && typeof p.from === "number" && typeof p.to === "number";
+}
+
+function isMemoryChangePayload(payload: QueueItem["payload"]): payload is MemoryChangePayload {
+  const p = payload as Partial<MemoryChangePayload> | undefined;
+  return !!p && (p.action === "update" || p.action === "retire") && typeof p.entryId === "string";
+}
+
+/** What accepting a memory item that changes an existing entry does. */
+function memoryChangeEffect(item: QueueItem, change: MemoryChangePayload): string {
+  if (change.action === "retire") {
+    return "Accepting retires (deletes) the current entry. If nobody reviewed it, its kind is tightened by one tier.";
+  }
+  return item.kind === "decision"
+    ? "Accepting records this as a new decision that supersedes the current one. The current decision is kept, marked as superseded."
+    : "Accepting replaces the current entry's title, content, anchor and evidence with this proposal.";
 }
 
 /** For a spec accepted automatically: how many assumptions of the shaping agent it carried. */
@@ -373,6 +391,42 @@ export function QueuePage() {
 }
 
 /** After the last pending code area is accepted: the areas start at tier 0, and the policy pass proposes their tiers. */
+/** The entry an update or retire proposal names, as it is now; a superseded decision links to its replacement. */
+function CurrentEntry({
+  projectId,
+  entryId,
+  state,
+}: {
+  projectId: string;
+  entryId: string;
+  state: { data?: MemoryEntry; error?: Error };
+}) {
+  if (state.error) return <Note tone="warn">The entry <code>{entryId}</code> could not be loaded: {state.error.message}</Note>;
+  const entry = state.data;
+  if (!entry) return <Loading />;
+  const link = (id: string) => `/projects/${projectId}/memory/${entry.kind}/${id}`;
+  return (
+    <>
+      <p>
+        <Link to={link(entry.id)}>
+          <strong>{entry.title}</strong>
+        </Link>{" "}
+        <span className="muted">
+          True as of <AnchorText anchor={entry.anchor} />
+        </span>
+      </p>
+      {entry.supersededBy ? (
+        <Note tone="info">
+          Already superseded by <Link to={link(entry.supersededBy)}>{entry.supersededBy}</Link>.
+        </Note>
+      ) : null}
+      <div className="body-box">
+        <Markdown text={entry.body} />
+      </div>
+    </>
+  );
+}
+
 function PolicyPassOffer({ projectId }: { projectId: string }) {
   return (
     <Note tone="info" title="Next: propose tiers">
@@ -441,6 +495,13 @@ function ItemReviewLoaded({
   const spec = item.kind === "spec" && isSpecPayload(item.payload) ? item.payload : undefined;
   const isChange = item.kind === "change";
   const change = isChange && isChangePayload(item.payload) ? item.payload : undefined;
+  const memoryChange = isMemoryKind(item.kind) && isMemoryChangePayload(item.payload) ? item.payload : undefined;
+  // The entry an update or retire is about, as it is now, shown next to the proposal.
+  const currentEntry = useAsync(
+    async () =>
+      memoryChange && isMemoryKind(item.kind) ? await api.getMemoryEntry(item.projectId, item.kind, memoryChange.entryId) : undefined,
+    [item.projectId, item.kind, memoryChange?.entryId],
+  );
   // A spec or change made since cards existed is read card first, with the rest under a closed "Details".
   const card = spec ? cardOf(spec) : change ? cardOf(change) : undefined;
   // The fields the shipyard stored over their length limit, each marked where it is shown.
@@ -932,7 +993,11 @@ function ItemReviewLoaded({
                   : "The agent's account"
                 : item.kind === "area" || item.kind === "tier" || item.kind === "budget"
                 ? "Reasoning"
-                : "Content"}{" "}
+                : memoryChange?.action === "retire"
+                  ? "Proposed retirement"
+                  : memoryChange
+                    ? "Proposed update"
+                    : "Content"}{" "}
             <OverLimitMark overruns={overruns} field={isChange ? "account" : "body"} />
           </h3>
           {canEdit ? (
@@ -971,9 +1036,25 @@ function ItemReviewLoaded({
                 below come from the shipyard.
               </p>
             ) : null}
-            <div className="body-box">
-              <Markdown text={item.body} />
-            </div>
+            {memoryChange ? (
+              <div className="edit-split">
+                <div>
+                  <span className="field-label">Current entry</span>
+                  <CurrentEntry projectId={item.projectId} entryId={memoryChange.entryId} state={currentEntry} />
+                </div>
+                <div>
+                  <span className="field-label">{memoryChange.action === "retire" ? "Why retire it" : "Proposed"}</span>
+                  {memoryChange.action === "retire" ? <p>{memoryChange.reason}</p> : <p><strong>{item.title}</strong></p>}
+                  <div className="body-box">
+                    <Markdown text={item.body} />
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="body-box">
+                <Markdown text={item.body} />
+              </div>
+            )}
           </>
         )}
       </section>
@@ -1173,7 +1254,9 @@ function ItemReviewLoaded({
                 <p>
                   {(item.kind === "budget" && !budget) || (item.kind === "spec" && !spec) || isChange
                     ? "Accepting records your decision. Nothing else changes."
-                    : acceptEffect(item.kind)}
+                    : memoryChange
+                      ? memoryChangeEffect(item, memoryChange)
+                      : acceptEffect(item.kind)}
                 </p>
               )}
               {changed ? <Note tone="info">You have edited this item. It will be recorded as edited by you.</Note> : null}

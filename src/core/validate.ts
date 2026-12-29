@@ -36,6 +36,7 @@ import {
   type IssueImages,
   type JobType,
   type LengthOverrun,
+  type MemoryChangePayload,
   type MemoryKind,
   type Project,
   type ReviewFinding,
@@ -738,6 +739,24 @@ export function checkMemoryKind(kind: string): asserts kind is MemoryKind {
   if (!(MEMORY_KINDS as readonly string[]).includes(kind)) {
     throw new ShipyardError("invalid", `Unknown memory kind "${kind}".`);
   }
+}
+
+/**
+ * The change a memory item's payload asks for, checked; undefined when the payload has no `action`,
+ * so the item creates a new entry (a learn job's payload, for example, carries other fields).
+ */
+export function memoryChangeOf(payload: unknown): MemoryChangePayload | undefined {
+  if (!payload || typeof payload !== "object" || !("action" in payload)) return undefined;
+  const candidate = payload as Partial<MemoryChangePayload>;
+  if (candidate.action !== "update" && candidate.action !== "retire") {
+    throw new ShipyardError("invalid", `Unknown memory action "${String(candidate.action)}": use "update" or "retire".`);
+  }
+  if (typeof candidate.entryId !== "string" || !SAFE_ID.test(candidate.entryId)) {
+    throw new ShipyardError("invalid", "An update or retire names the entry by its id.");
+  }
+  if (candidate.reason !== undefined && typeof candidate.reason !== "string") throw new ShipyardError("invalid", "The reason must be text.");
+  if (candidate.action === "retire" && !isText(candidate.reason)) throw new ShipyardError("invalid", "Say why the entry should be retired.");
+  return clean({ action: candidate.action, entryId: candidate.entryId, reason: isText(candidate.reason) ? candidate.reason.trim() : undefined });
 }
 
 export function isText(value: unknown): value is string {
