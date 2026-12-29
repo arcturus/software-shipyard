@@ -1177,7 +1177,7 @@ describe("the chat's own tools", () => {
     expect(core.calls.length).toBe(before);
   });
 
-  const READ_TOOLS = ["list_pull_requests","get_pull_request", "list_ci_runs", "get_ci_run", "list_issues", "list_commits"];
+  const READ_TOOLS = ["list_pull_requests", "get_pull_request", "list_ci_runs", "get_ci_run", "list_issues", "list_commits"];
 
   it("offers the GitHub read tools to the chat only, none taking a repository", async () => {
     const http = (await (await connect(MANAGER_TOKEN)).listTools()).tools.map((tool) => tool.name);

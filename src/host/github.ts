@@ -433,7 +433,7 @@ const issueKindSchema = z.object({
   pull_request: z.unknown().optional(),
 });
 
-type RollupEntry =NonNullable<z.infer<typeof rollupSchema>["statusCheckRollup"]>[number];
+type RollupEntry = NonNullable<z.infer<typeof rollupSchema>["statusCheckRollup"]>[number];
 
 /** Skipped and neutral count as passed; cancelled, timed out and anything else that ended badly, as failed. */
 function checkOf(entry: RollupEntry, fallbackUrl: string): GithubCheck {
