@@ -1545,6 +1545,41 @@ describe("checkouts", () => {
     expect(fs.existsSync(path.join(checkouts, "widget", ".git"))).toBe(true);
   });
 
+  it("stores owner/name as the full GitHub form and clones it over SSH first, then HTTPS", async () => {
+    const urls: string[] = [];
+    await openWith({
+      git: async (args) => {
+        const at = args.indexOf("clone");
+        const [url, target] = [args[at + 2]!, args[at + 3]!];
+        urls.push(url);
+        if (url.startsWith("git@")) throw new Error("Permission denied (publickey).");
+        execFileSync("git", ["init", "-q", target]);
+        return "";
+      },
+    });
+    const project = await create("widget", { remote: " acme/widget.git " });
+    expect(urls).toEqual(["git@github.com:acme/widget.git", "https://github.com/acme/widget.git"]);
+    expect(project.repo.remote).toBe("https://github.com/acme/widget");
+
+    await create("kept", { path: repoPath });
+    const updated = await core.updateProject("kept", { repo: { path: repoPath, remote: "acme/widget" } }, owner);
+    expect(updated.repo.remote).toBe("https://github.com/acme/widget");
+  });
+
+  it.each(["a/b/c", "/a/b", "./a/b", "~/a/b", "C:a/b", "./b", "../b", "a/.."])("stores the remote %s unchanged", async (remote) => {
+    const project = await create("widget", { path: repoPath, remote });
+    expect(project.repo.remote).toBe(remote);
+  });
+
+  it("a non-GitHub remote that does not exist keeps git's line and names the accepted forms", async () => {
+    const missing = path.join(root, "missing.git");
+    const error = await create("widget", { remote: missing }).catch((caught: Error) => caught);
+    expect(String(error)).toMatch(new RegExp(`${missing.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: fatal: repository '.*' does not exist`));
+    expect(String(error)).toContain(
+      "A GitHub repository can be given as owner/name, https://github.com/owner/name or git@github.com:owner/name.git.",
+    );
+  });
+
   it("an owner update giving a remote and no path clones; a project with a path is never cloned", async () => {
     await create("widget", {});
     const updated = await core.updateProject("widget", { repo: { remote: origin } }, owner);

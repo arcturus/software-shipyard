@@ -664,9 +664,16 @@ export function checkRepo(repo: unknown): Project["repo"] {
   }
   return clean({
     path: isText(repoPath) ? path.normalize(repoPath.trim()) : undefined,
-    remote: isText(candidate.remote) ? candidate.remote.trim() : undefined,
+    remote: isText(candidate.remote) ? fullRemote(candidate.remote.trim()) : undefined,
     defaultBranch: isText(candidate.defaultBranch) ? candidate.defaultBranch.trim() : undefined,
   });
+}
+
+/** `owner/name` (as `gh` writes it) becomes `https://github.com/owner/name`; anything else is kept as given. */
+function fullRemote(remote: string): string {
+  const match = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(\.git)?$/.exec(remote);
+  if (!match || [match[1], match[2]].some((part) => part === "." || part === "..")) return remote;
+  return `https://github.com/${match[1]}/${match[2]}`;
 }
 
 export function checkPeople(people: unknown): Project["people"] {

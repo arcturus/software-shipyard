@@ -130,7 +130,7 @@ export function buildMcpServer(core: ShipyardCore, agent: AgentToken): McpServer
           people: z.array(personSchema).optional(),
           repo: repoSchema
             .optional()
-            .describe("path: absolute path of a local checkout. With a remote and no path, the shipyard clones the remote first and returns once the clone exists, which can take minutes."),
+            .describe("path: absolute path of a local checkout. With a remote and no path, the shipyard clones the remote first and returns once the clone exists, which can take minutes. remote: a GitHub repository as owner/name, https://github.com/owner/name or git@github.com:owner/name.git; owner/name is stored as https://github.com/owner/name. Any other value is stored as given and passed to git clone."),
           signals: z
             .array(signalSchema)
             .optional()

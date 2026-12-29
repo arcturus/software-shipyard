@@ -9,7 +9,7 @@ Each job that calls Claude stops at the budget you give it. Every amount below i
 
 ## 1. Register the project
 
-Open the address the server prints and choose **Add a project**. Give a name, the owner, and the checkout path or the repository's remote. With a GitHub remote, the form offers the repository as a GitHub signal. Without one, add the signal yourself with **Add a signal**, as here. Registering calls no agent and costs nothing.
+Open the address the server prints and choose **Add a project**. Give a name, the owner, and the checkout path or the repository's remote. A GitHub remote can be written `owner/name`, `https://github.com/owner/name` or `git@github.com:owner/name.git`. With a GitHub remote, the form offers the repository as a GitHub signal. Without one, add the signal yourself with **Add a signal**, as here. Registering calls no agent and costs nothing.
 
 A signal is read only at certain times. One check runs as soon as the project is added. After that, open issues are read on the schedule (**Check GitHub on a schedule**, on by default, every 5 minutes) or when you press **Check GitHub** on the project page. **Map the project after registering** is not ticked by default. If you tick it, the map pass starts as soon as the project is added, within its budget (default $3).
 
