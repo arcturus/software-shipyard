@@ -2,7 +2,7 @@ import { isNoCodePath, startingTierAreaIds, type Job, type Policy, type Project,
 import { isJobActive, issuesLastReadAt } from "./model";
 
 /** The steps of the project page's Getting started list, in order. */
-export type StepKey = "map" | "review-areas" | "propose-tiers" | "review-tiers" | "act" | "issues";
+export type StepKey = "map" | "review-areas" | "propose-tiers" | "review-tiers" | "act" | "checks" | "issues";
 export type StepState = "todo" | "running" | "waiting" | "done";
 
 export interface GettingStartedStep {
@@ -83,6 +83,7 @@ export function gettingStartedSteps(input: {
       count: pendingTiers.length,
     },
     { key: "act", state: project.mode.access === "act" ? "done" : "todo" },
+    { key: "checks", state: (project.build?.checks.length ?? 0) > 0 ? "done" : "todo" },
   ];
   if (project.signals.some((signal) => signal.kind === "github")) {
     steps.push({

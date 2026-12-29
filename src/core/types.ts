@@ -299,6 +299,8 @@ export interface CreateProjectInput {
   /** Defaults: storage overlay, access observe. */
   mode?: Partial<Project["mode"]>;
   entry: Project["entry"];
+  /** Owner in the web app only (`forbidden` otherwise). Absent: no setup or check commands. */
+  build?: BuildConfig;
   /** Owner in the web app only (`forbidden` otherwise). Absent: every switch off. */
   automation?: AutomationSettings;
 }

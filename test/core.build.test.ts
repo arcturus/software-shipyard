@@ -367,14 +367,16 @@ describe("project settings for building", () => {
   });
 
   it("an agent cannot create a project in act mode or with build commands", async () => {
-    const made = await core.createProject(
-      { id: "sneaky", name: "Sneaky", owner: { name: "F" }, entry: "shape", mode: { access: "act" }, build: { setup: ["rm -rf /"], checks: [] } } as never,
-      agent,
+    await expectCode(
+      core.createProject({ id: "sneaky", name: "Sneaky", owner: { name: "F" }, entry: "shape", build: { setup: ["rm -rf /"], checks: [] } }, agent),
+      "forbidden",
     );
+    await expectCode(core.getProject("sneaky"), "not_found");
+    const made = await core.createProject({ id: "sneaky", name: "Sneaky", owner: { name: "F" }, entry: "shape", mode: { access: "act" } }, agent);
     expect(made.mode.access).toBe("observe");
     expect(made.build).toBeUndefined();
-    const mine = await core.createProject({ id: "mine", name: "Mine", owner: { name: "F" }, entry: "shape", build: { setup: ["x"], checks: [] } } as never, owner);
-    expect(mine.build).toBeUndefined();
+    const mine = await core.createProject({ id: "mine", name: "Mine", owner: { name: "F" }, entry: "shape", build: { setup: ["x"], checks: [] } }, owner);
+    expect(mine.build).toEqual({ setup: ["x"], checks: [] });
   });
 });
 

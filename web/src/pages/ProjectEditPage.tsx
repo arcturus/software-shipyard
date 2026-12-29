@@ -18,6 +18,7 @@ import {
   nextScheduledTurn,
 } from "../lib/model";
 import { AUTOMATION_DOCS_URL, DEFAULT_AUTOMATION_BUDGET, LEVELS, levelOf, levelPreset, type Level } from "../lib/automation";
+import { NO_CHECKS_WARNING, commandsError, noChecksWarning, parseCommands } from "../lib/build";
 import { accessChanged } from "../lib/setup";
 import { useAsync } from "../lib/useAsync";
 import { RECORDED_ONLY_HINT } from "./ProjectNewPage";
@@ -34,8 +35,6 @@ const SIGNAL_LABEL: Record<Signal["kind"], string> = {
   other: "Other",
 };
 
-const MAX_COMMANDS = 10;
-
 const TIERS: Tier[] = [0, 1, 2, 3];
 const TIER_LABEL: Record<Tier, string> = {
   0: "0 (observe only)",
@@ -49,14 +48,6 @@ const RESTRICTIVENESS: Record<Tier, number> = { 0: 4, 3: 3, 2: 2, 1: 1 };
 /** A change that needs the confirmation tick: the tier goes up, or agents get more freedom. */
 function needsTierConfirm(from: Tier, to: Tier): boolean {
   return to > from || RESTRICTIVENESS[to] < RESTRICTIVENESS[from];
-}
-
-/** One command per line; empty lines are dropped. */
-function parseCommands(text: string): string[] {
-  return text
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
 }
 
 function budgetText(usd: number | undefined): string {
@@ -198,10 +189,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
   const signalsValid = signals.every((s) => !signalError(s));
   const setupCommands = parseCommands(buildSetup);
   const checkCommands = parseCommands(buildChecks);
-  const buildError =
-    setupCommands.length > MAX_COMMANDS || checkCommands.length > MAX_COMMANDS
-      ? `At most ${MAX_COMMANDS} setup commands and ${MAX_COMMANDS} check commands.`
-      : undefined;
+  const buildError = commandsError(setupCommands, checkCommands);
   const buildChanged =
     setupCommands.join("\n") !== (project.build?.setup ?? []).join("\n") ||
     checkCommands.join("\n") !== (project.build?.checks ?? []).join("\n");
@@ -825,6 +813,11 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
                 <Note tone="info">
                   This project is in observe mode, so agents may not write to it and this switch has no effect. It
                   starts builds only once the project is acting.
+                </Note>
+              ) : null}
+              {noChecksWarning(autoBuild, checkCommands.length) ? (
+                <Note tone="warn">
+                  {NO_CHECKS_WARNING} Add them under <Link to="?tab=build">Build and sandbox</Link>.
                 </Note>
               ) : null}
             </>

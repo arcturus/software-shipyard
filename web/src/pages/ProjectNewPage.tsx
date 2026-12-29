@@ -6,6 +6,7 @@ import { ApiError, api } from "../api";
 import { MAP_PASS_DEFAULT_BUDGET, MAP_PASS_HELP } from "../components/getting-started";
 import { BudgetInput, ErrorNote, isBudget, Note, PageHeader } from "../components/ui";
 import { AUTOMATION_DOCS_URL, DEFAULT_AUTOMATION_BUDGET, LEVELS, LEVEL_HELP, levelPreset, type BudgetedSetting, type Level } from "../lib/automation";
+import { NO_CHECKS_WARNING, commandsError, noChecksWarning, parseCommands } from "../lib/build";
 import { afterRegistration } from "../lib/registration";
 import { MIN_SCHEDULE_MINUTES, PROJECT_ID_PATTERN, githubRepoOf, slugify } from "../lib/model";
 import { ACCESS_LABEL, ENTRY_LABEL, STORAGE_LABEL } from "./ProjectsPage";
@@ -67,6 +68,8 @@ export function ProjectNewPage() {
   // Off by default: registering never spends money unless the owner ticks it.
   const [mapAfter, setMapAfter] = useState(false);
   const [mapBudget, setMapBudget] = useState(MAP_PASS_DEFAULT_BUDGET);
+  const [buildSetup, setBuildSetup] = useState("");
+  const [buildChecks, setBuildChecks] = useState("");
   // "By hand" by default: nothing runs by itself unless the owner chooses a level.
   const [level, setLevel] = useState<Level>("By hand");
   const [levelBudgets, setLevelBudgets] = useState<Record<BudgetedSetting, string>>(() => ({
@@ -104,9 +107,12 @@ export function ProjectNewPage() {
   // A remote cannot be read before it is cloned, so the box is offered whenever there is something to map.
   const canMap = !!(repoPath.trim() || repoRemote.trim());
   const mapping = canMap && mapAfter;
+  const setupCommands = parseCommands(buildSetup);
+  const checkCommands = parseCommands(buildChecks);
+  const buildError = commandsError(setupCommands, checkCommands);
   const levelBudgetsValid = LEVEL_BUDGETS[level].every((key) => isBudget(levelBudgets[key]));
   const valid =
-    !idError && !nameError && !ownerError && !pathError && !scheduleError && !(mapping && !isBudget(mapBudget)) && levelBudgetsValid;
+    !idError && !nameError && !ownerError && !pathError && !scheduleError && !(mapping && !isBudget(mapBudget)) && levelBudgetsValid && !buildError;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -135,6 +141,7 @@ export function ProjectNewPage() {
       entry,
     };
     if (description.trim()) input.description = description.trim();
+    if (setupCommands.length || checkCommands.length) input.build = { setup: setupCommands, checks: checkCommands };
     if (level !== "By hand") {
       input.automation = levelPreset(level, Object.fromEntries(LEVEL_BUDGETS[level].map((key) => [key, Number(levelBudgets[key])])));
     }
@@ -370,6 +377,35 @@ export function ProjectNewPage() {
           ) : null}
         </Fieldset>
 
+        <Fieldset legend="Build and checks">
+          <p className="field-hint">
+            Setup commands prepare a fresh working copy, for example by installing dependencies. Check commands are what
+            test a change before it reaches you or merges. Both are optional, and you can change them later in Edit project.
+          </p>
+          <Textarea label="Setup commands (optional)" description="One per line. A failing setup command fails the build."
+              rows={Math.max(2, setupCommands.length + 1)}
+              value={buildSetup}
+              onChange={(e) => setBuildSetup(e.target.value)}
+              placeholder="npm ci"
+              spellCheck={false}
+/>
+          <Textarea
+            label="Check commands (optional)"
+            description="One per line. Each must exit with 0. With no checks, nothing tests a change before it reaches you, and no change can merge on its own, whatever its tier."
+            error={buildError}
+              rows={Math.max(2, checkCommands.length + 1)}
+              value={buildChecks}
+              onChange={(e) => setBuildChecks(e.target.value)}
+              placeholder="npm test"
+              spellCheck={false}
+/>
+          <Note tone="warn">
+            These commands run code written by agents with your rights on this machine, before anyone has reviewed it. Only
+            list commands you would be willing to run on an unread change. You can confine them with the sandbox in Edit
+            project.
+          </Note>
+        </Fieldset>
+
         <Fieldset legend="What runs by itself">
           <Radio.Group value={level} onChange={(value) => setLevel(value as Level)} aria-label="What runs by itself">
             <Stack gap="sm">
@@ -389,6 +425,9 @@ export function ProjectNewPage() {
               ))}
             </Stack>
           </Radio.Group>
+          {noChecksWarning(levelPreset(level).buildOnSpecAccepted?.enabled ?? false, checkCommands.length) ? (
+            <Note tone="warn">{NO_CHECKS_WARNING} Add them under Build and checks above.</Note>
+          ) : null}
           {LEVEL_BUDGETS[level].map((key) => (
             <div key={key}>
               <BudgetInput

@@ -671,11 +671,15 @@ export class Core implements ShipyardCore {
     const repo = checkRepo(input.repo);
     const signals = checkSignals(input.signals ?? []);
     const people = checkPeople(input.people ?? []);
-    // Only the owner, in the web app, can let agents write to a project. `build` is never taken here.
+    // Only the owner, in the web app, can let agents write to a project, or set the commands a build runs.
     const isOwnerOnWeb = actor.kind === "human" && actor.via === "web";
     if (input.automation !== undefined && !isOwnerOnWeb) {
       throw new ShipyardError("forbidden", "Only the owner can choose what runs by itself, in the web app.");
     }
+    if (input.build !== undefined && !isOwnerOnWeb) {
+      throw new ShipyardError("forbidden", "Only the owner can set setup and check commands, in the web app.");
+    }
+    const build = input.build !== undefined ? checkBuild(input.build) : undefined;
     const automation = input.automation !== undefined ? checkAutomation(input.automation) : undefined;
     const mode = checkMode({
       storage: input.mode?.storage ?? "overlay",
@@ -703,6 +707,7 @@ export class Core implements ShipyardCore {
         signals,
         mode,
         entry: input.entry,
+        ...(build ? { build } : {}),
         ...(automation ? { automation } : {}),
         createdAt: at,
         createdBy: actor,

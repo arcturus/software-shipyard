@@ -1,6 +1,7 @@
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { parse as parseYaml } from "yaml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCore, shutdownCore } from "../src/core/index.js";
 import { relearnMapHandler } from "../src/jobs/relearn-map.js";
@@ -89,6 +90,36 @@ describe("projects", () => {
     // A switch that starts jobs cannot be on without a budget.
     const noBudget = { ...body, id: "auto-two", automation: { shapeOnArrival: { enabled: true, budgetUsd: 0 } } };
     expect((await call("POST", "/api/projects", noBudget)).status).toBe(400);
+  });
+
+  it("with the real core, stores the setup and check commands given at registration in project.yaml", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "shipyard-register-"));
+    const yardPath = path.join(dir, "yard");
+    const real = await createCore({ yardPath, worker: createFakeWorker(), handlers: [relearnMapHandler] });
+    try {
+      await mkdir(path.join(dir, "repo"));
+      const web = createApp({ core: real, tokens: TOKENS });
+      const build = { setup: ["npm ci"], checks: ["npm run typecheck", "npm test"] };
+      const body = { id: "checked", name: "Checked", owner: { name: "Me" }, entry: "shape", repo: { path: path.join(dir, "repo") }, build };
+      const res = await web.request("/api/projects", {
+        method: "POST",
+        headers: { authorization: `Bearer ${OWNER_TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(201);
+      const stored = parseYaml(await readFile(path.join(yardPath, "projects", "checked", "project.yaml"), "utf8"));
+      expect(stored.build).toEqual(build);
+    } finally {
+      await shutdownCore(real);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses more than 10 check commands at registration, without calling the core", async () => {
+    const checks = Array.from({ length: 11 }, (_, i) => `check ${i}`);
+    const body = { id: "too-many", name: "X", owner: { name: "Me" }, entry: "shape", build: { setup: [], checks } };
+    expect((await call("POST", "/api/projects", body)).status).toBe(400);
+    expect(lastCall("createProject")).toBeUndefined();
   });
 
   it("returns 400 for a body with the wrong shape, without calling the core", async () => {

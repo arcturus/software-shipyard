@@ -81,6 +81,7 @@ export const createProjectSchema = z.object({
   signals: z.array(signalSchema).optional(),
   mode: modeSchema.optional(),
   entry: z.enum(["shape", "relearn"]),
+  build: buildSchema.optional(),
   automation: automationSchema.optional(),
 });
 
