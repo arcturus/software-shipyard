@@ -222,6 +222,21 @@ A project starts in `observe` mode, where agents read and record but never write
 
 ## Running with Docker
 
+The Docker image is a quick way to try the shipyard with projects whose setup and check commands need only Node and npm. For any other project, and for regular use, [install on the host](#install-and-run), where the project's tools already are.
+
+On top of the official `node:22` image, which may hold more, the `Dockerfile` adds only git, gh, ripgrep, socat, bubblewrap, curl and ca-certificates; `node:22` itself brings Node 22 with npm. A project that needs another toolchain fails at its setup or check command with "command not found".
+
+To add tools, build the image from this repository with `docker build -t <name> .`, extend it with your own `Dockerfile`, and set your extended image as `image:` in `compose.yaml`:
+
+```dockerfile
+FROM <image built from this repository>
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends <your tools> && rm -rf /var/lib/apt/lists/*
+USER shipyard
+```
+
+One image carries the tools of every project on that shipyard.
+
 ```bash
 docker compose up --build
 ```
@@ -233,7 +248,6 @@ This starts the shipyard with the free `fake` worker and no other setup. Set `SH
 - **Logging in to Claude and GitHub.** Uncomment the lines in `compose.yaml`: for Claude, either `ANTHROPIC_API_KEY` or the read-only mount of `~/.claude` on `/home/shipyard/.claude`; for GitHub, either `GH_TOKEN` or the mount of `~/.config/gh`. Git pushes need credentials too: the yard backup to its `origin` and the project branches the shipyard pushes. With a GitHub login, run `docker compose exec shipyard gh auth setup-git` once so git pushes over HTTPS through `gh`. Otherwise set `SHIPYARD_YARD_PUSH=off` and `SHIPYARD_GITHUB_WRITE=off`.
 - **Skills** are read from `~/.claude` in the container (its `skills/` folder and installed plugins). Without the `~/.claude` mount the skills list is empty.
 - **Local repositories.** A project registered with a local `repo.path` needs that path mounted in the container at the same location, for example `- /home/me/code/app:/home/me/code/app`. Otherwise register it with a remote, so it is cloned into the volume.
-- **Other tools.** The image only has Node, plus git, gh, ripgrep, socat and bubblewrap. A project whose setup or check commands need anything else (Python, Go, a browser for screenshots) needs an image extended from this one, with `FROM` this image and the tools installed, set as `image:` in `compose.yaml`.
 - **The sandbox is limited in Docker for now.** bubblewrap usually cannot create its namespaces inside a container, so with the sandbox turned on a project's setup and check commands may fail. See the sandbox investigation issue.
 - **The printed link.** Until the owner-link issue is done, the link the server prints shows the container's own address, which your browser cannot open. Open `http://localhost:4780/?token=…` instead, with the token from the printed link (`docker compose logs shipyard`).
 
