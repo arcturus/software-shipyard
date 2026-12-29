@@ -90,14 +90,14 @@ describe("yard:prune-intake", () => {
   it("a dry run reports what it would remove, and changes no file and makes no commit", async () => {
     const before = { files: jobFiles(), lines: activity(), commits: commits() };
     const result = await pruneIntake(yard, { apply: false });
-    expect(result).toEqual({ jobIds: ["job-empty", "job-flagged"], lines: 4, applied: false });
+    expect(result).toEqual({ jobIds: ["job-empty", "job-flagged"], empty: ["job-empty", "job-flagged"], repeated: [], lines: 4, applied: false });
     expect({ files: jobFiles(), lines: activity(), commits: commits() }).toEqual(before);
   });
 
   it("an apply run removes the empty scheduled runs' files and both their lines, in exactly one commit", async () => {
     const before = commits();
     const result = await pruneIntake(yard, { apply: true });
-    expect(result).toEqual({ jobIds: ["job-empty", "job-flagged"], lines: 4, applied: true });
+    expect(result).toEqual({ jobIds: ["job-empty", "job-flagged"], empty: ["job-empty", "job-flagged"], repeated: [], lines: 4, applied: true });
     expect(commits()).toBe(before + 1);
     expect(execFileSync("git", ["log", "-1", "--format=%s"], { cwd: root }).toString().trim()).toBe(
       "yard.prune-intake: removed 2 scheduled intake runs that found nothing (4 activity lines)",
@@ -113,7 +113,36 @@ describe("yard:prune-intake", () => {
     expect(lines[0]?.action).toBe("project.created");
 
     // A second run finds nothing more and commits nothing.
-    expect(await pruneIntake(yard, { apply: true })).toEqual({ jobIds: [], lines: 0, applied: false });
+    expect(await pruneIntake(yard, { apply: true })).toEqual({ jobIds: [], empty: [], repeated: [], lines: 0, applied: false });
     expect(commits()).toBe(before + 1);
+  });
+
+  it("removes a long series of scheduled runs that left the same count for people, keeping the first, a changed count and a run with an item", async () => {
+    const left = (n: number, known = 4) => `Checked acme/demo: 0 work items created, ${n} issue${n === 1 ? "" : "s"} left for people because of a label, ${known} already known.`;
+    const at = (minute: number) => new Date(Date.UTC(2026, 11, 2, 10, minute)).toISOString();
+    const series: string[] = [];
+    for (let m = 0; m < 20; m++) {
+      const id = `job-left-${String(m).padStart(2, "0")}`;
+      series.push(id);
+      if (m === 10) run(id, { createdAt: at(m), itemIds: ["w-2"], summary: "Checked acme/demo: 1 work item created, 1 issue left for people because of a label, 4 already known." });
+      else if (m === 15) run(id, { createdAt: at(m), summary: left(2) }); // the count changed
+      else run(id, { createdAt: at(m), summary: left(m > 15 ? 2 : 1) });
+    }
+    // Another project's run in between is not the run before.
+    run("job-other", { projectId: "other", createdAt: at(5), summary: left(3) });
+    // A failed run gives no count, so the run after it is kept.
+    run("job-left-failed", { createdAt: at(30), status: "failed", summary: undefined, error: "GitHub could not be read" });
+    run("job-left-after-failure", { createdAt: at(31), summary: left(2) });
+
+    const result = await pruneIntake(yard, { apply: false });
+    const keptInSeries = ["job-left-00", "job-left-10", "job-left-15"];
+    const repeated = series.filter((id) => !keptInSeries.includes(id));
+    expect(result.empty).toEqual(["job-empty", "job-flagged"]);
+    expect(result.repeated).toEqual(repeated);
+    expect(result.jobIds).toEqual(["job-empty", "job-flagged", ...repeated].sort());
+
+    await pruneIntake(yard, { apply: true });
+    for (const id of [...keptInSeries, "job-other", "job-left-failed", "job-left-after-failure"]) expect(jobFiles()).toContain(`${id}.json`);
+    for (const id of repeated) expect(jobFiles()).not.toContain(`${id}.json`);
   });
 });

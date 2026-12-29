@@ -100,6 +100,37 @@ describe("intake handler", () => {
     expect(logs.some((line) => line.includes("#1") && line.includes("Human-Needed"))).toBe(true);
   });
 
+  it("returns the sorted keys it left for people, and counts them as found only when they differ from the last set", async () => {
+    const issues = source({ "Acme/App": [issue(12, { labels: ["human-needed"] }), issue(3, { labels: ["human-needed"] })] });
+    const runWith = async (last: string[] | undefined) => {
+      const { ctx } = stubContext(createFakeWorker(), { type: "intake", project: { signals: [github("Acme/App")] } });
+      if (last) ctx.lastLeftForLabel = last;
+      return createIntakeHandler({ issues }).run(ctx);
+    };
+
+    const first = await runWith(undefined);
+    expect(first.leftForLabel).toEqual(["acme/app#12", "acme/app#3"]);
+    expect(first.foundNothing).toBeUndefined();
+    expect(first.summary).toContain("2 issues left for people");
+
+    const same = await runWith(["acme/app#12", "acme/app#3"]);
+    expect(same).toMatchObject({ foundNothing: true, leftForLabel: ["acme/app#12", "acme/app#3"] });
+    expect(same.summary).toContain("2 issues left for people");
+
+    expect((await runWith(["acme/app#12"])).foundNothing).toBeUndefined();
+    expect((await runWith(["acme/app#12", "acme/app#3", "acme/app#4"])).foundNothing).toBeUndefined();
+  });
+
+  it("finds nothing with no issue left and no last set, and finds the change when the last set empties", async () => {
+    const issues = source({ "acme/app": [] });
+    const { ctx } = stubContext(createFakeWorker(), { type: "intake", project: { signals: [github("acme/app")] } });
+    expect(await createIntakeHandler({ issues }).run(ctx)).toMatchObject({ foundNothing: true, leftForLabel: [] });
+    ctx.lastLeftForLabel = ["acme/app#3"];
+    const emptied = await createIntakeHandler({ issues }).run(ctx);
+    expect(emptied.foundNothing).toBeUndefined();
+    expect(emptied.leftForLabel).toEqual([]);
+  });
+
   it("uses the signal's own excluded labels, and an empty list excludes nothing", async () => {
     const byRepo = {
       "acme/app": [issue(1, { labels: ["human-needed"] }), issue(2, { labels: ["Wontfix"] })],

@@ -17,7 +17,7 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
     usesWorker: false,
     needsCheckout: false,
 
-    async run(ctx: JobContext): Promise<{ summary: string; foundNothing?: true }> {
+    async run(ctx: JobContext): Promise<{ summary: string; foundNothing?: true; leftForLabel?: string[] }> {
       // Pull requests the shipyard opened: were any merged or closed on GitHub, outside the shipyard?
       // Any text here (a recorded change or a read error) makes the run worth showing.
       let pullRequests = "";
@@ -49,7 +49,7 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
       }
 
       let created = 0;
-      let skippedForLabel = 0;
+      const leftForLabel: string[] = [];
       let alreadyKnown = 0;
       const notes: string[] = [];
 
@@ -78,7 +78,7 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
           const blocking = issue.labels.find((label) => exclude.has(label.trim().toLowerCase()));
           if (blocking) {
             ctx.log(`Left #${issue.number} for people: it is labelled "${blocking}".`);
-            skippedForLabel++;
+            leftForLabel.push(key);
             continue;
           }
           let images: IssueImages | undefined;
@@ -125,15 +125,20 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
       const summary = [
         `Checked ${signals.map((signal) => signal.ref.trim()).join(", ")}:`,
         `${plural(created, "work item")} created,`,
-        `${plural(skippedForLabel, "issue")} left for people because of a label,`,
+        `${plural(leftForLabel.length, "issue")} left for people because of a label,`,
         `${alreadyKnown} already known.`,
         ...notes,
       ].join(" ") + pullRequests;
       ctx.log(summary);
-      // Found nothing: nothing created, no issue left for people, no pull request change, no error or note.
+      // The issues left for people are news only when they differ from the last run's set,
+      // or when there is no last set and at least one was left.
+      leftForLabel.sort();
+      const last = ctx.lastLeftForLabel;
+      const labelsChanged = last === undefined ? leftForLabel.length > 0 : leftForLabel.join("\n") !== last.join("\n");
+      // Found nothing: nothing created, no change in the issues left for people, no pull request change, no error or note.
       // The core then leaves no record of a run the scheduler started.
-      const foundNothing = created === 0 && skippedForLabel === 0 && pullRequests === "" && notes.length === 0;
-      return foundNothing ? { summary, foundNothing: true } : { summary };
+      const foundNothing = created === 0 && !labelsChanged && pullRequests === "" && notes.length === 0;
+      return foundNothing ? { summary, foundNothing: true, leftForLabel } : { summary, leftForLabel };
     },
   };
 }

@@ -80,7 +80,7 @@ const fakeWorker: Worker = {
 
 let yardPath: string;
 let repoPath: string;
-let run: (ctx: JobContext) => Promise<{ summary: string; foundNothing?: true }>;
+let run: (ctx: JobContext) => Promise<{ summary: string; foundNothing?: true; leftForLabel?: string[] }>;
 let core: ShipyardCore;
 
 const handler: JobHandler = { type: "relearn-map", run: (ctx) => run(ctx) };
@@ -3588,6 +3588,57 @@ describe("schedule", () => {
     expect(await core.listJobs()).toEqual([]);
     expect(fs.existsSync(path.join(yardPath, ".state", "intake.json"))).toBe(true);
     expect(execFileSync("git", ["status", "--porcelain"], { cwd: yardPath }).toString().trim()).toBe("");
+  });
+
+  it("records a scheduled run only when the issues left for people because of a label changed", async () => {
+    await makeProject();
+    await core.updateProject("demo", { signals: [{ kind: "github", ref: "acme/demo" }] }, owner);
+    await core.updateProject("demo", { schedule: { intake: { enabled: true, everyMinutes: 5 } } }, owner);
+    const labelled = (number: number): Issue => ({ number, title: `Hard ${number}`, body: "b", url: `u${number}`, labels: ["human-needed"] });
+    let openIssues: Issue[] = [labelled(5)];
+    const intake = createIntakeHandler({ issues: { listOpenIssues: async () => openIssues } });
+    run = (ctx) => intake.run(ctx);
+    const stored = () => JSON.parse(fs.readFileSync(path.join(yardPath, ".state", "intake.json"), "utf8")).demo as { summary: string; leftForLabel?: string[] };
+    const snapshot = () => ({ files: jobFiles(), lines: activityLines(), commits: commitCount() });
+
+    // The first run, with no stored set, is recorded.
+    let before = snapshot();
+    await nextTurnEnded(5);
+    expect(snapshot()).toEqual({ files: before.files + 1, lines: before.lines + 2, commits: before.commits + 1 });
+    expect(stored().leftForLabel).toEqual(["acme/demo#5"]);
+    expect(stored().summary).toContain("1 issue left for people because of a label");
+
+    // Ten more runs with the same labelled issue add nothing.
+    before = snapshot();
+    for (let turn = 0; turn < 10; turn++) await nextTurnEnded(5);
+    expect(snapshot()).toEqual(before);
+    expect(stored().summary).toContain("1 issue left for people because of a label");
+
+    // A second labelled issue: recorded once.
+    openIssues = [labelled(5), labelled(12)];
+    await nextTurnEnded(5);
+    expect(snapshot().files).toBe(before.files + 1);
+    expect(stored().leftForLabel).toEqual(["acme/demo#12", "acme/demo#5"]);
+    await nextTurnEnded(5);
+    expect(snapshot().files).toBe(before.files + 1);
+
+    // The first one leaves the open set: recorded once.
+    openIssues = [labelled(12)];
+    await nextTurnEnded(5);
+    expect(snapshot().files).toBe(before.files + 2);
+    expect(stored().leftForLabel).toEqual(["acme/demo#12"]);
+
+    // A failed run is recorded and keeps the set, so the run after it, unchanged, is not.
+    run = async () => {
+      throw new Error("GitHub could not be read");
+    };
+    await nextTurnEnded(5);
+    expect(snapshot().files).toBe(before.files + 3);
+    expect(stored()).toMatchObject({ summary: "GitHub could not be read", leftForLabel: ["acme/demo#12"] });
+    run = (ctx) => intake.run(ctx);
+    await nextTurnEnded(5);
+    expect(snapshot().files).toBe(before.files + 3);
+    expect(await core.getIntakeState("demo")).not.toHaveProperty("leftForLabel");
   });
 
   it("records a scheduled run that created a work item, and one that failed, with a job file and both lines", async () => {

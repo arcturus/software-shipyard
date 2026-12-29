@@ -1,6 +1,7 @@
 /**
  * `npm run yard:prune-intake`: removes the records of scheduled intake runs that found nothing,
- * which the shipyard wrote before it stopped recording them. A dry run by default; `--apply`
+ * which the shipyard wrote before it stopped recording them: runs that left no issue for people,
+ * and runs that left as many as the project's intake run just before them. A dry run by default; `--apply`
  * removes their job files and their two activity lines in one commit. The yard's git history is
  * not rewritten. Stop the server first: it appends to `activity.jsonl`, which this rewrites.
  */
@@ -12,9 +13,22 @@ import { readConfig } from "./main.js";
 /** The summary of an intake run that found nothing, as intake has written it. */
 export const EMPTY_INTAKE_SUMMARY = /^Checked .+: 0 work items created, 0 issues left for people because of a label, \d+ already known\.$/;
 
+/** The summary of an intake run that only left issues for people, with no pull request text or note; group 1 is the count. */
+export const LEFT_INTAKE_SUMMARY = /^Checked .+: 0 work items created, (\d+) issues? left for people because of a label, \d+ already known\.$/;
+
+/** The count of issues left for people in any intake summary, or undefined when it gives none. */
+function leftCount(summary: string | undefined): number | undefined {
+  const match = /^Checked .+?: \d+ work items? created, (\d+) issues? left for people because of a label,/.exec(summary ?? "");
+  return match ? Number(match[1]) : undefined;
+}
+
 export interface PruneResult {
-  /** The job ids removed, or that a dry run would remove. */
+  /** The job ids removed, or that a dry run would remove: `empty` and `repeated` together. */
   jobIds: string[];
+  /** Of those, the runs that left no issue for people (or were flagged by the old filter). */
+  empty: string[];
+  /** Of those, the runs that left as many issues for people as the project's intake run just before them. */
+  repeated: string[];
   /** The activity lines removed, or that a dry run would remove. */
   lines: number;
   applied: boolean;
@@ -48,9 +62,13 @@ function firstReadRuns(yard: Yard): Set<string> {
 }
 
 /**
- * A run is empty when it is an intake run the scheduler started that succeeded, created no item,
- * is no project's first read, and either its finish line was flagged by the old filter or its
- * summary says it found nothing (lines written before that flag carry none).
+ * A run is removed when it is an intake run the scheduler started that succeeded, created no item,
+ * is no project's first read, and either
+ * - it is empty: its finish line was flagged by the old filter or its summary says it found
+ *   nothing (lines written before that flag carry none), or
+ * - it is repeated: its summary only says it left N issues for people, and the project's intake
+ *   run just before it by `createdAt` (whoever started it, removed or not) reports the same N.
+ *   Counts are compared, not issues: a swapped issue is not seen.
  */
 export async function pruneIntake(yard: Yard, options: { apply: boolean }): Promise<PruneResult> {
   const lines = yard.readLines("activity.jsonl");
@@ -60,29 +78,44 @@ export async function pruneIntake(yard: Yard, options: { apply: boolean }): Prom
     if (entry?.action === "job.succeeded" && entry.ref?.type === "job") finishes.set(entry.ref.id, entry);
   }
   const kept = firstReadRuns(yard);
-  const jobIds: string[] = [];
+  const intakes: Job[] = [];
   for (const file of yard.list(".state", "jobs")) {
     if (!file.endsWith(".json")) continue;
-    let job: Job;
     try {
-      job = yard.readJson<Job>(".state", "jobs", file);
+      const job = yard.readJson<Job>(".state", "jobs", file);
+      if (job.type === "intake") intakes.push(job);
     } catch {
       continue; // a damaged record is left alone
     }
-    if (job.type !== "intake" || job.status !== "succeeded" || kept.has(job.id)) continue;
-    if (job.startedBy?.kind !== "system" || job.startedBy.id !== "scheduler" || (job.itemIds ?? []).length > 0) continue;
-    const finish = finishes.get(job.id);
-    // `quiet` was the old filter's flag on the finish line; nothing writes it any more.
-    const flagged = finish?.["quiet"] === true;
-    if (flagged || EMPTY_INTAKE_SUMMARY.test(job.summary ?? finish?.detail ?? "")) jobIds.push(job.id);
   }
+  intakes.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  const summaryOf = (job: Job): string => job.summary ?? finishes.get(job.id)?.detail ?? "";
+  const previous = new Map<string, Job>(); // by project: its intake run just before, in the original records
+  const empty: string[] = [];
+  const repeated: string[] = [];
+  for (const job of intakes) {
+    const before = previous.get(job.projectId);
+    previous.set(job.projectId, job);
+    if (job.status !== "succeeded" || kept.has(job.id)) continue;
+    if (job.startedBy?.kind !== "system" || job.startedBy.id !== "scheduler" || (job.itemIds ?? []).length > 0) continue;
+    // `quiet` was the old filter's flag on the finish line; nothing writes it any more.
+    const flagged = finishes.get(job.id)?.["quiet"] === true;
+    const summary = summaryOf(job);
+    if (flagged || EMPTY_INTAKE_SUMMARY.test(summary)) {
+      empty.push(job.id);
+      continue;
+    }
+    const left = LEFT_INTAKE_SUMMARY.exec(summary);
+    if (left && before && leftCount(summaryOf(before)) === Number(left[1])) repeated.push(job.id);
+  }
+  const jobIds = [...empty, ...repeated].sort();
   const removed = new Set(jobIds);
   const keptLines = lines.filter((line) => {
     const entry = parse<Activity>(line);
     if (!entry || entry.ref?.type !== "job" || !removed.has(entry.ref.id)) return true;
     return entry.action !== "job.started" && entry.action !== "job.succeeded";
   });
-  const result = { jobIds, lines: lines.length - keptLines.length, applied: false };
+  const result = { jobIds, empty: empty.sort(), repeated: repeated.sort(), lines: lines.length - keptLines.length, applied: false };
   if (!options.apply || jobIds.length === 0) return result;
   await yard.exclusive(async () => {
     yard.writeLines(keptLines, "activity.jsonl");
@@ -96,7 +129,10 @@ async function main(): Promise<void> {
   const apply = process.argv.includes("--apply");
   const { yardPath } = readConfig();
   const result = await pruneIntake(new Yard(yardPath), { apply });
-  const what = `${result.jobIds.length} job files of scheduled intake runs that found nothing, and their ${result.lines} lines in activity.jsonl`;
+  const what =
+    `${result.jobIds.length} job files of scheduled intake runs that found nothing ` +
+    `(${result.empty.length} that left no issue for people, ${result.repeated.length} that left as many as the run before), ` +
+    `and their ${result.lines} lines in activity.jsonl`;
   if (result.applied) {
     console.log(`Removed ${what}, in one commit to the yard at ${yardPath}.`);
   } else if (apply) {
