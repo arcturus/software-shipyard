@@ -7098,6 +7098,7 @@ export class Core implements ShipyardCore {
         project: project.sandbox ? { ...project, sandbox: { ...project.sandbox, writeRefused: await this.sandboxWriteRefused() } } : project,
         ...((job.type === "build" || job.type === "revise") && "dir" in proofFrom ? { proofDir: proofFrom.dir } : {}),
         ...(sandboxHome ? { sandboxHome } : {}),
+        ...(job.type === "intake" ? clean({ lastLeftForLabel: this.readIntakeStates()[project.id]?.leftForLabel }) : {}),
         allowedDomains: [...new Set([...shipyard.allowedDomains, ...(project.sandbox?.allowedDomains ?? [])])],
         ...(secrets.length > 0 ? { secrets } : {}),
         policy: this.loadPolicy(project.id),
@@ -7271,11 +7272,11 @@ export class Core implements ShipyardCore {
         ...(guides.length > 0 ? { guides } : {}),
       };
 
-      let outcome: { status: JobStatus; summary?: string; error?: string; foundNothing?: true };
+      let outcome: { status: JobStatus; summary?: string; error?: string; foundNothing?: true; leftForLabel?: string[] };
       let failure: unknown;
       try {
-        const { summary, foundNothing } = await handler.run(ctx);
-        outcome = { status: "succeeded", summary, ...(foundNothing === true ? { foundNothing } : {}) };
+        const { summary, foundNothing, leftForLabel } = await handler.run(ctx);
+        outcome = { status: "succeeded", summary, ...(foundNothing === true ? { foundNothing } : {}), ...(leftForLabel ? { leftForLabel } : {}) };
       } catch (error) {
         failure = error;
         outcome = { status: isBudgetStop(error) ? "stopped-budget" : "failed", error: errorText(error) };
@@ -7400,7 +7401,11 @@ export class Core implements ShipyardCore {
     }
   }
 
-  private async finishJob(job: Job, status: JobStatus, result: { summary?: string; error?: string; foundNothing?: true }): Promise<void> {
+  private async finishJob(
+    job: Job,
+    status: JobStatus,
+    result: { summary?: string; error?: string; foundNothing?: true; leftForLabel?: string[] },
+  ): Promise<void> {
     await this.yard.exclusive(async () => {
       if (TERMINAL.includes(job.status)) return; // cancelled while it ran
       const leaveNoRecord = this.heldStarts.has(job.id) && status === "succeeded" && result.foundNothing === true;
@@ -7427,7 +7432,11 @@ export class Core implements ShipyardCore {
       if (result.summary !== undefined) job.summary = result.summary;
       if (result.error !== undefined) job.error = result.error;
       if (!leaveNoRecord) this.saveJob(job);
-      if (job.type === "intake") this.saveIntakeState(job.projectId, clean({ at: job.finishedAt, status, summary: result.summary ?? result.error }));
+      if (job.type === "intake") {
+        // A run that returns no set (failed, no signal) keeps the previous one, so the next run does not count it as changed.
+        const leftForLabel = result.leftForLabel ?? this.readIntakeStates()[job.projectId]?.leftForLabel;
+        this.saveIntakeState(job.projectId, clean({ at: job.finishedAt, status, summary: result.summary ?? result.error, leftForLabel }));
+      }
     });
   }
 
@@ -7466,7 +7475,10 @@ export class Core implements ShipyardCore {
   async getIntakeState(projectId: string): Promise<IntakeState | undefined> {
     const project = this.loadProject(projectId);
     const state = this.readIntakeStates()[project.id];
-    return state ? { ...state } : undefined;
+    if (!state) return undefined;
+    // The stored set is for the next intake run only; the API does not show it.
+    const { leftForLabel: _set, ...shown } = state;
+    return shown;
   }
 
   private saveJob(job: Job): void {

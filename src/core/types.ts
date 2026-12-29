@@ -2118,6 +2118,11 @@ export interface IntakeState {
   status: JobStatus;
   /** The run's summary, or its error. */
   summary?: string;
+  /**
+   * The issues the last run that returned a set left for people because of a label, as sorted
+   * `owner/repo#n` keys in lower case. A run that returns none (failed, cancelled, no signal) keeps the previous set.
+   */
+  leftForLabel?: string[];
 }
 
 export interface ActivityFilter {
@@ -2295,6 +2300,8 @@ export interface SubmitOptions {
 export interface JobContext {
   job: Job;
   project: Project;
+  /** Intake only: `leftForLabel` of the project's intake state when the job started. Absent when none is stored. */
+  lastLeftForLabel?: string[];
   /**
    * The project's effective hosts, read when the job starts: the shipyard's (`shipyard.yaml`), then
    * the project's own `sandbox.allowedDomains`, without duplicates. Jobs read hosts here, never from
@@ -2530,8 +2537,9 @@ export interface JobHandler {
   /**
    * Returns a one-paragraph summary. Set `foundNothing` when the run found nothing: a run the
    * scheduler started then leaves no job record, activity line or commit. Throw `BudgetStop` to end as stopped-budget.
+   * Intake also returns `leftForLabel`, the sorted keys of the issues it left for people, saved in `IntakeState`.
    */
-  run(ctx: JobContext): Promise<{ summary: string; foundNothing?: true }>;
+  run(ctx: JobContext): Promise<{ summary: string; foundNothing?: true; leftForLabel?: string[] }>;
 }
 
 /**
