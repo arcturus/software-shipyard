@@ -336,8 +336,9 @@ export const WORK_STATUS_HELP: Record<WorkStatus, string> = {
   dropped: "This work was dropped and will not be done.",
 };
 
-/** As the core decides: a work item from an issue labelled `incident`, case and surrounding spaces ignored. */
+/** As the core decides: a work item from an issue labelled `incident`, case and surrounding spaces ignored, or the watch's broken default branch. */
 export function isIncidentItem(item: Pick<WorkItem, "source">): boolean {
+  if (item.source.type === "ci-watch") return item.source.kind === "broken";
   return item.source.type === "github-issue" && item.source.labels.some((label) => label.trim().toLowerCase() === "incident");
 }
 
@@ -347,6 +348,7 @@ export function isWorkOpen(status: WorkStatus): boolean {
 
 /** Short text for where a work item came from. */
 export function workSourceLabel(source: WorkItem["source"]): string {
+  if (source.type === "ci-watch") return "From the default-branch watch";
   return source.type === "github-issue" ? `${source.repo} #${source.number}` : "Added by hand";
 }
 

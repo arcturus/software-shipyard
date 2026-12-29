@@ -17,6 +17,9 @@ import {
   type ChangePayload,
   type CheckResult,
   type GithubCheck,
+  type GithubReader,
+  type GithubRun,
+  type GithubRunDetail,
   type GuidePayload,
   type GuideSource,
   type Job,
@@ -2299,6 +2302,253 @@ describe("checks on GitHub before a merge", () => {
     const accepted = await core.decideQueueItem("ship", item!.id, { decision: "accept", confirmChecks: true }, owner);
     expect(accepted.status).toBe("accepted");
     expect(gh.calls).toContain("merge 1");
+  });
+
+  it("a change accepted over a failed check records it, and its card names the known flaky pattern it matches", async () => {
+    const gh = await withChecksHost();
+    gh.checks = () => [red];
+    gh.logs.set("ci / test", "TestTimeoutError: Test timed out in 5000ms.\n ❯ test/core.concurrency.test.ts:530:3");
+    // A flaky pattern the default-branch watch has already seen.
+    const flaky = { id: "1", url: "https://github.com/acme/ship/actions/runs/1", workflow: "CI", commit: "a".repeat(40), at: "2026-12-25T09:00:00.000Z", conclusion: "failure", failedJobs: [], class: "flaky", evidence: [], signature: { key: "TestTimeoutError@5000ms", errorType: "TestTimeoutError", limitMs: 5000, tests: [] } };
+    write(yardPath, `projects/ship/ci-watch/${"a".repeat(40)}.yaml`, stringifyYaml({ projectId: "ship", workItemId: "w-old", commit: "a".repeat(40), mergedAt: "2026-12-25T08:59:00.000Z", runs: [flaky], finishedAt: "2026-12-25T09:10:00.000Z" }));
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    await core.decideQueueItem("ship", item!.id, { decision: "accept", confirmChecks: true }, owner);
+    const change = await changeOf(workItemId);
+    expect(change.acceptedOnRed).toMatchObject({ checks: [{ name: "ci / test", url: RUN }], signatures: ["TestTimeoutError@5000ms"], pattern: "TestTimeoutError@5000ms" });
+    expect(change.card!.attention).toContain("Accepted on a red check (`ci / test`): red check matches known flaky pattern TestTimeoutError@5000ms.");
+    expect((await core.getQueueItem("ship", item!.id)).payload).toMatchObject({ acceptedOnRed: { pattern: "TestTimeoutError@5000ms" } });
+  });
+
+  it("a change accepted over a failed check that matches no known pattern says so on its card", async () => {
+    const gh = await withChecksHost();
+    gh.checks = () => [red];
+    gh.logs.set("ci / test", "AssertionError: expected 1 to be 2\n ❯ test/core.cards.test.ts:12:5");
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    await core.decideQueueItem("ship", item!.id, { decision: "accept", confirmChecks: true }, owner);
+    const change = await changeOf(workItemId);
+    expect(change.acceptedOnRed?.pattern).toBeUndefined();
+    expect(change.card!.attention).toContain("Accepted on a red check (`ci / test`): it matches no known flaky pattern (its failure: AssertionError in test/core.cards.test.ts).");
+  });
+});
+
+describe("watching the default branch after a merge", () => {
+  const MINUTE = 60_000;
+  let clock: number;
+  let reader: RunsReader;
+
+  /** GitHub's CI runs of the default branch, as the watch reads them. `reads` lists every call. */
+  class RunsReader implements GithubReader {
+    runs: GithubRun[] = [];
+    details = new Map<string, GithubRunDetail>();
+    reads: string[] = [];
+    async listRuns(_repo: string, input: { branch?: string }) {
+      this.reads.push(`list ${input.branch}`);
+      return structuredClone(this.runs);
+    }
+    async getRun(_repo: string, runId: string) {
+      this.reads.push(`get ${runId}`);
+      return structuredClone(this.details.get(runId)!);
+    }
+    async listPullRequests(): Promise<never> {
+      throw new Error("not read by the watch");
+    }
+    async getPullRequest(): Promise<never> {
+      throw new Error("not read by the watch");
+    }
+    async listIssues(): Promise<never> {
+      throw new Error("not read by the watch");
+    }
+    async listCommits(): Promise<never> {
+      throw new Error("not read by the watch");
+    }
+    /** A finished run of `commit` whose matrix jobs failed as `failed` says, with `log` as its failed log. */
+    finish(id: string, commit: string, failed: ("22" | "26")[], log = ""): string {
+      const url = `https://github.com/acme/ship/actions/runs/${id}`;
+      const run: GithubRun = {
+        id,
+        workflow: "CI",
+        title: "CI",
+        branch: "main",
+        event: "push",
+        status: "completed",
+        conclusion: failed.length ? "failure" : "success",
+        commit,
+        createdAt: new Date(clock).toISOString(),
+        url,
+      };
+      this.runs = [...this.runs.filter((entry) => entry.id !== id), run];
+      const jobs = (["22", "26"] as const).map((node) => ({
+        name: `check (Node ${node})`,
+        status: "completed",
+        conclusion: failed.includes(node) ? "failure" : "success",
+        startedAt: run.createdAt,
+        completedAt: run.createdAt,
+        url: `${url}/job/${node}`,
+        steps: [],
+      }));
+      this.details.set(id, { ...run, jobs, ...(failed.length ? { failedLog: log } : {}) });
+      return url;
+    }
+  }
+
+  const timeoutLog = (test: string) => `check (Node 26)\tRun the tests\t FAIL  ${test.replace(/:\d+$/, "")} > slow\nTestTimeoutError: Test timed out in 5000ms.\n ❯ ${test}:3`;
+
+  async function withWatch(watchDefaultBranch: boolean, flakyRepeats?: number): Promise<void> {
+    await shutdownCore(core);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    clock = Date.UTC(2026, 11, 29, 19, 58);
+    reader = new RunsReader();
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers, githubReader: reader, now: () => new Date(clock) });
+    await core.updateProject(
+      "ship",
+      {
+        repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" },
+        automation: { watchDefaultBranch, ...(flakyRepeats ? { flakyRepeats } : {}) },
+      },
+      owner,
+    );
+  }
+
+  afterEach(async () => {
+    await shutdownCore(core);
+    vi.useRealTimers();
+  });
+
+  /** Runs one tick of the schedule and waits until `done` holds. */
+  async function tick(done: () => Promise<boolean>): Promise<void> {
+    clock += MINUTE;
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    for (let i = 0; i < 300 && !(await done()); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(await done()).toBe(true);
+  }
+
+  const watches = () => core.listCiWatches("ship");
+  const activity = async (action: string) => (await core.listActivity({ projectId: "ship", limit: 500 })).filter((entry) => entry.action === action);
+
+  /** Builds and merges a tier 1 change; returns its work item and merge commit. */
+  async function merged(): Promise<{ workItemId: string; commit: string }> {
+    const workItemId = await readyWork(["docs"]);
+    await build(workItemId, { "docs/readme.md": `# Better ${Math.random()}\n` });
+    const { item } = await core.getWorkItem("ship", workItemId);
+    expect(item.status).toBe("done");
+    return { workItemId, commit: item.mergeCommit! };
+  }
+
+  /** A watch record of an earlier merge, written as the merge would, for the runs `reader` will report. */
+  function seedWatch(n: number): string {
+    const commit = n.toString(16).padStart(40, "a");
+    const watch = { projectId: "ship", workItemId: `w-seed-${n}`, commit, mergedAt: new Date(clock - 60_000 + n).toISOString(), runs: [] };
+    write(yardPath, `projects/ship/ci-watch/${commit}.yaml`, stringifyYaml(watch));
+    return commit;
+  }
+
+  it("records a red run after a merge in the activity with its class, its evidence and the run's address, hiding secrets", async () => {
+    await withWatch(true);
+    // Secrets need the sandbox.
+    await core.updateProject("ship", { sandbox: { enabled: true, allowedDomains: [] } }, owner);
+    await core.setSecret("ship", { name: "CI_TOKEN", value: "s3cr3t-token-value" }, owner);
+    const { workItemId, commit } = await merged();
+    expect(await watches()).toEqual([{ projectId: "ship", workItemId, commit, mergedAt: new Date(clock).toISOString(), runs: [] }]);
+
+    // Still running: read, nothing recorded.
+    reader.finish("1", commit, ["26"]);
+    reader.runs = reader.runs.map((run) => ({ ...run, status: "in_progress", conclusion: "" }));
+    await tick(async () => reader.reads.includes("list main"));
+    expect((await watches())[0]!.runs).toEqual([]);
+
+    const url = reader.finish("1", commit, ["26"], `${timeoutLog("test/core.concurrency.test.ts:442")}\ntoken s3cr3t-token-value`);
+    // The record is committed in the yard.
+    await tick(async () => git(["log", "--format=%s"], yardPath).split("\n").includes("ci-watch ship"));
+    const [red] = await activity("ci-watch.red");
+    expect(red).toMatchObject({ subject: workItemId, ref: { type: "work", id: workItemId } });
+    expect(red!.detail).toContain(`likely flaky (TestTimeoutError@5000ms): ${url} on ${commit.slice(0, 12)}`);
+    expect(red!.detail).toContain("only 1 of 2 jobs failed (check (Node 26)); passed: check (Node 22)");
+    expect(red!.detail).toContain("failing: test/core.concurrency.test.ts:442");
+    const watch = (await watches())[0]!;
+    expect(watch.runs).toMatchObject([{ id: "1", url, class: "flaky", failedJobs: ["check (Node 26)"], signature: { key: "TestTimeoutError@5000ms" } }]);
+    expect(watch.greenAt).toBeUndefined();
+    expect(JSON.stringify(await core.listActivity({ projectId: "ship", limit: 500 }))).not.toContain("s3cr3t-token-value");
+  });
+
+  it("with the switch absent, a merge starts no CI reads and writes no watch records", async () => {
+    await withWatch(false);
+    expect((await core.getProject("ship")).automation).toEqual({});
+    await merged();
+    clock += MINUTE;
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(reader.reads).toEqual([]);
+    expect(fs.existsSync(path.join(yardPath, "projects", "ship", "ci-watch"))).toBe(false);
+    expect(await watches()).toEqual([]);
+  });
+
+  it("turning the switch off removes it, and the default number of repeats is stored as no value", async () => {
+    await withWatch(true, 5);
+    expect((await core.getProject("ship")).automation).toEqual({ watchDefaultBranch: true, flakyRepeats: 5 });
+    await core.updateProject("ship", { automation: { watchDefaultBranch: false, flakyRepeats: 3 } }, owner);
+    expect((await core.getProject("ship")).automation).toEqual({});
+    await expectCode(core.updateProject("ship", { automation: { flakyRepeats: 0 } }, owner), "invalid");
+  });
+
+  it("every matrix job failing the same test after a merge is likely broken, with an incident naming the merged work item and commit", async () => {
+    await withWatch(true);
+    const { workItemId, commit } = await merged();
+    const log = ["22", "26"].map((node) => `check (Node ${node})\tRun\tAssertionError: expected 'bye' to be 'hello'\n ❯ test/greet.test.ts:3:5`).join("\n");
+    const url = reader.finish("2", commit, ["22", "26"], log);
+    await tick(async () => (await watches())[0]!.finishedAt !== undefined);
+    const watch = (await watches())[0]!;
+    expect(watch.runs[0]).toMatchObject({ class: "broken", evidence: [`the first red run after merging work item ${workItemId} as ${commit.slice(0, 12)}`, "every job failed: check (Node 22), check (Node 26)", "failing: test/greet.test.ts:3"] });
+    const incident = (await core.listWorkItems("ship")).find((item) => item.id === watch.incidentWorkItemId)!;
+    expect(incident).toMatchObject({ status: "new", source: { type: "ci-watch", kind: "broken", runs: [url] } });
+    expect(incident.title).toBe(`Default branch broken after merging ${workItemId} (${commit.slice(0, 12)})`);
+    expect(incident.intent).toContain(`merged work item ${workItemId} ("Add a greeting") as \`${commit.slice(0, 12)}\``);
+    expect((await activity("ci-watch.red"))[0]!.detail).toContain(`likely broken by a change (AssertionError in test/greet.test.ts): ${url}`);
+  });
+
+  it("writes a flaky pattern's hotspot to the run area through the shared writer, and a later repeat rewrites the pending one", async () => {
+    await withWatch(true);
+    await area("run", ["src/run"], 2);
+    const urls: string[] = [];
+    for (let n = 1; n <= 4; n++) {
+      const commit = seedWatch(n);
+      urls.push(reader.finish(String(n), commit, ["26"], timeoutLog("test/core.concurrency.test.ts:530")));
+      await tick(async () => (await watches()).every((watch) => watch.finishedAt !== undefined));
+      const hotspots = (await core.listQueue({ projectId: "ship" })).filter((item) => item.kind === "hotspot");
+      if (n < 3) {
+        expect(hotspots, `after ${n} runs`).toEqual([]);
+        continue;
+      }
+      expect(hotspots, `after ${n} runs`).toHaveLength(1);
+      expect(hotspots[0]).toMatchObject({ status: "pending", areaId: "run", proposedBy: { kind: "system", id: "ci-watch" }, evidence: urls, title: `Flaky CI pattern TestTimeoutError@5000ms: ${n} likely-flaky runs` });
+      expect(hotspots[0]!.body).toContain("Flaky runs do not count as bugs in any area's bug signal.");
+    }
+    expect((await activity("item.updated")).filter((entry) => entry.detail?.startsWith("hotspot: Flaky CI pattern"))).toHaveLength(1);
+  });
+
+  it("writes no hotspot while the run area does not exist, and says why", async () => {
+    await withWatch(true, 1);
+    reader.finish("1", seedWatch(1), ["26"], timeoutLog("test/core.build.test.ts:1319"));
+    await tick(async () => (await activity("ci-watch.no-hotspot")).length > 0);
+    expect((await activity("ci-watch.no-hotspot"))[0]!.detail).toContain('the code area "run" does not exist');
+    expect((await core.listQueue({ projectId: "ship" })).filter((item) => item.kind === "hotspot")).toEqual([]);
+  });
+
+  it("starts one improvement work item on the Nth repeat of a pattern, not before, and no other while it is open", async () => {
+    await withWatch(true);
+    const improvements = async () => (await core.listWorkItems("ship")).filter((item) => item.source.type === "ci-watch");
+    const urls: string[] = [];
+    for (let n = 1; n <= 4; n++) {
+      urls.push(reader.finish(String(n), seedWatch(n), [n % 2 ? "26" : "22"], timeoutLog(`test/core.concurrency.test.ts:${440 + n}`)));
+      await tick(async () => (await watches()).every((watch) => watch.finishedAt !== undefined));
+      expect(await improvements(), `after ${n} runs`).toHaveLength(n < 3 ? 0 : 1);
+    }
+    const [item] = await improvements();
+    expect(item!.source).toEqual({ type: "ci-watch", kind: "flaky", runs: urls.slice(0, 3), pattern: "TestTimeoutError@5000ms" });
+    expect(item!.intent).toContain("find why it is slow or unstable; raising a time limit or adding retries needs a stated reason");
+    for (const url of urls.slice(0, 3)) expect(item!.intent).toContain(url);
+    expect(item!.title).toBe("Find why CI fails intermittently: TestTimeoutError@5000ms");
   });
 });
 

@@ -10,6 +10,8 @@ import {
   AREA_ACTIONS,
   AUTOMATION_SETTINGS,
   BUDGETLESS_AUTOMATION_SETTINGS,
+  FLAKY_REPEATS_DEFAULT,
+  FLAKY_REPEATS_MAX,
   BUG_SIGNAL_DEFAULTS,
   IMAGE_TYPES,
   JOB_TYPES,
@@ -114,12 +116,24 @@ export function checkAutomation(automation: unknown): AutomationSettings {
     throw new ShipyardError("invalid", "The automation settings must be an object.");
   }
   const candidate = automation as Record<string, unknown>;
+  const known = [...AUTOMATION_SETTINGS, "watchDefaultBranch", "flakyRepeats"];
   for (const key of Object.keys(candidate)) {
-    if (!(AUTOMATION_SETTINGS as readonly string[]).includes(key)) {
-      throw new ShipyardError("invalid", `Unknown automation setting "${key}". Use one of: ${AUTOMATION_SETTINGS.join(", ")}.`);
+    if (!known.includes(key)) {
+      throw new ShipyardError("invalid", `Unknown automation setting "${key}". Use one of: ${known.join(", ")}.`);
     }
   }
   const result: AutomationSettings = {};
+  // The watch only reads, so it needs no budget. Off, and the default number of repeats, are stored as no value.
+  const watch = candidate.watchDefaultBranch;
+  if (watch !== undefined && typeof watch !== "boolean") throw new ShipyardError("invalid", "watchDefaultBranch must be true or false.");
+  if (watch === true) result.watchDefaultBranch = true;
+  const repeats = candidate.flakyRepeats;
+  if (repeats !== undefined) {
+    if (typeof repeats !== "number" || !Number.isInteger(repeats) || repeats < 1 || repeats > FLAKY_REPEATS_MAX) {
+      throw new ShipyardError("invalid", `flakyRepeats must be a whole number from 1 to ${FLAKY_REPEATS_MAX}.`);
+    }
+    if (repeats !== FLAKY_REPEATS_DEFAULT) result.flakyRepeats = repeats;
+  }
   for (const key of AUTOMATION_SETTINGS) {
     const value = candidate[key];
     if (value === undefined) continue;

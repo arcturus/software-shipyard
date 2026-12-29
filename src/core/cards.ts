@@ -7,6 +7,7 @@ import {
   proofByCriterion,
   changeTier,
   specAssumptions,
+  type AcceptedOnRed,
   type Actor,
   type ChangeFacts,
   type ChangedFile,
@@ -243,6 +244,14 @@ export function cardMarkdown(card: DecisionCard): string {
   lines.push("", "**Not verified**", "");
   lines.push(...(card.notVerified.length ? card.notVerified.map((line) => `- ${oneLine(line)}`) : ["Nothing listed."]));
   return lines.join("\n");
+}
+
+/** The card's line for a change accepted over failed checks on GitHub: the known flaky pattern they match, or none. */
+export function acceptedOnRedLine(red: AcceptedOnRed): string {
+  const checks = red.checks.map((check) => `\`${oneLine(check.name)}\``).join(", ");
+  return red.pattern
+    ? `Accepted on a red check (${checks}): red check matches known flaky pattern ${red.pattern}.`
+    : `Accepted on a red check (${checks}): it matches no known flaky pattern${red.signatures.length ? ` (its failure: ${red.signatures.join(", ")})` : ""}.`;
 }
 
 /** Configured checks with no result: they did not run. */

@@ -28,6 +28,10 @@ You find them under **Edit project**, in **Automatic steps**. Each one is off un
 - Off: you can start the learn job from the work item page.
 - On: the proposals appear in the review queue after the merge. Nothing is written to memory until you accept one.
 
+**Watch the default branch after a merge** (`watchDefaultBranch`). After each merge the shipyard makes, it reads the CI runs of the default branch for the merge commit until they finish, and records each red run in the activity as likely flaky, likely broken by a change, or unknown, with its evidence. It only reads GitHub, starts no job and has no budget, so it is not part of the levels. See [Default-branch watch](contract.md#default-branch-watch).
+- Off: nothing is read after a merge.
+- On: a change that broke the branch gets an incident work item. A flaky failure that repeats (3 times by default, set beside the switch) gets a hotspot in the `run` area, if you created it, and one improvement work item.
+
 ## Three levels
 
 A level is a quick way to set the five switches. It is not stored: the project only keeps the switches. Edit project shows which level the switches match, or **Custom** when they match none.

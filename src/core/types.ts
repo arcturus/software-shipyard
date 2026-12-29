@@ -256,7 +256,18 @@ export interface AutomationSettings {
   acceptTier1Specs?: AutomationSwitch;
   assumeInTier1?: AutomationSwitch;
   learnAfterMerge?: AutomationSwitch;
+  /**
+   * After each merge the shipyard makes, read the CI runs of the default branch for the merge commit
+   * until they finish, classify each red one, and act on it (see `CiWatch`). Reads only; it starts no
+   * job. Stored only when true.
+   */
+  watchDefaultBranch?: boolean;
+  /** How many likely-flaky runs of one pattern lead to a hotspot and an improvement work item. Absent means `FLAKY_REPEATS_DEFAULT`. */
+  flakyRepeats?: number;
 }
+
+export const FLAKY_REPEATS_DEFAULT = 3;
+export const FLAKY_REPEATS_MAX = 100;
 
 export const AUTOMATION_SETTINGS = [
   "buildOnSpecAccepted",
@@ -374,6 +385,8 @@ export const BUG_SIGNAL_DEFAULTS: BugSignalSettings = { windowDays: 30, threshol
 
 /** What a work item weighs in the bug signal: 2 for an `incident` issue, 1 for a `bug` issue, else 0. */
 export function bugWeight(item: WorkItem): 0 | 1 | 2 {
+  // A default branch broken by a change is an incident; a flaky pattern's improvement item is not a bug.
+  if (item.source.type === "ci-watch") return item.source.kind === "broken" ? 2 : 0;
   if (item.source.type !== "github-issue") return 0;
   const labels = item.source.labels.map((label) => label.toLowerCase());
   return labels.includes("incident") ? 2 : labels.includes("bug") ? 1 : 0;
@@ -395,7 +408,8 @@ export function firstReadJobId(items: readonly WorkItem[]): string | undefined {
 }
 
 export function isIncident(item: WorkItem): boolean {
-  return item.source.type === "github-issue" && item.source.labels.some((label) => label.trim().toLowerCase() === "incident");
+  if (item.source.type === "ci-watch") return item.source.kind === "broken";
+  return item.source.type === "github-issue" &&item.source.labels.some((label) => label.trim().toLowerCase() === "incident");
 }
 
 /** The kinds of work a skill can be given to: shaping, build (and revise), and review. */
@@ -1035,6 +1049,19 @@ export interface ChangePayload {
    * `waitingSince` is set while the merge waits for them to finish. Absent on changes from before.
    */
   githubChecks?: GithubChecksState;
+  /** Set when a person accepted it with `confirmChecks` while a check on GitHub had failed. */
+  acceptedOnRed?: AcceptedOnRed;
+}
+
+/**
+ * A change accepted over failed checks on GitHub: the failed checks, the signature keys read from
+ * their logs, and the known flaky pattern (`CiPattern.key`) one of them matches, if any.
+ */
+export interface AcceptedOnRed {
+  at: string;
+  checks: { name: string; url: string }[];
+  signatures: string[];
+  pattern?: string;
 }
 
 /** One check GitHub reports for a commit: a check run or a commit status. */
@@ -1688,6 +1715,52 @@ export interface GithubRunDetail extends GithubRun {
   failedLogError?: string;
 }
 
+/** How the default-branch watch classifies a red run. */
+export type CiRunClass = "flaky" | "broken" | "unknown";
+
+/**
+ * What a failed log says went wrong. `key` groups runs by cause, such as `TestTimeoutError@5000ms`;
+ * `tests` are the `file:line` entries of the failing tests, kept as evidence.
+ */
+export interface CiSignature {
+  key: string;
+  errorType: string;
+  limitMs?: number;
+  tests: string[];
+}
+
+/** One CI run of a watched merge commit, once it finished. `class` and `evidence` only for a red one. */
+export interface WatchedRun {
+  id: string;
+  url: string;
+  workflow: string;
+  commit: string;
+  /** When the run was created on GitHub. */
+  at: string;
+  conclusion: string;
+  failedJobs: string[];
+  signature?: CiSignature;
+  class?: CiRunClass;
+  evidence: string[];
+}
+
+/**
+ * One merge the shipyard made with `automation.watchDefaultBranch` on, kept committed in the yard as
+ * `projects/<id>/ci-watch/<commit>.yaml`. The watch reads its runs until every run for the commit has
+ * finished (`finishedAt`); `greenAt` is set when they all passed. `incidentWorkItemId`: the incident
+ * it opened for a broken default branch.
+ */
+export interface CiWatch {
+  projectId: string;
+  workItemId: string;
+  commit: string;
+  mergedAt: string;
+  runs: WatchedRun[];
+  finishedAt?: string;
+  greenAt?: string;
+  incidentWorkItemId?: string;
+}
+
 export interface GithubIssue {
   number: number;
   title: string;
@@ -2054,7 +2127,13 @@ export type WorkStatus = (typeof WORK_STATUSES)[number];
 
 export type WorkSource =
   | { type: "manual" }
-  | { type: "github-issue"; repo: string; number: number; url: string; labels: string[]; author?: string };
+  | { type: "github-issue"; repo: string; number: number; url: string; labels: string[]; author?: string }
+  /**
+   * Made by the default-branch watch (`CiWatch`). `broken`: an incident for a change that broke the
+   * default branch. `flaky`: the improvement item of a repeating flaky `pattern` (its signature key).
+   * `runs`: the addresses of the CI runs it is based on.
+   */
+  | { type: "ci-watch"; kind: "broken" | "flaky"; runs: string[]; pattern?: string };
 
 export interface WorkItem {
   id: string;
@@ -2963,6 +3042,8 @@ export interface ShipyardCore {
    * project's secrets hidden. Writes no activity entry and makes no yard commit.
    */
   readGithub(projectId: string, request: GithubReadRequest, actor: Actor): Promise<GithubReadResult>;
+  /** The default-branch watch's records of the project's merges (`CiWatch`), oldest merge first. */
+  listCiWatches(projectId: string): Promise<CiWatch[]>;
   /** Owner in the web app only. Not allowed once the item is done. */
   dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem>;
   /**

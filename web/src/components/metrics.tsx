@@ -189,6 +189,18 @@ function MetricsBody({ projectId, m }: { projectId: string; m: ProjectMetrics })
         target: {m.sendBacks.checks}. Checks failed on GitHub: {m.sendBacks.githubChecks}.
       </p>
 
+      <h3>Default branch after a merge</h3>
+      {m.defaultBranch.watched === 0 ? (
+        <p className="muted">No merge was watched in this period (Watch the default branch after a merge is off, or nothing merged).</p>
+      ) : (
+        <p>
+          Red on the default branch: {m.defaultBranch.red} of {m.defaultBranch.watched} watched merges
+          {m.defaultBranch.share === null ? "" : ` (${Math.round(m.defaultBranch.share * 100)}%)`}. Time back to green: median{" "}
+          {duration(m.defaultBranch.timeBackToGreenMs.median)}
+          {covers(m.defaultBranch.timeBackToGreenMs)}.
+        </p>
+      )}
+
       <h3>Bugs by area</h3>
       {m.bugsByArea.length === 0 ? (
         <p className="muted">No fix of a bug or incident issue was merged in this period.</p>

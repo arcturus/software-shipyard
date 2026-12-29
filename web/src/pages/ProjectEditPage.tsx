@@ -1,7 +1,7 @@
 import { Button, Checkbox, Fieldset, Group, Radio, Select, Stack, Tabs, Textarea, TextInput } from "@mantine/core";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { startingTierAreaIds, type AutomationSettings, type CodeArea, type Policy, type Project, type Signal, type Tier, type UpdateProjectInput } from "../../../src/core/types";
+import { FLAKY_REPEATS_DEFAULT, FLAKY_REPEATS_MAX, startingTierAreaIds, type AutomationSettings, type CodeArea, type Policy, type Project, type Signal, type Tier, type UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
 import { CodeAreasSection } from "../components/areas";
 import { ProjectGuidesSection } from "../components/guides";
@@ -180,6 +180,8 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
   const [autoAssume, setAutoAssume] = useState(project.automation?.assumeInTier1?.enabled ?? false);
   const [autoLearn, setAutoLearn] = useState(project.automation?.learnAfterMerge?.enabled ?? false);
   const [autoLearnBudget, setAutoLearnBudget] = useState(budgetText(project.automation?.learnAfterMerge?.budgetUsd));
+  const [watchBranch, setWatchBranch] = useState(project.automation?.watchDefaultBranch ?? false);
+  const [flakyRepeatsText, setFlakyRepeatsText] = useState(String(project.automation?.flakyRepeats ?? FLAKY_REPEATS_DEFAULT));
   const [concurrency, setConcurrency] = useState(project.concurrency ?? 1);
   const [sandboxOn, setSandboxOn] = useState(project.sandbox?.enabled ?? false);
   const [sandboxDomains, setSandboxDomains] = useState((project.sandbox?.allowedDomains ?? []).join("\n"));
@@ -241,6 +243,12 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     assumeInTier1: { enabled: autoAssume, budgetUsd: 0 },
     learnAfterMerge: { enabled: autoLearn, budgetUsd: autoLearnUsd ?? 0 },
   };
+  const flakyRepeats = Number(flakyRepeatsText);
+  const flakyRepeatsError =
+    Number.isInteger(flakyRepeats) && flakyRepeats >= 1 && flakyRepeats <= FLAKY_REPEATS_MAX ? undefined : `Give a whole number from 1 to ${FLAKY_REPEATS_MAX}.`;
+  const watchChanged =
+    watchBranch !== (project.automation?.watchDefaultBranch ?? false) ||
+    (flakyRepeatsError === undefined && flakyRepeats !== (project.automation?.flakyRepeats ?? FLAKY_REPEATS_DEFAULT));
   const level = levelOf(nextAutomation);
   /** Fills the switches from a level, keeping a budget already given; nothing is saved until Save. */
   const applyLevel = (chosen: Level) => {
@@ -314,6 +322,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     !autoBuildError &&
     !autoShapeError &&
     !autoLearnError &&
+    !flakyRepeatsError &&
     !scheduleError &&
     !sandboxError &&
     !readPathsError &&
@@ -354,7 +363,9 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     };
     // Sent only when changed, so saving other fields never rewrites the commands.
     if (buildChanged) input.build = { setup: setupCommands, checks: checkCommands };
-    if (automationChanged) input.automation = nextAutomation;
+    if (automationChanged || watchChanged) {
+      input.automation = { ...nextAutomation, watchDefaultBranch: watchBranch, ...(flakyRepeatsError ? {} : { flakyRepeats }) };
+    }
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
     if (scheduleChanged) input.schedule = { intake: nextIntakeSchedule };
     if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets, macosCertificateService: certificateService, localPorts, readPaths: readPathList, writePaths: writePathList };
@@ -382,7 +393,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
   // Which tab holds a field that stops saving, so its tab can say so.
   const attention: Record<EditTab, boolean> = {
     general: !!(nameError || ownerError || pathError || !signalsValid || scheduleError),
-    agents: !!(needsConfirm || needsTierConfirmTick || autoBuildError || autoShapeError || autoLearnError),
+    agents: !!(needsConfirm || needsTierConfirmTick || autoBuildError || autoShapeError || autoLearnError || flakyRepeatsError),
     build: !!(buildError || sandboxError || readPathsError || writePathsError),
     areas: false,
     guides: false,
@@ -944,6 +955,35 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
                 onChange={(e) => setAutoLearnBudget(e.target.value)}
                 placeholder={String(DEFAULT_AUTOMATION_BUDGET.learnAfterMerge)}
 />
+          ) : null}
+          <Checkbox
+            checked={watchBranch}
+            onChange={(e) => setWatchBranch(e.currentTarget.checked)}
+            label={<strong>Watch the default branch after a merge</strong>}
+            description={
+              <>
+                After each merge the shipyard makes, it reads the CI runs of the default branch for the merge commit
+                until they finish, and records each red run in the activity with its class (likely flaky, likely broken
+                by a change, or unknown), its evidence and its address. A change that broke the branch gets an incident
+                work item; a flaky failure that repeats gets a hotspot in the <code>run</code> area and an improvement
+                work item. It only reads GitHub, starts no job and needs no budget. Needs a GitHub remote.
+              </>
+            }
+            my="sm"
+          />
+          {watchBranch ? (
+            <TextInput
+              label="Flaky runs of one pattern before a hotspot and an improvement work item"
+              error={show(flakyRepeatsError)}
+              type="number"
+              min="1"
+              max={String(FLAKY_REPEATS_MAX)}
+              step="1"
+              value={flakyRepeatsText}
+              onChange={(e) => setFlakyRepeatsText(e.target.value)}
+              placeholder={String(FLAKY_REPEATS_DEFAULT)}
+              maw={260}
+            />
           ) : null}
         </Fieldset>
 
