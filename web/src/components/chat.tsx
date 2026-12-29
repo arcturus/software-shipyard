@@ -83,7 +83,17 @@ export function ProjectChat({ project, onTurnEnded }: { project: Project; onTurn
           ) : null}
           {turns.error ? <ErrorNote error={turns.error} onRetry={() => void turns.reload()} /> : null}
           <ol className="chat-history" ref={history} aria-live="polite">
-            {turns.data && list.length === 0 && !live ? <li className="muted">No messages yet. The agent can read the project's files.</li> : null}
+            {turns.data && list.length === 0 && !live ? (
+              <li className="muted">
+                The agent reads the project's files and can act for this project when you ask it to. For example:
+                <ul>
+                  <li>"Create a work item to add a login page."</li>
+                  <li>"Open a GitHub issue for the bug we just discussed."</li>
+                  <li>"Shape the newest work item with a $5 budget."</li>
+                  <li>"What is waiting in the review queue?"</li>
+                </ul>
+              </li>
+            ) : null}
             {list.map((turn) => (
               <li key={turn.id} className="chat-turn">
                 <div className="chat-message">{turn.message}</div>

@@ -1194,6 +1194,13 @@ Each project has a chat with an agent, for the owner to brainstorm. A turn is no
 - `init()` appends a `failed` line with error "The server restarted" for every stored turn still `running`; the chat takes a new message at once.
 - `chat` stays in `JOB_TYPES` so past records read, but no handler is registered for it, so `startJob` refuses it (`invalid`) everywhere, including MCP `start_job` and `POST /api/projects/:id/jobs`. Past chat jobs are neither converted nor deleted.
 
+### Tools
+
+- A turn may act for its own project. `CoreOptions.chatTools(core, projectId)`, supplied by `src/server/main.ts`, builds `buildMcpServer(core, { id: "chat", manage: true, projects: [projectId] }, { githubIssues: true })` once per turn, and the core passes it as `WorkerTask.tools` under the name `project`. The core does not import the MCP layer; without `chatTools` a turn has no tools.
+- The chat is then agent `chat` via `mcp`: visibility, tier checks and activity records work as for any MCP agent. Another project answers `not_found`, as a hidden one does; `create_project` is refused; tier 3 items are web-only. Only the actions it takes are recorded; the turn still writes no activity.
+- `create_github_issue { projectId, title, body }` is registered only on the chat's server (`githubIssues`), never for agents over HTTP. It calls `createGithubIssue`, which needs a change host with `createIssue` (`gh issue create`), a GitHub `repo.remote` (`hostRepo`) and `mode.access` "act", as issue comments do, and logs `issue.created` with subject `owner/repo#n`.
+- The worker mounts `tools` next to (never as) `shipyard`, for a read-only task only, and `readOnlyGate` then allows that server's `mcp__<name>__*` tools. Every other task gets no server besides `shipyard`, and its gate refuses every other `mcp__` tool.
+
 ### Worker
 
 - `chatInstructions(message)` (`src/jobs/chat.ts`) sends only the owner's message, fenced with `wrapUntrusted`, as a read-only task in the project's checkout with `session: { resume }` (or `{}` for the first turn), `budgetUsd: Infinity` and no history: the resumed session holds it.

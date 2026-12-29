@@ -654,6 +654,11 @@ export function createStubCore(): StubCore {
       work.push(item);
       return item;
     },
+    async createGithubIssue(projectId, input, actor) {
+      record("createGithubIssue", projectId, input, actor);
+      needProject(projectId);
+      return { number: 1, url: "https://github.com/acme/demo/issues/1" };
+    },
     async removeFailedBuild(projectId, workItemId, actor) {
       record("removeFailedBuild", projectId, workItemId, actor);
       const item = needWork(projectId, workItemId);

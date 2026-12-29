@@ -15,6 +15,9 @@ import { incidentReviewHandler } from "../src/jobs/incident.js";
 import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { reviewInstructions } from "../src/jobs/review.js";
 import { FAKE_CHAT_REPLY, createFakeWorker } from "../src/worker/fake.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { buildMcpServer } from "../src/mcp/server.js";
 import {
   BudgetStop,
   INCIDENT_LIMITATION,
@@ -6917,6 +6920,156 @@ describe("the project's chat", () => {
     expect(next.createdAt).toBe(createdAt);
     expect(tasks.map((task) => task.session)).toEqual([{ resume: "session-second" }]);
     expect((await core.listChat("demo")).map((turn) => turn.id)).toEqual(["chat-20261227-zzzzzz", "chat-20261227-aaaaaa", next.id]);
+  });
+});
+
+describe("the project's chat acting through its tools", () => {
+  type Call = { name: string; arguments: Record<string, unknown> };
+  type Outcome = { isError: boolean; data: any };
+
+  /** A worker whose chat turn calls `calls` on the turn's tool server, in order, and keeps what each returned. */
+  function toolWorker(calls: Call[]) {
+    const outcomes: Outcome[] = [];
+    const tasks: WorkerTask[] = [];
+    const worker = createFakeWorker(async (task) => {
+      tasks.push(task);
+      if (!task.tools) return { output: "No tools." };
+      const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+      await task.tools.instance.connect(serverSide);
+      const client = new Client({ name: "chat-test", version: "0.0.0" });
+      await client.connect(clientSide);
+      try {
+        for (const call of calls) {
+          const result = await client.callTool(call);
+          const text = (result.content as { text?: string }[]).map((part) => part.text ?? "").join("");
+          outcomes.push({ isError: result.isError === true, data: JSON.parse(text) });
+        }
+      } finally {
+        await client.close();
+      }
+      return { output: "Done." };
+    });
+    return { worker, outcomes, tasks };
+  }
+
+  const issues: { repo: string; title: string; body: string }[] = [];
+  const issueHost = { createIssue: async (repo: string, input: { title: string; body: string }) => (issues.push({ repo, ...input }), { number: 7, url: `https://github.com/${repo}/issues/7` }) } as unknown as ChangeHost;
+
+  async function reopen(worker: Worker, changeHost?: ChangeHost): Promise<void> {
+    await shutdownCore(core);
+    core = await createCore({
+      yardPath,
+      worker,
+      handlers: [handler, shapeHandler, policyHandler, intakeHandler],
+      chatTools: (shipyard, projectId) => buildMcpServer(shipyard, { id: "chat", manage: true, projects: [projectId] }, { githubIssues: true }),
+      ...(changeHost ? { changeHost } : {}),
+    });
+  }
+
+  async function chat(message: string): Promise<ChatTurn> {
+    return new Promise<ChatTurn>((resolve) => {
+      void core.sendChat("demo", message, owner, (event) => {
+        if (event.type === "done") resolve(event.turn);
+      });
+    });
+  }
+
+  const chatActor = { kind: "agent", id: "chat", via: "mcp" };
+
+  it("creates a work item in its own project as agent chat via mcp, and the turn itself writes no activity", async () => {
+    const { worker, outcomes, tasks } = toolWorker([{ name: "create_work_item", arguments: { projectId: "demo", title: "Fill the list", intent: "From the chat." } }]);
+    await reopen(worker);
+    await makeProject();
+    const before = activityCount();
+
+    const turn = await chat("Add a work item for the list.");
+
+    expect(turn).toMatchObject({ status: "succeeded", reply: "Done." });
+    expect(tasks[0]!.tools?.name).toBe("project");
+    expect(outcomes[0]!.isError).toBe(false);
+    const item = (await core.listWorkItems("demo")).find((work) => work.title === "Fill the list");
+    expect(item).toMatchObject({ intent: "From the chat.", createdBy: chatActor });
+    const activity = await core.listActivity({ projectId: "demo" });
+    expect(activityCount()).toBe(before + 1);
+    expect(activity[0]).toMatchObject({ action: "work.created", actor: chatActor, subject: item!.id });
+    expect(activity.some((entry) => entry.action === "chat" || entry.action.startsWith("job.") || entry.action.startsWith("chat"))).toBe(false);
+    expect(await core.listJobs({ projectId: "demo" })).toEqual([]);
+  });
+
+  it("answers a call naming another project as if the project did not exist, and changes nothing", async () => {
+    const { worker, outcomes } = toolWorker([
+      { name: "create_work_item", arguments: { projectId: "other", title: "Sneak", intent: "x" } },
+      { name: "create_work_item", arguments: { projectId: "ghost", title: "Sneak", intent: "x" } },
+      { name: "get_project", arguments: { projectId: "other" } },
+    ]);
+    await reopen(worker);
+    await makeProject();
+    await makeProject("other");
+    const before = activityCount();
+
+    await chat("Add it to the other project.");
+
+    expect(outcomes.map((outcome) => outcome.isError)).toEqual([true, true, true]);
+    expect(outcomes[0]!.data).toEqual({ error: { code: "not_found", message: 'Project "other" not found.' } });
+    // The same answer a project that does not exist gives.
+    expect(outcomes[1]!.data).toEqual({ error: { code: "not_found", message: 'Project "ghost" not found.' } });
+    expect(await core.listWorkItems("other")).toEqual([]);
+    expect(activityCount()).toBe(before);
+  });
+
+  it("is refused a tier 3 item, as any MCP agent is", async () => {
+    await reopen(createFakeWorker());
+    await makeProject();
+    const item = await core.propose("demo", { kind: "area", title: "Billing", body: "b", payload: { id: "billing", name: "Billing", paths: ["src/billing"], description: "" } }, system);
+    expect(item.tier).toBe(3);
+    const { worker, outcomes } = toolWorker([{ name: "decide_queue_item", arguments: { projectId: "demo", itemId: item.id, decision: "accept" } }]);
+    await reopen(worker);
+
+    await chat("Accept the billing area.");
+
+    expect(outcomes[0]!.isError).toBe(true);
+    expect(outcomes[0]!.data.error.code).toBe("forbidden");
+    expect((await core.getQueueItem("demo", item.id)).status).toBe("pending");
+  });
+
+  it("opens a GitHub issue in the project's repository through the host, and records issue.created", async () => {
+    issues.length = 0;
+    const { worker, outcomes } = toolWorker([{ name: "create_github_issue", arguments: { projectId: "demo", title: "Fill the list", body: "Details." } }]);
+    await reopen(worker, issueHost);
+    await makeProject();
+    await core.updateProject("demo", { repo: { path: repoPath, remote: "https://github.com/acme/demo" }, mode: { access: "act" } }, owner);
+
+    await chat("Open an issue for it.");
+
+    expect(outcomes[0]).toEqual({ isError: false, data: { issue: { number: 7, url: "https://github.com/acme/demo/issues/7" } } });
+    expect(issues).toEqual([{ repo: "acme/demo", title: "Fill the list", body: "Details." }]);
+    expect((await core.listActivity({ projectId: "demo" }))[0]).toMatchObject({ action: "issue.created", actor: chatActor, subject: "acme/demo#7" });
+  });
+
+  it("opens no issue without a host, a GitHub remote or act access", async () => {
+    issues.length = 0;
+    await makeProject();
+    const input = { title: "T", body: "B" };
+    await expectCode(core.createGithubIssue("demo", input, agent), "conflict");
+    await reopen(fakeWorker, issueHost);
+    await expectCode(core.createGithubIssue("demo", input, agent), "conflict");
+    await core.updateProject("demo", { repo: { path: repoPath, remote: "https://gitlab.com/acme/demo" }, mode: { access: "act" } }, owner);
+    await expectCode(core.createGithubIssue("demo", input, agent), "conflict");
+    await core.updateProject("demo", { repo: { path: repoPath, remote: "https://github.com/acme/demo" }, mode: { access: "observe" } }, owner);
+    await expectCode(core.createGithubIssue("demo", input, agent), "forbidden");
+    await core.updateProject("demo", { mode: { access: "act" } }, owner);
+    await expectCode(core.createGithubIssue("demo", { title: " ", body: "" }, agent), "invalid");
+    expect(issues).toEqual([]);
+    expect((await core.listActivity({ projectId: "demo" })).some((entry) => entry.action === "issue.created")).toBe(false);
+  });
+
+  it("is not offered create_github_issue to agents connecting over MCP", async () => {
+    const client = new Client({ name: "t", version: "0" });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await buildMcpServer(core, { id: "local-agent", manage: true, projects: "*" }).connect(serverSide);
+    await client.connect(clientSide);
+    expect((await client.listTools()).tools.map((tool) => tool.name)).not.toContain("create_github_issue");
+    await client.close();
   });
 });
 

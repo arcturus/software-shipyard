@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { DELETE_TOOL, FETCH_TOOL, claudeOptions, createClaudeWorker, describeToolUse, readOnlyGate, withClaudeLoginHint, writeGate } from "../src/worker/claude.js";
 import { createFakeWorker, FAKE_RELEARN_MAP_OUTPUT, fakeBuildText, fakeShapeOutput } from "../src/worker/fake.js";
 import { checkReadPath, deleteFile } from "../src/worker/paths.js";
@@ -1867,6 +1868,41 @@ describe("fetch_url: offered to a read-only task with hosts only", () => {
     const writing = claudeOptions(task({ cwd: root, access: "write", fetch }), root, new AbortController());
     expect(Object.keys(writing.mcpServers ?? {})).toEqual(["shipyard"]);
     expect(await ask(writing, FETCH_TOOL, { url: "https://github.com/" })).toBe("deny");
+  });
+});
+
+describe("a chat turn's tools", () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "shipyard-chat-tools-")));
+  const ask = async (options: ReturnType<typeof claudeOptions>, tool: string, input: Record<string, unknown>) =>
+    (await options.canUseTool!(tool, input, { signal: new AbortController().signal } as never))?.behavior;
+  const instance = new McpServer({ name: "shipyard", version: "0.0.0" });
+
+  it("mounts the server under its own name and allows its tools only", async () => {
+    const options = claudeOptions(task({ cwd: root, session: {}, budgetUsd: Infinity, tools: { name: "project", instance } }), root, new AbortController());
+    expect(options.mcpServers).toEqual({ project: { type: "sdk", name: "project", instance } });
+    expect(await ask(options, "mcp__project__create_work_item", { projectId: "demo", title: "T", intent: "I" })).toBe("allow");
+    for (const tool of [FETCH_TOOL, DELETE_TOOL, "mcp__other__tool", "mcp__projectx__tool", "Bash", "Write"]) expect(await ask(options, tool, {}), tool).toBe("deny");
+    expect(String(options.systemPrompt)).toContain("You may also act for this project, and only this project");
+    // A chat turn with fetch keeps both servers apart.
+    const fetch = { allowedDomains: ["github.com"], log: () => {}, counter: { requests: 0 } };
+    expect(Object.keys(claudeOptions(task({ cwd: root, session: {}, fetch, tools: { name: "project", instance } }), root, new AbortController()).mcpServers ?? {}).sort()).toEqual(["project", "shipyard"]);
+    expect(() => claudeOptions(task({ cwd: root, session: {}, tools: { name: "shipyard", instance } }), root, new AbortController())).toThrow(/cannot be named/);
+  });
+
+  it("gives other tasks no server besides shipyard, and their gate still refuses mcp__ tools", async () => {
+    const chat = claudeOptions(task({ cwd: root, session: {}, budgetUsd: Infinity }), root, new AbortController());
+    expect(chat.mcpServers).toEqual({});
+    expect(String(chat.systemPrompt)).not.toContain("You may also act");
+    for (const variant of [{}, { session: {} }, { access: "write" as const }, { fetch: { allowedDomains: ["github.com"], log: () => {}, counter: { requests: 0 } } }]) {
+      const options = claudeOptions(task({ cwd: root, ...variant }), root, new AbortController());
+      expect(Object.keys(options.mcpServers ?? {}).filter((name) => name !== "shipyard")).toEqual([]);
+      expect(await ask(options, "mcp__project__create_work_item", { projectId: "demo" })).toBe("deny");
+    }
+    // A write task never mounts tools, even when given some.
+    const writing = claudeOptions(task({ cwd: root, access: "write", tools: { name: "project", instance } }), root, new AbortController());
+    expect(Object.keys(writing.mcpServers ?? {})).toEqual(["shipyard"]);
+    expect(await ask(writing, "mcp__project__create_work_item", {})).toBe("deny");
+    expect(await ask({ canUseTool: readOnlyGate(root) } as never, "mcp__project__create_work_item", {})).toBe("deny");
   });
 });
 
