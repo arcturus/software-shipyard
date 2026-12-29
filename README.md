@@ -4,7 +4,7 @@
 
 # Software Shipyard
 
-**Build, run and keep improving your products with agents, under rules that say who decides what.**
+**Build, run and keep improving your products with agents, under rules that say who decides what. Give autonomy, limiting the blast radius of the changes.**
 
 [![CI](https://github.com/arcturus/software-shipyard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/arcturus/software-shipyard/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -16,7 +16,7 @@
 
 A software factory produces code, and producing code is no longer the hard part. Software in use has to be run, repaired and changed for years, by people who still understand what they own.
 
-Software Shipyard takes a piece of work from a GitHub issue to a merged pull request with Claude agents. Three things set it apart from a plain pipeline:
+Shipyard takes a piece of work from a GitHub issue to a merged pull request with Claude agents. Around that pipeline sits a harness that says what an agent may do alone and what needs a person. Three things set it apart from a plain pipeline:
 
 - **A collective memory.** Every stage reads from it and writes to it, so knowledge lasts longer than a conversation.
 - **An autonomy policy.** Each area of the code has a tier that says whether an agent may merge alone, must propose, or must leave the decision to a person.
@@ -25,7 +25,7 @@ Software Shipyard takes a piece of work from a GitHub issue to a merged pull req
 ![A change waiting for the owner in the review queue: the files changed, the code areas and tier that govern it, the checks that passed and the agent review.](docs/images/first-project/09-change-review.png)
 
 > [!NOTE]
-> This is a proof of concept. It runs on one machine as one Node process, uses Claude only, takes work from GitHub issues only, and notifies you only in the web app. It is not a hosted service and not a team tool yet.
+> This is a proof of concept, and an extremely opinionated one about how to build a software factory. It runs on one machine as one Node process, uses Claude as its only agent, takes work only from GitHub issues, and notifies you only in the web app. It is not a hosted service and not a team tool yet.
 
 ## Quick start
 
@@ -44,6 +44,9 @@ On start the server prints the web app's address, which carries your owner token
 > Set `SHIPYARD_WORKER=fake` to try the whole flow without spending anything on agents.
 
 To update: `git pull`, then `npm run update`, then restart. [`docs/configuration.md`](docs/configuration.md) covers the setup check, updating and every setting.
+
+> [!NOTE]
+> You will see a budget in dollars on every job. With a Claude subscription login nothing is billed per job: the budget is a cap that stops an agent from looping on a task, and the figures show what the same work would cost through Anthropic's API. If you set `ANTHROPIC_API_KEY` instead, the figures are real spending.
 
 ## How it works
 
@@ -69,7 +72,7 @@ flowchart TD
   O -- "reject, with a note" --> B
 ```
 
-Every agent in this path reads the project's memory. A change that touches a tier 0 path is refused: nobody can accept it.
+Every agent in this path reads the project's memory. How much the shipyard does alone depends on the blast radius of the change: the tiers of the code areas it touches. A change that touches a tier 0 path is refused: nobody can accept it.
 
 ### Learning from what was merged
 
@@ -91,7 +94,11 @@ flowchart LR
 
 Nothing reaches the memory or the policy without a decision. Learn runs when its switch is on and the owner said something while settling the work. [`docs/learning.md`](docs/learning.md) has the details.
 
-<a id="tiers"></a>The tier of a change comes from the code areas it touches. The highest tier wins.
+<a id="tiers"></a>
+
+### Tiers
+
+Each code area, a set of paths in the code base, has a tier. An agent proposes the areas and their tiers when it maps the project, and the owner accepts or changes them. The tier of a change comes from the code areas it touches. The highest tier wins.
 
 | Tier | Who decides a change | Typical use |
 |---|---|---|
@@ -102,11 +109,9 @@ Nothing reaches the memory or the policy without a decision. Learn runs when its
 
 Some facts raise a tier 1 change to the owner whatever its paths say, such as a new dependency or a change that goes beyond its accepted spec. Tightening a tier applies at once; loosening one always needs the owner.
 
-This repository is the **kit**: the software and the file formats. Your project data lives in a separate private folder, the **yard**, which is a git repository with one commit per action and the actor named in each.
-
 ## Features
 
-- **Relearn an existing code base:** a read-only agent proposes code areas, a system map and a tier for each area, with evidence.
+- **Relearn an existing code base:** a read-only agent proposes code areas, a system map and a **tier** for each area, with evidence.
 - **From issue to spec:** open GitHub issues become work items, and a shaping agent drafts a spec with acceptance criteria and open questions.
 - **From spec to merge:** a build agent works on its own branch, a second agent reviews, and the shipyard waits for the checks on GitHub before a tier 1 merge.
 - **An optional sandbox** for agents' commands and the project's own checks: writes only in the working copy, reaches only the hosts you allow.
@@ -114,6 +119,7 @@ This repository is the **kit**: the software and the file formats. Your project 
 - **A review queue** where every proposal is accepted, edited or rejected, and **flow metrics** per project.
 - **Learning from merged work, bugs and incidents,** always as proposals the owner decides.
 - **Spending caps** on every job, and five automatic steps you switch on when you trust them.
+- **The yard:** a private git repository, separate from this code and from your projects, that holds every project's policy, memory, specs and decisions as plain files, with one commit per action naming who did it. [What is in it](docs/features.md#the-yard).
 
 [`docs/features.md`](docs/features.md) has the full list, and [`docs/sandbox.md`](docs/sandbox.md) everything about the sandbox, secrets and proof of work.
 
@@ -129,7 +135,7 @@ Register a project with its GitHub repository, let an agent map it into code are
 |---|---|---|
 | Linux x64 | Tried | Tried |
 | macOS | Tried | Tried; Chrome cannot start in it yet |
-| Docker | Tried, for Node projects | Not supported: leave it off |
+| Docker | Tried, with the tools for Node projects | Not supported: leave it off |
 | Linux ARM64 | Expected to work, not tried | Not tried |
 | Windows | Not supported | Not supported |
 
@@ -164,7 +170,9 @@ Everything else is set in the web app by the owner. [`docs/configuration.md`](do
 
 ## Development
 
-`npm test` runs the unit tests without any agent call, and `npm run typecheck` checks the types; CI runs both and builds the web app on Node 22 and 26 for every pull request. [`docs/development.md`](docs/development.md) has the project structure, the commands and the opt-in tests that make real agent calls.
+`npm test` runs the unit tests without any agent call, and `npm run typecheck` checks the types; CI runs both and builds the web app on Node 22 and 26 for every pull request.
+
+[`docs/development.md`](docs/development.md) has the project structure, the commands and the opt-in tests that make real agent calls.
 
 ## Known limits
 
@@ -179,10 +187,9 @@ Everything else is set in the web app by the owner. [`docs/configuration.md`](do
 
 Not built yet:
 
-- The Run and Improve stages.
+- Run and Improve as stages of their own. The shipyard does not watch a product in use: it learns of bugs and incidents only from labelled GitHub issues, with no webhooks, error monitors or other sources. Of Improve, two parts exist: when bugs add up in a code area the shipyard proposes a tighter tier for it, and an incident review proposes follow-up actions for the owner to pick. It does not yet propose the work that would make a weak area stronger.
 - Depth passes of Relearn and the drift report.
-- Live signals: webhooks, error monitors, and sources other than GitHub issues. Bugs and incidents are known only from labelled GitHub issues.
-- Automatic tightening after an incident: today an incident changes no tier by itself. The bug signal only proposes a higher tier, which the owner decides.
+- Automatic tightening: no tier changes by itself. Today the shipyard recommends a tighter tier when the bugs in an area add up, an incident review can propose one, and the owner decides each.
 - Scheduling of any job other than intake.
 
 ## Documentation
