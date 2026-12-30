@@ -19,6 +19,7 @@ import type {
 } from "../../../src/core/types";
 import { api } from "../api";
 import { MAX_REVIEW_ROUNDS, TIER_CHANGE_HELP, formatDateTime, shortCommit } from "../lib/model";
+import { glanceOf } from "../lib/glance";
 import { useAsync } from "../lib/useAsync";
 import { ErrorNote, Loading, Markdown, Note, Tag, TierBadge } from "./ui";
 
@@ -934,7 +935,48 @@ export function ProofOfWork({ projectId, workItemId, change, criteria }: { proje
   );
 }
 
-function ProofImage({ projectId, workItemId, set, shot }: { projectId: string; workItemId: string; set: ProofSet; shot: ProofShot }) {
+/**
+ * Before Details: the latest review round's verdict on each criterion, not met first, and the latest
+ * screenshots as thumbnails. A part with nothing to show is left out; with neither, nothing renders.
+ */
+export function AtAGlance({ projectId, workItemId, change, criteria }: { projectId: string; workItemId: string; change: WorkChange; criteria: string[] }) {
+  const glance = glanceOf(change.reviews, change.proofs, criteria);
+  if (!glance.criteria && !glance.shots) return null;
+  return (
+    <section aria-label="At a glance" className="at-a-glance">
+      {glance.criteria ? (
+        <ul className="review-criteria">
+          {glance.criteria.map((c, i) => (
+            <li key={i}>
+              <Tag tone={c.met ? "ok" : "danger"}>{c.met ? "Met" : "Not met"}</Tag>
+              <span>{c.criterion}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {glance.shots ? (
+        <div className="glance-shots">
+          {glance.shots.map(({ set, shot, criterion }) => (
+            <ProofThumbnail key={shot.file} projectId={projectId} workItemId={workItemId} set={set} shot={shot} criterion={criterion} />
+          ))}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function ProofThumbnail({ projectId, workItemId, set, shot, criterion }: { projectId: string; workItemId: string; set: ProofSet; shot: ProofShot; criterion: string }) {
+  const { url, error } = useProofImageUrl(projectId, workItemId, set, shot);
+  if (error) return <ErrorNote error={error} />;
+  return url ? (
+    <a href={url} target="_blank" rel="noreferrer" title={criterion}>
+      <img src={url} alt={criterion} />
+    </a>
+  ) : null;
+}
+
+/** An object URL for one kept screenshot, revoked when the component goes away. */
+function useProofImageUrl(projectId: string, workItemId: string, set: ProofSet, shot: ProofShot): { url?: string; error?: Error } {
   const [url, setUrl] = useState<string | undefined>(undefined);
   const [error, setError] = useState<Error | undefined>(undefined);
   useEffect(() => {
@@ -952,6 +994,11 @@ function ProofImage({ projectId, workItemId, set, shot }: { projectId: string; w
       if (current) URL.revokeObjectURL(current);
     };
   }, [projectId, workItemId, set.jobId, shot.file]);
+  return { url, error };
+}
+
+function ProofImage({ projectId, workItemId, set, shot }: { projectId: string; workItemId: string; set: ProofSet; shot: ProofShot }) {
+  const { url, error } = useProofImageUrl(projectId, workItemId, set, shot);
   return (
     <figure className="body-box">
       {url ? (

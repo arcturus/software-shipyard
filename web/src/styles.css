@@ -1358,6 +1358,20 @@ details summary:hover {
 .review-evidence {
   display: block;
 }
+.at-a-glance {
+  margin: 0.75rem 0;
+}
+.glance-shots {
+  display: flex;
+  gap: 0.5rem;
+  overflow-x: auto;
+  margin-top: 0.5rem;
+}
+.glance-shots img {
+  display: block;
+  height: 6rem;
+  border: 1px solid var(--border);
+}
 .preserve {
   white-space: pre-wrap;
 }

@@ -40,6 +40,7 @@ import {
   BRANCH_STATE_LABEL,
   BranchStateNote,
   ChangeAlerts,
+  AtAGlance,
   ChangeDetails,
   ProofOfWork,
   ChangeDiffView,
@@ -718,6 +719,14 @@ function ItemReviewLoaded({
         </p>
       ))}
       {card ? questionsAndAssumptions : null}
+      {isChange && workItem.data?.change ? (
+        <AtAGlance
+          projectId={item.projectId}
+          workItemId={workItem.data.item.id}
+          change={workItem.data.change}
+          criteria={workItem.data.spec?.acceptanceCriteria ?? []}
+        />
+      ) : null}
 
       <FoldedDetails folded={!!card} open={editing}>
       <dl className="meta">

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatTurn, Job } from "../../../src/core/types";
-import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, filterJobs, firstTierReason, isIncidentItem, formatDuration, issuesLastReadAt, latestFinishedJob, reviewFamilyOf, skillRefNotes, skillsUsedLine, startedFrom, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
+import { FAMILY_LABEL, REVIEW_KINDS, buildSummaryText, canRereadIssue, filterJobs, firstTierReason, isIncidentItem, formatDuration, issuesLastReadAt, latestFinishedJob, reviewFamilyOf, skillRefNotes, skillsUsedLine, startedFrom, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
 
 describe("reviewFamilyOf", () => {
   it("puts the six knowledge kinds in the memory family", () => {
@@ -264,5 +264,16 @@ describe("filterJobs", () => {
     expect(filterJobs(jobs, { status: "running" }).map((j) => j.id)).toEqual(["a", "c"]);
     expect(filterJobs(jobs, { type: "build", status: "running" }).map((j) => j.id)).toEqual(["a"]);
     expect(filterJobs(jobs, { type: "merge" })).toEqual([]);
+  });
+});
+
+describe("buildSummaryText", () => {
+  it("marks the builder's count of unmet criteria as its own report and leaves other summaries alone", () => {
+    expect(buildSummaryText('Built "X": 2 files changed on b, 3 checks passed, governing tier 1, 1 criterion reported as not met. Next: review.')).toBe(
+      'Built "X": 2 files changed on b, 3 checks passed, governing tier 1, 1 criterion the builder itself reported as not met (not the review\'s verdict). Next: review.',
+    );
+    expect(buildSummaryText('Built "X": 1 file changed on b, no checks configured, governing tier 1. Next: review.')).toBe(
+      'Built "X": 1 file changed on b, no checks configured, governing tier 1. Next: review.',
+    );
   });
 });
