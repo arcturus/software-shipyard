@@ -117,7 +117,7 @@ export function checkAutomation(automation: unknown): AutomationSettings {
     throw new ShipyardError("invalid", "The automation settings must be an object.");
   }
   const candidate = automation as Record<string, unknown>;
-  const known = [...AUTOMATION_SETTINGS, "watchDefaultBranch", "flakyRepeats"];
+  const known = [...AUTOMATION_SETTINGS, "watchDefaultBranch", "flakyRepeats", "watchIssuesForPeople"];
   for (const key of Object.keys(candidate)) {
     if (!known.includes(key)) {
       throw new ShipyardError("invalid", `Unknown automation setting "${key}". Use one of: ${known.join(", ")}.`);
@@ -128,6 +128,9 @@ export function checkAutomation(automation: unknown): AutomationSettings {
   const watch = candidate.watchDefaultBranch;
   if (watch !== undefined && typeof watch !== "boolean") throw new ShipyardError("invalid", "watchDefaultBranch must be true or false.");
   if (watch === true) result.watchDefaultBranch = true;
+  const forPeople = candidate.watchIssuesForPeople;
+  if (forPeople !== undefined && typeof forPeople !== "boolean") throw new ShipyardError("invalid", "watchIssuesForPeople must be true or false.");
+  if (forPeople === true) result.watchIssuesForPeople = true;
   const repeats = candidate.flakyRepeats;
   if (repeats !== undefined) {
     if (typeof repeats !== "number" || !Number.isInteger(repeats) || repeats < 1 || repeats > FLAKY_REPEATS_MAX) {

@@ -69,6 +69,14 @@ describe("the pull request description", () => {
     expect(body.indexOf("## Assumptions")).toBeLessThan(body.indexOf("## Files, by area"));
   });
 
+  it("closes the issue the CI watch opened for an improvement, but not for an incident", () => {
+    const issue = { repo: "acme/demo", number: 12, url: "https://github.com/acme/demo/issues/12" };
+    const flaky: WorkItem = { ...work, source: { type: "ci-watch", kind: "flaky", runs: [], pattern: "p", issue } };
+    const broken: WorkItem = { ...work, source: { type: "ci-watch", kind: "broken", runs: [], issue } };
+    expect(pullRequestBody(flaky, spec(), change, "acme/demo")).toContain("Closes #12");
+    expect(pullRequestBody(broken, spec(), change, "acme/demo")).not.toContain("Closes #12");
+  });
+
   it("has no Assumptions section when the spec has none", () => {
     expect(pullRequestBody(work, spec(), change, "acme/demo")).not.toContain("## Assumptions");
   });

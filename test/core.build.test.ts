@@ -9,10 +9,12 @@ import {
   TEXT_LIMITS,
   TooLongError,
   createCore,
+  isIncident,
   lengthCeiling,
   shutdownCore,
   tighten,
   type Actor,
+  type AutomationSettings,
   type ChangeHost,
   type ChangePayload,
   type CheckResult,
@@ -2472,17 +2474,17 @@ describe("watching the default branch after a merge", () => {
 
   const timeoutLog = (test: string) => `check (Node 26)\tRun the tests\t FAIL  ${test.replace(/:\d+$/, "")} > slow\nTestTimeoutError: Test timed out in 5000ms.\n ❯ ${test}:3`;
 
-  async function withWatch(watchDefaultBranch: boolean, flakyRepeats?: number): Promise<void> {
+  async function withWatch(watchDefaultBranch: boolean, flakyRepeats?: number, options: { host?: ChangeHost; automation?: AutomationSettings } = {}): Promise<void> {
     await shutdownCore(core);
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     clock = Date.UTC(2026, 11, 29, 19, 58);
     reader = new RunsReader();
-    core = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers, githubReader: reader, now: () => new Date(clock) });
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers, githubReader: reader, now: () => new Date(clock), ...(options.host ? { changeHost: options.host } : {}) });
     await core.updateProject(
       "ship",
       {
         repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" },
-        automation: { watchDefaultBranch, ...(flakyRepeats ? { flakyRepeats } : {}) },
+        automation: { watchDefaultBranch, ...(flakyRepeats ? { flakyRepeats } : {}), ...options.automation },
       },
       owner,
     );
@@ -2514,9 +2516,9 @@ describe("watching the default branch after a merge", () => {
   }
 
   /** A watch record of an earlier merge, written as the merge would, for the runs `reader` will report. */
-  function seedWatch(n: number): string {
+  function seedWatch(n: number, workItemId = `w-seed-${n}`): string {
     const commit = n.toString(16).padStart(40, "a");
-    const watch = { projectId: "ship", workItemId: `w-seed-${n}`, commit, mergedAt: new Date(clock - 60_000 + n).toISOString(), runs: [] };
+    const watch = { projectId: "ship", workItemId, commit, mergedAt: new Date(clock - 60_000 + n).toISOString(), runs: [] };
     write(yardPath, `projects/ship/ci-watch/${commit}.yaml`, stringifyYaml(watch));
     return commit;
   }
@@ -2642,6 +2644,213 @@ describe("watching the default branch after a merge", () => {
     expect(item!.intent).toContain("find why it is slow or unstable; raising a time limit or adding retries needs a stated reason");
     for (const url of urls.slice(0, 3)) expect(item!.intent).toContain(url);
     expect(item!.title).toBe("Find why CI fails intermittently: TestTimeoutError@5000ms");
+  });
+
+  describe("filing the watch's findings as GitHub issues", () => {
+    /** GitHub with issues: records each issue opened, each comment on one and each one closed. */
+    class IssueHost extends FakeHost {
+      issues: { repo: string; title: string; body: string; labels: string[] }[] = [];
+      issueComments: { repo: string; number: number; body: string }[] = [];
+      closed: string[] = [];
+      refuseIssue?: string;
+      async createIssue(repo: string, input: { title: string; body: string; labels?: string[] }) {
+        if (this.refuseIssue) throw new ShipyardError("conflict", this.refuseIssue);
+        this.issues.push({ repo, title: input.title, body: input.body, labels: input.labels ?? [] });
+        const number = 100 + this.issues.length;
+        return { number, url: `https://github.com/${repo}/issues/${number}` };
+      }
+      async commentOnIssue(repo: string, number: number, body: string) {
+        this.issueComments.push({ repo, number, body });
+      }
+      async closeIssue(repo: string, number: number) {
+        this.closed.push(`${repo}#${number}`);
+      }
+    }
+
+    const shapeOnArrival = { enabled: true, budgetUsd: 1 };
+    const watchItems = async () => (await core.listWorkItems("ship")).filter((item) => item.source.type === "ci-watch");
+    const shapeJobs = async () => (await core.listJobs({ projectId: "ship" })).filter((job) => job.type === "shape");
+    const brokenLog = ["22", "26"].map((node) => `check (Node ${node})\tRun\tAssertionError: expected 'bye' to be 'hello'\n ❯ test/greet.test.ts:3:5`).join("\n");
+
+    /** One likely-flaky run of the timeout pattern on a fresh seeded merge, read by one tick. */
+    async function flakyRun(n: number, test = `test/core.concurrency.test.ts:${440 + n}`): Promise<string> {
+      const url = reader.finish(String(n), seedWatch(n), [n % 2 ? "26" : "22"], timeoutLog(test));
+      await tick(async () => (await watches()).every((watch) => watch.finishedAt !== undefined));
+      return url;
+    }
+
+    it("a flaky pattern reaching flakyRepeats opens one ci-watch issue with the pattern, every run and the intent, linked on its work item, which is shaped", async () => {
+      const github = new IssueHost();
+      await withWatch(true, undefined, { host: github, automation: { shapeOnArrival } });
+      const urls: string[] = [];
+      for (let n = 1; n <= 3; n++) urls.push(await flakyRun(n));
+      expect(github.issues).toHaveLength(1);
+      const [issue] = github.issues;
+      expect(issue).toMatchObject({ repo: "acme/ship", title: "Find why CI fails intermittently: TestTimeoutError@5000ms", labels: ["ci-watch"] });
+      expect(issue!.body).toContain("TestTimeoutError@5000ms");
+      expect(issue!.body).toContain("Intent: find why it is slow or unstable; raising a time limit or adding retries needs a stated reason.");
+      for (const [i, url] of urls.entries()) expect(issue!.body).toContain(`- ${url} on ${seedWatch(i + 1).slice(0, 12)} (main)`);
+      const [item] = await watchItems();
+      expect(item!.source).toEqual({
+        type: "ci-watch",
+        kind: "flaky",
+        runs: urls,
+        pattern: "TestTimeoutError@5000ms",
+        issue: { repo: "acme/ship", number: 101, url: "https://github.com/acme/ship/issues/101" },
+      });
+      expect(issue!.body).toContain(`work item \`${item!.id}\``);
+      expect((await activity("issue.created"))[0]).toMatchObject({ subject: "acme/ship#101", ref: { type: "work", id: item!.id } });
+      await settle();
+      expect((await shapeJobs()).map((job) => job.params?.workItemId)).toEqual([item!.id]);
+
+      // The issue is the work item's: no second item for it.
+      await expectCode(
+        core.createWorkItem("ship", { title: "Again", intent: "", source: { type: "github-issue", repo: "acme/ship", number: 101, url: "https://github.com/acme/ship/issues/101", labels: ["ci-watch"] } }, owner),
+        "conflict",
+      );
+    });
+
+    it("further flaky runs while the item is open add one comment to its issue once there are enough, and create nothing new", async () => {
+      const github = new IssueHost();
+      await withWatch(true, undefined, { host: github });
+      const urls: string[] = [];
+      for (let n = 1; n <= 5; n++) urls.push(await flakyRun(n));
+      expect(github.issueComments).toEqual([]);
+      urls.push(await flakyRun(6));
+      expect(github.issues).toHaveLength(1);
+      expect(await watchItems()).toHaveLength(1);
+      expect(github.issueComments).toHaveLength(1);
+      expect(github.issueComments[0]).toMatchObject({ repo: "acme/ship", number: 101 });
+      expect(github.issueComments[0]!.body).toContain("3 more CI runs failed with TestTimeoutError@5000ms");
+      for (const url of urls.slice(3)) expect(github.issueComments[0]!.body).toContain(url);
+      const [item] = await watchItems();
+      expect(item!.source.type === "ci-watch" && item!.source.runs).toEqual(urls);
+      await flakyRun(7);
+      expect(github.issueComments).toHaveLength(1);
+    });
+
+    it("a broken run opens one incident and ci-watch issue naming the merged work item and commit; a later red run of that commit comments on it", async () => {
+      const github = new IssueHost();
+      await withWatch(true, undefined, { host: github });
+      const mergedItem = await core.createWorkItem("ship", { title: "Add a greeting", intent: "Say hello" }, owner);
+      const commit = seedWatch(1, mergedItem.id);
+      const url = reader.finish("1", commit, ["22", "26"], brokenLog);
+      // A second run of the commit is still going, so the watch stays open for it.
+      reader.finish("2", commit, ["22", "26"], brokenLog);
+      reader.runs = reader.runs.map((run) => (run.id === "2" ? { ...run, status: "in_progress", conclusion: "" } : run));
+      await tick(async () => (await watches())[0]!.runs.length === 1);
+      expect(github.issues).toHaveLength(1);
+      const [issue] = github.issues;
+      expect(issue!.labels).toEqual(["ci-watch", "incident"]);
+      expect(issue!.title).toBe(`Default branch broken after merging ${mergedItem.id} (${commit.slice(0, 12)})`);
+      expect(issue!.body).toContain(`merged work item ${mergedItem.id} ("Add a greeting") as \`${commit.slice(0, 12)}\``);
+      expect(issue!.body).toContain(url);
+      const incidentId = (await watches())[0]!.incidentWorkItemId!;
+      const incident = (await core.getWorkItem("ship", incidentId)).item;
+      expect(isIncident(incident)).toBe(true);
+      expect(incident.source).toMatchObject({ type: "ci-watch", kind: "broken", runs: [url], issue: { repo: "acme/ship", number: 101 } });
+
+      // The later red run of the reported commit: one comment, nothing new.
+      const again = reader.finish("2", commit, ["22", "26"], brokenLog);
+      await tick(async () => (await watches())[0]!.finishedAt !== undefined);
+      expect(github.issueComments).toHaveLength(1);
+      expect(github.issueComments[0]).toMatchObject({ repo: "acme/ship", number: 101 });
+      expect(github.issueComments[0]!.body).toContain(again);
+      expect(github.issues).toHaveLength(1);
+      expect(await watchItems()).toHaveLength(1);
+
+      // Incident review starts as today, and its end closes the linked issue.
+      await core.startIncidentReview("ship", incident.id, owner);
+      expect((await core.getWorkItem("ship", incident.id)).item.status).toBe("incident-review");
+      await core.skipIncidentReview("ship", incident.id, { reason: "Seen" }, owner);
+      expect(github.closed).toEqual(["acme/ship#101"]);
+    });
+
+    it("with watchIssuesForPeople on, a flaky issue also carries the excluded labels and is not shaped; a broken-branch issue never does", async () => {
+      const github = new IssueHost();
+      await withWatch(true, 1, { host: github, automation: { shapeOnArrival, watchIssuesForPeople: true } });
+      expect((await core.getProject("ship")).automation?.watchIssuesForPeople).toBe(true);
+      const mergedItem = await core.createWorkItem("ship", { title: "Add a greeting", intent: "Say hello" }, owner);
+      await settle();
+      reader.finish("9", seedWatch(9, mergedItem.id), ["22", "26"], brokenLog);
+      await tick(async () => github.issues.length === 1);
+      expect(github.issues[0]!.labels).toEqual(["ci-watch", "incident"]);
+
+      await flakyRun(1);
+      expect(github.issues[1]!.labels).toEqual(["ci-watch", "human-needed"]);
+      await settle();
+      const flaky = (await watchItems()).find((item) => item.source.type === "ci-watch" && item.source.kind === "flaky")!;
+      expect((await shapeJobs()).filter((job) => job.params?.workItemId === flaky.id)).toEqual([]);
+
+      // Off is stored as no value; anything but a boolean is refused.
+      await core.updateProject("ship", { automation: { watchDefaultBranch: true, watchIssuesForPeople: false } }, owner);
+      expect((await core.getProject("ship")).automation?.watchIssuesForPeople).toBeUndefined();
+      await expectCode(core.updateProject("ship", { automation: { watchIssuesForPeople: "yes" as unknown as boolean } }, owner), "invalid");
+    });
+
+    it("without a write host, in observe mode, or when opening the issue fails, the work item is created as today and ci-watch.no-issue says why", async () => {
+      const reasons: string[] = [];
+      const check = async (setup: () => Promise<void>, reason: string) => {
+        await setup();
+        await flakyRun(1);
+        const [item] = await watchItems();
+        expect(item, reason).toMatchObject({ status: "new", source: { type: "ci-watch", kind: "flaky" } });
+        expect(item!.source.type === "ci-watch" && item!.source.issue).toBeUndefined();
+        const [line] = await activity("ci-watch.no-issue");
+        expect(line).toMatchObject({ subject: item!.id, ref: { type: "work", id: item!.id } });
+        reasons.push(line!.detail!);
+        await shutdownCore(core);
+        fs.rmSync(path.join(yardPath, "projects", "ship", "work"), { recursive: true, force: true });
+        fs.rmSync(path.join(yardPath, "projects", "ship", "ci-watch"), { recursive: true, force: true });
+      };
+      await check(() => withWatch(true, 1), "no write host");
+      await check(async () => {
+        await withWatch(true, 1, { host: new IssueHost() });
+        await core.updateProject("ship", { mode: { storage: "overlay", access: "observe" } }, owner);
+      }, "observe mode");
+      const failing = new IssueHost();
+      failing.refuseIssue = "HTTP 403: Resource not accessible";
+      await check(async () => {
+        await withWatch(true, 1, { host: failing });
+        await core.updateProject("ship", { mode: { storage: "overlay", access: "act" } }, owner);
+      }, "createIssue fails");
+      expect(failing.issues).toEqual([]);
+      expect(reasons[0]).toContain("SHIPYARD_GITHUB_WRITE is off");
+      expect(reasons[1]).toContain("observe mode");
+      expect(reasons[2]).toContain("HTTP 403: Resource not accessible");
+    });
+
+    it("with no GitHub remote, the work item is created as today and ci-watch.no-issue says why", async () => {
+      // The watch reads runs only with a GitHub remote: the remote is removed after the read, as a project edit before the lock would.
+      const github = new IssueHost();
+      await withWatch(true, 1, { host: github });
+      reader.finish("1", seedWatch(1), ["26"], timeoutLog("test/core.concurrency.test.ts:441"));
+      const listRuns = reader.listRuns.bind(reader);
+      reader.listRuns = async (repo, input) => {
+        const listed = await listRuns(repo, input);
+        const file = path.join(yardPath, "projects", "ship", "project.yaml");
+        const project = parseYaml(fs.readFileSync(file, "utf8")) as { repo: Record<string, unknown> };
+        delete project.repo.remote;
+        fs.writeFileSync(file, stringifyYaml(project));
+        return listed;
+      };
+      await tick(async () => (await activity("ci-watch.no-issue")).length > 0);
+      expect((await activity("ci-watch.no-issue"))[0]!.detail).toContain("the project's repo.remote is not a GitHub repository");
+      expect(github.issues).toEqual([]);
+      expect(await watchItems()).toHaveLength(1);
+    });
+
+    it("hides a project secret from the issue's title, body and comments", async () => {
+      const github = new IssueHost();
+      await withWatch(true, 1, { host: github });
+      await core.updateProject("ship", { sandbox: { enabled: true, allowedDomains: [] } }, owner);
+      await core.setSecret("ship", { name: "CI_TOKEN", value: "s3cr3t-token-value" }, owner);
+      await flakyRun(1, "test/s3cr3t-token-value.test.ts:12");
+      await flakyRun(2, "test/s3cr3t-token-value.test.ts:12");
+      expect(github.issues).toHaveLength(1);
+      expect(github.issueComments).toHaveLength(1);
+      expect(JSON.stringify([github.issues, github.issueComments])).not.toContain("s3cr3t-token-value");
+    });
   });
 });
 

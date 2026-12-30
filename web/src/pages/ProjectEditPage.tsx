@@ -189,6 +189,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
   const [autoLearn, setAutoLearn] = useState(project.automation?.learnAfterMerge?.enabled ?? false);
   const [autoLearnBudget, setAutoLearnBudget] = useState(budgetText(project.automation?.learnAfterMerge?.budgetUsd));
   const [watchBranch, setWatchBranch] = useState(project.automation?.watchDefaultBranch ?? false);
+  const [watchIssuesForPeople, setWatchIssuesForPeople] = useState(project.automation?.watchIssuesForPeople ?? false);
   const [flakyRepeatsText, setFlakyRepeatsText] = useState(String(project.automation?.flakyRepeats ?? FLAKY_REPEATS_DEFAULT));
   const [watchScheduleOn, setWatchScheduleOn] = useState(project.schedule?.watch?.enabled ?? false);
   const [watchScheduleMinutes, setWatchScheduleMinutes] = useState(String(project.schedule?.watch?.everyMinutes ?? WATCH_SCHEDULE_DEFAULT_MINUTES));
@@ -261,6 +262,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     Number.isInteger(flakyRepeats) && flakyRepeats >= 1 && flakyRepeats <= FLAKY_REPEATS_MAX ? undefined : `Give a whole number from 1 to ${FLAKY_REPEATS_MAX}.`;
   const watchChanged =
     watchBranch !== (project.automation?.watchDefaultBranch ?? false) ||
+    watchIssuesForPeople !== (project.automation?.watchIssuesForPeople ?? false) ||
     (flakyRepeatsError === undefined && flakyRepeats !== (project.automation?.flakyRepeats ?? FLAKY_REPEATS_DEFAULT));
   const level = levelOf(nextAutomation);
   /** Fills the switches from a level, keeping a budget already given; nothing is saved until Save. */
@@ -412,7 +414,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     // Sent only when changed, so saving other fields never rewrites the commands.
     if (buildChanged) input.build = { setup: setupCommands, checks: checkCommands };
     if (automationChanged || watchChanged) {
-      input.automation = { ...nextAutomation, watchDefaultBranch: watchBranch, ...(flakyRepeatsError ? {} : { flakyRepeats }) };
+      input.automation = { ...nextAutomation, watchDefaultBranch: watchBranch, watchIssuesForPeople, ...(flakyRepeatsError ? {} : { flakyRepeats }) };
     }
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
     // Each setting sent replaces the stored one; one not sent is kept.
@@ -1066,7 +1068,9 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
                 until they finish, and records each red run in the activity with its class (likely flaky, likely broken
                 by a change, or unknown), its evidence and its address. A change that broke the branch gets an incident
                 work item; a flaky failure that repeats gets a hotspot in the <code>run</code> area and an improvement
-                work item. It only reads GitHub, starts no job and needs no budget. Needs a GitHub remote.
+                work item. In act mode, each of those work items also gets a GitHub issue labelled <code>ci-watch</code>{" "}
+                (and <code>incident</code> for a broken branch), and a repeat adds a comment to it. It starts no job and
+                needs no budget. Needs a GitHub remote.
               </>
             }
             my="sm"
@@ -1085,6 +1089,21 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
               maw={260}
             />
           ) : null}
+          {watchBranch ? (
+            <Checkbox
+              checked={watchIssuesForPeople}
+              onChange={(e) => setWatchIssuesForPeople(e.currentTarget.checked)}
+              label={<strong>Leave the watch's flaky-pattern issues to people</strong>}
+              description={
+                <>
+                  The GitHub issue the watch opens for a repeating flaky failure also gets the project's excluded
+                  labels (default <code>human-needed</code>), so it is not shaped on arrival. Issues for a broken
+                  default branch never get them.
+                </>
+              }
+              my="sm"
+            />
+          ) : null}
           <Checkbox
             checked={watchScheduleOn}
             disabled={!watchBranch}
@@ -1095,8 +1114,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
                 Also reads the default branch's CI runs at the interval you set, so a red run between the shipyard's
                 merges (a merge made by hand on GitHub, or a run started again) is noticed and recorded the same way. A
                 run already recorded is not recorded again. A turn is skipped while a work item or hotspot the watch
-                proposed still waits for you (the activity log says so). It only reads GitHub, starts no job and needs
-                no budget.{watchBranch ? null : <> Needs "Watch the default branch after a merge" on.</>}
+                proposed still waits for you (the activity log says so). It starts no job and needs no budget.{watchBranch ? null : <> Needs "Watch the default branch after a merge" on.</>}
               </>
             }
             my="sm"

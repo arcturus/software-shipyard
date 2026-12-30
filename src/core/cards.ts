@@ -4,6 +4,7 @@
  */
 import {
   isIncident,
+  linkedIssue,
   proofByCriterion,
   changeTier,
   specAssumptions,
@@ -152,8 +153,9 @@ export function pullRequestBody(
   const lines: string[] = [];
   lines.push(`Opened by the Software Shipyard for work item \`${work.id}\`.`);
   // An incident's issue stays open until its review is accepted or skipped.
-  if (work.source.type === "github-issue" && work.source.repo.toLowerCase() === repo.toLowerCase() && !isIncident(work)) {
-    lines.push("", `Closes #${work.source.number}`);
+  const issue = linkedIssue(work);
+  if (issue && issue.repo.toLowerCase() === repo.toLowerCase() && !isIncident(work)) {
+    lines.push("", `Closes #${issue.number}`);
   }
   // The card first; the agent's full account stays in the shipyard, behind the link.
   if (change.card) lines.push("", cardMarkdown(change.card));
