@@ -530,6 +530,35 @@ export function totalSpentUsd(jobs: readonly ListedJob[], chat: readonly ChatTur
   return Math.round(costs.reduce((sum, usd) => sum + usd, 0) * 1e6) / 1e6;
 }
 
+/** One conversation of a project's chat, as the panel lists it. */
+export interface Conversation {
+  id: string;
+  /** The first message, shortened to one line. */
+  title: string;
+  /** When its newest turn was sent or ended. */
+  lastUsedAt: string;
+  /** Its turns, oldest first. */
+  turns: ChatTurn[];
+}
+
+/** Groups the chat's turns (oldest first, as listed) by conversation, newest used first. */
+export function conversationsOf(turns: readonly ChatTurn[], max = 60): Conversation[] {
+  const byId = new Map<string, Conversation>();
+  for (const turn of turns) {
+    const id = turn.conversationId ?? turn.id;
+    const used = turn.finishedAt && turn.finishedAt > turn.createdAt ? turn.finishedAt : turn.createdAt;
+    const conversation = byId.get(id);
+    if (conversation) {
+      conversation.turns.push(turn);
+      if (used > conversation.lastUsedAt) conversation.lastUsedAt = used;
+    } else {
+      const line = turn.message.replace(/\s+/g, " ").trim();
+      byId.set(id, { id, title: line.length > max ? `${line.slice(0, max - 1).trimEnd()}…` : line || "(no message)", lastUsedAt: used, turns: [turn] });
+    }
+  }
+  return [...byId.values()].sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt));
+}
+
 /**
  * One line on the skills some jobs' agents loaded, as a union of their names. Undefined when none
  * was offered; "not recorded" when a job was recorded before loading was kept and none shows as loaded.

@@ -136,10 +136,11 @@ async function send(method: string, path: string, body?: unknown): Promise<Respo
 }
 
 /**
- * Sends one chat message and reads the turn's server-sent events until it is done. A refusal (such as
- * a turn already running) throws before any event. If the stream breaks, the turn goes on on the server.
+ * Sends one chat message, to `conversationId` or else a new conversation, and reads the turn's
+ * server-sent events until it is done. A refusal (such as a turn already running) throws before any
+ * event. If the stream breaks, the turn goes on on the server.
  */
-async function streamChat(projectId: string, input: { message: string }, onEvent: (event: ChatEvent) => void): Promise<void> {
+async function streamChat(projectId: string, input: { message: string; conversationId?: string }, onEvent: (event: ChatEvent) => void): Promise<void> {
   const response = await send("POST", `/api/projects/${enc(projectId)}/chat`, input);
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";

@@ -442,7 +442,7 @@ export class Core implements ShipyardCore {
   private readonly unrecorded = new Set<string>();
   /** Each scheduled job's run, from `schedule` until it has ended. `shutdown` waits for them. */
   private readonly running = new Set<Promise<void>>();
-  /** The running chat turn of each project, by project id: one at a time, as each continues the same session. */
+  /** The running chat turn of each project, by project id: one at a time per project, whatever its conversation. */
   private readonly chats = new Map<string, { turn: ChatTurn; controller: AbortController; ended: Promise<ChatTurn> }>();
   private readonly changeHost: ChangeHost | undefined;
   private readonly publicUrl: string | undefined;
@@ -6483,7 +6483,7 @@ export class Core implements ShipyardCore {
 
   // ------------------------------------------------------------------- chat
 
-  async sendChat(projectId: string, message: string, actor: Actor, onEvent?: (event: ChatEvent) => void): Promise<ChatTurn> {
+  async sendChat(projectId: string, message: string, actor: Actor, onEvent?: (event: ChatEvent) => void, conversationId?: string): Promise<ChatTurn> {
     ownerOnly(actor, "chat with a project's agent");
     const project = this.loadProject(projectId);
     if (!isText(message)) throw new ShipyardError("invalid", "Write a message.");
@@ -6495,11 +6495,17 @@ export class Core implements ShipyardCore {
       if (this.chats.has(project.id)) throw new ShipyardError("conflict", "The agent is still answering the last message. Wait for the reply, or cancel it.");
     };
     busy();
-    // Continues the newest session any earlier turn or chat job was kept in.
-    const resume = (await this.listChat(project.id)).findLast((turn) => turn.sessionId)?.sessionId;
+    // A new conversation starts a new session; an earlier one continues the newest session among its turns.
+    let resume: string | undefined;
+    if (conversationId !== undefined) {
+      const earlier = (await this.listChat(project.id)).filter((turn) => turn.conversationId === conversationId);
+      if (earlier.length === 0) throw new ShipyardError("not_found", `No conversation "${conversationId}" in this project's chat.`);
+      resume = earlier.findLast((turn) => turn.sessionId)?.sessionId;
+    }
     busy(); // again: another message may have started a turn while the history was read
     const taken = new Set(this.storedTurns(project.id).map((turn) => turn.id));
-    const turn: ChatTurn = { id: this.newId("chat", (id) => taken.has(id)), projectId: project.id, message: message.trim(), status: "running", spentUsd: 0, createdAt: this.iso() };
+    const id = this.newId("chat", (id) => taken.has(id));
+    const turn: ChatTurn = { id, projectId: project.id, conversationId: conversationId ?? id, message: message.trim(), status: "running", spentUsd: 0, createdAt: this.iso() };
     this.saveTurn(turn);
     const controller = new AbortController();
     const emit = (event: ChatEvent) => {
@@ -6537,7 +6543,10 @@ export class Core implements ShipyardCore {
     // Turns come in the order their first line was written, which cannot tie; their ids end in random letters.
     const turns = this.storedTurns(project.id).map((turn) => (turn.id === running?.id ? { ...running } : turn));
     // A stable sort: a tie keeps old jobs first and turns in file order.
-    return [...fromJobs, ...turns].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const all = [...fromJobs, ...turns].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    // Turns and chat jobs from before conversations are one conversation, named after the oldest turn. Nothing is rewritten.
+    const first = all[0]?.id;
+    return all.map((turn) => (turn.conversationId || !first ? turn : { ...turn, conversationId: first }));
   }
 
   async cancelChat(projectId: string, actor: Actor): Promise<ChatTurn> {

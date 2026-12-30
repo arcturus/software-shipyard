@@ -20,7 +20,7 @@ import { GettingStarted, MapCostNotes, MAP_PASS_DEFAULT_BUDGET, PolicyChainNotes
 import { levelOf } from "../lib/automation";
 import { gettingStartedSteps, hasNoCode } from "../lib/getting-started";
 import { MetricsPanel } from "../components/metrics";
-import { ProjectChat } from "../components/chat";
+import { CHAT_TURN_ENDED_EVENT } from "../components/chat";
 import { WorkTable } from "../components/work";
 import {
   DEFAULT_EXCLUDE_LABELS,
@@ -53,6 +53,15 @@ export function ProjectPage() {
   });
   const memory = useAsync(() => api.listMemory(projectId), [projectId]);
   const chat = useAsync(() => api.listChat(projectId), [projectId]);
+  // A turn of the chat may have created work items or issues, and adds to what was spent.
+  const reloadChat = chat.reload;
+  useEffect(() => {
+    const onTurnEnded = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === projectId) void reloadChat();
+    };
+    window.addEventListener(CHAT_TURN_ENDED_EVENT, onTurnEnded);
+    return () => window.removeEventListener(CHAT_TURN_ENDED_EVENT, onTurnEnded);
+  }, [projectId, reloadChat]);
   const work = useAsync(() => api.listWork(projectId), [projectId]);
   const activity = useAsync(() => api.listActivity({ projectId, limit: 10 }), [projectId]);
   // When the issues were last read, also by scheduled runs that left no job record.
@@ -424,7 +433,6 @@ export function ProjectPage() {
       </Tabs.Panel>
       </Tabs>
 
-      <ProjectChat key={project.id} project={project} onTurnEnded={() => void chat.reload()} />
     </div>
   );
 }

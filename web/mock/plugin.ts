@@ -287,6 +287,25 @@ function createApi(state: MockState, options: { now?: string; signedIn?: boolean
 
   /** The chat's turns, which are not jobs. The history also lists the chat jobs from before turns. */
   const chatTurns: ChatTurn[] = [];
+  /** The project's chat, oldest first, each turn with its conversation, as `listChat` gives it. */
+  function listChat(projectId: string): ChatTurn[] {
+    const fromJobs: ChatTurn[] = state.jobs
+      .filter((j) => j.projectId === projectId && j.type === "chat")
+      .map((j) => ({
+        id: j.id,
+        projectId: j.projectId,
+        message: String(j.params?.message ?? ""),
+        ...(j.chat ? { reply: j.chat.reply, sessionId: j.chat.sessionId } : {}),
+        status: j.status,
+        spentUsd: j.spentUsd,
+        ...(j.error ? { error: j.error } : {}),
+        createdAt: j.createdAt,
+      }));
+    const all = [...fromJobs, ...chatTurns.filter((t) => t.projectId === projectId)].sort((x, y) => x.createdAt.localeCompare(y.createdAt));
+    // Old chat jobs, without a conversation, are the first one.
+    return all.map((t) => (t.conversationId ? t : { ...t, conversationId: all[0]!.id }));
+  }
+
   /**
    * A turn: it reads two files, writes a canned reply a few words at a time, then ends. It goes on
    * when the page is closed; only cancel stops it.
@@ -1715,30 +1734,21 @@ function createApi(state: MockState, options: { now?: string; signedIn?: boolean
     if (a === "projects" && b && c === "chat" && !d) {
       project(b);
       if (method === "POST") {
-        const input = (body ?? {}) as { message?: unknown; budgetUsd?: unknown };
+        const input = (body ?? {}) as { message?: unknown; budgetUsd?: unknown; conversationId?: unknown };
         if (typeof input.message !== "string" || !input.message.trim()) throw new HttpError(400, "invalid", "Write a message.");
         if (input.budgetUsd !== undefined) throw new HttpError(400, "invalid", "A chat turn takes no budget.");
         if (chatTurns.some((t) => t.projectId === b && t.status === "running")) {
           throw new HttpError(409, "conflict", "The agent is still answering the last message. Wait for the reply, or cancel it.");
         }
-        const turn: ChatTurn = { id: `chat-mock-${rand()}`, projectId: b, message: input.message.trim(), status: "running", spentUsd: 0, createdAt: now() };
+        if (input.conversationId !== undefined && (typeof input.conversationId !== "string" || !listChat(b).some((t) => t.conversationId === input.conversationId))) {
+          throw new HttpError(404, "not_found", `No conversation "${String(input.conversationId)}" in this project's chat.`);
+        }
+        const id = `chat-mock-${rand()}`;
+        const turn: ChatTurn = { id, projectId: b, conversationId: (input.conversationId as string | undefined) ?? id, message: input.message.trim(), status: "running", spentUsd: 0, createdAt: now() };
         chatTurns.push(turn);
         return [200, simulateChat(turn)];
       }
-      const fromJobs: ChatTurn[] = state.jobs
-        .filter((j) => j.projectId === b && j.type === "chat")
-        .map((j) => ({
-          id: j.id,
-          projectId: j.projectId,
-          message: String(j.params?.message ?? ""),
-          ...(j.chat ? { reply: j.chat.reply, sessionId: j.chat.sessionId } : {}),
-          status: j.status,
-          spentUsd: j.spentUsd,
-          ...(j.error ? { error: j.error } : {}),
-          createdAt: j.createdAt,
-        }));
-      const turns = [...fromJobs, ...chatTurns.filter((t) => t.projectId === b)].sort((x, y) => x.createdAt.localeCompare(y.createdAt));
-      return [200, { turns }];
+      return [200, { turns: listChat(b) }];
     }
 
     if (a === "projects" && b && c === "jobs" && !d && method === "POST") {

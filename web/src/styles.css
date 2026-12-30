@@ -1420,12 +1420,24 @@ details summary:hover {
   height: 1.1rem;
 }
 
-/* The project's chat, fixed at the bottom right of the project page. */
+/* The project's chat, fixed at the bottom right of every project page. */
 .chat-toggle {
   position: fixed;
   right: 1.5rem;
   bottom: 1.5rem;
   z-index: 200;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.2);
+}
+/* A turn is running: a dot on the bubble. */
+.chat-dot {
+  position: absolute;
+  top: 0.25rem;
+  right: 0.25rem;
+  width: 0.75rem;
+  height: 0.75rem;
+  border-radius: 50%;
+  background: var(--warn);
+  border: 2px solid var(--surface);
 }
 .chat-panel {
   position: fixed;
@@ -1443,9 +1455,40 @@ details summary:hover {
   border-radius: var(--r-lg);
   box-shadow: 0 12px 32px rgb(0 0 0 / 0.18);
 }
+.chat-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
 .chat-head {
   font-size: 1rem;
   margin: 0;
+}
+.chat-past-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  cursor: pointer;
+}
+.chat-past-item:hover,
+.chat-past-item[aria-current="true"] {
+  background: var(--accent-soft);
+}
+.chat-past-item .muted {
+  font-size: 0.8rem;
+}
+.chat-past-title {
+  overflow-wrap: anywhere;
 }
 .chat-history {
   list-style: none;
@@ -1473,11 +1516,6 @@ details summary:hover {
 .chat-turn {
   display: flex;
   flex-direction: column;
-}
-.chat-cost,
-.chat-total {
-  margin: 0.25rem 0 0;
-  font-size: 0.8rem;
 }
 .chat-form {
   display: flex;
