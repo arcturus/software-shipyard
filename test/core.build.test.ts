@@ -2575,6 +2575,226 @@ describe("watching the default branch after a merge", () => {
   });
 });
 
+describe("red runs of the shipyard's own pull requests in the CI watch", () => {
+  const RUN_ID = "52660713262";
+  const RUN_URL = `https://github.com/acme/ship/actions/runs/${RUN_ID}`;
+  const red: GithubCheck = { name: "check (Node 26)", state: "failed", url: `${RUN_URL}/job/1` };
+  const green: GithubCheck = { name: "check (Node 26)", state: "passed", url: `${RUN_URL}/job/1` };
+  const timeout = (node: string, test: string) => `check (Node ${node})\tRun the tests\t FAIL  ${test.replace(/:\d+$/, "")} > slow\ncheck (Node ${node})\tRun the tests\tTestTimeoutError: Test timed out in 5000ms.\n ❯ ${test}:3`;
+
+  /** GitHub with checks on the pull request, read as the merge gate does. */
+  class ChecksHost extends FakeHost {
+    checks: (head: string) => GithubCheck[] = () => [];
+    log: string | undefined;
+    async getChecks(pr: PullRequestRef) {
+      const head = this.remote.get(this.prs.get(pr.number)!.head)!;
+      return { headCommit: head, checks: structuredClone(this.checks(head)) };
+    }
+    async failedLog() {
+      return this.log;
+    }
+  }
+
+  /** GitHub's CI runs, as the core reads them: `reads` lists every call. */
+  class Runs implements GithubReader {
+    runs: GithubRun[] = [];
+    details = new Map<string, GithubRunDetail>();
+    reads: string[] = [];
+    async listRuns(_repo: string, input: { branch?: string }) {
+      this.reads.push(`list ${input.branch}`);
+      return structuredClone(this.runs);
+    }
+    async getRun(_repo: string, runId: string) {
+      this.reads.push(`get ${runId}`);
+      return structuredClone(this.details.get(runId)!);
+    }
+    async listPullRequests(): Promise<never> {
+      throw new Error("not read");
+    }
+    async getPullRequest(): Promise<never> {
+      throw new Error("not read");
+    }
+    async listIssues(): Promise<never> {
+      throw new Error("not read");
+    }
+    async listCommits(): Promise<never> {
+      throw new Error("not read");
+    }
+    /** A finished run of the Node 22 and 26 matrix on `branch`; `failed` names the jobs that failed. */
+    finish(id: string, branch: string, commit: string, failed: ("22" | "26")[], log = ""): void {
+      const url = `https://github.com/acme/ship/actions/runs/${id}`;
+      const run: GithubRun = { id, workflow: "CI", title: "CI", branch, event: "pull_request", status: "completed", conclusion: failed.length ? "failure" : "success", commit, createdAt: "2026-12-30T10:00:00.000Z", url };
+      this.runs = [...this.runs.filter((entry) => entry.id !== id), run];
+      const jobs = (["22", "26"] as const).map((node) => ({ name: `check (Node ${node})`, status: "completed", conclusion: failed.includes(node) ? "failure" : "success", startedAt: run.createdAt, completedAt: run.createdAt, url: `${url}/job/${node}`, steps: [] }));
+      this.details.set(id, { ...run, jobs, ...(failed.length ? { failedLog: log } : {}) });
+    }
+  }
+
+  let gh: ChecksHost;
+  let runs: Runs;
+
+  async function withPrWatch(): Promise<void> {
+    await shutdownCore(core);
+    gh = new ChecksHost();
+    gh.remote.set("main", git(["rev-parse", "main"]));
+    host = gh;
+    runs = new Runs();
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers, changeHost: gh, githubReader: runs, now: () => new Date(Date.UTC(2026, 11, 30, 12)) });
+    await core.updateProject("ship", { repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" }, automation: { watchDefaultBranch: true } }, owner);
+  }
+
+  afterEach(async () => {
+    await shutdownCore(core);
+  });
+
+  /** The pull request's first head is red with run `RUN_ID`, as `failed` says; later heads are green. */
+  function redOnFirstHead(workItemId: string, failed: ("22" | "26")[], log: string): void {
+    let first: string | undefined;
+    gh.checks = (head) => {
+      first ??= head;
+      if (head !== first) return [green];
+      if (!runs.details.has(RUN_ID)) runs.finish(RUN_ID, `shipyard/${workItemId}`, head, failed, log);
+      return [red];
+    };
+  }
+
+  const watches = () => core.listCiWatches("ship");
+  const activity = async (action: string) => (await core.listActivity({ projectId: "ship", limit: 500 })).filter((entry) => entry.action === action);
+
+  it("records a PR run with one matrix job timed out and one passed as likely flaky, with source pr, its number and work item", async () => {
+    await withPrWatch();
+    const workItemId = await readyWork(["docs"]);
+    redOnFirstHead(workItemId, ["26"], timeout("26", "test/core.concurrency.test.ts:442"));
+    await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(await status(workItemId)).toBe("done");
+    // The merge's own after-merge record has no runs yet.
+    const stored = (await watches()).filter((watch) => watch.pr !== undefined);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ projectId: "ship", pr: 1, runs: [{ id: RUN_ID, url: RUN_URL, class: "flaky", failedJobs: ["check (Node 26)"], signature: { key: "TestTimeoutError@5000ms" }, source: { type: "pr", pr: 1, workItemId } }] });
+    expect(stored[0]!.workItemId).toBeUndefined();
+    expect(stored[0]!.finishedAt).toBeDefined();
+    expect(stored[0]!.runs[0]!.evidence[0]).toBe("only 1 of 2 jobs failed (check (Node 26)); passed: check (Node 22)");
+    const [line] = await activity("ci-watch.red");
+    expect(line).toMatchObject({ subject: workItemId, ref: { type: "work", id: workItemId } });
+    expect(line!.detail).toContain(`likely flaky (TestTimeoutError@5000ms): ${RUN_URL} on ${stored[0]!.commit.slice(0, 12)} (pr #1, work item ${workItemId})`);
+    // Its own branch is read once, never the default branch.
+    expect(runs.reads).toEqual([`list shipyard/${workItemId}`, `get ${RUN_ID}`]);
+  });
+
+  it("stores nothing for a PR run where every job timed out and no other run of its head commit passed", async () => {
+    await withPrWatch();
+    const workItemId = await readyWork(["docs"]);
+    const log = [timeout("22", "test/core.hang.test.ts:40"), timeout("26", "test/core.hang.test.ts:40")].join("\n");
+    redOnFirstHead(workItemId, ["22", "26"], log);
+    await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(runs.reads).toEqual([`list shipyard/${workItemId}`, `get ${RUN_ID}`]);
+    expect((await watches()).flatMap((watch) => watch.runs)).toEqual([]);
+    expect(await activity("ci-watch.red")).toEqual([]);
+    expect((await core.listWorkItems("ship")).filter((item) => item.source.type === "ci-watch")).toEqual([]);
+  });
+
+  it("counts a PR run whose head commit passed in another run, even with every job failed", async () => {
+    await withPrWatch();
+    const workItemId = await readyWork(["docs"]);
+    const log = [timeout("22", "test/core.hang.test.ts:40"), timeout("26", "test/core.hang.test.ts:40")].join("\n");
+    redOnFirstHead(workItemId, ["22", "26"], log);
+    const checks = gh.checks;
+    gh.checks = (head) => {
+      const read = checks(head);
+      if (!runs.runs.some((run) => run.id === "2")) runs.finish("2", `shipyard/${workItemId}`, head, []);
+      return read;
+    };
+    await build(workItemId, { "docs/readme.md": "# Better\n" });
+    const [run] = (await watches()).flatMap((watch) => watch.runs);
+    expect(run).toMatchObject({ id: RUN_ID, class: "flaky", source: { type: "pr", pr: 1, workItemId } });
+    expect(run!.evidence[0]).toBe("the same commit passed in another run: https://github.com/acme/ship/actions/runs/2");
+  });
+
+  it("reads the same PR run once when its failed check is read again, and stores it once", async () => {
+    await withPrWatch();
+    // Always red with the same run: read at every round until the change escalates.
+    gh.checks = (head) => {
+      if (!runs.details.has(RUN_ID)) runs.finish(RUN_ID, `shipyard/${workItemId}`, head, ["26"], timeout("26", "test/core.concurrency.test.ts:442"));
+      return [red];
+    };
+    reviewOf = (round) => (round === 1 ? fail : pass);
+    const workItemId = await readyWork(["docs"]);
+    const { change } = await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(change!.escalated).toBeDefined();
+    expect(runs.reads.filter((read) => read === `get ${RUN_ID}`)).toHaveLength(1);
+    expect((await watches()).flatMap((watch) => watch.runs).map((run) => run.id)).toEqual([RUN_ID]);
+    expect(await activity("ci-watch.red")).toHaveLength(1);
+  });
+
+  it("a pattern reaching flakyRepeats through main and PR runs gives one hotspot in the run area and one improvement item, naming each run's source", async () => {
+    await withPrWatch();
+    await area("run", ["src/run"], 2);
+    const signature = { key: "TestTimeoutError@5000ms", errorType: "TestTimeoutError", limitMs: 5000, tests: ["test/core.concurrency.test.ts:419"] };
+    for (const [n, id] of [[1, "52654249456"], [2, "52667380949"]] as const) {
+      const commit = String(n).repeat(40);
+      const main = { id, url: `https://github.com/acme/ship/actions/runs/${id}`, workflow: "CI", commit, at: `2026-12-30T0${n}:00:00.000Z`, conclusion: "failure", failedJobs: ["check (Node 26)"], class: "flaky", evidence: [], signature };
+      write(yardPath, `projects/ship/ci-watch/${commit}.yaml`, stringifyYaml({ projectId: "ship", workItemId: `w-old-${n}`, commit, mergedAt: main.at, runs: [main], finishedAt: main.at }));
+    }
+    const workItemId = await readyWork(["docs"]);
+    redOnFirstHead(workItemId, ["26"], timeout("26", "test/core.concurrency.test.ts:442"));
+    await build(workItemId, { "docs/readme.md": "# Better\n" });
+
+    const hotspots = (await core.listQueue({ projectId: "ship" })).filter((item) => item.kind === "hotspot");
+    expect(hotspots).toHaveLength(1);
+    expect(hotspots[0]).toMatchObject({ status: "pending", areaId: "run", title: "Flaky CI pattern TestTimeoutError@5000ms: 3 likely-flaky runs" });
+    expect(hotspots[0]!.evidence).toEqual(["https://github.com/acme/ship/actions/runs/52654249456", "https://github.com/acme/ship/actions/runs/52667380949", RUN_URL]);
+    const improvements = (await core.listWorkItems("ship")).filter((item) => item.source.type === "ci-watch");
+    expect(improvements).toHaveLength(1);
+    for (const text of [hotspots[0]!.body, improvements[0]!.intent]) {
+      expect(text).not.toContain("default branch");
+      expect(text).toContain(`52654249456 on ${"1".repeat(12)} (main)`);
+      expect(text).toContain(`52667380949 on ${"2".repeat(12)} (main)`);
+      expect(text).toContain(`${RUN_URL} on `);
+      expect(text).toContain(`(pr #1, work item ${workItemId})`);
+    }
+  });
+
+  it("an accept over a red check records the PR's flaky run, and the card names the pattern it now matches", async () => {
+    await withPrWatch();
+    gh.checks = (head) => {
+      if (!runs.details.has(RUN_ID)) runs.finish(RUN_ID, `shipyard/${workItemId}`, head, ["26"], timeout("26", "test/core.concurrency.test.ts:442"));
+      return [red];
+    };
+    gh.log = timeout("26", "test/core.concurrency.test.ts:442");
+    const workItemId = await readyWork(["app"]);
+    const { item } = await build(workItemId, { "src/hello.ts": "x\n" });
+    expect(item).toMatchObject({ status: "pending", tier: 2 });
+    // Tier 2: the merge gate did not read checks, so nothing is read before the accept.
+    expect(runs.reads).toEqual([]);
+    await core.decideQueueItem("ship", item!.id, { decision: "accept", confirmChecks: true }, owner);
+    expect((await watches()).flatMap((watch) => watch.runs)).toMatchObject([{ id: RUN_ID, class: "flaky", source: { type: "pr", pr: 1, workItemId } }]);
+    expect((await changeOf(workItemId)).card!.attention).toContain("Accepted on a red check (`check (Node 26)`): red check matches known flaky pattern TestTimeoutError@5000ms.");
+  });
+
+  it("reads no PR runs for a change without a pull request the shipyard opened", async () => {
+    await shutdownCore(core);
+    runs = new Runs();
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: allHandlers, githubReader: runs });
+    await core.updateProject("ship", { repo: { path: repoPath, remote: "https://github.com/acme/ship.git", defaultBranch: "main" }, automation: { watchDefaultBranch: true } }, owner);
+    const workItemId = await readyWork(["app"]);
+    const { item, change } = await build(workItemId, { "src/hello.ts": "x\n" });
+    expect(change!.pr).toBeUndefined();
+    await core.decideQueueItem("ship", item!.id, { decision: "accept", confirmChecks: true }, owner);
+    expect(runs.reads).toEqual([]);
+    expect((await watches()).flatMap((watch) => watch.runs)).toEqual([]);
+  });
+
+  it("reads no PR runs with the watch switch off", async () => {
+    await withPrWatch();
+    await core.updateProject("ship", { automation: { watchDefaultBranch: false } }, owner);
+    const workItemId = await readyWork(["docs"]);
+    redOnFirstHead(workItemId, ["26"], timeout("26", "test/core.concurrency.test.ts:442"));
+    await build(workItemId, { "docs/readme.md": "# Better\n" });
+    expect(runs.reads).toEqual([]);
+    expect(await watches()).toEqual([]);
+  });
+});
+
 describe("a build whose checks still fail after its repair rounds", () => {
   const ERROR_LINE = "[E] greets: expected 'bye' to be 'hello' (test/greet.test.ts:3)";
   const noise = Array.from({ length: 120 }, (_, n) => `console.log: browser noise line ${n} ${"·".repeat(30)}`).join("\n");

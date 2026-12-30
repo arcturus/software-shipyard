@@ -1783,6 +1783,8 @@ export interface WatchedRun {
   signature?: CiSignature;
   class?: CiRunClass;
   evidence: string[];
+  /** Where the run came from: a pull request the shipyard opened for a work item. Absent: the default branch (`main`). */
+  source?: { type: "pr"; pr: number; workItemId: string };
 }
 
 /**
@@ -1792,14 +1794,18 @@ export interface WatchedRun {
  * it opened for a broken default branch.
  * The scheduled watch (`schedule.watch`) stores runs of a commit the shipyard did not merge in the same
  * file, with no `workItemId`, `mergedAt` set to its first run's time and `finishedAt` set at once.
+ * A likely-flaky run of a pull request the shipyard opened is stored the same way, in the file of the
+ * pull request's head commit, with `pr` set; the run's `source` names the pull request and work item.
  */
 export interface CiWatch {
   projectId: string;
-  /** Absent for a commit the shipyard did not merge, recorded by the scheduled watch. */
+  /** Absent for a commit the shipyard did not merge, recorded by the scheduled watch or from a pull request. */
   workItemId?: string;
   commit: string;
   mergedAt: string;
   runs: WatchedRun[];
+  /** A record of a pull request's head commit, not of the default branch: the pull request's number. */
+  pr?: number;
   finishedAt?: string;
   greenAt?: string;
   incidentWorkItemId?: string;

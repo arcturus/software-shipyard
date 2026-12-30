@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { acceptedOnRedLine } from "../src/core/cards.js";
-import { classifyRun, groupPatterns, signatureOf, type ClassifyContext } from "../src/core/ci-watch.js";
+import { classifyRun, groupPatterns, prFlaky, signatureOf, type ClassifyContext } from "../src/core/ci-watch.js";
 import { bugWeight, isIncident, type CiWatch, type GithubRunDetail, type WatchedRun, type WorkItem } from "../src/core/types.js";
 import { computeMetrics, type MetricsRecords } from "../src/server/metrics.js";
 
@@ -188,6 +188,44 @@ describe("classifyRun and groupPatterns", () => {
     const log = "AssertionError: x\n ❯ test/greet.test.ts:3:5";
     const detail = run("10", "deadbeef00000000000000000000000000000000", "2026-12-30T10:00:00Z", [22, 26], log);
     expect(classifyRun(detail, { ...context([], detail.commit), firstRedAfterMerge: false }).class).toBe("unknown");
+  });
+});
+
+describe("prFlaky: which flaky evidence counts for a pull request's run", () => {
+  const prContext = (commit: string, sameCommit: ClassifyContext["sameCommit"] = [], earlierRed: WatchedRun[] = []): ClassifyContext => ({
+    sameCommit,
+    earlierRed,
+    firstRedAfterMerge: false,
+    merged: { workItemId: "w-pr", commit },
+  });
+
+  it("counts a run where only some matrix jobs failed", () => {
+    const detail = run("52660713262", "abc1234000000000000000000000000000000000", "2026-12-30T10:00:00Z", [26], timeoutLog(26, ["test/core.concurrency.test.ts:442"]), "shipyard/w-262");
+    expect(prFlaky(classifyRun(detail, prContext(detail.commit)))).toBe(true);
+  });
+
+  it("counts a run whose head commit passed in another run of the workflow", () => {
+    const log = [timeoutLog(22, ["test/core.hang.test.ts:40"]), timeoutLog(26, ["test/core.hang.test.ts:40"])].join("\n");
+    const detail = run("1", "abc1234000000000000000000000000000000000", "2026-12-30T10:00:00Z", [22, 26], log, "shipyard/w-262");
+    const passed = run("2", detail.commit, detail.createdAt, [], "", "shipyard/w-262");
+    expect(prFlaky(classifyRun(detail, prContext(detail.commit, [passed])))).toBe(true);
+  });
+
+  it("does not count a run flaky only because its failing tests differ from an earlier red run", () => {
+    const first = RECORDED[1]!;
+    const earlier = watched(first, classifyRun(first, context([], first.commit)));
+    const detail = run("3", "abc1234000000000000000000000000000000000", "2026-12-30T10:00:00Z", [22, 26], timeoutLog(22, ["test/core.test.ts:10"]), "shipyard/w-262");
+    const result = classifyRun(detail, prContext(detail.commit, [], [earlier]));
+    expect(result.class).toBe("flaky");
+    expect(prFlaky(result)).toBe(false);
+  });
+
+  it("does not count a timeout alone", () => {
+    const log = [timeoutLog(22, ["test/core.hang.test.ts:40"]), timeoutLog(26, ["test/core.hang.test.ts:40"])].join("\n");
+    const detail = run("4", "abc1234000000000000000000000000000000000", "2026-12-30T10:00:00Z", [22, 26], log, "shipyard/w-262");
+    const result = classifyRun(detail, prContext(detail.commit));
+    expect(result.evidence).toContain("the error is a timeout: TestTimeoutError at 5000 ms");
+    expect(prFlaky(result)).toBe(false);
   });
 });
 
