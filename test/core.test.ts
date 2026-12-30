@@ -42,6 +42,7 @@ import {
   type ChangeHost,
   type ChangePayload,
   type GithubReader,
+  type GithubRun,
   type GithubRunDetail,
   type CheckResult,
   type Job,
@@ -7876,5 +7877,276 @@ describe("the policy pass following the map pass", () => {
     const [started, ...more] = await settle();
     expect(more).toHaveLength(0);
     expect(started).toMatchObject({ status: "succeeded", params: { followsJobId: job.id } });
+  });
+});
+
+describe("the scheduled default-branch watch", () => {
+  const MINUTE = 60_000;
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  let clock: number;
+  let listed: GithubRun[];
+  let details: Map<string, GithubRunDetail>;
+  let reads: string[];
+  const reader: GithubReader = {
+    listRuns: async (_repo, input) => (reads.push(`list ${input.branch}`), structuredClone(listed)),
+    getRun: async (_repo, runId) => (reads.push(`get ${runId}`), structuredClone(details.get(runId)!)),
+    listPullRequests: async () => {
+      throw new Error("not read by the watch");
+    },
+    getPullRequest: async () => {
+      throw new Error("not read by the watch");
+    },
+    listIssues: async () => {
+      throw new Error("not read by the watch");
+    },
+    listCommits: async () => {
+      throw new Error("not read by the watch");
+    },
+  };
+  const timeoutLog = (test: string) => `check (Node 26)\tRun the tests\t FAIL  ${test.replace(/:\d+$/, "")} > slow\nTestTimeoutError: Test timed out in 5000ms.\n ❯ ${test}:3`;
+  const commitOf = (n: number) => n.toString(16).padStart(40, "c");
+
+  /** A finished run of `commit` on main, now; `failed` names the matrix jobs that failed. Returns its address. */
+  function finish(id: string, commit: string, failed: ("22" | "26")[], log = ""): string {
+    const url = `https://github.com/acme/demo/actions/runs/${id}`;
+    const run: GithubRun = {
+      id,
+      workflow: "CI",
+      title: "CI",
+      branch: "main",
+      event: "push",
+      status: "completed",
+      conclusion: failed.length ? "failure" : "success",
+      commit,
+      createdAt: new Date(clock).toISOString(),
+      url,
+    };
+    listed = [...listed.filter((entry) => entry.id !== id), run];
+    const jobs = (["22", "26"] as const).map((node) => ({
+      name: `check (Node ${node})`,
+      status: "completed",
+      conclusion: failed.includes(node) ? "failure" : "success",
+      startedAt: run.createdAt,
+      completedAt: run.createdAt,
+      url: `${url}/job/${node}`,
+      steps: [],
+    }));
+    details.set(id, { ...run, jobs, ...(failed.length ? { failedLog: log } : {}) });
+    return url;
+  }
+
+  async function onGithub(id: string, automation: { watchDefaultBranch: boolean; flakyRepeats?: number }): Promise<void> {
+    if (!(await core.listProjects()).some((project) => project.id === id)) await makeProject(id);
+    await core.updateProject(id, { repo: { path: repoPath, remote: `https://github.com/acme/${id}`, defaultBranch: "main" }, automation }, owner);
+  }
+
+  const watchOn = (id = "demo", everyMinutes = 5) => core.updateProject(id, { schedule: { watch: { enabled: true, everyMinutes } } }, owner);
+
+  beforeEach(async () => {
+    await shutdownCore(core);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    clock = Date.UTC(2026, 0, 1);
+    listed = [];
+    details = new Map();
+    reads = [];
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: [], githubReader: reader, now: () => new Date(clock) });
+    await onGithub("demo", { watchDefaultBranch: true });
+  });
+
+  afterEach(async () => {
+    await shutdownCore(core);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** Moves the clock and the schedule's timer on by `minutes`, one tick a minute: at an interval of 5, exactly one turn falls. */
+  async function turn(minutes = 5): Promise<void> {
+    for (let i = 0; i < minutes; i++) {
+      clock += MINUTE;
+      await vi.advanceTimersByTimeAsync(MINUTE);
+    }
+  }
+
+  async function until(done: () => Promise<boolean> | boolean): Promise<void> {
+    for (let i = 0; i < 300 && !(await done()); i++) await sleep(10);
+    expect(await done()).toBe(true);
+  }
+
+  const activity = async (action: string) => (await core.listActivity({ projectId: "demo", limit: 500 })).filter((entry) => entry.action === action);
+  const watches = (id = "demo") => core.listCiWatches(id);
+  const yardLog = () => execFileSync("git", ["log", "--format=%s"], { cwd: yardPath }).toString().split("\n");
+  /** A watch record written as the after-merge watch would. */
+  function seed(watch: Record<string, unknown>): void {
+    const file = path.join(yardPath, "projects", "demo", "ci-watch", `${watch.commit as string}.yaml`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, stringifyYaml({ projectId: "demo", mergedAt: new Date(clock - MINUTE).toISOString(), ...watch }));
+  }
+
+  it("only the owner in the web app sets schedule.watch, at a whole number of minutes, at least 5, keeping the intake schedule", async () => {
+    const schedule = { watch: { enabled: true, everyMinutes: 30 } };
+    for (const actor of [agent, system, { kind: "system", id: "scheduler", via: "job" } as Actor]) {
+      await expectCode(core.updateProject("demo", { schedule }, actor), "forbidden");
+    }
+    for (const everyMinutes of [4, 0, 7.5, "30"]) {
+      await expectCode(core.updateProject("demo", { schedule: { watch: { enabled: true, everyMinutes: everyMinutes as never } } }, owner), "invalid");
+    }
+    await expectCode(core.updateProject("demo", { schedule: { watch: { enabled: true } } as never }, owner), "invalid");
+    await expectCode(core.updateProject("demo", { schedule: { recheckAreas: { enabled: false, everyMinutes: 60 } } as never }, owner), "invalid");
+    expect((await core.getProject("demo")).schedule).toBeUndefined();
+    await core.updateProject("demo", { schedule: { intake: { enabled: true, everyMinutes: 15 } } }, owner);
+    expect((await core.updateProject("demo", { schedule }, owner)).schedule).toEqual({ intake: { enabled: true, everyMinutes: 15 }, ...schedule });
+  });
+
+  it("with schedule.watch absent or off, a tick reads no CI runs and records nothing", async () => {
+    await onGithub("off", { watchDefaultBranch: true });
+    await core.updateProject("off", { schedule: { watch: { enabled: false, everyMinutes: 5 } } }, owner);
+    finish("1", commitOf(1), ["26"], timeoutLog("test/a.test.ts:1"));
+    const commits = commitCount();
+    await turn(10);
+    await sleep(300);
+    expect(reads).toEqual([]);
+    expect(await watches()).toEqual([]);
+    expect(await watches("off")).toEqual([]);
+    expect(commitCount()).toBe(commits);
+    expect((await core.listActivity()).filter((entry) => entry.action.startsWith("ci-watch.") || entry.action.startsWith("schedule."))).toEqual([]);
+  });
+
+  it("with schedule.watch on but the watch automation off, a tick reads no CI runs", async () => {
+    await core.updateProject("demo", { automation: { watchDefaultBranch: false } }, owner);
+    await watchOn();
+    finish("1", commitOf(1), ["26"], timeoutLog("test/a.test.ts:1"));
+    await turn(10);
+    await sleep(300);
+    expect(reads).toEqual([]);
+    expect(await watches()).toEqual([]);
+    // The setting is kept.
+    expect((await core.getProject("demo")).schedule).toEqual({ watch: { enabled: true, everyMinutes: 5 } });
+  });
+
+  it("classifies, stores and logs a red run on a commit the shipyard did not merge, and records a green run too", async () => {
+    await core.updateProject("demo", { sandbox: { enabled: true, allowedDomains: [] } }, owner);
+    await core.setSecret("demo", { name: "CI_TOKEN", value: "s3cr3t-token-value" }, owner);
+    await watchOn();
+    const commit = commitOf(1);
+    const redAt = new Date(clock).toISOString();
+    const url = finish("1", commit, ["26"], `${timeoutLog("test/core.concurrency.test.ts:442")}\ntoken s3cr3t-token-value`);
+    finish("2", commitOf(2), []);
+    const consistent = ["22", "26"].map((node) => `check (Node ${node})\tRun\tAssertionError: expected 'bye' to be 'hello'\n ❯ test/greet.test.ts:3:5`).join("\n");
+    finish("3", commitOf(3), ["22", "26"], consistent);
+    await turn();
+    await until(() => yardLog().includes("ci-watch demo (schedule.watch)"));
+    expect(reads).toEqual(["list main", "get 1", "get 3"]);
+    const [red] = (await activity("ci-watch.red")).filter((entry) => entry.subject === commit);
+    expect(red).toMatchObject({ actor: { kind: "system", id: "ci-watch" }, subject: commit, ref: { type: "project", id: "demo" } });
+    expect(red!.detail).toContain(`likely flaky (TestTimeoutError@5000ms): ${url} on ${commit.slice(0, 12)}`);
+    const stored = await watches();
+    const record = stored.find((watch) => watch.commit === commit)!;
+    expect(record).toMatchObject({ projectId: "demo", commit, mergedAt: redAt, runs: [{ id: "1", url, class: "flaky", failedJobs: ["check (Node 26)"], signature: { key: "TestTimeoutError@5000ms" } }] });
+    expect(record.workItemId).toBeUndefined();
+    expect(record.finishedAt).toBeDefined();
+    expect(record.greenAt).toBeUndefined();
+    expect(stored.find((watch) => watch.commit === commitOf(2))!.runs).toMatchObject([{ id: "2", conclusion: "success" }]);
+    expect(stored.find((watch) => watch.commit === commitOf(2))!.runs[0]!.class).toBeUndefined();
+    // A consistent failure is never "broken" here: no incident is opened.
+    expect(stored.find((watch) => watch.commit === commitOf(3))!.runs).toMatchObject([{ id: "3", class: "unknown" }]);
+    expect((await core.listWorkItems("demo")).filter((item) => item.source.type === "ci-watch")).toEqual([]);
+    expect(JSON.stringify(await core.listActivity({ projectId: "demo", limit: 500 }))).not.toContain("s3cr3t-token-value");
+  });
+
+  it("skips a turn with no new finished run, noting it in the server log only", async () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    await watchOn();
+    finish("1", commitOf(1), []);
+    await turn();
+    await until(() => yardLog().includes("ci-watch demo (schedule.watch)"));
+    // Still running, or seen already: nothing new.
+    listed.push({ ...listed[0]!, id: "3", status: "in_progress", conclusion: "" });
+    const [commits, lines] = [commitCount(), activityCount()];
+    await turn();
+    await until(() => info.mock.calls.length > 0);
+    expect(info.mock.calls[0]![0]).toBe("shipyard: the default-branch watch of demo skipped its turn (schedule.watch, every 5 minutes): no new finished run");
+    expect(reads).toEqual(["list main", "list main"]);
+    expect([commitCount(), activityCount()]).toEqual([commits, lines]);
+    expect(await activity("schedule.skipped")).toEqual([]);
+  });
+
+  it("skips a turn while a work item the watch created is still new, and logs schedule.skipped naming it", async () => {
+    await onGithub("demo", { watchDefaultBranch: true, flakyRepeats: 1 });
+    await watchOn();
+    finish("1", commitOf(1), ["26"], timeoutLog("test/a.test.ts:1"));
+    await turn();
+    await until(async () => (await core.listWorkItems("demo")).some((item) => item.source.type === "ci-watch"));
+    const [improvement] = (await core.listWorkItems("demo")).filter((item) => item.source.type === "ci-watch");
+    expect(improvement).toMatchObject({ status: "new", source: { kind: "flaky" } });
+    finish("2", commitOf(2), ["22"], timeoutLog("test/a.test.ts:1"));
+    const before = reads.length;
+    await turn();
+    await until(async () => (await activity("schedule.skipped")).length > 0);
+    const [skipped] = await activity("schedule.skipped");
+    expect(skipped).toMatchObject({ actor: { kind: "system", id: "scheduler" }, subject: "demo", ref: { type: "project", id: "demo" } });
+    expect(skipped!.detail).toBe(`the default-branch watch did not run (schedule.watch, every 5 minutes): proposals from the previous watch are undecided: work item ${improvement!.id}`);
+    expect(reads.length).toBe(before);
+    expect((await watches()).map((watch) => watch.commit)).toEqual([commitOf(1)]);
+  });
+
+  it("skips a turn while the watch's hotspot is pending, and logs schedule.skipped naming it", async () => {
+    await onGithub("demo", { watchDefaultBranch: true, flakyRepeats: 1 });
+    const area = await core.propose("demo", { kind: "area", title: "Run", body: "", payload: { id: "run", name: "Run loop", paths: ["src/run"], description: "" } }, system);
+    await core.decideQueueItem("demo", area.id, { decision: "accept" }, owner);
+    await watchOn();
+    finish("1", commitOf(1), ["26"], timeoutLog("test/a.test.ts:1"));
+    await turn();
+    await until(async () => (await core.listQueue({ projectId: "demo" })).some((item) => item.kind === "hotspot"));
+    const hotspot = (await core.listQueue({ projectId: "demo" })).find((item) => item.kind === "hotspot")!;
+    expect(hotspot).toMatchObject({ status: "pending", areaId: "run" });
+    // The improvement work item is decided; the hotspot alone still holds the watch back.
+    for (const item of (await core.listWorkItems("demo")).filter((work) => work.source.type === "ci-watch")) {
+      await core.dropWorkItem("demo", item.id, { reason: "not now" }, owner);
+    }
+    finish("2", commitOf(2), ["22"], timeoutLog("test/a.test.ts:1"));
+    const before = reads.length;
+    await turn();
+    await until(async () => (await activity("schedule.skipped")).length > 0);
+    expect((await activity("schedule.skipped"))[0]!.detail).toBe(
+      `the default-branch watch did not run (schedule.watch, every 5 minutes): proposals from the previous watch are undecided: hotspot ${hotspot.id}`,
+    );
+    expect(reads.length).toBe(before);
+  });
+
+  it("does not record again a run the after-merge watch recorded, nor a run of a commit whose after-merge watch is open", async () => {
+    await watchOn();
+    const recorded = commitOf(1);
+    const red = { id: "1", url: "u1", workflow: "CI", commit: recorded, at: new Date(clock).toISOString(), conclusion: "failure", failedJobs: ["check (Node 26)"], class: "flaky", evidence: [] };
+    seed({ workItemId: "w-merged", commit: recorded, runs: [red], finishedAt: new Date(clock).toISOString() });
+    finish("1", recorded, ["26"], timeoutLog("test/a.test.ts:1"));
+    const open = commitOf(2);
+    seed({ workItemId: "w-open", commit: open, runs: [] });
+    finish("2", open, ["26"], timeoutLog("test/b.test.ts:1"));
+    await turn();
+    await until(async () => (await watches()).every((watch) => watch.finishedAt !== undefined));
+    await sleep(200);
+    expect(reads).not.toContain("get 1");
+    // Run 2 is the after-merge watch's alone: recorded once, against its work item.
+    expect((await activity("ci-watch.red")).map((entry) => entry.subject)).toEqual(["w-open"]);
+    const stored = await watches();
+    expect(stored.find((watch) => watch.commit === recorded)!.runs).toEqual([red]);
+    expect(stored.find((watch) => watch.commit === open)).toMatchObject({ workItemId: "w-open", runs: [{ id: "2" }] });
+  });
+
+  it("a run the scheduled watch recorded is not recorded again by the after-merge watch", async () => {
+    await watchOn();
+    const commit = commitOf(1);
+    finish("1", commit, ["26"], timeoutLog("test/a.test.ts:1"));
+    await turn();
+    await until(async () => (await activity("ci-watch.red")).length === 1);
+    // A merge's watch opens: the after-merge watch now reads every tick, and run 1 is still listed.
+    seed({ workItemId: "w-open", commit: commitOf(2), runs: [] });
+    finish("2", commitOf(2), []);
+    await turn();
+    await until(async () => (await watches()).every((watch) => watch.finishedAt !== undefined));
+    await sleep(200);
+    expect(reads.filter((read) => read === "get 1")).toHaveLength(1);
+    expect((await activity("ci-watch.red")).map((entry) => entry.subject)).toEqual([commit]);
+    expect((await watches()).find((watch) => watch.commit === commit)!.runs.map((run) => run.id)).toEqual(["1"]);
   });
 });

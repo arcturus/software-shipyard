@@ -212,6 +212,16 @@ describe("the default branch in the flow metrics", () => {
     const metrics = computeMetrics({ work: [], queue: [], jobs: [], activity: [], ciWatches: watches }, 30, new Date("2026-12-30T00:00:00Z"));
     expect(metrics.defaultBranch.timeBackToGreenMs).toEqual({ median: 30 * 60_000, of: 1, total: 1 });
   });
+
+  it("counts only merges the shipyard made, not the scheduled watch's records of other commits", () => {
+    const red: WatchedRun = { id: "1", url: "u1", workflow: "CI", commit: "e".repeat(40), at: "2026-12-29T10:40:00Z", conclusion: "failure", failedJobs: [], class: "flaky", evidence: [] };
+    const watches: CiWatch[] = [
+      { projectId: "p", workItemId: "w1", commit: "a".repeat(40), mergedAt: "2026-12-29T10:00:00Z", runs: [], finishedAt: "x", greenAt: "2026-12-29T10:20:00Z" },
+      { projectId: "p", commit: "e".repeat(40), mergedAt: "2026-12-29T10:40:00Z", runs: [red], finishedAt: "x" },
+    ];
+    const metrics = computeMetrics({ work: [], queue: [], jobs: [], activity: [], ciWatches: watches }, 30, new Date("2026-12-30T00:00:00Z"));
+    expect(metrics.defaultBranch).toMatchObject({ watched: 1, red: 0, share: 0 });
+  });
 });
 
 describe("the card of a change accepted on a red check", () => {

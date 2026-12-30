@@ -661,8 +661,8 @@ The shipyard can run the `intake` job ("Check GitHub") by itself, on a timer, fo
 
 ### Setting
 
-- `Project.schedule?: ScheduleSettings` = `{ intake?: { enabled: boolean, everyMinutes: number } }`. A missing field, or a missing `intake`, means off, so an existing `project.yaml` behaves as before and never gets a scheduled job. There is no default interval.
-- `everyMinutes` must be a whole number, at least `MIN_SCHEDULE_MINUTES` (5), whether or not the setting is enabled (`invalid` otherwise); any key other than `intake` is `invalid`. `UpdateProjectInput.schedule` takes the same shape; a setting given replaces the stored one.
+- `Project.schedule?: ScheduleSettings` = `{ intake?: { enabled: boolean, everyMinutes: number }, watch?: { enabled: boolean, everyMinutes: number } }`. A missing field, or a missing `intake`, means off, so an existing `project.yaml` behaves as before and never gets a scheduled job. There is no default interval. `watch` is the scheduled default-branch watch (see "Scheduled default-branch watch" below).
+- `everyMinutes` must be a whole number, at least `MIN_SCHEDULE_MINUTES` (5), whether or not the setting is enabled (`invalid` otherwise); any key other than `intake` and `watch` is `invalid`. `UpdateProjectInput.schedule` takes the same shape; a setting given replaces the stored one, and a setting not given is kept.
 - Only `updateProject` sets it, so only a `human` via `web` can (`forbidden` otherwise, for agents and for every `system` actor). `createProject` never takes it, and no MCP tool changes it; `get_project` and `list_projects` return the whole project, so they show it.
 
 ### The offset rule
@@ -679,12 +679,23 @@ The shipyard can run the `intake` job ("Check GitHub") by itself, on a timer, fo
 - `shutdownCore(core)` clears the timer and waits for a turn under way to finish, so no scheduled job starts afterwards. It then waits, cancelling nothing, for the jobs already running (and the tasks their chains start), the chat turns and the yard's queued writes to settle. The server calls it on SIGINT and SIGTERM; tests call it to stop the timer. The timer alone does not keep the process alive.
 - Work items created by a scheduled `intake` trigger `shapeOnArrival` like any other, which spends that switch's budget.
 
+### Scheduled default-branch watch
+
+- `schedule.watch` reads the default branch's CI runs on the same timer and offset rule as intake. It is read only while `automation.watchDefaultBranch` is on and the project has a GitHub `repo.remote`; with the switch off the setting stays stored and the tick ignores it (validation does not couple the two). With `schedule.watch` absent or `enabled: false`, a tick reads no runs and records nothing for the project.
+- Like the after-merge watch's tick (`recheckMergeRuns`), it is a read inside the scheduler tick: no job record, no slot, no budget. It runs after the after-merge watch in the same tick. Ticks run one after another, so two watch turns never overlap.
+- **Skip while proposals wait.** Before reading anything, if a work item created by the watch (`{ kind: "system", id: "ci-watch" }`) is still `new`, or a hotspot it wrote is still `pending`, the turn is skipped and `schedule.skipped` is logged with the scheduler actor, subject the project, and a detail naming each waiting proposal. The after-merge watch's proposals count too, as they share the actor.
+- Otherwise it lists the default branch's runs (`listRuns`, up to 30) and leaves out runs that are not `completed`, cancelled runs, runs already in any `ci-watch` record, and runs of a commit whose after-merge watch is open (no `finishedAt`). **No new finished run:** the turn is noted in the server log only; no activity line or commit.
+- Each new finished run, oldest first, is recorded under the yard's lock in `projects/<id>/ci-watch/<commit>.yaml`: the commit's existing record if one exists (a finished after-merge record keeps its work item), or else a new record with no `workItemId`, `mergedAt` set to the run's time and `finishedAt` set at once. A green run is added with no class. A red run is read with `getRun`, secrets are hidden (`redactSecrets`), and it goes through the after-merge watch's path: `classifyRun` with `firstRedAfterMerge: false` (so never `broken`, and no incident), `ci-watch.red` logged (subject the work item, or the commit with a `project` ref when there is none), and flaky patterns acted on as after a merge. One yard commit, `ci-watch <projectId> (schedule.watch)`, per turn that recorded something.
+- Since the after-merge watch only reads open records, it never records again a run the scheduled watch stored; when a merge starts a watch for a commit that already has a record, its runs are kept.
+- The flow metrics' default-branch figures count only records with a `workItemId` (merges the shipyard made).
+
 ### HTTP API
 
-- `PATCH /api/projects/:id` also accepts `schedule`. Its form is checked before the core is called: only `intake`, with `enabled` a boolean and `everyMinutes` an integer of at least 5 (400 otherwise).
+- `PATCH /api/projects/:id` also accepts `schedule`. Its form is checked before the core is called: only `intake` and `watch`, each with `enabled` a boolean and `everyMinutes` an integer of at least 5 (400 otherwise).
 
 ### Web
 
+- **Edit project**: under "Watch the default branch after a merge", a "Watch the default branch on a schedule" switch, off by default and disabled unless that switch is on, with the interval in minutes (30 when first turned on, at least 5) and when the next read would be due.
 - **Edit project**: a "Scheduled check" section with a switch and the interval in minutes, saying that the check is free, that each project has its own minute, that a busy turn is skipped, and when the next check would be due. With "Shape new work items as they arrive" on, it warns that a scheduled check can spend money.
 - **Add a project**: GitHub is the first signal kind and the kind of a new row; Jira, Sentry and Other rows say they are recorded only. With a GitHub remote and no signal row, the form shows a GitHub row prefilled with the remote's `owner/repo`; once removed, it is not offered again. While a GitHub row has a reference, the form shows the scheduled check, on by default at `MIN_SCHEDULE_MINUTES`, with the same validation as Edit project. On submit the web app calls `createProject` (which still refuses `schedule`); then, with a GitHub signal, it `PATCH`es `schedule.intake = { enabled: true, everyMinutes }` only when the switch is on (off stores nothing), and always starts one `intake` job. Registration is not atomic: when either later step fails the project stays, and the project page shows the error, passed in router state. MCP `create_project` is unchanged: it sets no schedule and starts no job.
 - **Edit project**: Jira, Sentry and Other rows say they are recorded only. The "Scheduled check" section has the id `schedule`, so `/projects/:id/edit#schedule` opens at it.

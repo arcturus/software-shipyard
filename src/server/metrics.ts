@@ -293,7 +293,8 @@ function bugsByAreaOf(finished: Finished[], areas: CodeArea[]): BugAreaRow[] {
 }
 
 function defaultBranchOf(watches: CiWatch[], from: number | undefined, to: number): DefaultBranchMetrics {
-  const sorted = [...watches].sort((a, b) => a.mergedAt.localeCompare(b.mergedAt));
+  // Only merges the shipyard made: the scheduled watch's records of other commits have no work item.
+  const sorted = watches.filter((watch) => watch.workItemId !== undefined).sort((a, b) => a.mergedAt.localeCompare(b.mergedAt));
   const inPeriod = sorted.filter((watch) => {
     const at = time(watch.mergedAt);
     return at !== undefined && at <= to && (from === undefined || at > from);

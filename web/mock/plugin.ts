@@ -1262,6 +1262,8 @@ function createApi(state: MockState, options: { now?: string; signedIn?: boolean
         input.sandbox = { ...input.sandbox, ...(writable.length ? { writePaths: [...new Set(writable)] } : {}) };
         if (!writable.length) delete (input.sandbox as { writePaths?: unknown }).writePaths;
       }
+      // As in the core: each schedule setting given replaces the stored one; one not given is kept.
+      if (input.schedule) input.schedule = { ...p.schedule, ...input.schedule };
       for (const key of ["name", "description", "owner", "people", "repo", "signals", "build", "sandbox", "schedule"] as const) {
         if (input[key] !== undefined && JSON.stringify(input[key]) !== JSON.stringify(p[key] ?? "")) {
           (p as unknown as Record<string, unknown>)[key] = input[key];

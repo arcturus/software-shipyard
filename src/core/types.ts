@@ -507,6 +507,14 @@ export const MAX_CONCURRENCY = 4;
  */
 export interface ScheduleSettings {
   intake?: { enabled: boolean; everyMinutes: number };
+  /**
+   * Reads the default branch's CI runs every `everyMinutes` minutes, at the same offset rule as intake,
+   * and records each new finished run as the after-merge watch does (see `CiWatch`). Ignored while
+   * `automation.watchDefaultBranch` is off. Reads only: no job, no slot, no budget. A turn with no new
+   * finished run is noted in the server log only; a turn while proposals of the watch are undecided
+   * (work items it created still `new`, or its pending hotspots) is skipped and logged as `schedule.skipped`.
+   */
+  watch?: { enabled: boolean; everyMinutes: number };
 }
 
 /** The shortest interval a schedule may have, in minutes. */
@@ -1749,10 +1757,13 @@ export interface WatchedRun {
  * `projects/<id>/ci-watch/<commit>.yaml`. The watch reads its runs until every run for the commit has
  * finished (`finishedAt`); `greenAt` is set when they all passed. `incidentWorkItemId`: the incident
  * it opened for a broken default branch.
+ * The scheduled watch (`schedule.watch`) stores runs of a commit the shipyard did not merge in the same
+ * file, with no `workItemId`, `mergedAt` set to its first run's time and `finishedAt` set at once.
  */
 export interface CiWatch {
   projectId: string;
-  workItemId: string;
+  /** Absent for a commit the shipyard did not merge, recorded by the scheduled watch. */
+  workItemId?: string;
   commit: string;
   mergedAt: string;
   runs: WatchedRun[];
