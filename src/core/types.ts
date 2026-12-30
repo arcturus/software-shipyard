@@ -264,6 +264,12 @@ export interface AutomationSettings {
   watchDefaultBranch?: boolean;
   /** How many likely-flaky runs of one pattern lead to a hotspot and an improvement work item. Absent means `FLAKY_REPEATS_DEFAULT`. */
   flakyRepeats?: number;
+  /**
+   * The GitHub issue the watch opens for a flaky pattern also gets the project's excluded labels
+   * (default human-needed), so intake and shaping on arrival leave it to people. Never for a broken
+   * default branch. Stored only when true.
+   */
+  watchIssuesForPeople?: boolean;
 }
 
 export const FLAKY_REPEATS_DEFAULT = 3;
@@ -2197,9 +2203,23 @@ export type WorkSource =
   /**
    * Made by the default-branch watch (`CiWatch`). `broken`: an incident for a change that broke the
    * default branch. `flaky`: the improvement item of a repeating flaky `pattern` (its signature key).
-   * `runs`: the addresses of the CI runs it is based on.
+   * `runs`: the addresses of the CI runs it is based on, and of later runs commented on its issue.
+   * `issue`: the GitHub issue the watch opened for it, when it could open one.
    */
-  | { type: "ci-watch"; kind: "broken" | "flaky"; runs: string[]; pattern?: string };
+  | { type: "ci-watch"; kind: "broken" | "flaky"; runs: string[]; pattern?: string; issue?: LinkedIssue };
+
+/** An issue a work item stands for. */
+export interface LinkedIssue {
+  repo: string;
+  number: number;
+  url: string;
+}
+
+/** The issue of a `github-issue` work item, or the one the watch opened for a `ci-watch` work item. */
+export function linkedIssue(item: WorkItem): LinkedIssue | undefined {
+  if (item.source.type === "github-issue") return { repo: item.source.repo, number: item.source.number, url: item.source.url };
+  return item.source.type === "ci-watch" ? item.source.issue : undefined;
+}
 
 export interface WorkItem {
   id: string;

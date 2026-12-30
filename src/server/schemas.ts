@@ -70,6 +70,7 @@ export const automationSchema = z.strictObject({
   // The watch only reads, so it has no budget.
   watchDefaultBranch: z.boolean().optional(),
   flakyRepeats: z.number().int().min(1).max(FLAKY_REPEATS_MAX).optional(),
+  watchIssuesForPeople: z.boolean().optional(),
 });
 
 /** Form only; the core checks it again and decides who may set it. Only intake, watch and recheckAreas can be scheduled. */

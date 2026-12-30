@@ -193,6 +193,19 @@ describe("intake handler", () => {
     expect(again.summary).toContain("0 work items created");
   });
 
+  it("skips the issue the CI watch opened for its work item", async () => {
+    const watched = workItem("w-watch", {
+      source: { type: "ci-watch", kind: "flaky", runs: ["r"], pattern: "TestTimeoutError@5000ms", issue: { repo: "acme/app", number: 5, url: "https://github.com/acme/app/issues/5" } },
+    });
+    const { ctx, workItems } = stubContext(createFakeWorker(), { type: "intake", project: { signals: [github("acme/app")] }, workItems: [watched] });
+
+    const { summary } = await createIntakeHandler({ issues: source({ "acme/app": [issue(5, { labels: ["ci-watch"] })] }) }).run(ctx);
+
+    expect(workItems.map((item) => item.id)).toEqual(["w-watch"]);
+    expect(summary).toContain("0 work items created");
+    expect(summary).toContain("1 already known");
+  });
+
   it("ends with an explanation, not an error, when the project has no GitHub signal", async () => {
     const issues = source({});
     const { ctx, workItems } = stubContext(createFakeWorker(), {

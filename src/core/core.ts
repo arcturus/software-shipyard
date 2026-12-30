@@ -113,6 +113,7 @@ import {
   bugWeight,
   INCIDENT_LIMITATION,
   isIncident,
+  linkedIssue,
   CHANGE_TASKS,
   DEFAULT_KNOWLEDGE_AREAS,
   DEFAULT_TRANSCRIPT_PAGE,
@@ -368,6 +369,7 @@ const DEFAULT_ACTIVITY_LIMIT = 200;
 type QueueMeta = Omit<QueueItem, "body">;
 type MemoryMeta = Omit<MemoryEntry, "body">;
 type WorkMeta = Omit<WorkItem, "intent">;
+type CiWatchSource = Extract<WorkSource, { type: "ci-watch" }>;
 type SpecMeta = Omit<WorkSpec, "body">;
 /** A job request after validation: the budget is always a number. */
 type CheckedJobInput = { projectId: string; type: JobType; budgetUsd: number; params?: Record<string, unknown> };
@@ -958,6 +960,7 @@ export class Core implements ShipyardCore {
         const given = input.automation as Record<string, unknown>;
         if ("watchDefaultBranch" in given && automation.watchDefaultBranch === undefined) delete merged.watchDefaultBranch;
         if ("flakyRepeats" in given && automation.flakyRepeats === undefined) delete merged.flakyRepeats;
+        if ("watchIssuesForPeople" in given && automation.watchIssuesForPeople === undefined) delete merged.watchIssuesForPeople;
         set("automation", merged);
       }
       // 1 is the default, so it is stored as no value and project files stay as they were.
@@ -2721,9 +2724,10 @@ export class Core implements ShipyardCore {
     return this.yard.exclusive(async () => {
       if (source.type === "github-issue") {
         const repo = source.repo.toLowerCase();
-        const existing = this.allWork(projectId).find(
-          (item) => item.source.type === "github-issue" && item.source.repo.toLowerCase() === repo && item.source.number === source.number,
-        );
+        const existing = this.allWork(projectId).find((item) => {
+          const issue = linkedIssue(item);
+          return issue !== undefined && issue.repo.toLowerCase() === repo && issue.number === source.number;
+        });
         if (existing) {
           throw new ShipyardError("conflict", `Issue ${source.repo}#${source.number} is already work item ${existing.id}.`);
         }
@@ -3558,8 +3562,9 @@ export class Core implements ShipyardCore {
 
   /** Closes an incident's issue, or logs why it stays open. Never throws: the decision stands either way. */
   private async closeIncidentIssue(work: WorkItem, actor: Actor, comment: string): Promise<void> {
-    if (work.source.type !== "github-issue") return;
-    const { repo, number } = work.source;
+    const issue = linkedIssue(work);
+    if (!issue) return;
+    const { repo, number } = issue;
     const ref = { type: "work" as const, id: work.id };
     const host = this.changeHost;
     if (!host?.closeIssue) {
@@ -5666,7 +5671,7 @@ export class Core implements ShipyardCore {
           if (runPassed(run.conclusion)) {
             watch.runs.push({ id: run.id, url: run.url, workflow: run.workflow, commit: run.commit, at: run.createdAt, conclusion: run.conclusion, failedJobs: [], evidence: [] });
           } else if (detail) {
-            this.recordRedRun(project, watch, detail, runs);
+            await this.recordRedRun(project, watch, detail, runs);
           } else continue;
           touched = true;
         }
@@ -5757,7 +5762,7 @@ export class Core implements ShipyardCore {
           } else {
             const detail = details.get(run.id);
             if (!detail) continue;
-            this.recordRedRun(project, watch, detail, finished.filter((other) => sameCommit(other.commit, run.commit)), false);
+            await this.recordRedRun(project, watch, detail, finished.filter((other) => sameCommit(other.commit, run.commit)), false);
           }
           this.saveCiWatch(watch);
           changed = true;
@@ -5782,7 +5787,7 @@ export class Core implements ShipyardCore {
    * Classifies a finished red run of `watch`, adds it, logs it and acts on it. Hold the lock; the caller saves and commits. Mutates `watch`.
    * `afterMerge` false (the scheduled watch): the run is never taken as the first red one after a merge.
    */
-  private recordRedRun(project: Project, watch: CiWatch, detail: GithubRunDetail, sameCommitRuns: GithubRun[], afterMerge = true): void {
+  private async recordRedRun(project: Project, watch: CiWatch, detail: GithubRunDetail, sameCommitRuns: GithubRun[], afterMerge = true): Promise<void> {
     const others = this.ciWatches(project.id).filter((other) => other.commit !== watch.commit);
     // Pull requests' runs say nothing about the default branch: they are left out of what a main run is compared with.
     const earlierRed = watchedRuns([...others, watch]).filter((run) => run.class !== undefined && !run.source && run.at < detail.createdAt);
@@ -5807,13 +5812,23 @@ export class Core implements ShipyardCore {
     watch.runs.push(run);
     this.record({ actor: CI_WATCH_ACTOR, projectId: project.id, action: "ci-watch.red", ...watchSubject(project.id, watch), detail: redRunDetail(run) });
     if (run.class === "broken" && !watch.incidentWorkItemId && merged !== undefined) {
-      watch.incidentWorkItemId = this.openBrokenIncident(project, { ...watch, workItemId: merged }, run).id;
+      watch.incidentWorkItemId = (await this.openBrokenIncident(project, { ...watch, workItemId: merged }, run)).id;
+    } else if (run.class !== "flaky" && watch.incidentWorkItemId && this.workExists(project.id, watch.incidentWorkItemId)) {
+      // A later red run of a reported commit is never classed broken (it is not the first): any run not likely flaky counts.
+      const incident = this.readWork(project.id, watch.incidentWorkItemId);
+      const comment = [`Another CI run on \`${watch.commit.slice(0, 12)}\` failed: ${run.url}`, "", "Evidence:", "", ...run.evidence.map((line) => `- ${oneLine(line)}`)].join("\n");
+      await this.commentWatchIssue(project, incident, comment, [run]);
     }
-    if (run.class === "flaky" && run.signature) this.actOnFlakyPattern(project, run.signature.key, watchedRuns([...others, watch]));
+    if (run.class === "flaky" && run.signature) await this.actOnFlakyPattern(project, run.signature.key, watchedRuns([...others, watch]));
   }
 
-  /** A work item made by the watch, logged; it waits for the owner like any new item. Hold the lock; the caller commits. */
-  private createWatchWork(projectId: string, title: string, intent: string, source: WorkSource): WorkItem {
+  /**
+   * A work item made by the watch, logged, then its GitHub issue opened and linked (see `openWatchIssue`).
+   * A linked item without an excluded label is shaped on arrival like any new item; one with no issue
+   * waits for the owner. Hold the lock; the caller commits.
+   */
+  private async createWatchWork(project: Project, title: string, intent: string, source: CiWatchSource): Promise<WorkItem> {
+    const projectId = project.id;
     const at = this.iso();
     const item: WorkItem = {
       id: this.newId("w", (id) => this.yard.exists("projects", projectId, "work", id)),
@@ -5828,11 +5843,95 @@ export class Core implements ShipyardCore {
     };
     this.saveWork(item);
     this.record({ actor: CI_WATCH_ACTOR, projectId, action: "work.created", subject: item.id, ref: { type: "work", id: item.id }, detail: title });
+    const opened = await this.openWatchIssue(project, item, source);
+    if (opened && !opened.forPeople) {
+      await this.yard.commit(`work.created ${projectId}/${item.id} by ${describe(CI_WATCH_ACTOR)}`);
+      await this.requestAutoStart(project, "shape", item.id, "shapeOnArrival");
+    }
     return item;
   }
 
+  /** Why the watch cannot write to the project's GitHub issues, or its repository and host when it can. Reads the project as it is now. */
+  private watchIssueAccess(projectId: string): { reason: string } | { project: Project; repo: string; host: ChangeHost } {
+    const project = this.loadProject(projectId);
+    const repo = githubRepo(project.repo.remote);
+    const host = this.changeHost;
+    if (!repo) return { reason: "the project's repo.remote is not a GitHub repository" };
+    if (!host?.createIssue || !host.commentOnIssue) return { reason: "the shipyard does not write to GitHub here (SHIPYARD_GITHUB_WRITE is off)" };
+    if (project.mode.access !== "act") return { reason: "the project is in observe mode, so the shipyard writes nothing to GitHub" };
+    return { project, repo, host };
+  }
+
+  /**
+   * Opens the GitHub issue of a watch's work item, with its title and intent (secrets hidden), labelled
+   * `ci-watch`, `incident` for a broken branch, and the project's excluded labels for a flaky pattern
+   * with `automation.watchIssuesForPeople` on; then links it on the item. Without GitHub access, or when
+   * opening fails, the item stays unlinked and `ci-watch.no-issue` says why. Never throws. Hold the lock.
+   */
+  private async openWatchIssue(project: Project, item: WorkItem, source: CiWatchSource): Promise<{ forPeople: boolean } | undefined> {
+    const ref = { type: "work" as const, id: item.id };
+    const noIssue = (reason: string) =>
+      this.record({ actor: CI_WATCH_ACTOR, projectId: project.id, action: "ci-watch.no-issue", subject: item.id, ref, detail: `no GitHub issue for work item ${item.id}: ${reason}` });
+    const access = this.watchIssueAccess(project.id);
+    if ("reason" in access) {
+      noIssue(access.reason);
+      return undefined;
+    }
+    const { repo, host } = access;
+    const forPeople = source.kind === "flaky" && access.project.automation?.watchIssuesForPeople === true ? this.excludedLabels(access.project, repo) : [];
+    const labels = [...new Set(["ci-watch", ...(source.kind === "broken" ? ["incident"] : []), ...forPeople])];
+    const secrets = this.secretsOf(project.id);
+    const title = redactSecrets(item.title, secrets);
+    const body = redactSecrets(`${item.intent}\n\nOpened by the Software Shipyard's CI watch for work item \`${item.id}\`.`, secrets);
+    try {
+      const created = await host.createIssue!(repo, { title, body, labels });
+      source.issue = { repo, number: created.number, url: created.url };
+      item.updatedAt = this.iso();
+      this.saveWork(item);
+      this.record({ actor: CI_WATCH_ACTOR, projectId: project.id, action: "issue.created", subject: `${repo}#${created.number}`, ref, detail: `${title} (${created.url}); labels: ${labels.join(", ")}` });
+      return { forPeople: forPeople.length > 0 };
+    } catch (error) {
+      noIssue(`opening it on ${repo} failed: ${redactSecrets(errorText(error), secrets)}`);
+      return undefined;
+    }
+  }
+
+  /**
+   * Comments on the issue of an open watch work item about runs it does not list yet, then adds them to its
+   * `source.runs`. Nothing for an item that is decided, has no issue, or already lists every run; a comment
+   * that cannot be written leaves the runs out, with `ci-watch.no-comment` saying why. Never throws. Hold the lock.
+   */
+  private async commentWatchIssue(project: Project, work: WorkItem, text: string, runs: WatchedRun[]): Promise<void> {
+    const source = work.source;
+    if (source.type !== "ci-watch" || !source.issue || work.status === "done" || work.status === "dropped") return;
+    const fresh = runs.filter((run) => !source.runs.includes(run.url));
+    if (fresh.length === 0) return;
+    const { repo, number } = source.issue;
+    const ref = { type: "work" as const, id: work.id };
+    const access = this.watchIssueAccess(project.id);
+    const secrets = this.secretsOf(project.id);
+    try {
+      if ("reason" in access) throw new Error(access.reason);
+      const body = redactSecrets(text, secrets);
+      await access.host.commentOnIssue!(repo, number, body);
+      source.runs = [...source.runs, ...fresh.map((run) => run.url)];
+      work.updatedAt = this.iso();
+      this.saveWork(work);
+      this.record({ actor: CI_WATCH_ACTOR, projectId: project.id, action: "issue.commented", subject: `${repo}#${number}`, ref, detail: `comment: ${preview(body)}` });
+    } catch (error) {
+      this.record({ actor: CI_WATCH_ACTOR, projectId: project.id, action: "ci-watch.no-comment", subject: work.id, ref, detail: `no comment on ${repo}#${number}: ${redactSecrets(errorText(error), secrets)}` });
+    }
+  }
+
+  /** The excluded labels of the project's GitHub signals for `repo`, as configured; the default ones with no such signal. */
+  private excludedLabels(project: Project, repo: string): string[] {
+    const signals = project.signals.filter((signal) => signal.kind === "github" && signal.ref.trim().toLowerCase() === repo.toLowerCase());
+    const labels = signals.length > 0 ? signals.flatMap((signal) => signal.excludeLabels ?? DEFAULT_EXCLUDE_LABELS) : DEFAULT_EXCLUDE_LABELS;
+    return labels.map((label) => label.trim()).filter(Boolean);
+  }
+
   /** The incident for a default branch broken by a merged change, naming that change and its commit. */
-  private openBrokenIncident(project: Project, watch: CiWatch & { workItemId: string }, run: WatchedRun): WorkItem {
+  private openBrokenIncident(project: Project, watch: CiWatch & { workItemId: string }, run: WatchedRun): Promise<WorkItem> {
     const merged = this.workExists(project.id, watch.workItemId) ? this.readWork(project.id, watch.workItemId).title : undefined;
     const named = `work item ${watch.workItemId}${merged ? ` ("${oneLine(merged)}")` : ""}`;
     const intent = [
@@ -5844,7 +5943,7 @@ export class Core implements ShipyardCore {
       "",
       `CI runs: ${run.url}`,
     ].join("\n");
-    return this.createWatchWork(project.id, `Default branch broken after merging ${watch.workItemId} (${watch.commit.slice(0, 12)})`, intent, {
+    return this.createWatchWork(project, `Default branch broken after merging ${watch.workItemId} (${watch.commit.slice(0, 12)})`, intent, {
       type: "ci-watch",
       kind: "broken",
       runs: [run.url],
@@ -5857,7 +5956,7 @@ export class Core implements ShipyardCore {
    * pending one is rewritten), and, once its runs since its last improvement item reach the same number
    * and none is open, one improvement work item. Flaky runs count in no bug signal. Hold the lock.
    */
-  private actOnFlakyPattern(project: Project, key: string, runs: WatchedRun[]): void {
+  private async actOnFlakyPattern(project: Project, key: string, runs: WatchedRun[]): Promise<void> {
     const pattern = groupPatterns(runs).find((entry) => entry.key === key);
     if (!pattern) return;
     const repeats = project.automation?.flakyRepeats ?? FLAKY_REPEATS_DEFAULT;
@@ -5902,7 +6001,18 @@ export class Core implements ShipyardCore {
     }
 
     const improvements = this.allWork(project.id).filter((work) => work.source.type === "ci-watch" && work.source.kind === "flaky" && work.source.pattern === key);
-    if (improvements.some((work) => work.status !== "done" && work.status !== "dropped")) return;
+    const open = improvements.find((work) => work.status !== "done" && work.status !== "dropped");
+    if (open) {
+      // Runs since the improvement before it that the open one does not list yet: once enough, a comment on its issue.
+      const before = Math.max(...improvements.filter((work) => work !== open).map((work) => Date.parse(work.createdAt)));
+      const listed = open.source.type === "ci-watch" ? open.source.runs : [];
+      const fresh = pattern.runs.filter((run) => Date.parse(run.at) > before && !listed.includes(run.url));
+      if (fresh.length >= repeats) {
+        const comment = [`${fresh.length} more CI runs failed with ${key}, each classified likely flaky:`, "", ...fresh.map(runLine)].join("\n");
+        await this.commentWatchIssue(project, open, comment, fresh);
+      }
+      return;
+    }
     const since = Math.max(...improvements.map((work) => Date.parse(work.createdAt)));
     const repeated = pattern.runs.filter((run) => Date.parse(run.at) > since);
     if (repeated.length < repeats) return;
@@ -5915,7 +6025,7 @@ export class Core implements ShipyardCore {
       "",
       ...repeated.map(runLine),
     ].join("\n");
-    this.createWatchWork(project.id, `Find why CI fails intermittently: ${key}`, intent, { type: "ci-watch", kind: "flaky", runs: repeated.map((run) => run.url), pattern: key });
+    await this.createWatchWork(project, `Find why CI fails intermittently: ${key}`, intent, { type: "ci-watch", kind: "flaky", runs: repeated.map((run) => run.url), pattern: key });
   }
 
   /**
@@ -5998,7 +6108,7 @@ export class Core implements ShipyardCore {
         watch.runs.push(run);
         this.saveCiWatch(watch);
         this.record({ actor: CI_WATCH_ACTOR, projectId: project.id, action: "ci-watch.red", subject: work.id, ref: { type: "work", id: work.id }, detail: redRunDetail(run) });
-        if (result.signature) this.actOnFlakyPattern(project, result.signature.key, watchedRuns(this.ciWatches(project.id)));
+        if (result.signature) await this.actOnFlakyPattern(project, result.signature.key, watchedRuns(this.ciWatches(project.id)));
       }
     } catch (error) {
       console.warn(`shipyard: the runs of ${pr.url} could not be read for the CI watch: ${errorText(error)}`);

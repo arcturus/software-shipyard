@@ -1,4 +1,4 @@
-import { DEFAULT_EXCLUDE_LABELS, ShipyardError, type IssueImages, type JobContext, type JobHandler } from "../core/types.js";
+import { DEFAULT_EXCLUDE_LABELS, ShipyardError, linkedIssue, type IssueImages, type JobContext, type JobHandler } from "../core/types.js";
 import { plural } from "./common.js";
 import { ISSUE_LIMIT, attachmentLinks, isRepoName, type IssueSource } from "./github.js";
 
@@ -42,10 +42,11 @@ export function createIntakeHandler(deps: { issues: IssueSource }): JobHandler {
         return { summary };
       }
 
-      // Every work item that came from an issue, whatever its status: a dropped issue does not come back.
+      // Every work item that came from an issue, or whose issue the CI watch opened, whatever its status: a dropped issue does not come back.
       const known = new Set<string>();
       for (const item of await ctx.listWorkItems()) {
-        if (item.source.type === "github-issue") known.add(issueKey(item.source.repo, item.source.number));
+        const issue = linkedIssue(item);
+        if (issue) known.add(issueKey(issue.repo, issue.number));
       }
 
       let created = 0;
