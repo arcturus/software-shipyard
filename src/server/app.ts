@@ -578,20 +578,26 @@ export function createApp(options: AppOptions): Hono {
     return c.json({ job: await core.startJob({ projectId, ...compact(input) }, OWNER) }, 202);
   });
 
-  // The project's chat: turns, not jobs. The history lists the chat jobs from before turns too, oldest first.
+  // The project's chat: turns, not jobs, each with its conversation. The history lists the chat jobs from before turns too, oldest first.
   api.get("/projects/:id/intake-state", async (c) => c.json({ intakeState: (await core.getIntakeState(c.req.param("id"))) ?? null }));
   api.get("/projects/:id/chat", async (c) => c.json({ turns: await core.listChat(c.req.param("id")) }));
 
   // Starts a turn and streams it as server-sent events: progress, text, then done with the turn.
   // A refusal (a turn already running) is a JSON error before any stream. Closing the stream never stops the turn.
   api.post("/projects/:id/chat", async (c) => {
-    const { message } = parse(chatMessageSchema, await jsonBody(c));
+    const { message, conversationId } = parse(chatMessageSchema, await jsonBody(c));
     const events: ChatEvent[] = [];
     let wake = () => {};
-    await core.sendChat(c.req.param("id"), message, OWNER, (event) => {
-      events.push(event);
-      wake();
-    });
+    await core.sendChat(
+      c.req.param("id"),
+      message,
+      OWNER,
+      (event) => {
+        events.push(event);
+        wake();
+      },
+      conversationId,
+    );
     return streamSSE(c, async (stream) => {
       for (;;) {
         for (let event = events.shift(); event; event = events.shift()) {

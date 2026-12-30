@@ -2114,6 +2114,11 @@ export interface ChatResult {
 export interface ChatTurn {
   id: string;
   projectId: string;
+  /**
+   * The conversation the turn belongs to: the id of its first turn. Stored turns and chat jobs from
+   * before conversations have none; `listChat` gives them the id of the oldest listed turn.
+   */
+  conversationId?: string;
   message: string;
   /** The reply once the turn succeeded. While it runs, `listChat` gives the text written so far. */
   reply?: string;
@@ -2123,7 +2128,7 @@ export interface ChatTurn {
   error?: string;
   createdAt: string;
   finishedAt?: string;
-  /** The Claude Code session the turn was kept in; the next turn resumes the newest one. */
+  /** The Claude Code session the turn was kept in; the next turn of its conversation resumes the newest one. */
   sessionId?: string;
 }
 
@@ -3188,10 +3193,12 @@ export interface ShipyardCore {
   /**
    * Owner in the web app only. Starts one turn of the project's chat at once, whatever jobs the
    * project runs or has waiting, and returns it running; `onEvent` hears its progress, text and end.
-   * Refused with `conflict` while a turn of the project runs. Not exposed through MCP.
+   * Without `conversationId` the turn starts a new conversation and session; with it, the turn
+   * resumes that conversation's newest session (`not_found` if it has no turn).
+   * Refused with `conflict` while a turn of the project runs, in any conversation. Not exposed through MCP.
    */
-  sendChat(projectId: string, message: string, actor: Actor, onEvent?: (event: ChatEvent) => void): Promise<ChatTurn>;
-  /** The project's chat, oldest first: past chat jobs and turns. A running turn has its text so far as `reply`. */
+  sendChat(projectId: string, message: string, actor: Actor, onEvent?: (event: ChatEvent) => void, conversationId?: string): Promise<ChatTurn>;
+  /** The project's chat, oldest first: past chat jobs and turns, each with its `conversationId`. A running turn has its text so far as `reply`. */
   listChat(projectId: string): Promise<ChatTurn[]>;
   /** Owner in the web app only. Stops the running turn and returns it, cancelled, once it has ended. */
   cancelChat(projectId: string, actor: Actor): Promise<ChatTurn>;

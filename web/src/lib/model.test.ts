@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatTurn, Job } from "../../../src/core/types";
-import { FAMILY_LABEL, REVIEW_KINDS, buildSummaryText, canRereadIssue, filterJobs, firstTierReason, isIncidentItem, formatDuration, issuesLastReadAt, latestFinishedJob, reviewFamilyOf, skillRefNotes, skillsUsedLine, startedFrom, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
+import { FAMILY_LABEL, REVIEW_KINDS, buildSummaryText, canRereadIssue, conversationsOf, filterJobs, firstTierReason, isIncidentItem, formatDuration, issuesLastReadAt, latestFinishedJob, reviewFamilyOf, skillRefNotes, skillsUsedLine, startedFrom, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
 
 describe("reviewFamilyOf", () => {
   it("puts the six knowledge kinds in the memory family", () => {
@@ -275,5 +275,28 @@ describe("buildSummaryText", () => {
     expect(buildSummaryText('Built "X": 1 file changed on b, no checks configured, governing tier 1. Next: review.')).toBe(
       'Built "X": 1 file changed on b, no checks configured, governing tier 1. Next: review.',
     );
+  });
+});
+
+describe("conversationsOf", () => {
+  const turn = (id: string, message: string, createdAt: string, conversationId?: string, finishedAt?: string) =>
+    ({ id, projectId: "p", message, status: "succeeded", spentUsd: 0, createdAt, conversationId, finishedAt }) as ChatTurn;
+
+  it("groups turns by conversation, newest used first, titled by the first message", () => {
+    const turns = [
+      turn("a", "How does   the\nbuild work?", "2026-12-01T10:00:00Z", "a"),
+      turn("b", "Something else", "2026-12-02T10:00:00Z", "b", "2026-12-02T10:01:00Z"),
+      turn("c", "And the tests?", "2026-12-03T10:00:00Z", "a", "2026-12-03T10:05:00Z"),
+    ];
+    const conversations = conversationsOf(turns);
+    expect(conversations.map((c) => [c.id, c.title, c.lastUsedAt, c.turns.map((t) => t.id)])).toEqual([
+      ["a", "How does the build work?", "2026-12-03T10:05:00Z", ["a", "c"]],
+      ["b", "Something else", "2026-12-02T10:01:00Z", ["b"]],
+    ]);
+  });
+
+  it("shortens a long first message and is empty for no turns", () => {
+    expect(conversationsOf([turn("a", "x".repeat(100), "2026-12-01T10:00:00Z", "a")], 10)[0]!.title).toBe(`${"x".repeat(9)}…`);
+    expect(conversationsOf([])).toEqual([]);
   });
 });

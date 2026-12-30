@@ -7048,13 +7048,19 @@ describe("managing code areas by hand", () => {
 
 describe("the project's chat", () => {
   /** Sends a message as the owner and resolves with the events it heard once the turn has ended. */
-  async function chat(message: string): Promise<{ turn: ChatTurn; events: ChatEvent[] }> {
+  async function chat(message: string, conversationId?: string): Promise<{ turn: ChatTurn; events: ChatEvent[] }> {
     const events: ChatEvent[] = [];
     const done = new Promise<ChatTurn>((resolve) => {
-      void core.sendChat("demo", message, owner, (event) => {
-        events.push(event);
-        if (event.type === "done") resolve(event.turn);
-      });
+      void core.sendChat(
+        "demo",
+        message,
+        owner,
+        (event) => {
+          events.push(event);
+          if (event.type === "done") resolve(event.turn);
+        },
+        conversationId,
+      );
     });
     return { turn: await done, events };
   }
@@ -7232,10 +7238,12 @@ describe("the project's chat", () => {
     old("job-20200101-bbbbbb", "2020-01-02T00:00:00.000Z", "old-session-2");
     old("job-20200101-aaaaaa", "2020-01-01T00:00:00.000Z", "old-session-1");
 
-    const first = (await chat("New")).turn;
-    const second = (await chat("Newer")).turn;
+    // The old chat jobs are the first conversation, named after the oldest of them.
+    const first = (await chat("New", "job-20200101-aaaaaa")).turn;
+    const second = (await chat("Newer", "job-20200101-aaaaaa")).turn;
 
     expect(tasks.map((task) => task.session)).toEqual([{ resume: "old-session-2" }, { resume: "old-session-2" }]);
+    expect([first.conversationId, second.conversationId]).toEqual(["job-20200101-aaaaaa", "job-20200101-aaaaaa"]);
     expect(first.sessionId).toBe("old-session-2");
     expect((await core.listChat("demo")).map((turn) => [turn.id, turn.message, turn.reply])).toEqual([
       ["job-20200101-aaaaaa", "Old job-20200101-aaaaaa", "Old reply job-20200101-aaaaaa"],
@@ -7263,11 +7271,80 @@ describe("the project's chat", () => {
 
     expect((await core.listChat("demo")).map((turn) => turn.id)).toEqual(["chat-20261227-zzzzzz", "chat-20261227-aaaaaa"]);
 
-    const next = (await chat("Next")).turn;
+    const next = (await chat("Next", "chat-20261227-zzzzzz")).turn;
 
     expect(next.createdAt).toBe(createdAt);
     expect(tasks.map((task) => task.session)).toEqual([{ resume: "session-second" }]);
     expect((await core.listChat("demo")).map((turn) => turn.id)).toEqual(["chat-20261227-zzzzzz", "chat-20261227-aaaaaa", next.id]);
+  });
+  it("starts a new conversation with a new session when no conversation is given", async () => {
+    const tasks: WorkerTask[] = [];
+    let n = 0;
+    await reopen(createFakeWorker((task) => (tasks.push(task), { output: `Reply ${++n}`, sessionId: `session-${n}` })));
+    await makeProject();
+
+    const first = (await chat("First topic")).turn;
+    const second = (await chat("Another topic")).turn;
+
+    expect(tasks.map((task) => task.session)).toEqual([{}, {}]);
+    expect(first.conversationId).toBe(first.id);
+    expect(second.conversationId).toBe(second.id);
+    expect((await core.listChat("demo")).map((turn) => turn.conversationId)).toEqual([first.id, second.id]);
+  });
+
+  it("continues an older conversation in that conversation's newest session, not the project's newest", async () => {
+    const tasks: WorkerTask[] = [];
+    let n = 0;
+    await reopen(createFakeWorker((task) => (tasks.push(task), { output: `Reply ${++n}`, sessionId: task.session?.resume ?? `session-${n}` })));
+    await makeProject();
+    const older = (await chat("Older topic")).turn;
+    const olderAgain = (await chat("More on it", older.id)).turn;
+    const newer = (await chat("Newer topic")).turn;
+
+    const resumed = (await chat("Back to the older topic", older.id)).turn;
+
+    expect(tasks.map((task) => task.session)).toEqual([{}, { resume: "session-1" }, {}, { resume: "session-1" }]);
+    expect(newer.sessionId).toBe("session-3");
+    expect([olderAgain.conversationId, resumed.conversationId]).toEqual([older.id, older.id]);
+  });
+
+  it("lists turns stored without a conversation and old chat jobs as one conversation, rewriting no line", async () => {
+    const tasks: WorkerTask[] = [];
+    await reopen(createFakeWorker((task) => (tasks.push(task), { output: "Reply", sessionId: "session-new" })));
+    await makeProject();
+    const job = { id: "job-20200101-aaaaaa", projectId: "demo", type: "chat", status: "succeeded", budgetUsd: 0, spentUsd: 0.2, params: { message: "Old job" }, worker: "claude", startedBy: owner, createdAt: "2020-01-01T00:00:00.000Z", itemIds: [], log: [], chat: { reply: "Old reply", sessionId: "job-session" } };
+    fs.writeFileSync(path.join(yardPath, ".state", "jobs", `${job.id}.json`), JSON.stringify(job));
+    const stored = { id: "chat-20201227-aaaaaa", projectId: "demo", message: "Old turn", reply: "Hi", status: "succeeded", spentUsd: 0.1, createdAt: "2020-02-01T00:00:00.000Z", finishedAt: "2020-02-01T00:00:00.000Z", sessionId: "turn-session" };
+    fs.mkdirSync(path.join(yardPath, ".state", "chat"), { recursive: true });
+    const file = path.join(yardPath, ".state", "chat", "demo.jsonl");
+    fs.writeFileSync(file, `${JSON.stringify(stored)}\n`);
+
+    const listed = await core.listChat("demo");
+
+    expect(listed).toEqual([
+      expect.objectContaining({ id: job.id, message: "Old job", reply: "Old reply", spentUsd: 0.2, sessionId: "job-session", conversationId: job.id }),
+      { ...stored, conversationId: job.id },
+    ]);
+    expect(fs.readFileSync(file, "utf8")).toBe(`${JSON.stringify(stored)}\n`);
+    // Continuing it resumes its newest session; the old line is still there as it was.
+    const next = (await chat("Continue", job.id)).turn;
+    expect(tasks.map((task) => task.session)).toEqual([{ resume: "turn-session" }]);
+    expect(next.conversationId).toBe(job.id);
+    expect(fs.readFileSync(file, "utf8").split("\n")[0]).toBe(JSON.stringify(stored));
+  });
+
+  it("refuses a turn in another conversation while one runs, and an unknown conversation", async () => {
+    const held = heldWorker();
+    await reopen(held.worker);
+    await makeProject();
+    await expectCode(core.sendChat("demo", "Hi", owner, undefined, "chat-20200101-nobody"), "not_found");
+    const first = await core.sendChat("demo", "First", owner);
+    await expectCode(core.sendChat("demo", "Elsewhere", owner), "conflict");
+    await expectCode(core.sendChat("demo", "Same place", owner, undefined, first.id), "conflict");
+    held.release();
+    for (let i = 0; i < 100 && (await core.listChat("demo"))[0]!.status === "running"; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    await expectCode(core.sendChat("demo", "Hi", owner, undefined, "chat-20200101-nobody"), "not_found");
+    expect(await core.listChat("demo")).toHaveLength(1);
   });
 });
 

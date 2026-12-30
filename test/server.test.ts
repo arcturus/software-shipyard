@@ -592,6 +592,17 @@ describe("a project's chat", () => {
     expect((await call("POST", "/api/projects/demo/chat/cancel")).status).toBe(409);
   });
 
+  it("sends a turn to an earlier conversation, and refuses an unknown one", async () => {
+    core.chat.push({ id: "chat-1", projectId: "demo", conversationId: "chat-1", message: "First", reply: "An answer", status: "succeeded", spentUsd: 0.12, createdAt: NOW });
+    const res = await call("POST", "/api/projects/demo/chat", { message: "More", conversationId: "chat-1" });
+    expect(res.status).toBe(200);
+    await res.text();
+    expect(lastCall("sendChat")!.args[4]).toBe("chat-1");
+    expect(core.chat[1]).toMatchObject({ conversationId: "chat-1" });
+    expect((await call("POST", "/api/projects/demo/chat", { message: "More", conversationId: "chat-404" })).status).toBe(404);
+    expect((await call("POST", "/api/projects/demo/chat", { message: "More", conversationId: "" })).status).toBe(400);
+  });
+
   it("lists the project's turns from the core", async () => {
     core.chat.push({ id: "chat-1", projectId: "demo", message: "First", reply: "An answer", status: "succeeded", spentUsd: 0.12, createdAt: NOW });
     const res = await call("GET", "/api/projects/demo/chat");

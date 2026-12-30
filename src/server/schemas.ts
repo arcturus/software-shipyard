@@ -126,8 +126,8 @@ export const startJobSchema = z.object({
   params: jobParamsSchema.optional(),
 });
 
-/** One turn of a project's chat. The core checks the message again; a turn has no budget. */
-export const chatMessageSchema = z.strictObject({ message: z.string().trim().min(1) });
+/** One turn of a project's chat; without `conversationId` it starts a new conversation. The core checks both again; a turn has no budget. */
+export const chatMessageSchema = z.strictObject({ message: z.string().trim().min(1), conversationId: z.string().min(1).optional() });
 
 export const createWorkItemSchema = z.strictObject({
   title: z.string().trim().min(1),
