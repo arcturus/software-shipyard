@@ -10,6 +10,7 @@ import {
   FREE_JOB_TYPES,
   JOB_STATUS_LABEL,
   actorLabel,
+  buildSummaryText,
   formatDateTime,
   formatUsd,
   githubRepoOf,
@@ -114,6 +115,8 @@ export function pipelineRows(
       const round = reviseRound + 1;
       if (job.status === "succeeded") reviseRound = round;
       label = `Revise (round ${round})`;
+    } else if (step === "build" && job.status === "succeeded" && job.summary) {
+      detail = buildSummaryText(job.summary);
     } else if (step === "merge" && job.status === "succeeded") {
       if (changeItem?.decision?.mode === "auto" || (item.status === "done" && !changeItem)) {
         stateLabel = "Merged";
