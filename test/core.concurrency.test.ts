@@ -146,12 +146,20 @@ function write(root: string, file: string, text: string): void {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** When every waitFor in the running test gives up: a second before the test's own timeout. */
+let waitDeadline: number;
+
+/** Starts waitFor's clock at the end of setup, since vitest's test timeout covers only the test body. */
+function startWaitClock(context: { task: { timeout: number } }): void {
+  waitDeadline = Date.now() + context.task.timeout - 1000;
+}
+
 async function waitFor<T>(what: string, probe: () => Promise<T | undefined | false>): Promise<T> {
-  for (let i = 0; i < 1500; i++) {
+  do {
     const value = await probe();
     if (value) return value;
     await sleep(10);
-  }
+  } while (Date.now() < waitDeadline);
   throw new Error(`timed out waiting for ${what}`);
 }
 
@@ -226,7 +234,7 @@ async function buildTogether(first: string, second: string): Promise<void> {
   open();
 }
 
-beforeEach(async () => {
+beforeEach(async (context) => {
   yardPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-yard-")), "yard");
   repoPath = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-repo-"));
   git(["init", "-q", "-b", "main"]);
@@ -249,12 +257,22 @@ beforeEach(async () => {
   await core.createProject({ id: "ship", name: "Ship", owner: { name: "F" }, entry: "relearn", repo: { path: repoPath }, mode: { access: "act" } }, owner);
   await area("docs", ["docs"], 1);
   await area("app", ["src"], 2);
+  // So a hang fails with what it waited for, not vitest's bare timeout.
+  startWaitClock(context);
 });
 
 afterEach(async () => {
   await shutdownCore(core);
   fs.rmSync(path.dirname(yardPath), { recursive: true, force: true });
   fs.rmSync(repoPath, { recursive: true, force: true });
+});
+
+it("waitFor gives up before the test's timeout and names what it waited for", { timeout: 1500 }, async () => {
+  const started = Date.now();
+  await expect(waitFor("something that never happens", async () => false)).rejects.toThrow("timed out waiting for something that never happens");
+  // The clock starts after setup, so the whole 500 ms budget is spent here, and no more.
+  expect(Date.now() - started).toBeGreaterThanOrEqual(450);
+  expect(Date.now() - started).toBeLessThan(1000);
 });
 
 describe("jobs at a time", () => {
@@ -342,9 +360,11 @@ describe("jobs at a time", () => {
   });
 });
 
-describe("merges with several changes in flight", () => {
-  beforeEach(async () => {
+// Two full build → review → merge chains each: 120–180 git subprocesses, mostly yard commits; 0.6–0.9 s locally, past 5 s on CI.
+describe("merges with several changes in flight", { timeout: 15_000 }, () => {
+  beforeEach(async (context) => {
     await core.updateProject("ship", { concurrency: 2 }, owner);
+    startWaitClock(context);
   });
 
   it("two changes touching different files both merge; the second is brought up to date and checked again first", async () => {
