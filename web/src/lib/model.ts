@@ -421,6 +421,27 @@ export function actorLabel(actor: Actor): string {
   }
 }
 
+/** What started a job: the work item it serves, or else who started it. */
+export type StartedFrom = { workItemId: string } | { label: string };
+
+export function startedFrom(job: Pick<ListedJob, "params" | "startedBy">): StartedFrom {
+  const workItemId = job.params?.["workItemId"];
+  if (typeof workItemId === "string") return { workItemId };
+  const by = job.startedBy;
+  if (by.kind === "system" && by.id === "scheduler") return { label: "The schedule" };
+  if (by.kind === "system" && by.id === "automation") return { label: "Automation" };
+  if (by.kind === "system" && by.id === "pipeline") return { label: "The pipeline" };
+  return { label: actorLabel(by) };
+}
+
+/** The jobs of one type and one status; an absent filter lets every job through. */
+export function filterJobs<T extends Pick<ListedJob, "type" | "status">>(
+  jobs: readonly T[],
+  filter: { type?: JobType; status?: JobStatus },
+): T[] {
+  return jobs.filter((j) => (!filter.type || j.type === filter.type) && (!filter.status || j.status === filter.status));
+}
+
 export function actorVia(actor: Actor): string {
   // The chain itself: it starts the next task of a change when the one before succeeds.
   if (actor.kind === "system" && actor.id === "pipeline") return "the chain, automatically";

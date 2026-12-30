@@ -1812,6 +1812,24 @@ export function seed(empty: boolean): MockState {
     chainJob("job-20261206-opr081", "beacon", "open-pr", FEED, "2026-12-06T09:11:00.000Z", { summary: "Opened pull request #3: https://github.com/sample/beacon/pull/3" }),
     chainJob("job-20261206-rev081", "beacon", "review", FEED, "2026-12-06T09:12:00.000Z", { status: "running", budget: 3.69, spent: 0.22, log: ["Worker started with read-only access to the worktree.", "The reviewer is reading site/feed.ts."] }),
   );
+  // A running job tied to no work item, started by hand, for the Jobs page's Running now.
+  jobs.push({
+    id: "job-20261206-rcm001",
+    projectId: "paperboat",
+    type: "recheck-memory",
+    status: "running",
+    budgetUsd: 5,
+    spentUsd: 0.37,
+    worker: "claude",
+    startedBy: OWNER,
+    createdAt: "2026-12-06T10:00:00.000Z",
+    startedAt: "2026-12-06T10:00:01.000Z",
+    itemIds: [],
+    log: [
+      { at: "2026-12-06T10:00:01.000Z", message: "2 memory entries have code that changed since they were last known true." },
+      { at: "2026-12-06T10:00:05.000Z", message: "Asking an agent whether each is still true." },
+    ],
+  });
   // A failed job, so the job.failed notification can be seen (web/src/lib/notify.ts).
   jobs.push({
     id: "job-20261206-map009",

@@ -31,12 +31,14 @@ import {
 import { UNAUTHORIZED_EVENT, api, clearToken, getToken, setToken } from "./api";
 import { SetupBanner } from "./components/setup";
 import { Empty, ErrorNote, Loading, PageHeader } from "./components/ui";
+import { isJobActive } from "./lib/model";
 import { checkActivity, notificationPermission, notifyQueue, requestNotificationPermission } from "./lib/notify";
 import { useAsync } from "./lib/useAsync";
 import { ActivityPage } from "./pages/ActivityPage";
 import { GuideItemPage } from "./pages/GuideItemPage";
 import { GuidesPage } from "./pages/GuidesPage";
 import { JobPage } from "./pages/JobPage";
+import { JobsPage } from "./pages/JobsPage";
 import { MemoryEntryPage } from "./pages/MemoryEntryPage";
 import { MemoryPage } from "./pages/MemoryPage";
 import { ProjectNewPage } from "./pages/ProjectNewPage";
@@ -107,6 +109,7 @@ export function App() {
         <Route path="memory" element={<MemoryPage />} />
         <Route path="memory/:kind/:entryId" element={<MemoryEntryPage />} />
         <Route path="activity" element={<ActivityPage />} />
+        <Route path="jobs" element={<JobsPage />} />
         <Route path="jobs/:jobId" element={<JobPage />} />
         <Route path="*" element={notFound} />
       </Route>
@@ -339,6 +342,7 @@ function ProjectSidebar({ onSignOut }: { onSignOut: () => void }) {
   const [name, setName] = useState<string | undefined>(undefined);
   const [pending, setPending] = useState<number | undefined>(undefined);
   const [work, setWork] = useState<number | undefined>(undefined);
+  const [running, setRunning] = useState<number | undefined>(undefined);
 
   // Counts are this project's alone.
   const refresh = useCallback(() => {
@@ -353,11 +357,16 @@ function ProjectSidebar({ onSignOut }: { onSignOut: () => void }) {
         setWork(detail.counts.work);
       })
       .catch(() => undefined);
+    api
+      .listJobs(projectId)
+      .then((jobs) => setRunning(jobs.filter((j) => isJobActive(j.status)).length))
+      .catch(() => undefined);
   }, [projectId]);
   useEffect(() => {
     setName(undefined);
     setPending(undefined);
     setWork(undefined);
+    setRunning(undefined);
   }, [projectId]);
   useSidebarRefresh(refresh);
 
@@ -371,6 +380,7 @@ function ProjectSidebar({ onSignOut }: { onSignOut: () => void }) {
       <SideLink to={base} end label="Overview" />
       <SideLink to={`${base}/queue`} label="Review queue" right={<CountBadge value={pending} label="pending" />} />
       <SideLink to={`${base}/work`} label="Work" right={<CountBadge value={work} label="open" quiet />} />
+      <SideLink to={`${base}/jobs`} label="Jobs" right={<CountBadge value={running} label="queued or running" quiet />} />
       <SideLink to={`${base}/memory`} label="Memory" />
       <SideLink to={`${base}/activity`} label="Activity" />
     </SidebarFrame>

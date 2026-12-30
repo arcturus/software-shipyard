@@ -1,7 +1,7 @@
 import { Button, Group, Select, Table, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
-import { firstReadJobId, startingTierAreaIds, type CodeArea, type IntakeState, type JobType, type MemoryKind, type PendingAutoStart, type Policy, type Project, type WorkItem } from "../../../src/core/types";
+import { firstReadJobId, startingTierAreaIds, type CodeArea, type IntakeState, type JobType, type MemoryKind, type Policy, type Project, type WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api, type ListedJob } from "../api";
 import {
@@ -9,7 +9,6 @@ import {
   Empty,
   ErrorNote,
   isBudget,
-  JobStatusBadge,
   Loading,
   Note,
   PageHeader,
@@ -25,8 +24,6 @@ import { ProjectChat } from "../components/chat";
 import { WorkTable } from "../components/work";
 import {
   DEFAULT_EXCLUDE_LABELS,
-  FREE_JOB_TYPES,
-  JOB_TYPE_LABEL,
   isWorkOpen,
   KIND_HELP,
   KIND_LABEL,
@@ -207,15 +204,10 @@ export function ProjectPage() {
 
       <Tabs.Panel value="work">
       {activeJobs.length > 0 || waiting.length > 0 ? (
-        <section>
-          <h2>Running now</h2>
-          <RunningNow
-            project={project}
-            activeJobs={activeJobs}
-            waiting={waiting}
-            titles={new Map((work.data ?? []).map((w) => [w.id, w.title]))}
-          />
-        </section>
+        <p>
+          {activeJobs.length} {activeJobs.length === 1 ? "job" : "jobs"} running, {waiting.length} waiting ·{" "}
+          <Link to={`/projects/${project.id}/jobs`}>Jobs</Link>
+        </p>
       ) : null}
 
       <section>
@@ -296,7 +288,10 @@ export function ProjectPage() {
                 A job is running for this project. <Link to={`/projects/${project.id}/jobs/${activeJobs[0]!.id}`}>Follow it</Link>.
               </>
             ) : (
-              <>{activeJobs.length} jobs are running for this project (see Running now on the Work tab).</>
+              <>
+                {activeJobs.length} jobs are running for this project (see{" "}
+                <Link to={`/projects/${project.id}/jobs`}>Running now on the Jobs page</Link>).
+              </>
             )}{" "}
             This project runs {limit === 1 ? "one job" : `up to ${limit} jobs`} at a time; you can change that under{" "}
             <Link to={`/projects/${project.id}/edit`}>Edit project</Link>.
@@ -364,10 +359,10 @@ export function ProjectPage() {
             />
           </div>
         )}
-        <h3>Jobs</h3>
-        {jobs.error ? <ErrorNote error={jobs.error} onRetry={() => void jobs.reload()} /> : null}
-        {jobs.data && jobs.data.length === 0 ? <p className="muted">No jobs have run for this project.</p> : null}
-        {jobs.data && jobs.data.length > 0 ? <JobsTable key={project.id} jobs={jobs.data} /> : null}
+        <p>
+          Every job of this project, with what runs now, is on the{" "}
+          <Link to={`/projects/${project.id}/jobs`}>Jobs page</Link>.
+        </p>
       </section>
 
       </Tabs.Panel>
@@ -444,142 +439,6 @@ const OVERVIEW_TABS = [
   { value: "definition", label: "Definition" },
 ] as const;
 
-
-const JOBS_PAGE_SIZE = 5;
-
-/**
- * The project's jobs, five at a time. The list comes newest first, so the first page holds the most
- * recent jobs. The parent gives it `key={project.id}`, so another project starts on its first page.
- */
-function JobsTable({ jobs }: { jobs: ListedJob[] }) {
-  const [page, setPage] = useState(0);
-  const lastPage = Math.max(0, Math.ceil(jobs.length / JOBS_PAGE_SIZE) - 1);
-  // If the list shrank under the page shown, stay on the last page that still exists.
-  const current = Math.min(page, lastPage);
-  const start = current * JOBS_PAGE_SIZE;
-  const shown = jobs.slice(start, start + JOBS_PAGE_SIZE);
-  return (
-    <>
-      <div className="table-wrap">
-        <Table>
-          <Table.Thead>
-            <Table.Tr>
-              <Table.Th>Job</Table.Th>
-              <Table.Th>Status</Table.Th>
-              <Table.Th>Spent</Table.Th>
-              <Table.Th>Proposed</Table.Th>
-              <Table.Th>Started</Table.Th>
-            </Table.Tr>
-          </Table.Thead>
-          <Table.Tbody>
-            {shown.map((job) => (
-              <Table.Tr key={job.id}>
-                <Table.Td>
-                  <Link to={`/projects/${job.projectId}/jobs/${job.id}`}>{JOB_TYPE_LABEL[job.type] ?? job.type}</Link>
-                </Table.Td>
-                <Table.Td>
-                  <JobStatusBadge status={job.status} />
-                </Table.Td>
-                <Table.Td>
-                  {FREE_JOB_TYPES.includes(job.type) ? (
-                    <span className="muted">No cost</span>
-                  ) : (
-                    <>
-                      {formatUsd(job.spentUsd)} of {formatUsd(job.budgetUsd)}
-                    </>
-                  )}
-                </Table.Td>
-                <Table.Td>
-                  {job.itemIds.length} {job.itemIds.length === 1 ? "item" : "items"}
-                </Table.Td>
-                <Table.Td>{formatDateTime(job.startedAt ?? job.createdAt)}</Table.Td>
-              </Table.Tr>
-            ))}
-          </Table.Tbody>
-        </Table>
-      </div>
-      {jobs.length > JOBS_PAGE_SIZE ? (
-        <div className="pager">
-          <span className="muted">
-            Showing {start + 1}–{start + shown.length} of {jobs.length}
-          </span>
-          <div className="pager-buttons">
-            <Button variant="default"
-              onClick={() => setPage(Math.max(0, current - 1))}
-              disabled={current === 0}
-            >
-              Newer
-            </Button>
-            <Button variant="default"
-              onClick={() => setPage(Math.min(lastPage, current + 1))}
-              disabled={current >= lastPage}
-            >
-              Older
-            </Button>
-          </div>
-        </div>
-      ) : null}
-    </>
-  );
-}
-
-/** Every job of the project that is running now, and the automatic starts waiting for a free slot. */
-function RunningNow({
-  project,
-  activeJobs,
-  waiting,
-  titles,
-}: {
-  project: Project;
-  activeJobs: ListedJob[];
-  waiting: PendingAutoStart[];
-  titles: Map<string, string>;
-}) {
-  const limit = project.concurrency ?? 1;
-  const itemOf = (workItemId: unknown) =>
-    typeof workItemId === "string" ? (
-      <>
-        {" "}
-        for <Link to={`/projects/${project.id}/work/${workItemId}`}>{titles.get(workItemId) ?? workItemId}</Link>
-      </>
-    ) : null;
-  return (
-    <>
-      <p className="section-lead">
-        {activeJobs.length} of {limit} {limit === 1 ? "slot" : "slots"} in use. This project runs{" "}
-        {limit === 1 ? "one job" : `up to ${limit} jobs`} at a time; merges always happen one at a time.
-      </p>
-      {activeJobs.length > 0 ? (
-        <ul className="plain-list">
-          {activeJobs.map((job) => (
-            <li key={job.id}>
-              <JobStatusBadge status={job.status} /> <Link to={`/projects/${job.projectId}/jobs/${job.id}`}>{JOB_TYPE_LABEL[job.type] ?? job.type}</Link>
-              {itemOf(job.params?.["workItemId"])}
-              <span className="muted"> · started {formatDateTime(job.startedAt ?? job.createdAt)}</span>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      {waiting.length > 0 ? (
-        <>
-          <h3>Waiting for a free slot</h3>
-          <ol>
-            {waiting.map((entry) => (
-              <li key={`${entry.workItemId}:${entry.type}`}>
-                {JOB_TYPE_LABEL[entry.type] ?? entry.type}
-                {itemOf(entry.workItemId)}
-                <span className="muted">
-                  {" "}
-                  · started automatically when a slot is free, budget {formatUsd(entry.budgetUsd)}
-                </span>
-              </li>
-            ))}
-          </ol>
-        </>
-      ) : null}
-    </>
-  );
-}
 
 function Definition({ project }: { project: Project }) {
   return (

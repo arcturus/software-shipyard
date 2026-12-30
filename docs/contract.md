@@ -672,7 +672,7 @@ These override anything above that disagrees, in particular "one running job per
 ### Web
 
 - **Edit project**: a "Jobs at a time" choice from 1 to 4, saying that more jobs at once spend more at once, and that lowering it lets running jobs finish.
-- **Project page**: a "Running now" section with every active job, the slots in use and the waiting starts; a relearn pass is offered only while a slot is free and no pass of that type runs.
+- **Jobs page** (`/projects/:projectId/jobs`): a "Running now" section with every active job, the slots in use and the waiting starts; the project page shows a one-line count linking to it while something runs or waits. A relearn pass is offered only while a slot is free and no pass of that type runs.
 - **Work item page**: says whether a start is blocked by this item's own job or by a full project, and lists the project's running jobs and waiting starts when more than one job may run. The change's pipeline shows why it was sent back (the conflicting files or the failing checks with their output), earlier send-backs, and the update commit.
 
 ## Scheduled intake
