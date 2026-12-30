@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatTurn, Job } from "../../../src/core/types";
-import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, firstTierReason, isIncidentItem, formatDuration, issuesLastReadAt, latestFinishedJob, reviewFamilyOf, skillRefNotes, skillsUsedLine, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
+import { FAMILY_LABEL, REVIEW_KINDS, canRereadIssue, filterJobs, firstTierReason, isIncidentItem, formatDuration, issuesLastReadAt, latestFinishedJob, reviewFamilyOf, skillRefNotes, skillsUsedLine, startedFrom, tierReasonsNote, totalSpentUsd, unmappedExisting } from "./model";
 
 describe("reviewFamilyOf", () => {
   it("puts the six knowledge kinds in the memory family", () => {
@@ -227,5 +227,42 @@ describe("issuesLastReadAt", () => {
     expect(issuesLastReadAt([], { at: "2026-12-27T12:00:00.000Z", status: "succeeded" })).toBe("2026-12-27T12:00:00.000Z");
     expect(issuesLastReadAt(jobs, { at: "2026-12-27T12:00:00.000Z", status: "failed", summary: "no access" })).toBe("2026-12-27T10:00:00.000Z");
     expect(issuesLastReadAt([], null)).toBeUndefined();
+  });
+});
+
+describe("startedFrom", () => {
+  const OWNER = { kind: "human", id: "owner", via: "web" } as const;
+  it("names the work item when the job serves one, whoever started it", () => {
+    expect(startedFrom({ params: { workItemId: "w-1" }, startedBy: { kind: "system", id: "pipeline", via: "job" } })).toEqual({ workItemId: "w-1" });
+  });
+
+  it("names the schedule, automation and the pipeline for system starts with no work item", () => {
+    expect(startedFrom({ startedBy: { kind: "system", id: "scheduler", via: "job" } })).toEqual({ label: "The schedule" });
+    expect(startedFrom({ startedBy: { kind: "system", id: "automation", via: "job" } })).toEqual({ label: "Automation" });
+    expect(startedFrom({ startedBy: { kind: "system", id: "pipeline", via: "job", jobId: "j" } })).toEqual({ label: "The pipeline" });
+  });
+
+  it("names the owner or an agent through actorLabel", () => {
+    expect(startedFrom({ params: {}, startedBy: OWNER })).toEqual({ label: "Owner" });
+    expect(startedFrom({ startedBy: { kind: "agent", id: "claude", via: "mcp" } })).toEqual({ label: "Agent claude" });
+  });
+});
+
+describe("filterJobs", () => {
+  const jobs = [
+    { id: "a", type: "build", status: "running" },
+    { id: "b", type: "build", status: "failed" },
+    { id: "c", type: "recheck-memory", status: "running" },
+  ] as const;
+
+  it("keeps every job with no filter", () => {
+    expect(filterJobs(jobs, {}).map((j) => j.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("filters by type, by status, and by both", () => {
+    expect(filterJobs(jobs, { type: "build" }).map((j) => j.id)).toEqual(["a", "b"]);
+    expect(filterJobs(jobs, { status: "running" }).map((j) => j.id)).toEqual(["a", "c"]);
+    expect(filterJobs(jobs, { type: "build", status: "running" }).map((j) => j.id)).toEqual(["a"]);
+    expect(filterJobs(jobs, { type: "merge" })).toEqual([]);
   });
 });
