@@ -224,35 +224,48 @@ async function expectCode(promise: Promise<unknown>, code: string): Promise<Ship
   return error as ShipyardError;
 }
 
+/** When every wait in the running test gives up: a second before the test's own timeout. */
+let waitDeadline: number;
+
+/** Starts the wait clock at the end of setup, since vitest's test timeout covers only the test body. */
+function startWaitClock(context: { task: { timeout: number } }): void {
+  waitDeadline = Date.now() + context.task.timeout - 1000;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function waitForJob(jobId: string): Promise<Job> {
-  for (let i = 0; i < 1000; i++) {
-    const job = await core.getJob(jobId);
+  let job: Job;
+  do {
+    job = await core.getJob(jobId);
     if (!["queued", "running"].includes(job.status)) return job;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  throw new Error("job did not finish");
+    await sleep(10);
+  } while (Date.now() < waitDeadline);
+  throw new Error(`timed out waiting for ${job.type} job ${jobId} to finish (still ${job.status})`);
 }
 
 /** Starts a job, waiting out the short moment in which an ended job still holds the project's slot. */
 async function start(input: Parameters<ShipyardCore["startJob"]>[0], actor: Actor = owner): Promise<Job> {
-  for (let i = 0; ; i++) {
+  do {
     try {
       return await core.startJob(input, actor);
     } catch (error) {
-      if (i > 200 || !(error instanceof ShipyardError) || !/already has a job/.test(error.message)) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (!(error instanceof ShipyardError) || !/already has a job/.test(error.message)) throw error;
+      await sleep(10);
     }
-  }
+  } while (Date.now() < waitDeadline);
+  throw new Error(`timed out waiting for the project's slot to start a ${input.type} job`);
 }
 
 /** Waits until the chain has stopped: no job of the project is queued or running. */
 async function settle(): Promise<void> {
-  for (let i = 0; i < 1000; i++) {
-    const jobs = await core.listJobs({ projectId: "ship" });
-    if (!jobs.some((job) => ["queued", "running"].includes(job.status))) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  throw new Error("the chain did not settle");
+  let busy: Job[];
+  do {
+    busy = (await core.listJobs({ projectId: "ship" })).filter((job) => ["queued", "running"].includes(job.status));
+    if (busy.length === 0) return;
+    await sleep(10);
+  } while (Date.now() < waitDeadline);
+  throw new Error(`timed out waiting for the chain to settle (still ${busy.map((job) => `${job.type} ${job.status}`).join(", ")})`);
 }
 
 const changeOf = async (workItemId: string): Promise<WorkChange> => (await core.getWorkItem("ship", workItemId)).change!;
@@ -329,7 +342,7 @@ const branches = (): string => git(["branch", "--list", "shipyard/*"]);
 const worktreeOf = (workItemId: string): string => path.join(yardPath, ".state", "worktrees", "ship", workItemId);
 const status = async (workItemId: string) => (await core.getWorkItem("ship", workItemId)).item.status;
 
-beforeEach(async () => {
+beforeEach(async (context) => {
   yardPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-yard-")), "yard");
   repoPath = fs.mkdtempSync(path.join(os.tmpdir(), "shipyard-repo-"));
   git(["init", "-q", "-b", "main"]);
@@ -352,12 +365,33 @@ beforeEach(async () => {
   await area("docs", ["docs"], 1);
   await area("vault", ["secrets"], 0);
   await area("rules", ["src/policy"], 3);
+  // So a stuck chain fails with what it waited for, not vitest's bare timeout.
+  startWaitClock(context);
 });
 
 afterEach(async () => {
   await shutdownCore(core);
   fs.rmSync(path.dirname(yardPath), { recursive: true, force: true });
   fs.rmSync(repoPath, { recursive: true, force: true });
+});
+
+it("settle gives up before the test's timeout and names the jobs it waited for", { timeout: 1500 }, async () => {
+  const workItemId = await readyWork(["docs"]);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  run = async () => {
+    await gate;
+    return { summary: "done" };
+  };
+  await core.startJob({ projectId: "ship", type: "build", budgetUsd: 1, params: { workItemId } }, owner);
+  const started = Date.now();
+  try {
+    await expect(settle()).rejects.toThrow("timed out waiting for the chain to settle (still build running)");
+    // The clock starts after setup, so at most the 500 ms budget is spent here.
+    expect(Date.now() - started).toBeLessThan(1000);
+  } finally {
+    release();
+  }
 });
 
 describe("project settings for building", () => {
@@ -592,9 +626,10 @@ describe("changes built from an automatically accepted spec", () => {
     return work.id;
   }
 
-  beforeEach(async () => {
+  beforeEach(async (context) => {
     await area("guide", ["guide"], 1);
     await core.updateProject("ship", { automation: { acceptTier1Specs: { enabled: true, budgetUsd: 0 } } }, owner);
+    startWaitClock(context);
   });
 
   it("a change whose account was stored over the length limit is kept from tier 1: it waits for a person", async () => {
@@ -913,7 +948,12 @@ describe("changes built from an automatically accepted spec", () => {
   });
 });
 
-describe("deciding a change", () => {
+// Cause of the CI timeout at "rejecting returns the work item to ready…" (run 52734209117): slow work, not a stall,
+// so the limit is raised to 15 s, three times the 5 s the CI runner went past.
+// It runs two build → review chains and a reject: about 100 git subprocesses, mostly yard commits. Measured locally:
+// 0.43–0.47 s alone, 0.86–1.24 s in a full run on 1 CPU with 4–6 workers; the longest stretch without a git call was 28 ms.
+// A failed yard commit (index.lock held) is only warned about, never waited on, and none appeared in these tests.
+describe("deciding a change", { timeout: 15_000 }, () => {
   it("an agent may accept a tier 2 change but not a tier 3 one; accepting merges", async () => {
     const workItemId = await readyWork(["app"]);
     const { item } = await build(workItemId, { "src/hello.ts": "export const hello = 1;\n" });
@@ -1161,7 +1201,12 @@ describe("the diff of a change", () => {
 
 // ------------------------------------------------------------ the pipeline
 
-describe("the chain without a pull request", () => {
+// Cause of the CI timeout at "tier 2 waits for a person after a passed review" (run 52748306573): slow work, not a stall,
+// so the limit is raised to 15 s, three times the 5 s the CI runner went past.
+// One build → review → merge chain, a tightening and an accept: about 63 git subprocesses. Measured locally: 0.25 s alone,
+// 0.52–0.55 s in a full run on 1 CPU with 4–6 workers; no gap without a git call over 14 ms, and no index.lock warning.
+// Other tests here run up to three review rounds, so they do more of the same work.
+describe("the chain without a pull request", { timeout: 15_000 }, () => {
   it("nobody can propose a change item, not even a job", async () => {
     const workItemId = await readyWork(["docs"]);
     let refused: unknown;
@@ -1320,7 +1365,11 @@ describe("the chain without a pull request", () => {
   });
 });
 
-describe("the change's budget and held tasks", () => {
+// Cause of the CI timeout at "one budget covers the whole chain…" (run 52751436698): slow work, not a stall,
+// so the limit is raised to 15 s, three times the 5 s the CI runner went past.
+// Two chains of up to five jobs and a resumed revise: about 174 git subprocesses. Measured locally: 0.67–0.72 s alone,
+// 1.53–1.83 s in a full run on 1 CPU with 4–6 workers; no gap without a git call over 19 ms, and no index.lock warning.
+describe("the change's budget and held tasks", { timeout: 15_000 }, () => {
   it("one budget covers the whole chain; out of budget holds it, and a manual start resumes and adds budget", async () => {
     const workItemId = await readyWork(["docs"]);
     reviewOf = (round) => (round === 1 ? fail : pass);
@@ -3108,7 +3157,7 @@ describe("a build whose checks still fail after its repair rounds", () => {
   });
   const realBuild = createBuildHandler({ runner, isIgnored: () => false });
 
-  beforeEach(async () => {
+  beforeEach(async (context) => {
     checkPasses = false;
     waitForCancel = false;
     runnerCalled = false;
@@ -3118,6 +3167,7 @@ describe("a build whose checks still fail after its repair rounds", () => {
     await shutdownCore(core);
     core = await createCore({ yardPath, worker, handlers: [realBuild, ...allHandlers.filter((handler) => handler.type !== "build")] });
     await core.updateProject("ship", { build: { setup: [], checks: ["npm test"] } }, owner);
+    startWaitClock(context);
   });
 
   const runBuild = async (workItemId: string, budgetUsd = 5): Promise<Job> => {
