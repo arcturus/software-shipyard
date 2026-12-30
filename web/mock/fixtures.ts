@@ -1487,6 +1487,16 @@ export function seed(empty: boolean): MockState {
     spentUsd: 3.31,
     updatedAt: "2026-12-05T11:07:00.000Z",
     builtWithSecrets: true,
+    accounts: [
+      {
+        round: 0,
+        account: itemBody("q-20261205-chg001"),
+        prText: "Measured on the sample chapter: Large wraps the longest heading onto two lines at 390 px wide. That is expected, but worth a look on a phone.",
+        at: "2026-12-05T10:40:00.000Z",
+        jobId: "job-20261205-bld001",
+      },
+      { round: 1, account: "Kept the chosen size after a reload, as the review asked.", at: "2026-12-05T10:53:00.000Z", jobId: "job-20261205-rvs011" },
+    ],
     // The build's screenshots stay reachable by its job; the revision's are the ones shown.
     proofs: [
       { jobId: "job-20261205-bld001", commit: LANTERN_COMMIT, at: "2026-12-05T10:40:00.000Z", shots: [], note: "The browser could not start: local sockets are off.", noteBy: "agent" },

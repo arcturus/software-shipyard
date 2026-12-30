@@ -104,6 +104,19 @@ describe("the pull request description", () => {
     expect(plain).not.toContain("BUILDER-ACCOUNT-TEXT");
   });
 
+  it("adds the latest account's prText after the card, and is unchanged without it", () => {
+    const entry = { round: 0, account: "Done.", at: "2026-12-05T00:00:00.000Z", jobId: "job-1" };
+    const carded: WorkChange = { ...change, card: { headline: "Built it.", attention: [], notVerified: [] }, accounts: [entry] };
+    const before = pullRequestBody(work, spec(), carded, "acme/demo");
+    expect(before).not.toContain("From the building agent");
+    expect(pullRequestBody(work, spec(), { ...carded, accounts: undefined }, "acme/demo")).toBe(before);
+    const body = pullRequestBody(work, spec(), { ...carded, accounts: [{ ...entry, prText: "Measured: **3** slow tests." }] }, "acme/demo");
+    expect(body).toContain("## From the building agent\n\nMeasured: **3** slow tests.");
+    expect(body.indexOf("**Not verified**")).toBeLessThan(body.indexOf("## From the building agent"));
+    expect(body.indexOf("## From the building agent")).toBeLessThan(body.indexOf("## Acceptance criteria"));
+    expect(body.replace("\n\n## From the building agent\n\nMeasured: **3** slow tests.", "")).toBe(before);
+  });
+
   it("counts the screenshots of the latest job and links to the work item, with no image in it", () => {
     const shot = { criterion: 1, caption: "The page is blue.", url: "http://127.0.0.1:4173/", viewport: "1280x800", type: "image/png" as const };
     const proved: WorkChange = {

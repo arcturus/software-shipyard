@@ -803,6 +803,8 @@ export const TEXT_LIMITS = {
   builderAccountWords: 200,
   /** Words in the reviser's account of one round. */
   reviserAccountWords: 120,
+  /** Words in the text a build or revise agent gives for the people reading the pull request. */
+  prTextWords: 200,
   /** Words in a spec's body. */
   specBodyWords: 250,
   /** Words in each acceptance criterion. */
@@ -1153,6 +1155,8 @@ export interface ChangeAccount {
   details?: string;
   /** A line the core wrote for this round, such as that no file changed in it. */
   note?: string;
+  /** The agent's text for the people reading the pull request, within `TEXT_LIMITS.prTextWords`. Only when given. */
+  prText?: string;
   at: string;
   jobId: string;
 }
@@ -2745,13 +2749,16 @@ export interface JobContext {
    * `acceptOverLimit` is set: then it is stored as written, with `lengthOverruns` on the change,
    * and it does not merge without a person. The core adds the facts and its required attention
    * lines to the card, and makes a headline when none is given.
+   * `prText` is the agent's text for the people reading the pull request, at most
+   * `TEXT_LIMITS.prTextWords`: it is kept on the round's account, put in the pull request's
+   * description when it opens and in the revision comment, with the project's secrets hidden.
    * `proof` lists screenshots in `proofDir`; the core keeps those within `PROOF_LIMITS` and logs the
    * rest as skipped, with the reason. Without `proofDir` the list is ignored and the shipyard's reason
    * is recorded instead. The proof never changes the tier.
    */
   submitChange(
     workItemId: string,
-    input: { account: string; details?: string; card?: DecisionCardInput; checks: CheckResult[]; proof?: ProofInput[]; proofNote?: string },
+    input: { account: string; details?: string; prText?: string; card?: DecisionCardInput; checks: CheckResult[]; proof?: ProofInput[]; proofNote?: string },
     options?: SubmitOptions,
   ): Promise<WorkChange>;
   getChange(workItemId: string): Promise<WorkChange>;

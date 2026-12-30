@@ -1426,6 +1426,76 @@ describe("the change's budget and held tasks", () => {
 });
 
 describe("the chain with a pull request", () => {
+  it("posts the builder's prText in the pull request's description and the reviser's in its revision comment, secrets hidden", async () => {
+    const gh = await withHost();
+    await core.updateProject("ship", { sandbox: { enabled: true, allowedDomains: [] } }, owner);
+    const value = "s3cr3t-pr-value-1";
+    await core.setSecret("ship", { name: "API_TOKEN", value }, owner);
+    const workItemId = await readyWork(["docs"]);
+    reviewOf = (round) => (round === 1 ? fail : pass);
+    const later = "l4ter-secret-value";
+    const usual = reviseHandler.run;
+    reviseHandler.run = async (ctx) => {
+      const workspace = await ctx.getWorkspace(wid(ctx), { reset: true });
+      reviseIn(workspace.path, 1);
+      await ctx.commitWorkspace(wid(ctx), "Revise");
+      await ctx.submitChange(wid(ctx), { account: "Revised.", prText: `Round 1: the token ${value} is no longer logged.`, checks: passed });
+      return { summary: "revised" };
+    };
+    try {
+      run = async (ctx) => {
+        // A secret set after the job started is not redacted on submit, but is when the text is posted.
+        await core.setSecret("ship", { name: "LATER", value: later }, owner);
+        const workspace = await ctx.openWorkspace(workItemId);
+        write(workspace.path, "docs/readme.md", "# Better\n");
+        await ctx.commitWorkspace(workItemId, "Build the greeting");
+        await ctx.submitChange(workItemId, { account: "Done.", prText: `  Measured: 3 slow tests. Token ${value}, ${later}.  `, checks: passed });
+        return { summary: "built" };
+      };
+      const started = await core.startJob({ projectId: "ship", type: "build", budgetUsd: 1, params: { workItemId } }, owner);
+      await waitForJob(started.id);
+      await settle();
+    } finally {
+      reviseHandler.run = usual;
+    }
+    const change = await changeOf(workItemId);
+    expect(change.accounts?.[0]?.prText).toBe(`Measured: 3 slow tests. Token [secret API_TOKEN], ${later}.`);
+    expect(change.accounts?.[1]?.prText).toBe("Round 1: the token [secret API_TOKEN] is no longer logged.");
+    const body = gh.prs.get(1)!.body;
+    expect(body).toContain("## From the building agent\n\nMeasured: 3 slow tests. Token [secret API_TOKEN], [secret LATER].");
+    expect(body.indexOf("**Worth your attention**")).toBeLessThan(body.indexOf("## From the building agent"));
+    const revised = gh.comments.find((text) => text.startsWith("**Revised**"));
+    expect(revised).toContain("## From the building agent\n\nRound 1: the token [secret API_TOKEN] is no longer logged.");
+    expect(JSON.stringify([body, gh.comments])).not.toContain(value);
+    expect(JSON.stringify([body, gh.comments])).not.toContain(later);
+  });
+
+  it("refuses prText over its ceiling, and stores it marked when handed over after the shorten rounds", async () => {
+    const workItemId = await readyWork(["docs"]);
+    const count = lengthCeiling(TEXT_LIMITS.prTextWords) + 1;
+    const prText = Array.from({ length: count }, (_, i) => `w${i}`).join(" ");
+    let refused: unknown;
+    reviewOf = () => {
+      throw new Error("stop here");
+    };
+    run = async (ctx) => {
+      const workspace = await ctx.openWorkspace(workItemId);
+      write(workspace.path, "docs/readme.md", "# Better\n");
+      await ctx.commitWorkspace(workItemId, "Build the greeting");
+      refused = await ctx.submitChange(workItemId, { account: "Done.", prText, checks: passed }).catch((error: unknown) => error);
+      await ctx.submitChange(workItemId, { account: "Done.", prText, checks: passed }, { acceptOverLimit: true });
+      return { summary: "built" };
+    };
+    const started = await core.startJob({ projectId: "ship", type: "build", budgetUsd: 1, params: { workItemId } }, owner);
+    await waitForJob(started.id);
+    await settle();
+    expect(refused).toBeInstanceOf(TooLongError);
+    expect((refused as TooLongError).field).toBe("prText");
+    const change = await changeOf(workItemId);
+    expect(change.accounts?.[0]?.prText).toBe(prText);
+    expect(change.lengthOverruns).toEqual([{ field: "prText", count, limit: TEXT_LIMITS.prTextWords, unit: "words" }]);
+  });
+
   it("opens a pull request, comments each review on it, and tier 1 merges through GitHub", async () => {
     const gh = await withHost();
     const workItemId = await readyWork(["docs"]);
