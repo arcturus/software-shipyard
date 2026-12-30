@@ -29,6 +29,7 @@ import {
   useSearchParams,
 } from "react-router-dom";
 import { UNAUTHORIZED_EVENT, api, clearToken, getToken, setToken } from "./api";
+import { ProjectChat } from "./components/chat";
 import { SetupBanner } from "./components/setup";
 import { Empty, ErrorNote, Loading, PageHeader } from "./components/ui";
 import { isJobActive } from "./lib/model";
@@ -98,7 +99,7 @@ export function App() {
         <Route path="*" element={notFound} />
       </Route>
       {/* Project level: everything here is one project's. */}
-      <Route path="/projects/:projectId" element={<Shell sidebar={<ProjectSidebar onSignOut={onSignOut} />} />}>
+      <Route path="/projects/:projectId" element={<Shell sidebar={<ProjectSidebar onSignOut={onSignOut} />} aside={<ProjectChatMount />} />}>
         <Route index element={<ProjectPage />} />
         <Route path="edit" element={<ProjectEditPage />} />
         <Route path="queue" element={<QueuePage />} />
@@ -117,7 +118,13 @@ export function App() {
   );
 }
 
-function Shell({ sidebar }: { sidebar: ReactNode }) {
+/** The project's chat, mounted with the project layout so it outlives the project's pages; a new one per project. */
+function ProjectChatMount() {
+  const { projectId = "" } = useParams();
+  return <ProjectChat key={projectId} projectId={projectId} />;
+}
+
+function Shell({ sidebar, aside }: { sidebar: ReactNode; aside?: ReactNode }) {
   const [opened, { toggle, close }] = useDisclosure(false);
   // Below the sidebar's breakpoint it folds away behind a menu button, and closes when a link is followed.
   const narrow = useMediaQuery("(max-width: 48em)") ?? false;
@@ -143,6 +150,7 @@ function Shell({ sidebar }: { sidebar: ReactNode }) {
         <SetupBanner />
         <Outlet />
       </AppShell.Main>
+      {aside}
     </AppShell>
   );
 }

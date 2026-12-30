@@ -906,14 +906,18 @@ export function createStubCore(): StubCore {
       job.chain = { ...job.chain, state: "cancelled" };
       return job;
     },
-    async sendChat(projectId, message, actor, onEvent) {
-      record("sendChat", projectId, message, actor);
+    async sendChat(projectId, message, actor, onEvent, conversationId) {
+      record("sendChat", projectId, message, actor, onEvent, conversationId);
       ownerOnly(actor);
       needProject(projectId);
       if (chat.some((t) => t.projectId === projectId && t.status === "running")) {
         throw new ShipyardError("conflict", "The agent is still answering the last message. Wait for the reply, or cancel it.");
       }
-      const turn: ChatTurn = { id: `chat-${chat.length + 1}`, projectId, message, status: "running", spentUsd: 0, createdAt: NOW };
+      if (conversationId !== undefined && !chat.some((t) => t.projectId === projectId && t.conversationId === conversationId)) {
+        throw new ShipyardError("not_found", `No conversation "${conversationId}" in this project's chat.`);
+      }
+      const id = `chat-${chat.length + 1}`;
+      const turn: ChatTurn = { id, projectId, conversationId: conversationId ?? id, message, status: "running", spentUsd: 0, createdAt: NOW };
       chat.push(turn);
       setTimeout(() => {
         onEvent?.({ type: "progress", message: "Reading README.md" });
