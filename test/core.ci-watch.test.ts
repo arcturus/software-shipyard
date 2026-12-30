@@ -46,13 +46,14 @@ function run(id: string, commit: string, at: string, failed: number[], log: stri
   };
 }
 
-/** The five recorded red runs of 2026-12-29: each a TestTimeoutError at 5000 ms on one Node version, the other passing. */
+/** The recorded red runs of 2026-12-29 and 2026-12-30: each a TestTimeoutError at 5000 ms on one Node version, the other passing. */
 const RECORDED: GithubRunDetail[] = [
   run("52509143912", "42ddc5600000000000000000000000000000000a", "2026-12-29T15:10:00Z", [26], timeoutLog(26, ["test/core.build.test.ts:1319", "test/core.learn.test.ts:324"])),
   run("52601809467", "37240f9000000000000000000000000000000000", "2026-12-29T20:00:00Z", [22], timeoutLog(22, ["test/core.concurrency.test.ts:442"])),
   run("52617394455", "6ed32bd000000000000000000000000000000000", "2026-12-29T21:27:00Z", [22], timeoutLog(22, ["test/core.concurrency.test.ts:530"])),
   run("52620035419", "f00f00f000000000000000000000000000000000", "2026-12-29T21:40:00Z", [26], timeoutLog(26, ["test/core.concurrency.test.ts:530"]), "shipyard/w-pr-270"),
   run("52621722180", "cc3f8a9000000000000000000000000000000000", "2026-12-29T21:58:00Z", [26], timeoutLog(26, ["test/core.concurrency.test.ts:530"])),
+  run("52654249456", "5e3a1d7000000000000000000000000000000000", "2026-12-30T09:12:00Z", [26], timeoutLog(26, ["test/core.concurrency.test.ts:419"])),
 ];
 
 function watched(detail: GithubRunDetail, result: ReturnType<typeof classifyRun>): WatchedRun {
@@ -102,7 +103,7 @@ describe("signatureOf", () => {
 });
 
 describe("classifyRun and groupPatterns", () => {
-  it("classifies the five recorded runs likely flaky and groups them into exactly one pattern", () => {
+  it("classifies the six recorded runs likely flaky and groups them into exactly one pattern", () => {
     const runs: WatchedRun[] = [];
     for (const detail of RECORDED) {
       const result = classifyRun(detail, context(runs.slice(), detail.commit));
@@ -138,6 +139,41 @@ describe("classifyRun and groupPatterns", () => {
       "every job failed: check (Node 22), check (Node 26)",
       "failing: test/greet.test.ts:3",
     ]);
+  });
+
+  it("classifies every matrix job timing out in the same test after a merge as likely broken, naming the change", () => {
+    const log = [timeoutLog(22, ["test/core.hang.test.ts:40"]), timeoutLog(26, ["test/core.hang.test.ts:40"])].join("\n");
+    const detail = run("12", "feedface00000000000000000000000000000000", "2026-12-30T10:00:00Z", [22, 26], log);
+    const result = classifyRun(detail, context([], detail.commit));
+    expect(result.class).toBe("broken");
+    expect(result.evidence).toEqual([
+      "the first red run after merging work item w-20261229-merged as feedface0000",
+      "every job failed: check (Node 22), check (Node 26)",
+      "the error is a timeout: TestTimeoutError at 5000 ms",
+      "failing: test/core.hang.test.ts:40",
+    ]);
+  });
+
+  it("calls a timeout on every job unknown when the jobs time out in different tests", () => {
+    const log = [timeoutLog(22, ["test/core.hang.test.ts:40"]), timeoutLog(26, ["test/core.other.test.ts:7"])].join("\n");
+    const detail = run("13", "feedface00000000000000000000000000000000", "2026-12-30T10:00:00Z", [22, 26], log);
+    const result = classifyRun(detail, context([], detail.commit));
+    expect(result.class).toBe("unknown");
+    expect(result.evidence).toContain("the error is a timeout: TestTimeoutError at 5000 ms");
+  });
+
+  it("does not call a run flaky for a timeout alone: unknown when it is not the first red run after a merge", () => {
+    const log = [timeoutLog(22, ["test/core.hang.test.ts:40"]), timeoutLog(26, ["test/core.hang.test.ts:40"])].join("\n");
+    const detail = run("14", "feedface00000000000000000000000000000000", "2026-12-30T10:00:00Z", [22, 26], log);
+    const result = classifyRun(detail, { ...context([], detail.commit), firstRedAfterMerge: false });
+    expect(result.class).toBe("unknown");
+    expect(result.evidence).toContain("the error is a timeout: TestTimeoutError at 5000 ms");
+  });
+
+  it("calls a timeout unknown when the log lines name no job to attribute it to", () => {
+    const log = "TestTimeoutError: Test timed out in 5000ms.\n ❯ test/core.hang.test.ts:40:3";
+    const detail = run("15", "feedface00000000000000000000000000000000", "2026-12-30T10:00:00Z", [22, 26], log);
+    expect(classifyRun(detail, context([], detail.commit)).class).toBe("unknown");
   });
 
   it("leaves cancelled jobs out: a cancelled matrix is not 'every job failed'", () => {

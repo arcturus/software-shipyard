@@ -24,7 +24,7 @@ export function runCancelled(conclusion: string): boolean {
  */
 export function signatureOf(failedLog: string | undefined): CiSignature | undefined {
   if (!failedLog) return undefined;
-  const tests = [...new Set([...failedLog.matchAll(/((?:[\w.-]+\/)*[\w.-]+\.(?:test|spec)\.[cm]?[jt]sx?):(\d+)/g)].map((m) => `${m[1]}:${m[2]}`))];
+  const tests = testsIn(failedLog);
   const timeout = /(?:\b(\w+Error):\s*)?Test timed out in (\d+)\s*ms/i.exec(failedLog);
   if (timeout) {
     // Older vitest prints a plain `Error:` for a timeout; it is the same cause.
@@ -37,6 +37,11 @@ export function signatureOf(failedLog: string | undefined): CiSignature | undefi
   const errorType = error?.[1] ?? "UnknownError";
   const file = tests[0]?.replace(/:\d+$/, "");
   return { key: file ? `${errorType} in ${file}` : errorType, errorType, tests };
+}
+
+/** Every distinct `file:line` of a test file named in the text, in order. */
+function testsIn(text: string): string[] {
+  return [...new Set([...text.matchAll(/((?:[\w.-]+\/)*[\w.-]+\.(?:test|spec)\.[cm]?[jt]sx?):(\d+)/g)].map((m) => `${m[1]}:${m[2]}`))];
 }
 
 /** What `classifyRun` needs besides the run. */
@@ -52,10 +57,11 @@ export interface ClassifyContext {
 }
 
 /**
- * Likely flaky: the same commit passed in another run of the workflow, only some matrix jobs failed, the
- * error is a timeout, or the failing tests differ from the last red run. Likely broken: none of that,
- * every job failed, and it is the first red run after a shipyard merge. Unknown otherwise. Returns the
- * class with the evidence lines that led to it.
+ * Likely flaky: the same commit passed in another run of the workflow, only some matrix jobs failed, or
+ * the failing tests differ from the last red run. A timeout is listed as evidence but alone is no clue.
+ * Likely broken: no flaky clue, every job failed, it is the first red run after a shipyard merge, and,
+ * for a timeout, every failed job timed out in the same tests. Unknown otherwise. Returns the class with
+ * the evidence lines that led to it.
  */
 export function classifyRun(run: GithubRunDetail, context: ClassifyContext): { class: CiRunClass; evidence: string[]; signature?: CiSignature } {
   const signature = signatureOf(run.failedLog);
@@ -68,31 +74,49 @@ export function classifyRun(run: GithubRunDetail, context: ClassifyContext): { c
   if (failed.length > 0 && passed.length > 0) {
     flaky.push(`only ${failed.length} of ${finished.length} jobs failed (${failed.map((job) => job.name).join(", ")}); passed: ${passed.map((job) => job.name).join(", ")}`);
   }
-  if (signature && /timeout|timed out/i.test(signature.errorType)) {
-    flaky.push(`the error is a timeout: ${signature.errorType}${signature.limitMs !== undefined ? ` at ${signature.limitMs} ms` : ""}`);
-  }
   const last = context.earlierRed.at(-1);
   const lastTests = last?.signature?.tests ?? [];
   if (signature && signature.tests.length > 0 && lastTests.length > 0 && !sameSet(signature.tests, lastTests)) {
     flaky.push(`the failing tests differ from the last red run (${last!.url}): ${lastTests.join(", ")}`);
   }
+  // A timeout is supporting evidence only: a real hang times out the same way on every run.
+  const timeout =
+    signature && /timeout|timed out/i.test(signature.errorType)
+      ? [`the error is a timeout: ${signature.errorType}${signature.limitMs !== undefined ? ` at ${signature.limitMs} ms` : ""}`]
+      : [];
   const tests = signature?.tests.length ? [`failing: ${signature.tests.join(", ")}`] : [];
-  if (flaky.length > 0) return { class: "flaky", evidence: [...flaky, ...tests], ...(signature ? { signature } : {}) };
-  if (context.firstRedAfterMerge && failed.length > 0 && passed.length === 0) {
+  if (flaky.length > 0) return { class: "flaky", evidence: [...flaky, ...timeout, ...tests], ...(signature ? { signature } : {}) };
+  const everyJobFailed = context.firstRedAfterMerge && failed.length > 0 && passed.length === 0;
+  const consistent = timeout.length === 0 || sameTestsOnEveryJob(run.failedLog ?? "", failed.map((job) => job.name));
+  if (everyJobFailed && consistent) {
     const evidence = [
       `the first red run after merging work item ${context.merged.workItemId} as ${context.merged.commit.slice(0, 12)}`,
       `every job failed: ${failed.map((job) => job.name).join(", ")}`,
+      ...timeout,
       ...tests,
     ];
     return { class: "broken", evidence, ...(signature ? { signature } : {}) };
   }
   const evidence = [
-    context.firstRedAfterMerge
-      ? "no evidence of flakiness, and no failed job to show a consistent failure"
-      : "no evidence of flakiness, but not the first red run after a shipyard merge: the default branch was already red or not known to be green",
+    everyJobFailed
+      ? "no evidence of flakiness, but the jobs did not time out in the same tests"
+      : context.firstRedAfterMerge
+        ? "no evidence of flakiness, and no failed job to show a consistent failure"
+        : "no evidence of flakiness, but not the first red run after a shipyard merge: the default branch was already red or not known to be green",
+    ...timeout,
     ...tests,
   ];
   return { class: "unknown", evidence, ...(signature ? { signature } : {}) };
+}
+
+/**
+ * Every named job's lines in the failed log (the job name comes before the first tab) name the same,
+ * non-empty set of tests. Lines with no job prefix count for no job.
+ */
+function sameTestsOnEveryJob(failedLog: string, jobs: string[]): boolean {
+  const lines = failedLog.split("\n");
+  const sets = jobs.map((job) => testsIn(lines.filter((line) => line.startsWith(`${job}\t`)).join("\n")));
+  return sets.length > 0 && sets.every((tests) => tests.length > 0 && sameSet(tests, sets[0]!));
 }
 
 function sameSet(a: string[], b: string[]): boolean {
