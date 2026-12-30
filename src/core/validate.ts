@@ -167,26 +167,29 @@ export function isScheduleInterval(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= MIN_SCHEDULE_MINUTES;
 }
 
-/** Only the intake job can be scheduled, and only at a whole number of minutes, at least 5. */
+/** Intake and the default-branch watch can be scheduled, each at a whole number of minutes, at least 5. */
 export function checkSchedule(schedule: unknown): ScheduleSettings {
   if (!schedule || typeof schedule !== "object" || Array.isArray(schedule)) {
     throw new ShipyardError("invalid", "The schedule settings must be an object.");
   }
   const candidate = schedule as Record<string, unknown>;
   for (const key of Object.keys(candidate)) {
-    if (key !== "intake") throw new ShipyardError("invalid", `Unknown schedule setting "${key}". Only intake can be scheduled.`);
+    if (key !== "intake" && key !== "watch") {
+      throw new ShipyardError("invalid", `Unknown schedule setting "${key}". Only intake and watch can be scheduled.`);
+    }
   }
   const result: ScheduleSettings = {};
-  const value = candidate.intake;
-  if (value !== undefined) {
+  for (const key of ["intake", "watch"] as const) {
+    const value = candidate[key];
+    if (value === undefined) continue;
     const entry = value as { enabled?: unknown; everyMinutes?: unknown } | null;
     if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") {
-      throw new ShipyardError("invalid", "The intake schedule needs enabled (true or false) and everyMinutes.");
+      throw new ShipyardError("invalid", `The ${key} schedule needs enabled (true or false) and everyMinutes.`);
     }
     if (!isScheduleInterval(entry.everyMinutes)) {
-      throw new ShipyardError("invalid", `The intake schedule's interval must be a whole number of minutes, at least ${MIN_SCHEDULE_MINUTES}.`);
+      throw new ShipyardError("invalid", `The ${key} schedule's interval must be a whole number of minutes, at least ${MIN_SCHEDULE_MINUTES}.`);
     }
-    result.intake = { enabled: entry.enabled, everyMinutes: entry.everyMinutes };
+    result[key] = { enabled: entry.enabled, everyMinutes: entry.everyMinutes };
   }
   return result;
 }

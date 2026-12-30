@@ -50,6 +50,16 @@ Each switch that starts a job has a budget in US dollars, and every job it start
 
 A project runs one job at a time unless you raise **Jobs at a time**. When it is busy, an automatic start waits its turn, oldest work item first. A failed or cancelled automatic job is not retried.
 
+## Watching the default branch on a schedule
+
+**Watch the default branch after a merge** (`automation.watchDefaultBranch`) reads the CI runs of each merge the shipyard makes, records each red run with its class (likely flaky, likely broken by a change, or unknown) and acts on it. On its own it never sees a merge made by hand on GitHub, or a run started again after the merge's runs finished.
+
+**Watch the default branch on a schedule** (`schedule.watch`) closes that gap. It sits under the switch above in **Edit project** and can only be turned on while that switch is on. It is off by default and starts at every 30 minutes; the shortest interval is 5 minutes.
+- At each turn it reads the default branch's recent runs and records each finished run it has not recorded yet, red or green, the same way as after a merge. A run the after-merge watch already recorded, or a run of a merge the after-merge watch is still reading, is left to that watch, so no run is recorded twice.
+- A red run here is never called "likely broken by a change", because there is no shipyard merge to blame, so it opens no incident. A flaky failure that repeats still counts towards the hotspot and the improvement work item.
+- A turn is skipped while a work item the watch created is still `new` or a hotspot it wrote is still pending, so proposals do not pile up. The activity log says so (`schedule.skipped`). A turn that finds no new finished run is noted only in the server log.
+- It only reads GitHub: it starts no job, takes no job slot and costs nothing. Turning off the switch above stops it but keeps the setting.
+
 ## Who can change them
 
 Only the owner, in the web app: on the registration form, or later under **Edit project**. An agent cannot change them. The MCP tool that registers a project offers no switches, so a project registered by an agent has every switch off, and the core refuses switches at registration from anyone but the owner in the web app.

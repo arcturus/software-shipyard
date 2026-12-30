@@ -605,8 +605,9 @@ export class Core implements ShipyardCore {
   }
 
   /**
-   * Starts `intake` for every project whose turn fell in a minute since the last tick. Turns
-   * missed while a tick was late still count, but a project gets at most one start per tick.
+   * Starts `intake` for every project whose turn fell in a minute since the last tick, and runs the
+   * scheduled default-branch watch of every project whose `schedule.watch` turn fell. Turns missed
+   * while a tick was late still count, but a project gets at most one start per tick.
    */
   private async runScheduledTurns(): Promise<void> {
     if (this.scheduleTimer === undefined) return;
@@ -614,7 +615,13 @@ export class Core implements ShipyardCore {
     const from = this.scheduleMinute;
     if (minute <= from) return;
     this.scheduleMinute = minute;
+    const watchTurns: { project: Project; everyMinutes: number }[] = [];
     for (const project of await this.listProjects()) {
+      const watch = project.schedule?.watch;
+      // Read only while the watch automation is on; the stored setting is kept either way.
+      if (watch?.enabled === true && isScheduleInterval(watch.everyMinutes) && project.automation?.watchDefaultBranch === true) {
+        if (turnBetween(project.id, watch.everyMinutes, from, minute)) watchTurns.push({ project, everyMinutes: watch.everyMinutes });
+      }
       const intake = project.schedule?.intake;
       // A project without a schedule, or with a damaged one, never gets a scheduled job.
       if (!intake || intake.enabled !== true || !isScheduleInterval(intake.everyMinutes)) continue;
@@ -623,6 +630,7 @@ export class Core implements ShipyardCore {
     }
     await this.recheckGithubChecks();
     await this.recheckMergeRuns();
+    for (const turn of watchTurns) await this.scheduledWatch(turn.project, turn.everyMinutes);
   }
 
   /**
@@ -5506,7 +5514,11 @@ export class Core implements ShipyardCore {
       console.warn(`shipyard: not watching the default branch after ${workItemId}: "${commit}" is not a commit id`);
       return;
     }
-    this.saveCiWatch({ projectId, workItemId, commit, mergedAt: this.iso(), runs: [] });
+    // Runs the scheduled watch already recorded for this commit are kept, so they are not recorded again.
+    const recorded = this.yard.exists("projects", projectId, "ci-watch", `${commit}.yaml`)
+      ? this.yard.readYaml<CiWatch>("projects", projectId, "ci-watch", `${commit}.yaml`).runs
+      : [];
+    this.saveCiWatch({ projectId, workItemId, commit, mergedAt: this.iso(), runs: recorded });
   }
 
   /** The project's secrets, to hide in text read from CI. */
@@ -5590,8 +5602,7 @@ export class Core implements ShipyardCore {
             actor: CI_WATCH_ACTOR,
             projectId: project.id,
             action: "ci-watch.stopped",
-            subject: watch.workItemId,
-            ref: { type: "work", id: watch.workItemId },
+            ...watchSubject(project.id, watch),
             detail: `stopped reading the runs of ${watch.commit.slice(0, 12)}: ${runs.length === 0 ? "none appeared" : "they did not finish"} within ${CI_WATCH_LIMIT_MS / 3_600_000} hours of the merge`,
           });
         }
@@ -5604,14 +5615,97 @@ export class Core implements ShipyardCore {
     });
   }
 
-  /** Classifies a finished red run of `watch`, adds it, logs it and acts on it. Hold the lock; the caller saves and commits. Mutates `watch`. */
-  private recordRedRun(project: Project, watch: CiWatch, detail: GithubRunDetail, sameCommitRuns: GithubRun[]): void {
+  /**
+   * The scheduled default-branch watch's turn (`schedule.watch`): unless proposals of the watch are still
+   * undecided, lists the default branch's runs and records each new finished one, red or green, through
+   * the after-merge watch's path. A run already in any watch record, or of a commit whose after-merge
+   * watch is open, is left out. Reads GitHub outside the yard's lock. Never throws.
+   */
+  private async scheduledWatch(project: Project, everyMinutes: number): Promise<void> {
+    const reader = this.githubReader;
+    const repo = githubRepo(project.repo.remote);
+    if (!reader || !repo) return;
+    const setting = `schedule.watch, every ${everyMinutes} minutes`;
+    try {
+      const undecided = this.undecidedWatchProposals(project.id);
+      if (undecided.length > 0) {
+        await this.yard.exclusive(async () => {
+          this.record({
+            actor: SCHEDULER_ACTOR,
+            projectId: project.id,
+            action: "schedule.skipped",
+            subject: project.id,
+            ref: { type: "project", id: project.id },
+            detail: `the default-branch watch did not run (${setting}): proposals from the previous watch are undecided: ${undecided.join(", ")}`,
+          });
+          await this.yard.commit(`schedule.skipped ${project.id} watch`);
+        });
+        return;
+      }
+      const branch = project.repo.defaultBranch;
+      const listed = await reader.listRuns(repo, { ...(branch ? { branch } : {}), limit: CI_WATCH_RUNS });
+      const finished = listed.filter((run) => run.status === "completed" && !runCancelled(run.conclusion));
+      const isNew = (run: GithubRun, records: CiWatch[]) =>
+        !records.some((watch) => watch.runs.some((seen) => seen.id === run.id) || (!watch.finishedAt && sameCommit(run.commit, watch.commit)));
+      const fresh = finished.filter((run) => isNew(run, this.ciWatches(project.id))).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      if (fresh.length === 0) {
+        // In the server log only: a turn that found nothing leaves no activity line or commit.
+        console.info(`shipyard: the default-branch watch of ${project.id} skipped its turn (${setting}): no new finished run`);
+        return;
+      }
+      const secrets = this.secretsOf(project.id);
+      const details = new Map<string, GithubRunDetail>();
+      for (const run of fresh) {
+        if (!runPassed(run.conclusion)) details.set(run.id, redactSecrets(await reader.getRun(repo, run.id), secrets));
+      }
+      await this.yard.exclusive(async () => {
+        let changed = false;
+        for (const run of fresh) {
+          // Read again under the lock: a merge may have started an after-merge watch meanwhile.
+          const records = this.ciWatches(project.id);
+          if (!isNew(run, records)) continue;
+          const record = records.find((watch) => sameCommit(watch.commit, run.commit));
+          // The commit names the file: only a commit id is taken.
+          if (!record && !/^[0-9a-f]{7,64}$/i.test(run.commit)) continue;
+          const watch: CiWatch = record ?? { projectId: project.id, commit: run.commit, mergedAt: run.createdAt, runs: [], finishedAt: this.iso() };
+          if (runPassed(run.conclusion)) {
+            watch.runs.push({ id: run.id, url: run.url, workflow: run.workflow, commit: run.commit, at: run.createdAt, conclusion: run.conclusion, failedJobs: [], evidence: [] });
+          } else {
+            const detail = details.get(run.id);
+            if (!detail) continue;
+            this.recordRedRun(project, watch, detail, finished.filter((other) => sameCommit(other.commit, run.commit)), false);
+          }
+          this.saveCiWatch(watch);
+          changed = true;
+        }
+        if (changed) await this.yard.commit(`ci-watch ${project.id} (schedule.watch)`);
+      });
+    } catch (error) {
+      console.warn(`shipyard: the scheduled default-branch watch of ${project.id} failed: ${errorText(error)}`);
+    }
+  }
+
+  /** Proposals of the watch still waiting for the owner: work items it created still `new`, and its pending hotspots. */
+  private undecidedWatchProposals(projectId: string): string[] {
+    const byWatch = (actor: Actor) => actor.kind === "system" && actor.id === CI_WATCH_ACTOR.id;
+    return [
+      ...this.allWork(projectId).filter((work) => work.status === "new" && byWatch(work.createdBy)).map((work) => `work item ${work.id}`),
+      ...this.allItems(projectId).filter((item) => item.kind === "hotspot" && item.status === "pending" && byWatch(item.proposedBy)).map((item) => `hotspot ${item.id}`),
+    ];
+  }
+
+  /**
+   * Classifies a finished red run of `watch`, adds it, logs it and acts on it. Hold the lock; the caller saves and commits. Mutates `watch`.
+   * `afterMerge` false (the scheduled watch): the run is never taken as the first red one after a merge.
+   */
+  private recordRedRun(project: Project, watch: CiWatch, detail: GithubRunDetail, sameCommitRuns: GithubRun[], afterMerge = true): void {
     const others = this.ciWatches(project.id).filter((other) => other.commit !== watch.commit);
     const earlierRed = watchedRuns([...others, watch]).filter((run) => run.class !== undefined && run.at < detail.createdAt);
     // A merge that finished with no runs (all cancelled, or none appeared) says nothing: compare with the one before it.
     const before = others.filter((other) => other.mergedAt < watch.mergedAt && !(other.finishedAt && other.runs.length === 0)).at(-1);
-    const firstRedAfterMerge = !watch.runs.some((run) => run.class !== undefined) && (before === undefined || before.greenAt !== undefined);
-    const result = classifyRun(detail, { sameCommit: sameCommitRuns, earlierRed, firstRedAfterMerge, merged: { workItemId: watch.workItemId, commit: watch.commit } });
+    const firstRedAfterMerge = afterMerge && !watch.runs.some((run) => run.class !== undefined) && (before === undefined || before.greenAt !== undefined);
+    const merged = watch.workItemId;
+    const result = classifyRun(detail, { sameCommit: sameCommitRuns, earlierRed, firstRedAfterMerge, merged: { workItemId: merged ?? "", commit: watch.commit } });
     const failedJobs = detail.jobs.filter((job) => job.conclusion !== "" && !runPassed(job.conclusion) && !runCancelled(job.conclusion)).map((job) => job.name);
     const run: WatchedRun = clean({
       id: detail.id,
@@ -5626,9 +5720,10 @@ export class Core implements ShipyardCore {
       evidence: result.evidence,
     });
     watch.runs.push(run);
-    const ref = { type: "work" as const, id: watch.workItemId };
-    this.record({ actor: CI_WATCH_ACTOR, projectId: project.id, action: "ci-watch.red", subject: watch.workItemId, ref, detail: redRunDetail(run) });
-    if (run.class === "broken" && !watch.incidentWorkItemId) watch.incidentWorkItemId = this.openBrokenIncident(project, watch, run).id;
+    this.record({ actor: CI_WATCH_ACTOR, projectId: project.id, action: "ci-watch.red", ...watchSubject(project.id, watch), detail: redRunDetail(run) });
+    if (run.class === "broken" && !watch.incidentWorkItemId && merged !== undefined) {
+      watch.incidentWorkItemId = this.openBrokenIncident(project, { ...watch, workItemId: merged }, run).id;
+    }
     if (run.class === "flaky" && run.signature) this.actOnFlakyPattern(project, run.signature.key, watchedRuns([...others, watch]));
   }
 
@@ -5652,7 +5747,7 @@ export class Core implements ShipyardCore {
   }
 
   /** The incident for a default branch broken by a merged change, naming that change and its commit. */
-  private openBrokenIncident(project: Project, watch: CiWatch, run: WatchedRun): WorkItem {
+  private openBrokenIncident(project: Project, watch: CiWatch & { workItemId: string }, run: WatchedRun): WorkItem {
     const merged = this.workExists(project.id, watch.workItemId) ? this.readWork(project.id, watch.workItemId).title : undefined;
     const named = `work item ${watch.workItemId}${merged ? ` ("${oneLine(merged)}")` : ""}`;
     const intent = [
@@ -8860,6 +8955,13 @@ async function scratchRepository(repoPath: string): Promise<string> {
 function sameCommit(a: string, b: string): boolean {
   const [x, y] = [a.toLowerCase(), b.toLowerCase()];
   return Math.min(x.length, y.length) >= 7 && (x.startsWith(y) || y.startsWith(x));
+}
+
+/** What a watch's log line is about: its merged work item, or, for a commit the shipyard did not merge, the commit in the project. */
+function watchSubject(projectId: string, watch: CiWatch): { subject: string; ref: NonNullable<Activity["ref"]> } {
+  return watch.workItemId !== undefined
+    ? { subject: watch.workItemId, ref: { type: "work", id: watch.workItemId } }
+    : { subject: watch.commit, ref: { type: "project", id: projectId } };
 }
 
 /** `owner/repo` for a GitHub remote, or undefined for anything else. */

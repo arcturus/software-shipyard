@@ -44,6 +44,8 @@ const TIER_LABEL: Record<Tier, string> = {
 };
 /** How restrictive a tier is: 0 (observe only) is the strictest, 1 the loosest. Mirrors the core's. */
 const RESTRICTIVENESS: Record<Tier, number> = { 0: 4, 3: 3, 2: 2, 1: 1 };
+/** The interval the scheduled default-branch watch starts with when turned on; the owner can edit it. */
+const WATCH_SCHEDULE_DEFAULT_MINUTES = 30;
 
 /** A change that needs the confirmation tick: the tier goes up, or agents get more freedom. */
 function needsTierConfirm(from: Tier, to: Tier): boolean {
@@ -182,6 +184,8 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
   const [autoLearnBudget, setAutoLearnBudget] = useState(budgetText(project.automation?.learnAfterMerge?.budgetUsd));
   const [watchBranch, setWatchBranch] = useState(project.automation?.watchDefaultBranch ?? false);
   const [flakyRepeatsText, setFlakyRepeatsText] = useState(String(project.automation?.flakyRepeats ?? FLAKY_REPEATS_DEFAULT));
+  const [watchScheduleOn, setWatchScheduleOn] = useState(project.schedule?.watch?.enabled ?? false);
+  const [watchScheduleMinutes, setWatchScheduleMinutes] = useState(String(project.schedule?.watch?.everyMinutes ?? WATCH_SCHEDULE_DEFAULT_MINUTES));
   const [concurrency, setConcurrency] = useState(project.concurrency ?? 1);
   const [sandboxOn, setSandboxOn] = useState(project.sandbox?.enabled ?? false);
   const [sandboxDomains, setSandboxDomains] = useState((project.sandbox?.allowedDomains ?? []).join("\n"));
@@ -300,6 +304,18 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     ? scheduleBefore.enabled !== scheduleOn || (scheduleOn && scheduleBefore.everyMinutes !== nextIntakeSchedule.everyMinutes)
     : scheduleOn;
 
+  const watchScheduleEvery = parseMinutes(watchScheduleMinutes);
+  const watchScheduleError =
+    watchScheduleOn && watchScheduleEvery === undefined ? `Give a whole number of minutes, at least ${MIN_SCHEDULE_MINUTES}.` : undefined;
+  const watchScheduleBefore = project.schedule?.watch;
+  const nextWatchSchedule = {
+    enabled: watchScheduleOn,
+    everyMinutes: watchScheduleEvery ?? watchScheduleBefore?.everyMinutes ?? WATCH_SCHEDULE_DEFAULT_MINUTES,
+  };
+  const watchScheduleChanged = watchScheduleBefore
+    ? watchScheduleBefore.enabled !== watchScheduleOn || (watchScheduleOn && watchScheduleBefore.everyMinutes !== nextWatchSchedule.everyMinutes)
+    : watchScheduleOn;
+
   const ownerChanged = ownerName.trim() !== project.owner.name;
   const turningOnAct = project.mode.access === "observe" && access === "act";
   const needsConfirm = turningOnAct && !confirmAct;
@@ -323,6 +339,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     !autoShapeError &&
     !autoLearnError &&
     !flakyRepeatsError &&
+    !watchScheduleError &&
     !scheduleError &&
     !sandboxError &&
     !readPathsError &&
@@ -367,7 +384,10 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
       input.automation = { ...nextAutomation, watchDefaultBranch: watchBranch, ...(flakyRepeatsError ? {} : { flakyRepeats }) };
     }
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
-    if (scheduleChanged) input.schedule = { intake: nextIntakeSchedule };
+    // Each setting sent replaces the stored one; one not sent is kept.
+    if (scheduleChanged || watchScheduleChanged) {
+      input.schedule = { ...(scheduleChanged ? { intake: nextIntakeSchedule } : {}), ...(watchScheduleChanged ? { watch: nextWatchSchedule } : {}) };
+    }
     if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets, macosCertificateService: certificateService, localPorts, readPaths: readPathList, writePaths: writePathList };
     if (gettingStartedHidden !== (project.gettingStartedHidden ?? false)) input.gettingStartedHidden = gettingStartedHidden;
     setBusy(true);
@@ -393,7 +413,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
   // Which tab holds a field that stops saving, so its tab can say so.
   const attention: Record<EditTab, boolean> = {
     general: !!(nameError || ownerError || pathError || !signalsValid || scheduleError),
-    agents: !!(needsConfirm || needsTierConfirmTick || autoBuildError || autoShapeError || autoLearnError || flakyRepeatsError),
+    agents: !!(needsConfirm || needsTierConfirmTick || autoBuildError || autoShapeError || autoLearnError || flakyRepeatsError || watchScheduleError),
     build: !!(buildError || sandboxError || readPathsError || writePathsError),
     areas: false,
     guides: false,
@@ -982,6 +1002,40 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
               value={flakyRepeatsText}
               onChange={(e) => setFlakyRepeatsText(e.target.value)}
               placeholder={String(FLAKY_REPEATS_DEFAULT)}
+              maw={260}
+            />
+          ) : null}
+          <Checkbox
+            checked={watchScheduleOn}
+            disabled={!watchBranch}
+            onChange={(e) => setWatchScheduleOn(e.currentTarget.checked)}
+            label={<strong>Watch the default branch on a schedule</strong>}
+            description={
+              <>
+                Also reads the default branch's CI runs at the interval you set, so a red run between the shipyard's
+                merges (a merge made by hand on GitHub, or a run started again) is noticed and recorded the same way. A
+                run already recorded is not recorded again. A turn is skipped while a work item or hotspot the watch
+                proposed still waits for you (the activity log says so). It only reads GitHub, starts no job and needs
+                no budget.{watchBranch ? null : <> Needs "Watch the default branch after a merge" on.</>}
+              </>
+            }
+            my="sm"
+          />
+          {watchBranch && watchScheduleOn ? (
+            <TextInput
+              label="Read the runs every, in minutes"
+              description={
+                watchScheduleEvery !== undefined
+                  ? `If saved now, the next read is due about ${formatDateTime(nextScheduledTurn(project.id, watchScheduleEvery, new Date()).toISOString())}.`
+                  : `A whole number, at least ${MIN_SCHEDULE_MINUTES}.`
+              }
+              error={show(watchScheduleError)}
+              type="number"
+              min={MIN_SCHEDULE_MINUTES}
+              step="1"
+              value={watchScheduleMinutes}
+              onChange={(e) => setWatchScheduleMinutes(e.target.value)}
+              placeholder={String(WATCH_SCHEDULE_DEFAULT_MINUTES)}
               maw={260}
             />
           ) : null}
