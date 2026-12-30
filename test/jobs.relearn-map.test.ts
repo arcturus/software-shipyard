@@ -102,6 +102,9 @@ function stubContext(worker: Worker, overrides: { policy?: Partial<Policy>; memo
         (item) => (!filter?.status || item.status === filter.status) && (!filter?.kind || item.kind === filter.kind),
       ),
     // The map pass does not use work items or proposed tiers.
+    markMemoryChecked: async () => {
+      throw new Error("not used by the map pass");
+    },
     listWorkItems: async () => [],
     getWorkItem: async () => {
       throw new Error("not used by the map pass");

@@ -94,7 +94,7 @@ export interface Project {
   /**
    * Jobs at a time: how many jobs of this project may run at once, 1 to 4. Owner only.
    * Absent means 1. Whatever the number, a work item has at most one job at a time, each
-   * project-wide job type (relearn-map, relearn-policy, intake, recheck-areas) at most one, and merges
+   * project-wide job type (relearn-map, relearn-policy, intake, recheck-areas, recheck-memory) at most one, and merges
    * happen one at a time.
    */
   concurrency?: number;
@@ -1578,6 +1578,11 @@ export interface MemoryEntry {
   supersedes?: string;
   /** Decisions only: the id of the decision that replaced this one. The entry is kept. */
   supersededBy?: string;
+  /**
+   * The last commit a `recheck-memory` job found this entry still true at, when, and by which job.
+   * It changes neither `acceptance` nor `updatedAt`. An accepted update of the entry clears it.
+   */
+  checked?: { commit: string; at: string; jobId: string };
   createdAt: string;
   updatedAt: string;
 }
@@ -2008,6 +2013,11 @@ export interface IssueReread {
  *   drift found (worker, read-only, needs a checkout). A free check runs first; when it finds
  *   nothing the job ends at no cost without calling the worker. Every proposal is an owner-only
  *   `area` item carrying the job's id; areas named by a pending `area` item are left out.
+ * recheck-memory: recheck memory entries against the code (worker, read-only, needs a checkout). A
+ *   free check diffs each entry's area paths (or, without an area, its evidence files) from its
+ *   checked commit, or else its anchor, to HEAD; when nothing changed the job ends at no cost
+ *   without calling the worker. Still-true entries get `checked`; the rest become update, retire or
+ *   `drift` items carrying the job's id. It never proposes retiring a decision.
  * chat: no longer started. Turns of the project's chat were chat jobs before they became
  *   `ChatTurn`s; the type stays so those records can still be read, and no handler runs it.
  */
@@ -2026,6 +2036,7 @@ export const JOB_TYPES = [
   "chat",
   "incident-review",
   "recheck-areas",
+  "recheck-memory",
 ] as const;
 export type JobType = (typeof JOB_TYPES)[number];
 
@@ -2636,6 +2647,8 @@ export interface JobContext {
    */
   propose(input: ProposeInput, options?: SubmitOptions): Promise<QueueItem>;
   listMemory(filter?: { kind?: MemoryKind; areaId?: string }): Promise<MemoryEntry[]>;
+  /** recheck-memory: records that the entry was found still true at `commit` (`MemoryEntry.checked`). Leaves its acceptance alone. */
+  markMemoryChecked(kind: MemoryKind, entryId: string, commit: string): Promise<void>;
   /** This project's review items, so a job can avoid proposing something twice. */
   listQueue(filter?: { status?: QueueStatus; kind?: ReviewKind }): Promise<QueueItem[]>;
   listWorkItems(filter?: { status?: WorkStatus }): Promise<WorkItem[]>;

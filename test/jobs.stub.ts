@@ -202,6 +202,8 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
     ...(options.params ? { params: options.params } : {}),
   };
   const proposed: ProposeInput[] = [];
+  /** Every markMemoryChecked call, in order. */
+  const checked: { kind: MemoryEntry["kind"]; id: string; commit: string }[] = [];
   const logs: string[] = [];
   const workItems: WorkItem[] = [...(options.workItems ?? [])];
   const statusMoves: string[] = [];
@@ -263,6 +265,12 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
       (options.memory ?? []).filter(
         (entry) => (!filter?.kind || entry.kind === filter.kind) && (!filter?.areaId || entry.areaId === filter.areaId),
       ),
+    markMemoryChecked: async (kind, id, commit) => {
+      checked.push({ kind, id, commit });
+      // As the core: only `checked` changes on the entry.
+      const entry = options.memory?.find((one) => one.kind === kind && one.id === id);
+      if (entry) entry.checked = { commit, at: "2026-12-06T00:00:00.000Z", jobId: job.id };
+    },
     listQueue: async (filter) =>
       ((options.queue ?? []) as QueueItem[]).filter(
         (item) => (!filter?.status || item.status === filter.status) && (!filter?.kind || item.kind === filter.kind),
@@ -446,6 +454,7 @@ export function stubContext(worker: Worker, options: StubOptions = {}) {
   return {
     ctx,
     proposed,
+    checked,
     logs,
     job,
     project,
