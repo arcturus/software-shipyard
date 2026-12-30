@@ -607,6 +607,14 @@ export function firstTierReason(payload: TierReasonsOf, max = 70): string | unde
   return first.length > max ? `${first.slice(0, max - 1).trimEnd()}…` : first;
 }
 
+/**
+ * A build job's summary with its count of unmet criteria marked as the builder's own report, so it is
+ * not read as the reviewer's verdict. The phrase is the one `src/jobs/build.ts` writes.
+ */
+export function buildSummaryText(summary: string): string {
+  return summary.replace(/ reported as not met\b/, " the builder itself reported as not met (not the review's verdict)");
+}
+
 export function shortCommit(commit: string | undefined): string {
   return commit ? commit.slice(0, 10) : "";
 }

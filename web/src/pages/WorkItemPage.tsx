@@ -7,6 +7,7 @@ import { api, type ListedJob, type WorkDetail } from "../api";
 import {
   AccountsByRound,
   ChangeAlerts,
+  AtAGlance,
   ChangeDetails,
   ProofOfWork,
   ChangeDiffView,
@@ -529,8 +530,9 @@ export function WorkItemPage() {
               )}
             </p>
             {cardOf(change) ? <DecisionCardView card={cardOf(change)!} overruns={overrunsOf(change)} /> : null}
-            <ProofOfWork projectId={projectId} workItemId={item.id} change={change} criteria={spec?.acceptanceCriteria ?? []} />
+            <AtAGlance projectId={projectId} workItemId={item.id} change={change} criteria={spec?.acceptanceCriteria ?? []} />
             <FoldedDetails folded={!!cardOf(change)}>
+              <ProofOfWork projectId={projectId} workItemId={item.id} change={change} criteria={spec?.acceptanceCriteria ?? []} />
               <h3>
                 {Array.isArray(change.accounts) && change.accounts.length > 0 ? "The accounts, by round" : "The builder's account"}{" "}
                 <OverLimitMark overruns={overrunsOf(change)} field="account" />
