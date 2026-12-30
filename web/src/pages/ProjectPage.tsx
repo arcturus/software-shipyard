@@ -346,6 +346,22 @@ export function ProjectPage() {
               }
               onStarted={() => void jobs.reload()}
             />
+            <StartJob
+              project={project}
+              type="recheck-memory"
+              title="Recheck memory"
+              help="Checks at no cost which memory entries' code changed since they were last known true, and only for those asks an agent whether each is still true or needs an update, a retirement or your judgement."
+              button="Recheck memory"
+              defaultBudget="5"
+              disabledReason={
+                (memory.data ?? []).length === 0
+                  ? "There are no memory entries yet."
+                  : blockerOf("recheck-memory")
+                    ? "A memory recheck is already running."
+                    : undefined
+              }
+              onStarted={() => void jobs.reload()}
+            />
           </div>
         )}
         <h3>Jobs</h3>

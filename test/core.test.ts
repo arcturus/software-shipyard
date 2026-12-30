@@ -1145,6 +1145,38 @@ describe("after the first run", () => {
     });
   });
 
+  it("a job's markMemoryChecked records the checked commit and leaves acceptance byte-for-byte unchanged; an accepted update clears it", async () => {
+    await makeProject();
+    const item = await core.propose("demo", { kind: "system-map", title: "Backend", body: "An Express API.", anchor: { commit: "a".repeat(40) } }, system);
+    await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+    const file = path.join(yardPath, "projects", "demo", "memory", "system-map", "backend.md");
+    const acceptanceOf = (text: string) => text.match(/^acceptance:\n(?: {2}.*\n)+/m)?.[0];
+    const before = fs.readFileSync(file, "utf8");
+    expect(acceptanceOf(before)).toBeDefined();
+    const entryBefore = await core.getMemoryEntry("demo", "system-map", "backend");
+
+    const commit = "b".repeat(40);
+    run = async (ctx) => {
+      await expectCode(ctx.markMemoryChecked("system-map", "backend", "not a commit"), "invalid");
+      await expectCode(ctx.markMemoryChecked("system-map", "missing", commit), "not_found");
+      await ctx.markMemoryChecked("system-map", "backend", commit);
+      return { summary: "checked" };
+    };
+    const job = await waitForJob((await core.startJob({ projectId: "demo", type: "relearn-map", budgetUsd: 1 }, owner)).id);
+    expect(job.status).toBe("succeeded");
+
+    const after = fs.readFileSync(file, "utf8");
+    expect(acceptanceOf(after)).toBe(acceptanceOf(before));
+    const entry = await core.getMemoryEntry("demo", "system-map", "backend");
+    expect(entry.checked).toEqual({ commit, at: expect.any(String), jobId: job.id });
+    expect(entry).toEqual({ ...entryBefore, checked: entry.checked });
+    expect(execFileSync("git", ["log", "--format=%s"], { cwd: yardPath }).toString()).toContain("memory.checked demo/system-map/backend");
+
+    const update = await core.propose("demo", { kind: "system-map", title: "Backend", body: "A Hono API.", payload: { action: "update", entryId: "backend" } }, system);
+    await core.decideQueueItem("demo", update.id, { decision: "accept" }, owner);
+    expect((await core.getMemoryEntry("demo", "system-map", "backend")).checked).toBeUndefined();
+  });
+
   it("the owner can retire an entry; retiring an automatically accepted one tightens that kind", async () => {
     await makeProject();
     const reviewed = await core.propose("demo", { kind: "system-map", title: "Reviewed", body: "b" }, system);

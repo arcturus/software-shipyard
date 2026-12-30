@@ -288,6 +288,17 @@ All in `src/jobs/`, exported through `handlers` in `src/jobs/index.ts`. Handlers
 - **Last commit checked.** The handler returns `checkedCommit` (the checkout's HEAD). Every succeeded run, including one that found nothing and left no record, stores `{ commit, at }` in `.state/recheck-areas.json` keyed by project id (`RecheckAreasState`), never committed. Only the schedule reads it.
 - The project page offers it under Relearn and jobs ("Recheck code areas", default budget $5) once the policy has a code area.
 
+**`recheck-memory`** (worker, read-only, checkout; `src/jobs/recheck-memory.ts`). Rechecks memory entries against the code. Started by hand only (the project page or `startJob`); it has no schedule.
+- **Free check.** `findChangedEntries(entries, codeAreas, pendingIds, readDiff)` takes the diff reader as a dependency. It keeps entries with an `anchor.commit` that are not `supersededBy` and that no pending item names by `payload.entryId` (same kind). An entry is about its area's paths (as `:(glob)` pathspecs) when it has an `areaId`, otherwise about the repo-relative files in its `evidence` (as `:(literal)` pathspecs); an entry with neither is left out. The base is `checked.commit` when set, otherwise `anchor.commit`; the reader runs `git diff <base>..<HEAD> -- <pathspecs>`. An empty diff means unchanged; a base not in the checkout means the entry is named in the summary and not sent to the agent.
+- **Nothing changed:** the job returns `foundNothing` and ends at $0; the worker is never called.
+- **Agent step.** One read-only worker run gets the changed entries, each with its diff capped at 300 lines. Its output is `{ verdicts: [{ entryId, verdict: "still-true" | "update" | "retire" | "drift", body?, reason, evidence }], merges?: [{ keepId, retireId, body, reason }] }`. One verdict per entry; a verdict for an entry not asked about is dropped and logged.
+- **still-true:** `ctx.markMemoryChecked(kind, id, head)` writes `checked: { commit, at, jobId }` on the entry and commits `memory.checked`. It changes nothing else: not `acceptance`, not `updatedAt`. An accepted **update** of the entry clears `checked`, since its new anchor is the new base.
+- **update / retire:** a memory item of the entry's kind with `MemoryChangePayload` (`reason` from the verdict); an update without `body` is dropped. A **retire of a `decision` is dropped and logged, never proposed**: a changed decision gets an update, which supersedes it. This is the job's own rule; the core still accepts retire proposals for decisions from others.
+- **drift:** a `drift` item titled `Memory drift: <entry title>`, its body the reason and the entry's text, with payload `{ entryId, entryKind }`.
+- **Merges:** two entries of the same area, neither a decision, neither already proposed for in this run: an update of the kept entry and a retire of the other. No merge payload exists.
+- Every item carries the entry's `areaId` when it has one, the checkout's HEAD as anchor, the job's id, and as evidence the agent's evidence followed by the diff's added and removed lines (at most 20). **Drift report:** as for `recheck-areas`, the job's summary and its proposed items, which share the job's id; no other report is stored.
+- The project page offers it under Relearn and jobs ("Recheck memory", default budget $5) once the project has a memory entry.
+
 #### The policy pass after the map pass
 
 - The owner, in the web app only, may start `relearn-map` with `params.thenPolicy: { budgetUsd }`. `checkJobInput` refuses it on any other job type (`invalid`), with a budget not above 0 (`invalid`), and from anyone else, an agent through MCP included (`forbidden`). It is not kept in the job's `params`: the core stores a `PolicyChain` (`{ mapJobId, projectId, budgetUsd, state, policyJobId?, reason?, requestedAt }`) as job state in `.state/chains/<projectId>.json`, so it survives a restart. `getJob` and `listJobs` show it on the map pass as `job.chain` (`{ budgetUsd, state, policyJobId?, reason? }`).
@@ -631,7 +642,7 @@ These override anything above that disagrees, in particular "one running job per
 ### Scheduling (core)
 
 - A new job is refused with `conflict` when the project already runs as many jobs as its setting allows. With a limit of 1 the message is the one it always was; otherwise it says how many jobs are running and the limit, e.g. `Project p already has 2 jobs running, as many as its jobs at a time allow (2): …`.
-- Whatever the setting, a job for a work item is refused while that work item has any active job, and a project-wide job (`relearn-map`, `relearn-policy`, `intake`, `recheck-areas`) is refused while a job of the same type runs.
+- Whatever the setting, a job for a work item is refused while that work item has any active job, and a project-wide job (`relearn-map`, `relearn-policy`, `intake`, `recheck-areas`, `recheck-memory`) is refused while a job of the same type runs.
 - A chained task takes over the slot of the task it follows, so it is never refused for capacity; the per-item and per-type rules still apply.
 - Automatic starts wait as before. When a slot frees, or the setting is raised, the waiting starts are taken oldest first until the project is full; a start whose work item is busy stays waiting and the next one is tried.
 - Builds work in separate worktrees, one per work item, as before.

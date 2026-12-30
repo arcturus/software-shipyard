@@ -7978,6 +7978,17 @@ export class Core implements ShipyardCore {
           return item;
         },
         listMemory: (filter) => this.listMemory(project.id, filter),
+        markMemoryChecked: async (kind: MemoryKind, entryId: string, commit: string) => {
+          if (job.status !== "running") throw new ShipyardError("conflict", `Job ${job.id} is no longer running.`);
+          checkMemoryKind(kind);
+          if (typeof commit !== "string" || !/^[0-9a-f]{7,64}$/.test(commit)) throw new ShipyardError("invalid", "A checked commit is a hex commit id.");
+          await this.yard.exclusive(async () => {
+            const entry = this.readEntryOrNotFound(project.id, kind, entryId);
+            // Only `checked` changes: acceptance and updatedAt say how and when the text was accepted.
+            this.saveEntry({ ...entry, checked: { commit, at: this.iso(), jobId: job.id } });
+            await this.yard.commit(`memory.checked ${project.id}/${kind}/${entryId} by ${describe(actor)}`);
+          });
+        },
         listQueue: (filter) => this.listQueue({ ...filter, projectId: project.id }),
         listWorkItems: (filter) => this.listWorkItems(project.id, filter),
         getWorkItem: (workItemId) => this.getWorkItem(project.id, workItemId),
@@ -8460,6 +8471,7 @@ export class Core implements ShipyardCore {
       source: entry.source,
       supersedes: entry.supersedes,
       supersededBy: entry.supersededBy,
+      checked: entry.checked,
       createdAt: entry.createdAt,
       updatedAt: entry.updatedAt,
     });
@@ -8661,7 +8673,8 @@ export class Core implements ShipyardCore {
       };
       if (old && kind !== "decision") {
         // An update rewrites the entry in place, keeping its id, creation date and, unless named, its area.
-        const entry: MemoryEntry = { ...old, ...fresh, ...(item.areaId ? { areaId: item.areaId } : {}) };
+        // Its new anchor replaces the last recheck, so `checked` goes.
+        const entry: MemoryEntry = { ...old, ...fresh, checked: undefined, ...(item.areaId ? { areaId: item.areaId } : {}) };
         this.saveEntry(entry);
         this.recordMemoryUpdated(entry, decision.by, entry.title);
         return undefined;
