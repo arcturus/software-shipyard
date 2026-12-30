@@ -18,6 +18,7 @@ import {
   checkBuild,
   checkAutomation,
   checkConcurrency,
+  isRecheckDays,
   isScheduleInterval,
   checkSchedule,
   SECRET_NAME,
@@ -157,6 +158,8 @@ import {
   type Activity,
   type ActivityFilter,
   type IntakeState,
+  type RecheckAreasSchedule,
+  type RecheckAreasState,
   type Actor,
   type AddGuideInput,
   type AreaChange,
@@ -504,8 +507,8 @@ export class Core implements ShipyardCore {
     if (interrupted.length > 0) {
       await this.yard.exclusive(async () => {
         for (const job of interrupted) {
-          if (job.type === "intake" && job.startedBy.kind === "system" && job.startedBy.id === SCHEDULER_ACTOR.id) {
-            // A scheduled intake holds back its start line until it ends; the restart ended it.
+          if ((job.type === "intake" || job.type === "recheck-areas") && job.startedBy.kind === "system" && job.startedBy.id === SCHEDULER_ACTOR.id) {
+            // A scheduled intake or area recheck holds back its start line until it ends; the restart ended it.
             const start: Activity = clean({
               at: job.createdAt,
               actor: job.startedBy,
@@ -513,7 +516,7 @@ export class Core implements ShipyardCore {
               action: "job.started",
               subject: job.id,
               ref: { type: "job" as const, id: job.id },
-              detail: "intake, no cost, started by the schedule",
+              detail: `${job.budgetUsd > 0 ? `${job.type}, budget $${job.budgetUsd}` : `${job.type}, no cost`}, started by the schedule`,
             });
             this.yard.appendLine(JSON.stringify(start), "activity.jsonl");
           }
@@ -606,8 +609,9 @@ export class Core implements ShipyardCore {
 
   /**
    * Starts `intake` for every project whose turn fell in a minute since the last tick, and runs the
-   * scheduled default-branch watch of every project whose `schedule.watch` turn fell. Turns missed
-   * while a tick was late still count, but a project gets at most one start per tick.
+   * scheduled default-branch watch of every project whose `schedule.watch` turn fell, and starts
+   * `recheck-areas` for every project whose `schedule.recheckAreas` turn fell. Turns missed while a
+   * tick was late still count, but a project gets at most one start of each per tick.
    */
   private async runScheduledTurns(): Promise<void> {
     if (this.scheduleTimer === undefined) return;
@@ -616,7 +620,12 @@ export class Core implements ShipyardCore {
     if (minute <= from) return;
     this.scheduleMinute = minute;
     const watchTurns: { project: Project; everyMinutes: number }[] = [];
+    const recheckTurns: { project: Project; setting: RecheckAreasSchedule }[] = [];
     for (const project of await this.listProjects()) {
+      const recheck = project.schedule?.recheckAreas;
+      if (recheck?.enabled === true && isRecheckDays(recheck.everyDays) && turnBetween(project.id, recheck.everyDays * DAY_MINUTES, from, minute)) {
+        recheckTurns.push({ project, setting: recheck });
+      }
       const watch = project.schedule?.watch;
       // Read only while the watch automation is on; the stored setting is kept either way.
       if (watch?.enabled === true && isScheduleInterval(watch.everyMinutes) && project.automation?.watchDefaultBranch === true) {
@@ -631,6 +640,79 @@ export class Core implements ShipyardCore {
     await this.recheckGithubChecks();
     await this.recheckMergeRuns();
     for (const turn of watchTurns) await this.scheduledWatch(turn.project, turn.everyMinutes);
+    for (const turn of recheckTurns) await this.startScheduledRecheck(turn.project, turn.setting);
+  }
+
+  /**
+   * A `schedule.recheckAreas` turn. Skipped, with `schedule.skipped`, while an area item of an earlier
+   * `recheck-areas` job is pending or the project is busy; skipped in the server log only when the
+   * checkout's HEAD is the commit the last successful run checked. Otherwise starts the job with its
+   * record held back, so a run that finds nothing leaves none. Never throws.
+   */
+  private async startScheduledRecheck(project: Project, setting: RecheckAreasSchedule): Promise<void> {
+    const projectId = project.id;
+    const label = `schedule.recheckAreas, every ${setting.everyDays} day${setting.everyDays === 1 ? "" : "s"}`;
+    const skip = async (reason: string): Promise<void> => {
+      this.record({
+        actor: SCHEDULER_ACTOR,
+        projectId,
+        action: "schedule.skipped",
+        subject: projectId,
+        ref: { type: "project", id: projectId },
+        detail: `recheck-areas was not started (${label}): ${reason}`,
+      });
+      await this.yard.commit(`schedule.skipped ${projectId} recheck-areas`);
+    };
+    try {
+      const undecided = this.undecidedRecheckProposals(projectId);
+      if (undecided.length > 0) {
+        await this.yard.exclusive(() => skip(`proposals from the previous run are undecided: ${undecided.join(", ")}`));
+        return;
+      }
+      const head = await this.checkoutHead(project);
+      const last = this.readRecheckStates()[projectId]?.commit;
+      if (head !== undefined && head === last) {
+        // In the server log only: a turn with nothing new to check leaves no activity line or commit.
+        console.info(`shipyard: the area recheck of ${projectId} skipped its turn (${label}): no new commit since ${head.slice(0, 12)}`);
+        return;
+      }
+      const start = await this.yard.exclusive(async (): Promise<{ job: Job; project: Project; handler: JobHandler } | undefined> => {
+        if (this.scheduleTimer === undefined) return undefined;
+        const problem = this.slotProblem(projectId, { type: "recheck-areas" });
+        if (problem) {
+          await skip(problem);
+          return undefined;
+        }
+        const checked = this.checkJobInput({ projectId, type: "recheck-areas", budgetUsd: setting.budgetUsd });
+        const job = await this.createJob(checked.project, checked.input, SCHEDULER_ACTOR, { detail: `started by the schedule (${label})`, deferRecord: true });
+        return { job, project: checked.project, handler: checked.handler };
+      });
+      if (start) this.schedule(start.job, start.project, start.handler);
+    } catch (error) {
+      try {
+        await this.yard.exclusive(() => skip(errorText(error)));
+      } catch (recordError) {
+        console.warn(`shipyard: could not log a skipped scheduled area recheck of ${projectId}: ${errorText(recordError)}`);
+      }
+    }
+  }
+
+  /** Area items proposed by a `recheck-areas` job that still wait for the owner. */
+  private undecidedRecheckProposals(projectId: string): string[] {
+    return this.allItems(projectId)
+      .filter((item) => item.kind === "area" && item.status === "pending" && item.jobId !== undefined && item.proposedBy.kind === "system" && item.proposedBy.id === "recheck-areas")
+      .map((item) => `area item ${item.id}`);
+  }
+
+  /** The commit at the checkout's HEAD, or undefined without a git checkout. */
+  private async checkoutHead(project: Project): Promise<string | undefined> {
+    const repoPath = project.repo.path;
+    if (!repoPath || !path.isAbsolute(repoPath) || !isGitCheckout(repoPath)) return undefined;
+    try {
+      return (await this.git([...UNATTENDED_GIT, "rev-parse", "HEAD"], { cwd: repoPath, timeoutMs: CHECKOUT_GIT_TIMEOUT_MS })).trim() || undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -8042,11 +8124,17 @@ export class Core implements ShipyardCore {
         ...(guides.length > 0 ? { guides } : {}),
       };
 
-      let outcome: { status: JobStatus; summary?: string; error?: string; foundNothing?: true; leftForLabel?: string[] };
+      let outcome: { status: JobStatus; summary?: string; error?: string; foundNothing?: true; leftForLabel?: string[]; checkedCommit?: string };
       let failure: unknown;
       try {
-        const { summary, foundNothing, leftForLabel } = await handler.run(ctx);
-        outcome = { status: "succeeded", summary, ...(foundNothing === true ? { foundNothing } : {}), ...(leftForLabel ? { leftForLabel } : {}) };
+        const { summary, foundNothing, leftForLabel, checkedCommit } = await handler.run(ctx);
+        outcome = {
+          status: "succeeded",
+          summary,
+          ...(foundNothing === true ? { foundNothing } : {}),
+          ...(leftForLabel ? { leftForLabel } : {}),
+          ...(checkedCommit ? { checkedCommit } : {}),
+        };
       } catch (error) {
         failure = error;
         outcome = { status: isBudgetStop(error) ? "stopped-budget" : "failed", error: errorText(error) };
@@ -8174,7 +8262,7 @@ export class Core implements ShipyardCore {
   private async finishJob(
     job: Job,
     status: JobStatus,
-    result: { summary?: string; error?: string; foundNothing?: true; leftForLabel?: string[] },
+    result: { summary?: string; error?: string; foundNothing?: true; leftForLabel?: string[]; checkedCommit?: string },
   ): Promise<void> {
     await this.yard.exclusive(async () => {
       if (TERMINAL.includes(job.status)) return; // cancelled while it ran
@@ -8207,7 +8295,33 @@ export class Core implements ShipyardCore {
         const leftForLabel = result.leftForLabel ?? this.readIntakeStates()[job.projectId]?.leftForLabel;
         this.saveIntakeState(job.projectId, clean({ at: job.finishedAt, status, summary: result.summary ?? result.error, leftForLabel }));
       }
+      if (job.type === "recheck-areas" && status === "succeeded" && result.checkedCommit) {
+        this.saveRecheckState(job.projectId, { commit: result.checkedCommit, at: job.finishedAt });
+      }
     });
+  }
+
+  // ---------------------------------------------------------- recheck state
+  //
+  // The commit each project's last successful area recheck checked: `.state/recheck-areas.json`,
+  // keyed by project id. Runtime state, never committed.
+
+  private readRecheckStates(): Record<string, RecheckAreasState> {
+    if (!this.yard.exists(".state", "recheck-areas.json")) return {};
+    try {
+      return this.yard.readJson<Record<string, RecheckAreasState>>(".state", "recheck-areas.json");
+    } catch {
+      return {}; // a damaged file is replaced by the next run
+    }
+  }
+
+  /** Call only while holding the yard's lock. Never throws: the run's own record matters more. */
+  private saveRecheckState(projectId: string, state: RecheckAreasState): void {
+    try {
+      this.yard.writeJson({ ...this.readRecheckStates(), [projectId]: state }, ".state", "recheck-areas.json");
+    } catch (error) {
+      console.warn(`shipyard: could not save the area recheck state of ${projectId}: ${errorText(error)}`);
+    }
   }
 
   /** Appends the held-back `job.started` line of a deferred job, if it still has one. The caller commits. */
@@ -9101,6 +9215,9 @@ interface StoredSecret {
 }
 /** The shipyard-wide settings, at the root of the yard. */
 const SHIPYARD_FILE = "shipyard.yaml";
+
+/** Minutes in a day, for schedules set in days. */
+const DAY_MINUTES = 1440;
 
 /** Whole minutes since 1970-01-01 UTC. */
 function minuteOf(date: Date): number {

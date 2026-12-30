@@ -1,7 +1,7 @@
 import { Button, Checkbox, Fieldset, Group, Radio, Select, Stack, Tabs, Textarea, TextInput } from "@mantine/core";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { FLAKY_REPEATS_DEFAULT, FLAKY_REPEATS_MAX, startingTierAreaIds, type AutomationSettings, type CodeArea, type Policy, type Project, type Signal, type Tier, type UpdateProjectInput } from "../../../src/core/types";
+import { FLAKY_REPEATS_DEFAULT, FLAKY_REPEATS_MAX, RECHECK_AREAS_SCHEDULE_DEFAULT, startingTierAreaIds, type AutomationSettings, type CodeArea, type Policy, type Project, type Signal, type Tier, type UpdateProjectInput } from "../../../src/core/types";
 import { api } from "../api";
 import { CodeAreasSection } from "../components/areas";
 import { ProjectGuidesSection } from "../components/guides";
@@ -66,6 +66,12 @@ function parseBudget(text: string): number | undefined {
 function parseMinutes(text: string): number | undefined {
   const value = Number(text.trim());
   return text.trim() !== "" && Number.isSafeInteger(value) && value >= MIN_SCHEDULE_MINUTES ? value : undefined;
+}
+
+/** The area recheck's interval: a whole number of days, at least 1, or undefined when the text is not one. */
+function parseDays(text: string): number | undefined {
+  const value = Number(text.trim());
+  return text.trim() !== "" && Number.isSafeInteger(value) && value >= 1 ? value : undefined;
 }
 
 function parseLabels(text: string): string[] {
@@ -199,6 +205,9 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
   const [scheduleMinutes, setScheduleMinutes] = useState(
     project.schedule?.intake ? String(project.schedule.intake.everyMinutes) : "",
   );
+  const [recheckOn, setRecheckOn] = useState(project.schedule?.recheckAreas?.enabled ?? false);
+  const [recheckDays, setRecheckDays] = useState(String(project.schedule?.recheckAreas?.everyDays ?? RECHECK_AREAS_SCHEDULE_DEFAULT.everyDays));
+  const [recheckBudget, setRecheckBudget] = useState(String(project.schedule?.recheckAreas?.budgetUsd ?? RECHECK_AREAS_SCHEDULE_DEFAULT.budgetUsd));
   const [tiers, setTiers] = useState<Record<string, Tier>>(() =>
     Object.fromEntries(policy.codeAreas.map((area) => [area.id, area.tierInEffect])),
   );
@@ -316,6 +325,27 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     ? watchScheduleBefore.enabled !== watchScheduleOn || (watchScheduleOn && watchScheduleBefore.everyMinutes !== nextWatchSchedule.everyMinutes)
     : watchScheduleOn;
 
+  const recheckEvery = parseDays(recheckDays);
+  const recheckUsd = parseBudget(recheckBudget);
+  const recheckError = recheckOn
+    ? recheckEvery === undefined
+      ? "Give a whole number of days, at least 1."
+      : recheckUsd === undefined
+        ? "Give a budget in US dollars greater than 0."
+        : undefined
+    : undefined;
+  const recheckBefore = project.schedule?.recheckAreas;
+  // Turning it off keeps the values that were set, so the setting stays valid.
+  const nextRecheckSchedule = {
+    enabled: recheckOn,
+    everyDays: recheckEvery ?? recheckBefore?.everyDays ?? RECHECK_AREAS_SCHEDULE_DEFAULT.everyDays,
+    budgetUsd: recheckUsd ?? recheckBefore?.budgetUsd ?? RECHECK_AREAS_SCHEDULE_DEFAULT.budgetUsd,
+  };
+  const recheckChanged = recheckBefore
+    ? recheckBefore.enabled !== recheckOn ||
+      (recheckOn && (recheckBefore.everyDays !== nextRecheckSchedule.everyDays || recheckBefore.budgetUsd !== nextRecheckSchedule.budgetUsd))
+    : recheckOn;
+
   const ownerChanged = ownerName.trim() !== project.owner.name;
   const turningOnAct = project.mode.access === "observe" && access === "act";
   const needsConfirm = turningOnAct && !confirmAct;
@@ -341,6 +371,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     !flakyRepeatsError &&
     !watchScheduleError &&
     !scheduleError &&
+    !recheckError &&
     !sandboxError &&
     !readPathsError &&
     !writePathsError;
@@ -385,8 +416,12 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
     }
     if (concurrency !== (project.concurrency ?? 1)) input.concurrency = concurrency;
     // Each setting sent replaces the stored one; one not sent is kept.
-    if (scheduleChanged || watchScheduleChanged) {
-      input.schedule = { ...(scheduleChanged ? { intake: nextIntakeSchedule } : {}), ...(watchScheduleChanged ? { watch: nextWatchSchedule } : {}) };
+    if (scheduleChanged || watchScheduleChanged || recheckChanged) {
+      input.schedule = {
+        ...(scheduleChanged ? { intake: nextIntakeSchedule } : {}),
+        ...(watchScheduleChanged ? { watch: nextWatchSchedule } : {}),
+        ...(recheckChanged ? { recheckAreas: nextRecheckSchedule } : {}),
+      };
     }
     if (sandboxChanged) input.sandbox = { enabled: sandboxOn, allowedDomains: domainList, localSockets, macosCertificateService: certificateService, localPorts, readPaths: readPathList, writePaths: writePathList };
     if (gettingStartedHidden !== (project.gettingStartedHidden ?? false)) input.gettingStartedHidden = gettingStartedHidden;
@@ -412,7 +447,7 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
   const show = (message: string | undefined) => (submitted ? message : undefined);
   // Which tab holds a field that stops saving, so its tab can say so.
   const attention: Record<EditTab, boolean> = {
-    general: !!(nameError || ownerError || pathError || !signalsValid || scheduleError),
+    general: !!(nameError || ownerError || pathError || !signalsValid || scheduleError || recheckError),
     agents: !!(needsConfirm || needsTierConfirmTick || autoBuildError || autoShapeError || autoLearnError || flakyRepeatsError || watchScheduleError),
     build: !!(buildError || sandboxError || readPathsError || writePathsError),
     areas: false,
@@ -652,6 +687,51 @@ function EditForm({ project, policy, onPolicyChanged }: { project: Project; poli
                 </Note>
               ) : null}
             </>
+          ) : null}
+        </Fieldset>
+
+        <Fieldset id="recheck-areas" className="schedule" legend="Recheck code areas">
+          <p className="field-hint">
+            Code areas drift as the code changes. The recheck first compares the areas with the tracked files at no cost:
+            patterns that match no file, areas that hold only tests, files caught by a broad pattern while an area is
+            named for them, and files in no area. Only when it finds something does an agent read the code and propose
+            area changes, each waiting for you in the review queue. You can also start it by hand under Relearn and jobs.
+          </p>
+          <Checkbox
+            checked={recheckOn}
+            onChange={(e) => setRecheckOn(e.currentTarget.checked)}
+            label={<strong>Recheck code areas on a schedule</strong>}
+            description="A turn is skipped when nothing was committed since the last recheck (noted in the server log only), and while area changes it proposed still wait for you or every job slot is taken (the activity log says so)."
+            my="sm"
+          />
+          {recheckOn ? (
+            <Group align="flex-start">
+              <TextInput
+                label="Recheck every, in days"
+                description={
+                  recheckEvery !== undefined
+                    ? `If saved now, the next recheck is due about ${formatDateTime(nextScheduledTurn(project.id, recheckEvery * 1440, new Date()).toISOString())}.`
+                    : "A whole number, at least 1."
+                }
+                type="number"
+                min={1}
+                step="1"
+                value={recheckDays}
+                onChange={(e) => setRecheckDays(e.target.value)}
+                maw={260}
+              />
+              <TextInput
+                label="Budget per recheck, US dollars"
+                description="Spent only when the free check found something."
+                type="number"
+                min={0}
+                step="any"
+                value={recheckBudget}
+                onChange={(e) => setRecheckBudget(e.target.value)}
+                error={show(recheckError)}
+                maw={260}
+              />
+            </Group>
           ) : null}
         </Fieldset>
 

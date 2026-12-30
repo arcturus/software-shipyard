@@ -72,11 +72,12 @@ export const automationSchema = z.strictObject({
   flakyRepeats: z.number().int().min(1).max(FLAKY_REPEATS_MAX).optional(),
 });
 
-/** Form only; the core checks it again and decides who may set it. Only intake and watch can be scheduled. */
+/** Form only; the core checks it again and decides who may set it. Only intake, watch and recheckAreas can be scheduled. */
 const scheduleEntrySchema = z.strictObject({ enabled: z.boolean(), everyMinutes: z.number().int().min(MIN_SCHEDULE_MINUTES) });
 export const scheduleSchema = z.strictObject({
   intake: scheduleEntrySchema.optional(),
   watch: scheduleEntrySchema.optional(),
+  recheckAreas: z.strictObject({ enabled: z.boolean(), everyDays: z.number().int().min(1), budgetUsd: z.number().positive() }).optional(),
 });
 
 export const createProjectSchema = z.object({

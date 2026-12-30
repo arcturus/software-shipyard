@@ -330,6 +330,22 @@ export function ProjectPage() {
               }
               onStarted={() => void jobs.reload()}
             />
+            <StartJob
+              project={project}
+              type="recheck-areas"
+              title="Recheck code areas"
+              help="Compares the code areas with the tracked files at no cost, and only when it finds drift asks an agent to propose area changes for your review."
+              button="Recheck code areas"
+              defaultBudget="5"
+              disabledReason={
+                policy.codeAreas.length === 0
+                  ? "There are no confirmed code areas yet."
+                  : blockerOf("recheck-areas")
+                    ? "A recheck is already running."
+                    : undefined
+              }
+              onStarted={() => void jobs.reload()}
+            />
           </div>
         )}
         <h3>Jobs</h3>

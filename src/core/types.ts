@@ -94,7 +94,7 @@ export interface Project {
   /**
    * Jobs at a time: how many jobs of this project may run at once, 1 to 4. Owner only.
    * Absent means 1. Whatever the number, a work item has at most one job at a time, each
-   * project-wide job type (relearn-map, relearn-policy, intake) at most one, and merges
+   * project-wide job type (relearn-map, relearn-policy, intake, recheck-areas) at most one, and merges
    * happen one at a time.
    */
   concurrency?: number;
@@ -515,6 +515,34 @@ export interface ScheduleSettings {
    * (work items it created still `new`, or its pending hotspots) is skipped and logged as `schedule.skipped`.
    */
   watch?: { enabled: boolean; everyMinutes: number };
+  /**
+   * Starts the `recheck-areas` job every `everyDays` days (a whole number, at least 1), with a budget
+   * of `budgetUsd` (greater than 0), at the same offset rule as intake over `everyDays * 1440` minutes.
+   * A turn is skipped, in the server log only, when the checkout's HEAD is the commit the last
+   * successful run checked (`RecheckAreasState`); it is skipped and logged as `schedule.skipped` while
+   * an `area` item proposed by an earlier `recheck-areas` job is pending, or while the project is busy.
+   */
+  recheckAreas?: RecheckAreasSchedule;
+}
+
+export interface RecheckAreasSchedule {
+  enabled: boolean;
+  everyDays: number;
+  budgetUsd: number;
+}
+
+/** What Edit project offers when the owner first turns on `schedule.recheckAreas`. */
+export const RECHECK_AREAS_SCHEDULE_DEFAULT: RecheckAreasSchedule = { enabled: false, everyDays: 7, budgetUsd: 5 };
+
+/**
+ * The commit the last successful `recheck-areas` run of a project checked, kept in
+ * `.state/recheck-areas.json` (`{ [projectId]: RecheckAreasState }`), never committed. Written by
+ * every successful run, including a scheduled one that found nothing and left no record.
+ */
+export interface RecheckAreasState {
+  commit: string;
+  /** When the run ended. */
+  at: string;
 }
 
 /** The shortest interval a schedule may have, in minutes. */
@@ -1976,6 +2004,10 @@ export interface IssueReread {
  * incident-review: drafts the five whys of an incident in `incident-review`; params: { workItemId }
  *   (worker, read-only, needs a checkout). A redraft gets the owner's edits and answers. It stores
  *   the draft on the review and decides nothing.
+ * recheck-areas: compare the code areas with the tracked files and propose area changes for the
+ *   drift found (worker, read-only, needs a checkout). A free check runs first; when it finds
+ *   nothing the job ends at no cost without calling the worker. Every proposal is an owner-only
+ *   `area` item carrying the job's id; areas named by a pending `area` item are left out.
  * chat: no longer started. Turns of the project's chat were chat jobs before they became
  *   `ChatTurn`s; the type stays so those records can still be read, and no handler runs it.
  */
@@ -1993,6 +2025,7 @@ export const JOB_TYPES = [
   "adopt",
   "chat",
   "incident-review",
+  "recheck-areas",
 ] as const;
 export type JobType = (typeof JOB_TYPES)[number];
 
@@ -2817,8 +2850,9 @@ export interface JobHandler {
    * Returns a one-paragraph summary. Set `foundNothing` when the run found nothing: a run the
    * scheduler started then leaves no job record, activity line or commit. Throw `BudgetStop` to end as stopped-budget.
    * Intake also returns `leftForLabel`, the sorted keys of the issues it left for people, saved in `IntakeState`.
+   * recheck-areas returns `checkedCommit`, the checkout's HEAD it checked, saved in `RecheckAreasState`.
    */
-  run(ctx: JobContext): Promise<{ summary: string; foundNothing?: true; leftForLabel?: string[] }>;
+  run(ctx: JobContext): Promise<{ summary: string; foundNothing?: true; leftForLabel?: string[]; checkedCommit?: string }>;
 }
 
 /**

@@ -279,6 +279,15 @@ All in `src/jobs/`, exported through `handlers` in `src/jobs/index.ts`. Handlers
 
 **`relearn-policy`** (worker, checkout). For each code area in the policy that has no pending `tier` item: gather facts itself with read-only git commands on the checkout (commits touching the area's paths, the share whose subject looks like a fix, date of the last change, whether tests exist under or beside those paths), then ask the worker, in one run for all areas, to assess each: what it touches (money, authentication, personal data, external parties, the rules that govern agents), how reversible a mistake is, how well tests cover it. Output per area: `{ areaId, proposedTier: 1 | 2 | 3, evidence: string[], reasoning: string }`. Then `ctx.setProposedTier` and one `tier` item per area (`TierPayload` with `from: tierInEffect`, `to: proposedTier`; body = the reasoning; `areaId` set). Skip an area whose proposed tier equals its tier in effect. With no confirmed areas, end with a summary saying the map pass must be reviewed first.
 
+**`recheck-areas`** (worker, read-only, checkout; `src/jobs/recheck-areas.ts`). Rechecks the code areas against the code.
+- **Free check.** `findAreaDrift(codeAreas, files, skip)` is a pure function of the policy and the tracked files (`git ls-files -z`), using `matchArea`. It reports: patterns that match no tracked file; areas whose only files are tests (under a `test`, `tests` or `__tests__` folder, or named `*.test.*` / `*.spec.*`); files owned through a glob pattern, not tests, whose base name before the first dot is another area's id, or the topic of one of its exact test paths (`test/jobs.chat.test.ts` names `chat`); and files in no area. Name matching is a heuristic: the agent and the owner filter false positives.
+- **Pending areas.** Areas named by a pending `area` item (its payload's `id` or `fromAreaId`) are left out of every finding and every proposal, and unmapped files a pending item's paths cover are left out too.
+- **Nothing found:** the job returns `foundNothing` and ends at $0; the worker is never called.
+- **Agent step.** Otherwise one read-only worker run gets only the findings and the areas they name. Its output is `{ changes: [{ action: "edit" | "split" | "delete" | "create", id, fromAreaId?, name?, description?, paths?, reason, evidence }] }`. `create` is kept only when every tracked file its paths match is unmapped. Each change is checked with `planAreaChange` against the policy; a change that fails, or names an area already proposed, is logged and dropped. Each kept change is proposed as an `area` item with `AreaPayload.action` (and `fromAreaId` for a split), `areaId`, the job's id and the checkout's commit as anchor; an edit's missing fields are filled from the area. These items are owner-only, like every `area` item.
+- **Drift report.** The job's summary lists the findings; the job page's "Proposed items" lists the proposals, which share the job's id. No other report is stored.
+- **Last commit checked.** The handler returns `checkedCommit` (the checkout's HEAD). Every succeeded run, including one that found nothing and left no record, stores `{ commit, at }` in `.state/recheck-areas.json` keyed by project id (`RecheckAreasState`), never committed. Only the schedule reads it.
+- The project page offers it under Relearn and jobs ("Recheck code areas", default budget $5) once the policy has a code area.
+
 #### The policy pass after the map pass
 
 - The owner, in the web app only, may start `relearn-map` with `params.thenPolicy: { budgetUsd }`. `checkJobInput` refuses it on any other job type (`invalid`), with a budget not above 0 (`invalid`), and from anyone else, an agent through MCP included (`forbidden`). It is not kept in the job's `params`: the core stores a `PolicyChain` (`{ mapJobId, projectId, budgetUsd, state, policyJobId?, reason?, requestedAt }`) as job state in `.state/chains/<projectId>.json`, so it survives a restart. `getJob` and `listJobs` show it on the map pass as `job.chain` (`{ budgetUsd, state, policyJobId?, reason? }`).
@@ -622,7 +631,7 @@ These override anything above that disagrees, in particular "one running job per
 ### Scheduling (core)
 
 - A new job is refused with `conflict` when the project already runs as many jobs as its setting allows. With a limit of 1 the message is the one it always was; otherwise it says how many jobs are running and the limit, e.g. `Project p already has 2 jobs running, as many as its jobs at a time allow (2): …`.
-- Whatever the setting, a job for a work item is refused while that work item has any active job, and a project-wide job (`relearn-map`, `relearn-policy`, `intake`) is refused while a job of the same type runs.
+- Whatever the setting, a job for a work item is refused while that work item has any active job, and a project-wide job (`relearn-map`, `relearn-policy`, `intake`, `recheck-areas`) is refused while a job of the same type runs.
 - A chained task takes over the slot of the task it follows, so it is never refused for capacity; the per-item and per-type rules still apply.
 - Automatic starts wait as before. When a slot frees, or the setting is raised, the waiting starts are taken oldest first until the project is full; a start whose work item is busy stays waiting and the next one is tried.
 - Builds work in separate worktrees, one per work item, as before.
@@ -661,8 +670,8 @@ The shipyard can run the `intake` job ("Check GitHub") by itself, on a timer, fo
 
 ### Setting
 
-- `Project.schedule?: ScheduleSettings` = `{ intake?: { enabled: boolean, everyMinutes: number }, watch?: { enabled: boolean, everyMinutes: number } }`. A missing field, or a missing `intake`, means off, so an existing `project.yaml` behaves as before and never gets a scheduled job. There is no default interval. `watch` is the scheduled default-branch watch (see "Scheduled default-branch watch" below).
-- `everyMinutes` must be a whole number, at least `MIN_SCHEDULE_MINUTES` (5), whether or not the setting is enabled (`invalid` otherwise); any key other than `intake` and `watch` is `invalid`. `UpdateProjectInput.schedule` takes the same shape; a setting given replaces the stored one, and a setting not given is kept.
+- `Project.schedule?: ScheduleSettings` = `{ intake?: { enabled: boolean, everyMinutes: number }, watch?: { enabled: boolean, everyMinutes: number }, recheckAreas?: { enabled: boolean, everyDays: number, budgetUsd: number } }`. A missing field, or a missing `intake`, means off, so an existing `project.yaml` behaves as before and never gets a scheduled job. There is no default interval. `watch` is the scheduled default-branch watch and `recheckAreas` the scheduled area recheck (see below).
+- `everyMinutes` must be a whole number, at least `MIN_SCHEDULE_MINUTES` (5), whether or not the setting is enabled (`invalid` otherwise); any key other than `intake`, `watch` and `recheckAreas` is `invalid`. `recheckAreas` must have exactly `enabled` (a boolean), `everyDays` (a whole number, at least 1) and `budgetUsd` (a number greater than 0), whether or not it is enabled (`invalid` otherwise). `UpdateProjectInput.schedule` takes the same shape; a setting given replaces the stored one, and a setting not given is kept.
 - Only `updateProject` sets it, so only a `human` via `web` can (`forbidden` otherwise, for agents and for every `system` actor). `createProject` never takes it, and no MCP tool changes it; `get_project` and `list_projects` return the whole project, so they show it.
 
 ### The offset rule
@@ -689,15 +698,24 @@ The shipyard can run the `intake` job ("Check GitHub") by itself, on a timer, fo
 - Since the after-merge watch only reads open records, it never records again a run the scheduled watch stored; when a merge starts a watch for a commit that already has a record, its runs are kept.
 - The flow metrics' default-branch figures count only records with a `workItemId` (merges the shipyard made).
 
+### Scheduled area recheck
+
+- `schedule.recheckAreas` starts `recheck-areas` on the same timer, its turn falling by the offset rule over `everyDays * 1440` minutes, with the setting's `budgetUsd`. It runs after the scheduled watch in the same tick.
+- **Skip while proposals wait.** If an `area` item proposed by an earlier `recheck-areas` job (`proposedBy` `{ kind: "system", id: "recheck-areas" }`, with a `jobId`) is still `pending`, the turn is skipped and `schedule.skipped` is logged with the scheduler actor, subject the project, and a detail naming each waiting item.
+- **No new commit.** Otherwise, when the checkout's HEAD is the commit in `.state/recheck-areas.json`, the turn is noted in the server log only; no activity line or commit.
+- **Skip when busy.** Otherwise, a running `recheck-areas` job or a full project skips the turn with `schedule.skipped`, as for intake; so does a job that cannot start (for example no checkout).
+- Otherwise the job starts as the scheduler with its record held back (`deferRecord`): a run that finds nothing leaves no job file, activity line or commit. A run started by hand keeps its record. A restart that interrupts a held-back run writes its `job.started` line before `job.failed`.
+
 ### HTTP API
 
-- `PATCH /api/projects/:id` also accepts `schedule`. Its form is checked before the core is called: only `intake` and `watch`, each with `enabled` a boolean and `everyMinutes` an integer of at least 5 (400 otherwise).
+- `PATCH /api/projects/:id` also accepts `schedule`. Its form is checked before the core is called: only `intake` and `watch`, each with `enabled` a boolean and `everyMinutes` an integer of at least 5, and `recheckAreas` with `enabled` a boolean, `everyDays` an integer of at least 1 and `budgetUsd` greater than 0 (400 otherwise).
 
 ### Web
 
 - **Edit project**: under "Watch the default branch after a merge", a "Watch the default branch on a schedule" switch, off by default and disabled unless that switch is on, with the interval in minutes (30 when first turned on, at least 5) and when the next read would be due.
 - **Edit project**: a "Scheduled check" section with a switch and the interval in minutes, saying that the check is free, that each project has its own minute, that a busy turn is skipped, and when the next check would be due. With "Shape new work items as they arrive" on, it warns that a scheduled check can spend money.
 - **Add a project**: GitHub is the first signal kind and the kind of a new row; Jira, Sentry and Other rows say they are recorded only. With a GitHub remote and no signal row, the form shows a GitHub row prefilled with the remote's `owner/repo`; once removed, it is not offered again. While a GitHub row has a reference, the form shows the scheduled check, on by default at `MIN_SCHEDULE_MINUTES`, with the same validation as Edit project. On submit the web app calls `createProject` (which still refuses `schedule`); then, with a GitHub signal, it `PATCH`es `schedule.intake = { enabled: true, everyMinutes }` only when the switch is on (off stores nothing), and always starts one `intake` job. Registration is not atomic: when either later step fails the project stays, and the project page shows the error, passed in router state. MCP `create_project` is unchanged: it sets no schedule and starts no job.
+- **Edit project**: a "Recheck code areas" section (id `recheck-areas`) with a switch, off by default, the interval in days (7 when first turned on) with when the next recheck would be due, and the budget per recheck ($5 when first turned on).
 - **Edit project**: Jira, Sentry and Other rows say they are recorded only. The "Scheduled check" section has the id `schedule`, so `/projects/:id/edit#schedule` opens at it.
 - **Project page**: the definition says whether the scheduled check is on, its interval, and when the next check is due. With a GitHub signal, the work list says when issues were last read (the latest succeeded `intake` job) and, with the schedule on, when the next check is due; with it off, one line says so and links to the schedule in Edit project. When the latest finished `intake` job did not succeed, its `Job.error` is shown.
 

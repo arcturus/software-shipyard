@@ -44,6 +44,7 @@ import {
   type ReviewFinding,
   type ReviewInput,
   type SandboxSettings,
+  type RecheckAreasSchedule,
   type ScheduleSettings,
   type Signal,
   type SpecAssumption,
@@ -167,15 +168,18 @@ export function isScheduleInterval(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= MIN_SCHEDULE_MINUTES;
 }
 
-/** Intake and the default-branch watch can be scheduled, each at a whole number of minutes, at least 5. */
+/**
+ * Intake and the default-branch watch can be scheduled, each at a whole number of minutes, at least 5.
+ * The area recheck is scheduled in whole days, at least 1, with a budget greater than 0.
+ */
 export function checkSchedule(schedule: unknown): ScheduleSettings {
   if (!schedule || typeof schedule !== "object" || Array.isArray(schedule)) {
     throw new ShipyardError("invalid", "The schedule settings must be an object.");
   }
   const candidate = schedule as Record<string, unknown>;
   for (const key of Object.keys(candidate)) {
-    if (key !== "intake" && key !== "watch") {
-      throw new ShipyardError("invalid", `Unknown schedule setting "${key}". Only intake and watch can be scheduled.`);
+    if (key !== "intake" && key !== "watch" && key !== "recheckAreas") {
+      throw new ShipyardError("invalid", `Unknown schedule setting "${key}". Only intake, watch and recheckAreas can be scheduled.`);
     }
   }
   const result: ScheduleSettings = {};
@@ -191,7 +195,27 @@ export function checkSchedule(schedule: unknown): ScheduleSettings {
     }
     result[key] = { enabled: entry.enabled, everyMinutes: entry.everyMinutes };
   }
+  if (candidate.recheckAreas !== undefined) result.recheckAreas = checkRecheckSchedule(candidate.recheckAreas);
   return result;
+}
+
+/** `schedule.recheckAreas`: exactly enabled, everyDays (a whole number, at least 1) and budgetUsd (greater than 0). */
+export function checkRecheckSchedule(value: unknown): RecheckAreasSchedule {
+  const entry = value as Record<string, unknown> | null;
+  const shape = "The recheckAreas schedule needs exactly enabled (true or false), everyDays and budgetUsd.";
+  if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.enabled !== "boolean") throw new ShipyardError("invalid", shape);
+  if (Object.keys(entry).some((key) => !["enabled", "everyDays", "budgetUsd"].includes(key))) throw new ShipyardError("invalid", shape);
+  if (!isRecheckDays(entry.everyDays)) throw new ShipyardError("invalid", "The recheckAreas schedule's interval must be a whole number of days, at least 1.");
+  const budget = entry.budgetUsd;
+  if (typeof budget !== "number" || !Number.isFinite(budget) || budget <= 0) {
+    throw new ShipyardError("invalid", "The recheckAreas schedule needs a budget greater than 0 US dollars.");
+  }
+  return { enabled: entry.enabled, everyDays: entry.everyDays, budgetUsd: budget };
+}
+
+/** The area recheck's interval: a whole number of days, at least 1. */
+export function isRecheckDays(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 }
 
 /** An environment variable name: capital letters, digits and underscores, not starting with a digit. */
