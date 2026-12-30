@@ -431,7 +431,8 @@ describe("project secrets", () => {
   });
 });
 
-describe("proof of work on the pull request", () => {
+// A full build → review → revise → open-pr chain per build: ~110 git subprocesses each, mostly yard commits; 0.55–0.65 s locally (1.5–1.75 s for three builds), past 5 s on CI.
+describe("proof of work on the pull request", { timeout: 15_000 }, () => {
   /** A GitHub that records what is posted; `refuse` makes the picture upload fail. */
   class FakeHost implements ChangeHost {
     calls: string[] = [];
