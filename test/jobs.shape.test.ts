@@ -586,6 +586,17 @@ describe("shape prompt", () => {
     }
   });
 
+  it("limits criteria to what the reviewer can read, never PR or GitHub text, with or without checks", () => {
+    for (const build of [{ setup: [], checks: ["npm test"] }, undefined]) {
+      const prompt = buildInstructions({ project: { ...project, ...(build ? { build } : {}) }, item: workItem("w-1"), areas: [], memory: [], rejected: [], hosts: [] });
+      expect(prompt).toContain(
+        "The reviewer judges each criterion only from the diff, the files in the repository (code comments, docs and tests included), test names and the results of the project's checks.",
+      );
+      expect(prompt).toContain("A criterion must never be about the pull request description, PR comments, issue text or anything else on GitHub");
+      expect(prompt).toContain("the criterion names a place the reviewer can read, such as a code comment, a doc file or a test.");
+    }
+  });
+
   it("lists memory by title only once the size limit is reached, and flags entries no person reviewed", () => {
     const big = "x".repeat(Math.floor(MEMORY_CHAR_LIMIT * 0.6));
     const memory = [
