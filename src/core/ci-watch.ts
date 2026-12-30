@@ -110,6 +110,15 @@ export function classifyRun(run: GithubRunDetail, context: ClassifyContext): { c
 }
 
 /**
+ * A pull request's run counts as flaky only by evidence that does not depend on the change: the same
+ * commit passed in another run, or only some matrix jobs failed. Failing tests that differ from an
+ * earlier red run, or a timeout, do not count.
+ */
+export function prFlaky(result: { class: CiRunClass; evidence: string[] }): boolean {
+  return result.class === "flaky" && result.evidence.some((line) => line.startsWith("the same commit passed in another run:") || /^only \d+ of \d+ jobs failed/.test(line));
+}
+
+/**
  * Every named job's lines in the failed log (the job name comes before the first tab) name the same,
  * non-empty set of tests. Lines with no job prefix count for no job.
  */
@@ -148,9 +157,14 @@ export function watchedRuns(watches: readonly CiWatch[]): WatchedRun[] {
   return watches.flatMap((watch) => watch.runs).sort((a, b) => a.at.localeCompare(b.at));
 }
 
-/** One activity line for a red run: its class, its signature, its evidence and its address. */
+/** Where a run came from, in words: `pr #N, work item X` or `main`. */
+export function runSource(run: WatchedRun): string {
+  return run.source ? `pr #${run.source.pr}, work item ${run.source.workItemId}` : "main";
+}
+
+/** One activity line for a red run: its class, its signature, its evidence, its address and its source. */
 export function redRunDetail(run: WatchedRun): string {
   const label = run.class === "flaky" ? "likely flaky" : run.class === "broken" ? "likely broken by a change" : "unknown";
   const cause = run.signature ? ` (${run.signature.key})` : "";
-  return `${label}${cause}: ${run.url} on ${run.commit.slice(0, 12)}. Evidence: ${run.evidence.join("; ") || "none"}`;
+  return `${label}${cause}: ${run.url} on ${run.commit.slice(0, 12)} (${runSource(run)}). Evidence: ${run.evidence.join("; ") || "none"}`;
 }

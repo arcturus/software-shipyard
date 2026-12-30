@@ -75,7 +75,8 @@ import {
   describe,
   acceptedOnRedLine,
 } from "./cards.js";
-import { classifyRun, groupPatterns, redRunDetail, runCancelled, runPassed, signatureOf, watchedRuns } from "./ci-watch.js";
+import { classifyRun, groupPatterns, prFlaky, redRunDetail, runCancelled, runPassed, runSource, signatureOf, watchedRuns } from "./ci-watch.js";
+import { actionsRunId } from "../host/github.js";
 import {
   isCommit,
   firstLine,
@@ -5203,6 +5204,7 @@ export class Core implements ShipyardCore {
         }
       }
       change.githubChecks = { headCommit: change.headCommit, checks };
+      await this.recordPrRuns(project, work, change, failed);
       const why = `${failed.length} of ${checks.length} check(s) on GitHub failed on ${change.headCommit.slice(0, 12)}: ${names(failed)}.`;
       this.record({ actor, projectId: project.id, action: "change.github-checks-failed", subject: work.id, ref, detail: why });
       if (roundsUsed(change) + 1 > MAX_REVIEW_ROUNDS) {
@@ -5782,10 +5784,11 @@ export class Core implements ShipyardCore {
    */
   private recordRedRun(project: Project, watch: CiWatch, detail: GithubRunDetail, sameCommitRuns: GithubRun[], afterMerge = true): void {
     const others = this.ciWatches(project.id).filter((other) => other.commit !== watch.commit);
-    const earlierRed = watchedRuns([...others, watch]).filter((run) => run.class !== undefined && run.at < detail.createdAt);
+    // Pull requests' runs say nothing about the default branch: they are left out of what a main run is compared with.
+    const earlierRed = watchedRuns([...others, watch]).filter((run) => run.class !== undefined && !run.source && run.at < detail.createdAt);
     // A merge that finished with no runs (all cancelled, or none appeared) says nothing: compare with the one before it.
-    const before = others.filter((other) => other.mergedAt < watch.mergedAt && !(other.finishedAt && other.runs.length === 0)).at(-1);
-    const firstRedAfterMerge = afterMerge && !watch.runs.some((run) => run.class !== undefined) && (before === undefined || before.greenAt !== undefined);
+    const before = others.filter((other) => other.pr === undefined && other.mergedAt < watch.mergedAt && !(other.finishedAt && other.runs.length === 0)).at(-1);
+    const firstRedAfterMerge = afterMerge && !watch.runs.some((run) => run.class !== undefined && !run.source) && (before === undefined || before.greenAt !== undefined);
     const merged = watch.workItemId;
     const result = classifyRun(detail, { sameCommit: sameCommitRuns, earlierRed, firstRedAfterMerge, merged: { workItemId: merged ?? "", commit: watch.commit } });
     const failedJobs = detail.jobs.filter((job) => job.conclusion !== "" && !runPassed(job.conclusion) && !runCancelled(job.conclusion)).map((job) => job.name);
@@ -5860,7 +5863,7 @@ export class Core implements ShipyardCore {
     const repeats = project.automation?.flakyRepeats ?? FLAKY_REPEATS_DEFAULT;
     const ref = { type: "project" as const, id: project.id };
     const runLine = (run: WatchedRun) =>
-      `- ${run.url} on ${run.commit.slice(0, 12)}, ${run.at.slice(0, 10)}${run.failedJobs.length ? ` (${run.failedJobs.join(", ")})` : ""}${run.signature?.tests.length ? `: ${run.signature.tests.join(", ")}` : ""}`;
+      `- ${run.url} on ${run.commit.slice(0, 12)} (${runSource(run)}), ${run.at.slice(0, 10)}${run.failedJobs.length ? ` (${run.failedJobs.join(", ")})` : ""}${run.signature?.tests.length ? `: ${run.signature.tests.join(", ")}` : ""}`;
 
     // One pending hotspot per pattern, found by its title.
     const prefix = `Flaky CI pattern ${key}`;
@@ -5886,7 +5889,7 @@ export class Core implements ShipyardCore {
         const text = {
           title: `${prefix}: ${counted.length} likely-flaky runs`,
           body: [
-            `${counted.length} red runs of the default branch failed with the same cause, ${key}, and were classified likely flaky:`,
+            `${counted.length} red CI runs failed with the same cause, ${key}, and were classified likely flaky:`,
             "",
             ...counted.map(runLine),
             "",
@@ -5904,7 +5907,7 @@ export class Core implements ShipyardCore {
     const repeated = pattern.runs.filter((run) => Date.parse(run.at) > since);
     if (repeated.length < repeats) return;
     const intent = [
-      `The same failure, ${key}, made ${repeated.length} runs of the default branch red, each classified likely flaky.`,
+      `The same failure, ${key}, made ${repeated.length} CI runs red, each classified likely flaky.`,
       "",
       "Intent: find why it is slow or unstable; raising a time limit or adding retries needs a stated reason.",
       "",
@@ -5927,6 +5930,7 @@ export class Core implements ShipyardCore {
     if (!read || read.headCommit !== change.headCommit) return;
     const failed = read.checks.filter((check) => check.state === "failed");
     if (failed.length === 0) return;
+    await this.recordPrRuns(this.loadProject(projectId), this.readWork(projectId, change.workItemId), change, failed);
     const secrets = this.secretsOf(projectId);
     const signatures: string[] = [];
     for (const check of failed) {
@@ -5939,6 +5943,66 @@ export class Core implements ShipyardCore {
     change.acceptedOnRed = red;
     change.githubChecks = { headCommit: read.headCommit, checks: read.checks };
     if (change.card) change.card = { ...change.card, attention: [...change.card.attention, acceptedOnRedLine(red)] };
+  }
+
+  /**
+   * When failed checks of a pull request the shipyard opened (on a `shipyard/` branch) are read, with
+   * `automation.watchDefaultBranch` on: reads each failed check's run once, and the other runs of its
+   * branch once, and stores a run only when it is flaky by evidence that does not depend on the change
+   * (`prFlaky`), marked with its source, then acts on its pattern. Other red runs are not recorded: a red
+   * pull request is normal before a revise. A run already in any record is skipped. Never throws.
+   * Hold the lock; the caller commits.
+   */
+  private async recordPrRuns(project: Project, work: WorkItem, change: WorkChange, checks: GithubCheck[]): Promise<void> {
+    const reader = this.githubReader;
+    const pr = change.pr;
+    if (!reader || !pr || project.automation?.watchDefaultBranch !== true || !change.branch.startsWith("shipyard/")) return;
+    const recorded = new Set(watchedRuns(this.ciWatches(project.id)).map((run) => run.id));
+    const ids = [...new Set(checks.filter((check) => check.state === "failed").flatMap((check) => actionsRunId(pr.repo, check.url) ?? []))].filter((id) => !recorded.has(id));
+    if (ids.length === 0) return;
+    try {
+      const secrets = this.secretsOf(project.id);
+      const ofBranch = await reader.listRuns(pr.repo, { branch: change.branch, limit: CI_WATCH_RUNS });
+      for (const id of ids) {
+        const detail = redactSecrets(await reader.getRun(pr.repo, id), secrets);
+        if (detail.status !== "completed" || runPassed(detail.conclusion) || runCancelled(detail.conclusion)) continue;
+        const result = classifyRun(detail, {
+          sameCommit: ofBranch.filter((run) => sameCommit(run.commit, detail.commit)),
+          earlierRed: [],
+          firstRedAfterMerge: false,
+          merged: { workItemId: work.id, commit: detail.commit },
+        });
+        // The commit names the file: only a commit id is taken.
+        if (!prFlaky(result) || !/^[0-9a-f]{7,64}$/i.test(detail.commit)) continue;
+        const run: WatchedRun = clean({
+          id: detail.id,
+          url: detail.url,
+          workflow: detail.workflow,
+          commit: detail.commit,
+          at: detail.createdAt,
+          conclusion: detail.conclusion,
+          failedJobs: detail.jobs.filter((job) => job.conclusion !== "" && !runPassed(job.conclusion) && !runCancelled(job.conclusion)).map((job) => job.name),
+          signature: result.signature,
+          class: result.class,
+          evidence: result.evidence,
+          source: { type: "pr" as const, pr: pr.number, workItemId: work.id },
+        });
+        const watch: CiWatch = this.ciWatches(project.id).find((entry) => sameCommit(entry.commit, detail.commit)) ?? {
+          projectId: project.id,
+          commit: detail.commit,
+          mergedAt: detail.createdAt,
+          runs: [],
+          pr: pr.number,
+          finishedAt: this.iso(),
+        };
+        watch.runs.push(run);
+        this.saveCiWatch(watch);
+        this.record({ actor: CI_WATCH_ACTOR, projectId: project.id, action: "ci-watch.red", subject: work.id, ref: { type: "work", id: work.id }, detail: redRunDetail(run) });
+        if (result.signature) this.actOnFlakyPattern(project, result.signature.key, watchedRuns(this.ciWatches(project.id)));
+      }
+    } catch (error) {
+      console.warn(`shipyard: the runs of ${pr.url} could not be read for the CI watch: ${errorText(error)}`);
+    }
   }
 
   /** After a merge on GitHub: fast-forwards the local default branch when that is safe. Returns why not, if not. */
