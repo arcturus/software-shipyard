@@ -20,6 +20,7 @@ import {
 } from "../core/types.js";
 import {
   PROOF_RETURN,
+  PR_TEXT_RETURN,
   SANDBOX_CLAIMS,
   buildOutputSchema,
   cardInstruction,
@@ -194,6 +195,7 @@ export function reviseInstructions(input: {
     "- `criteria`: one entry for each acceptance criterion, with its text copied exactly, whether the change meets it, and how.",
     "- `answers`: one entry for each blocking finding, with its title copied from the review, `fixed` or `declined`, and what you changed and where, or the evidence that the finding is wrong. Add an entry for any suggestion you acted on.",
     "- `notes`: anything the next reviewer should know. Empty if none.",
+    PR_TEXT_RETURN,
     ...(proofFolder(sandboxOf(project, input.allowedDomains), input.proofDir) ? [PROOF_RETURN] : []),
     "",
     claimLine(sandboxOf(project, input.allowedDomains)),
@@ -359,6 +361,7 @@ export function updateReviseInstructions(input: {
     "- `criteria`: one entry for each acceptance criterion, with its text copied exactly, whether the change meets it, and how.",
     `- \`answers\`: one entry for each ${sentBack.reason === "conflict" ? "conflicting file, with its path" : onGithub ? "failed check, with its name" : "failing command, with the command"} as \`finding\`, \`fixed\`, and what you did.`,
     "- `notes`: anything the next reviewer should know. Empty if none.",
+    PR_TEXT_RETURN,
     ...(proofFolder(sandboxOf(project, input.allowedDomains), input.proofDir) ? [PROOF_RETURN] : []),
     "",
     claimLine(sandboxOf(project, input.allowedDomains)),
@@ -540,6 +543,7 @@ export function createReviseHandler(deps: BuildDeps): JobHandler {
             {
               account: answer.summary.trim(),
               details: sentBack ? sentBackAccount(answer, spec, sentBack) : revisedAccount(answer, spec, review!),
+              ...(answer.prText ? { prText: answer.prText } : {}),
               ...(answer.card ? { card: answer.card } : {}),
               checks,
               ...(answer.proof ? { proof: answer.proof } : {}),

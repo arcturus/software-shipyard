@@ -63,6 +63,7 @@ import {
   proofIssueComment,
   proofPrComment,
   pullRequestBody,
+  PR_TEXT_HEADING,
   ESCALATED_PREFIX,
   OUTSIDE_PREFIX,
   itemLink,
@@ -4412,7 +4413,7 @@ export class Core implements ShipyardCore {
   private async submitChange(
     job: Job,
     workItemId: string,
-    input: { account: string; details?: string; card?: DecisionCardInput; checks: CheckResult[]; proof?: ProofInput[]; proofNote?: string },
+    input: { account: string; details?: string; prText?: string; card?: DecisionCardInput; checks: CheckResult[]; proof?: ProofInput[]; proofNote?: string },
     actor: Actor,
     options: SubmitOptions = {},
     /** The job's proof folder, or the shipyard's reason for not asking for screenshots. */
@@ -4427,6 +4428,9 @@ export class Core implements ShipyardCore {
     if (input.details !== undefined && typeof input.details !== "string") {
       throw new ShipyardError("invalid", "The details of an account must be text.");
     }
+    if (input.prText !== undefined && input.prText !== null && typeof input.prText !== "string") {
+      throw new ShipyardError("invalid", "The text for the pull request must be text.");
+    }
     const checks = checkChecks(input.checks);
     // The agent's own words stay within the limits; the core's facts and lines are added below.
     const first = job.type === "build";
@@ -4434,6 +4438,8 @@ export class Core implements ShipyardCore {
     const agentCard = input.card === undefined || input.card === null ? undefined : checkCardShape(input.card);
     const overruns: LengthOverrun[] = [];
     checkWords(overruns, "account", account, first ? TEXT_LIMITS.builderAccountWords : TEXT_LIMITS.reviserAccountWords);
+    const prText = isText(input.prText) ? input.prText.trim() : undefined;
+    if (prText) checkWords(overruns, "prText", prText, TEXT_LIMITS.prTextWords);
     if (agentCard) overruns.push(...checkCardLimits(agentCard));
     // After its shorten rounds a job may hand over text still over a limit: it is kept as written and marked.
     if (overruns.length > 0 && options.acceptOverLimit !== true) throw new TooLongError(overruns);
@@ -4499,7 +4505,7 @@ export class Core implements ShipyardCore {
         }),
         first,
       });
-      const entry: ChangeAccount = clean({ round, account, details, at: this.iso(), jobId: job.id });
+      const entry: ChangeAccount = clean({ round, account, details, prText, at: this.iso(), jobId: job.id });
       const proof = this.keepProof(job, project.id, work.id, headCommit, spec?.acceptanceCriteria.length ?? 0, input, proofFrom);
       // The latest account in full, as older readers expect it.
       const latest = details ? `${account}\n\n${details}` : account;
@@ -4571,8 +4577,10 @@ export class Core implements ShipyardCore {
         delete change.branchState;
         this.saveChange(project.id, change);
         this.record({ actor, projectId: project.id, action: "change.revised", subject: work.id, ref, detail: `${files.length} file(s), now at ${headCommit.slice(0, 12)}, tier ${tier}` });
-        // The pull request gets the card and a link, not the account.
-        const summary = [cardMarkdown(card), "", itemLink(this.publicUrl, project.id, work.id)].join("\n");
+        // The pull request gets the card, the agent's text for it and a link, not the account.
+        // The text was redacted when it was submitted; this catches a secret set since.
+        const forPr = prText ? ["", PR_TEXT_HEADING, "", redactSecrets(prText, this.secretsOf(project.id))] : [];
+        const summary = [cardMarkdown(card), ...forPr, "", itemLink(this.publicUrl, project.id, work.id)].join("\n");
         await this.commentOnPr(
           change,
           moved
@@ -4692,7 +4700,8 @@ export class Core implements ShipyardCore {
         head: change.branch,
         base: target,
         title: work.title,
-        body: pullRequestBody(work, spec, change, repo, this.publicUrl),
+        // The agent's text was redacted when it was submitted; this catches a secret set since.
+        body: redactSecrets(pullRequestBody(work, spec, change, repo, this.publicUrl), this.secretsOf(project.id)),
       });
       change.next = "review";
       delete change.held;

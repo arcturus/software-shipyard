@@ -162,6 +162,14 @@ export function AccountsByRound({ change }: { change: Pick<WorkChange, "account"
           <div className="body-box">
             <Markdown text={entry.details ? `${entry.account}\n\n${entry.details}` : entry.account} />
           </div>
+          {entry.prText ? (
+            <>
+              <h5>For the pull request</h5>
+              <div className="body-box">
+                <Markdown text={entry.prText} />
+              </div>
+            </>
+          ) : null}
         </li>
       ))}
     </ol>

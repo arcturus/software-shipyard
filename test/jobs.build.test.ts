@@ -181,6 +181,9 @@ describe("build handler", () => {
     expect(details).toContain("**Met:** Starting a job with a negative budget returns a 400 error.");
     expect(details).toContain("**Not met:** The existing tests pass.");
     expect(details).toContain("The web form is unchanged.");
+    // No text for the pull request was given, so none is handed over; the prompt offers the field.
+    expect(stub.submitted[0]).not.toHaveProperty("prText");
+    expect(seen[0]!.instructions).toContain("- `prText`: optional");
     expect(stub.submitted[0]!.checks.map((check) => [check.command, check.ok])).toEqual([
       ["npm run typecheck", true],
       ["npm test", true],
@@ -369,6 +372,13 @@ describe("build handler", () => {
       submitError: new ShipyardError("forbidden", "A file is at tier 0."),
     });
     await expect(handler(fakeRunner().runner).run(refused.ctx)).rejects.toThrow(/tier 0/);
+  });
+
+  it("hands the agent's prText to the core with the change", async () => {
+    const worker = writingWorker([{ files: { "src/api/jobs.ts": "x" }, output: output({ prText: "Diagnosis: the test waits 5 s on a timer." }) }]);
+    const stub = setup(worker);
+    await handler(fakeRunner().runner).run(stub.ctx);
+    expect(stub.submitted[0]!.prText).toBe("Diagnosis: the test waits 5 s on a timer.");
   });
 
   it("submits the fake worker's change with its card", async () => {

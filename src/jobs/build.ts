@@ -51,6 +51,12 @@ export const buildOutputSchema = z.object({
     .describe(
       `Your account, markdown, at most ${TEXT_LIMITS.builderAccountWords} words, for a reader who has the diff and the spec: why the change is shaped as it is, what was left out, and what you are unsure about. Do not list files or describe edits the diff shows.`,
     ),
+  prText: z
+    .string()
+    .optional()
+    .describe(
+      `Only when people reading the pull request should see something, such as a diagnosis, a measurement or a caveat: markdown, at most ${TEXT_LIMITS.prTextWords} words. The shipyard posts it on the pull request, with the project's secrets hidden.`,
+    ),
   criteria: z
     .array(
       z.object({
@@ -354,6 +360,7 @@ export function buildInstructions(input: {
     `- \`summary\`: your account, markdown, at most ${TEXT_LIMITS.builderAccountWords} words: why the change is shaped as it is, what was left out, and what you are unsure about. Do not list files or describe edits the diff shows. Cover the whole change, not only your last edit.`,
     "- `criteria`: one entry for each acceptance criterion, with its text copied exactly, whether the change meets it, and how (the file and test) or why not. Say `met: false` when you are not sure.",
     "- `notes`: anything the reviewer should know: what you left undone, a write that was refused, a doubt, a risk, an open question you met. Empty if none.",
+    PR_TEXT_RETURN,
     ...(proofDir ? [PROOF_RETURN] : []),
     "",
     sandbox ? SANDBOX_CLAIMS : "Do not claim that tests pass or that anything was run: you cannot run them.",
@@ -424,6 +431,9 @@ export function proofLines(proofDir: string): string[] {
     "",
   ];
 }
+
+/** The line on `prText` in the build and revise prompts' "What to return". */
+export const PR_TEXT_RETURN = `- \`prText\`: optional, markdown, at most ${TEXT_LIMITS.prTextWords} words, for the people reading the pull request: what they should see that the card does not say, such as a diagnosis, a measurement or a caveat. The shipyard posts it on the pull request (or keeps it with the change when there is none), with the project's secrets hidden. The reviewing agent does not see it. Leave it out when there is nothing to add.`;
 
 /** The line of "What to return" for the proof, when the job has a proof folder. */
 export const PROOF_RETURN =
@@ -671,6 +681,7 @@ export function createBuildHandler(deps: BuildDeps): JobHandler {
             {
               account: answer.summary.trim(),
               details: changeReport(answer, spec),
+              ...(answer.prText ? { prText: answer.prText } : {}),
               ...(answer.card ? { card: answer.card } : {}),
               checks: results,
               ...(answer.proof ? { proof: answer.proof } : {}),

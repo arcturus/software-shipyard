@@ -138,6 +138,9 @@ export function proofPrComment(
   return { body: lines.join("\n"), shots: set.shots.filter((shot) => shot.criterion >= 1 && shot.criterion <= criteria.length) };
 }
 
+/** The heading above the building agent's text for the pull request, in its description and in revision comments. */
+export const PR_TEXT_HEADING = "## From the building agent";
+
 /** The description of a change's pull request. Exported for tests. */
 export function pullRequestBody(
   work: WorkItem,
@@ -154,6 +157,9 @@ export function pullRequestBody(
   }
   // The card first; the agent's full account stays in the shipyard, behind the link.
   if (change.card) lines.push("", cardMarkdown(change.card));
+  // The agent's own text for the pull request, from the latest round (the build's when the pull request opens).
+  const prText = change.accounts?.at(-1)?.prText;
+  if (prText) lines.push("", PR_TEXT_HEADING, "", prText);
   lines.push("", itemLink(publicUrl, work.projectId, work.id));
   // A count only: the pictures are posted in a comment once the pull request is open. No line when none were asked for.
   const proof = change.proofs?.at(-1);

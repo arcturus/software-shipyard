@@ -164,6 +164,11 @@ describe("review handler", () => {
         seen.push(task);
         return { output: passing(), costUsd: 0.2 };
       }),
+      {
+        change: workChange("w-1", {
+          accounts: [{ round: 0, account: "BUILDER-ACCOUNT", prText: "PR-TEXT-FOR-PEOPLE", at: "2026-12-05T00:00:00.000Z", jobId: "job-b" }],
+        }),
+      },
     );
     const result = await reviewHandler.run(stub.ctx);
 
@@ -185,8 +190,10 @@ describe("review handler", () => {
     expect(text).toContain("- `other`: Title of other");
     expect(text).not.toContain("SECRET-BODY-OF-OTHER");
     expect(text).toContain("This is review round 1 of at most 3.");
-    // The builder's own account is withheld.
+    // The builder's own account, and its text for the pull request, are withheld.
     expect(text).not.toContain("BUILDER-ACCOUNT");
+    expect(JSON.stringify(seen[0])).not.toContain("PR-TEXT-FOR-PEOPLE");
+    expect(JSON.stringify(seen[0])).not.toContain("prText");
 
     expect(stub.reviews).toHaveLength(1);
     expect(stub.change()!.reviews[0]).toMatchObject({ round: 1, passed: true });
@@ -423,6 +430,7 @@ describe("revise handler", () => {
     expect(text).toContain("- **Name the constant**: Optional.");
     expect(text).toContain("not a set of commands");
     expect(text).toContain("- `npm test`");
+    expect(text).toContain("- `prText`: optional");
 
     expect(calls).toEqual(["npm ci", "npm test"]);
     expect(stub.commits).toEqual(["Revise after review round 1\n\nWork item w-1."]);
@@ -440,6 +448,20 @@ describe("revise handler", () => {
     expect(result.summary).toMatch(/1 finding fixed, 1 check passed/);
     expect(result.summary).toContain("Next: the agent review.");
     stub.cleanup();
+  });
+
+  it("hands the agent's prText to the core, and nothing when the agent gives none", async () => {
+    const withText = setup(writingWorker([{ files: { "src/api/jobs.ts": "fixed" }, output: reviseOutput({ prText: "Measured: zero now passes." }) }]), {
+      type: "revise",
+      change: reviewed(),
+    });
+    await handler(fakeRunner().runner).run(withText.ctx);
+    expect(withText.submitted[0]!.prText).toBe("Measured: zero now passes.");
+    withText.cleanup();
+    const without = setup(writingWorker([{ files: { "src/api/jobs.ts": "fixed" } }]), { type: "revise", change: reviewed() });
+    await handler(fakeRunner().runner).run(without.ctx);
+    expect(without.submitted[0]).not.toHaveProperty("prText");
+    without.cleanup();
   });
 
   it("with the fake worker, stores an account still over a limit after two read-only shorten rounds, marked, and succeeds", async () => {
