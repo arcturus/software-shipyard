@@ -12,6 +12,7 @@ import { createGhIssueReader, issueViewArgs } from "../src/jobs/issue-reader.js"
 import { runnerFor } from "../src/jobs/implement.js";
 import { createAdoptHandler } from "../src/jobs/pipeline.js";
 import { incidentReviewHandler } from "../src/jobs/incident.js";
+import { recheckAreasHandler } from "../src/jobs/recheck-areas.js";
 import { relearnMapHandler } from "../src/jobs/relearn-map.js";
 import { reviewInstructions } from "../src/jobs/review.js";
 import { FAKE_CHAT_REPLY, createFakeWorker } from "../src/worker/fake.js";
@@ -8148,5 +8149,108 @@ describe("the scheduled default-branch watch", () => {
     expect(reads.filter((read) => read === "get 1")).toHaveLength(1);
     expect((await activity("ci-watch.red")).map((entry) => entry.subject)).toEqual([commit]);
     expect((await watches()).find((watch) => watch.commit === commit)!.runs.map((run) => run.id)).toEqual(["1"]);
+  });
+});
+
+describe("the scheduled area recheck", () => {
+  const MINUTE = 60_000;
+  const DAY = 1440 * MINUTE;
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  let clock: number;
+  let workerCalls: number;
+  const recheckWorker = createFakeWorker(() => {
+    workerCalls++;
+    return { output: { changes: [{ action: "edit", id: "chat", paths: ["src/jobs/chat.ts", "test/jobs.chat.test.ts"], reason: "The chat job.", evidence: [] }] } };
+  });
+
+  /** One tick a day later: with an interval of one day, exactly one turn falls in it. */
+  async function nextDay(): Promise<void> {
+    clock += DAY;
+    await vi.advanceTimersByTimeAsync(MINUTE);
+  }
+
+  async function until(done: () => Promise<boolean> | boolean): Promise<void> {
+    for (let i = 0; i < 300 && !(await done()); i++) await sleep(10);
+    expect(await done()).toBe(true);
+  }
+
+  const activity = async (action: string) => (await core.listActivity({ projectId: "demo", limit: 500 })).filter((entry) => entry.action === action);
+  const recheckJobs = async () => (await core.listJobs({ projectId: "demo" })).filter((job) => job.type === "recheck-areas");
+
+  beforeEach(async () => {
+    await shutdownCore(core);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    clock = Date.UTC(2026, 0, 1);
+    workerCalls = 0;
+    for (const file of ["src/jobs/chat.ts", "test/jobs.chat.test.ts"]) {
+      fs.mkdirSync(path.dirname(path.join(repoPath, file)), { recursive: true });
+      fs.writeFileSync(path.join(repoPath, file), "x\n");
+    }
+    const git = (...args: string[]) => execFileSync("git", ["-C", repoPath, "-c", "user.name=t", "-c", "user.email=t@localhost", ...args]);
+    git("init", "-q");
+    git("add", ".");
+    git("commit", "-q", "-m", "first");
+    core = await createCore({ yardPath, worker: recheckWorker, handlers: [recheckAreasHandler], now: () => new Date(clock) });
+    await makeProject();
+    for (const [id, paths] of [["jobs", ["src/jobs/**"]], ["chat", ["test/jobs.chat.test.ts"]]] as const) {
+      const item = await core.propose("demo", { kind: "area", title: id, body: "", payload: { id, name: id, paths: [...paths], description: "" } }, system);
+      await core.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+    }
+  });
+
+  afterEach(async () => {
+    await shutdownCore(core);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("only the owner in the web app sets schedule.recheckAreas, in whole days with a budget", async () => {
+    const recheckAreas = { enabled: true, everyDays: 7, budgetUsd: 5 };
+    for (const actor of [agent, system, { kind: "system", id: "scheduler", via: "job" } as Actor]) {
+      await expectCode(core.updateProject("demo", { schedule: { recheckAreas } }, actor), "forbidden");
+    }
+    for (const bad of [
+      { enabled: true, everyDays: 0, budgetUsd: 5 },
+      { enabled: true, everyDays: 1.5, budgetUsd: 5 },
+      { enabled: true, everyDays: 7, budgetUsd: 0 },
+      { enabled: true, everyDays: 7 },
+      { enabled: "yes", everyDays: 7, budgetUsd: 5 },
+      { enabled: true, everyDays: 7, budgetUsd: 5, everyMinutes: 5 },
+    ]) {
+      await expectCode(core.updateProject("demo", { schedule: { recheckAreas: bad as never } }, owner), "invalid");
+    }
+    expect((await core.getProject("demo")).schedule).toBeUndefined();
+    expect((await core.updateProject("demo", { schedule: { recheckAreas } }, owner)).schedule).toEqual({ recheckAreas });
+  });
+
+  it("skips a turn while the previous run's area items are pending, naming them, and a turn with no new commit in the server log only", async () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    await core.updateProject("demo", { schedule: { recheckAreas: { enabled: true, everyDays: 1, budgetUsd: 1 } } }, owner);
+    await nextDay();
+    await until(async () => (await recheckJobs())[0]?.status === "succeeded");
+    await slotFree(core, "demo");
+    const [first] = await recheckJobs();
+    expect(first).toMatchObject({ status: "succeeded", budgetUsd: 1, startedBy: { kind: "system", id: "scheduler" } });
+    const pending = (await core.listQueue({ projectId: "demo", status: "pending" })).filter((item) => item.kind === "area");
+    expect(pending.map((item) => item.jobId)).toEqual([first!.id]);
+
+    await nextDay();
+    await until(async () => (await activity("schedule.skipped")).length > 0);
+    const [skipped] = await activity("schedule.skipped");
+    expect(skipped).toMatchObject({ actor: { kind: "system", id: "scheduler" }, subject: "demo", ref: { type: "project", id: "demo" } });
+    expect(skipped!.detail).toBe(
+      `recheck-areas was not started (schedule.recheckAreas, every 1 day): proposals from the previous run are undecided: area item ${pending[0]!.id}`,
+    );
+    expect(await recheckJobs()).toHaveLength(1);
+    expect(workerCalls).toBe(1);
+
+    // Decided, and no commit since the last run: skipped in the server log only.
+    await core.decideQueueItem("demo", pending[0]!.id, { decision: "reject", note: "not now" }, owner);
+    const lines = (await core.listActivity({ projectId: "demo", limit: 500 })).length;
+    await nextDay();
+    await until(() => info.mock.calls.length > 0);
+    expect(info.mock.calls[0]![0]).toMatch(/^shipyard: the area recheck of demo skipped its turn \(schedule\.recheckAreas, every 1 day\): no new commit since [0-9a-f]{12}$/);
+    expect(await recheckJobs()).toHaveLength(1);
+    expect((await core.listActivity({ projectId: "demo", limit: 500 })).length).toBe(lines);
   });
 });

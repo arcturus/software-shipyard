@@ -229,6 +229,7 @@ export const JOB_TYPE_LABEL: Record<JobType, string> = {
   adopt: "Check a branch you resolved by hand",
   chat: "Chat: one turn with the project's agent",
   "incident-review": "Incident review: draft the five whys",
+  "recheck-areas": "Recheck code areas against the code",
 };
 
 /** Jobs that call no agent and so cost nothing. */

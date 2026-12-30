@@ -7,6 +7,7 @@ import { learnHandler } from "./learn.js";
 import { adoptHandler, mergeHandler, openPrHandler } from "./pipeline.js";
 import { relearnMapHandler } from "./relearn-map.js";
 import { relearnPolicyHandler } from "./relearn-policy.js";
+import { recheckAreasHandler } from "./recheck-areas.js";
 import { reviewHandler } from "./review.js";
 import { reviseHandler } from "./revise.js";
 import { shapeHandler } from "./shape.js";
@@ -22,6 +23,7 @@ export { reviewHandler } from "./review.js";
 export { createReviseHandler, reviseHandler } from "./revise.js";
 export { relearnMapHandler } from "./relearn-map.js";
 export { relearnPolicyHandler } from "./relearn-policy.js";
+export { recheckAreasHandler } from "./recheck-areas.js";
 export { shapeHandler } from "./shape.js";
 
 /** The intake that reads GitHub through the `gh` command-line tool. */
@@ -40,4 +42,5 @@ export const handlers: JobHandler[] = [
   learnHandler,
   adoptHandler,
   incidentReviewHandler,
+  recheckAreasHandler,
 ];

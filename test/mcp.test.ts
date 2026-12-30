@@ -1097,6 +1097,48 @@ describe("the review pipeline", () => {
   });
 });
 
+describe("area items proposed by recheck-areas", () => {
+  it("carry the job's id and cannot be accepted by an agent, by the real core", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "shipyard-mcp-recheck-"));
+    const repo = path.join(dir, "repo");
+    await mkdir(path.join(repo, "src", "jobs"), { recursive: true });
+    await mkdir(path.join(repo, "test"), { recursive: true });
+    await writeFile(path.join(repo, "src", "jobs", "chat.ts"), "x\n");
+    await writeFile(path.join(repo, "test", "jobs.chat.test.ts"), "x\n");
+    const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@localhost", ...args]);
+    git("init", "-q");
+    git("add", ".");
+    git("commit", "-q", "-m", "first");
+    const worker = createFakeWorker(() => ({
+      output: { changes: [{ action: "edit", id: "chat", paths: ["src/jobs/chat.ts", "test/jobs.chat.test.ts"], reason: "The chat job.", evidence: [] }] },
+    }));
+    const real = await createCore({ yardPath: path.join(dir, "yard"), worker, handlers });
+    const owner = { kind: "human", id: "owner", via: "web" } as const;
+    try {
+      await real.createProject({ id: "demo", name: "Demo", owner: { name: "Owner" }, entry: "relearn", repo: { path: repo } }, owner);
+      for (const [id, paths] of [["jobs", ["src/jobs/**"]], ["chat", ["test/jobs.chat.test.ts"]]] as const) {
+        const item = await real.propose("demo", { kind: "area", title: id, body: "", payload: { id, name: id, paths: [...paths], description: "" } }, { kind: "system", id: "relearn-map", via: "job" });
+        await real.decideQueueItem("demo", item.id, { decision: "accept" }, owner);
+      }
+      const job = await real.startJob({ projectId: "demo", type: "recheck-areas", budgetUsd: 1 }, owner);
+      for (let i = 0; i < 400 && ["queued", "running"].includes((await real.getJob(job.id)).status); i++) await new Promise((r) => setTimeout(r, 10));
+      expect((await real.getJob(job.id)).status).toBe("succeeded");
+      const [item] = (await real.listQueue({ projectId: "demo", status: "pending" })).filter((entry) => entry.kind === "area");
+      expect(item).toMatchObject({ jobId: job.id, payload: { id: "chat", action: "edit" } });
+
+      app = createApp({ core: real, tokens: TOKENS });
+      const client = await connect(MANAGER_TOKEN);
+      const decided = await callTool(client, "decide_queue_item", { projectId: "demo", itemId: item!.id, decision: "accept" });
+      expect(decided.isError).toBe(true);
+      expect(decided.data.error.code).toBe("forbidden");
+      expect((await real.listQueue({ projectId: "demo", status: "pending" })).map((entry) => entry.id)).toContain(item!.id);
+    } finally {
+      await shutdownCore(real);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("the project's chat", () => {
   it("cannot be started as a job through start_job, by the real core", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "shipyard-mcp-chat-"));
