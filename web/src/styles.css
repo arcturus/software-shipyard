@@ -380,6 +380,20 @@ code {
   margin: 0;
   padding: 0;
 }
+/* A fieldset is min-content wide by default; this lets the Code areas table scroll inside .table-wrap. */
+.form fieldset.code-areas {
+  min-width: 0;
+}
+.area-paths {
+  overflow-wrap: anywhere;
+}
+/* A Mantine Badge hides its overflow, so its min-content width is near zero: hold it at full width. */
+.area-tier {
+  white-space: nowrap;
+}
+.area-tier > * {
+  min-width: max-content;
+}
 .evidence {
   margin: 0.4rem 0;
   padding-left: 1.2rem;
