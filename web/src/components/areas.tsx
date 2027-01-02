@@ -139,7 +139,7 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
 
   return (
     <section className="form" aria-label="Code areas">
-      <Fieldset legend="Code areas">
+      <Fieldset legend="Code areas" className="code-areas">
         <p className="field-hint">
           Each code area lists paths or globs of the repository and has a tier: who accepts a change there after the
           agent review. A file in no area is governed as tier 3. When several areas match a file, the most specific
@@ -151,7 +151,7 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
             <Table.Thead>
               <Table.Tr>
                 <Table.Th>Area</Table.Th>
-                <Table.Th>Tier</Table.Th>
+                <Table.Th className="area-tier">Tier</Table.Th>
                 <Table.Th>Paths</Table.Th>
                 <Table.Th>
                   <VisuallyHidden>Actions</VisuallyHidden>
@@ -165,11 +165,11 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
                     <strong>{area.name}</strong> <code>{area.id}</code>
                     {area.description ? <div className="muted">{area.description}</div> : null}
                   </Table.Td>
-                  <Table.Td>
+                  <Table.Td className="area-tier">
                     <Tag tone={TIER_TONE[area.tierInEffect]}>Tier {area.tierInEffect}</Tag>
                   </Table.Td>
                   <Table.Td>
-                    <ul className="plain-list mono">
+                    <ul className="plain-list mono area-paths">
                       {area.paths.map((entry) => (
                         <li key={entry}>{entry}</li>
                       ))}
@@ -198,7 +198,7 @@ export function CodeAreasSection({ project, policy, onChanged }: { project: Proj
                   <strong>No area</strong>
                   <div className="muted">Files no area lists.</div>
                 </Table.Td>
-                <Table.Td>
+                <Table.Td className="area-tier">
                   <Tag tone={TIER_TONE[3]}>Tier 3</Tag>
                 </Table.Td>
                 <Table.Td colSpan={2}>
