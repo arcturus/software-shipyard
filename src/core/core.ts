@@ -3139,7 +3139,7 @@ export class Core implements ShipyardCore {
     return { started: snapshots, waiting: starts.waiting };
   }
 
-  async dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem> {
+  async dropWorkItem(projectId: string, workItemId: string, input: { reason: string; closeIssue?: boolean }, actor: Actor): Promise<WorkItem> {
     ownerOnly(actor, "drop a work item");
     this.loadProject(projectId);
     if (!input || !isText(input.reason)) throw new ShipyardError("invalid", "Say why the work item is being dropped.");
@@ -3171,6 +3171,12 @@ export class Core implements ShipyardCore {
       });
       this.syncStatusLabel(item, from, "dropped");
       await this.yard.commit(`work.dropped ${projectId}/${item.id} by ${describe(actor)}`);
+      if (input.closeIssue === true) {
+        await this.closeLinkedIssue(item, actor, `The work item was dropped in the Software Shipyard: ${reason}`, "not planned", {
+          closed: "work.issue-closed",
+          leftOpen: "work.issue-left-open",
+        });
+      }
       await this.removeLeftovers(projectId, item, leftovers, actor, "the work item was dropped");
       return item;
     });
@@ -3578,20 +3584,31 @@ export class Core implements ShipyardCore {
 
   /** Closes an incident's issue, or logs why it stays open. Never throws: the decision stands either way. */
   private async closeIncidentIssue(work: WorkItem, actor: Actor, comment: string): Promise<void> {
+    await this.closeLinkedIssue(work, actor, comment, undefined, { closed: "incident.issue-closed", leftOpen: "incident.issue-left-open" });
+  }
+
+  /** Closes the work item's linked issue, or logs why it stays open. Never throws. */
+  private async closeLinkedIssue(
+    work: WorkItem,
+    actor: Actor,
+    comment: string,
+    reason: IssueCloseReason | undefined,
+    actions: { closed: string; leftOpen: string },
+  ): Promise<void> {
     const issue = linkedIssue(work);
     if (!issue) return;
     const { repo, number } = issue;
     const ref = { type: "work" as const, id: work.id };
     const host = this.changeHost;
     if (!host?.closeIssue) {
-      this.record({ actor, projectId: work.projectId, action: "incident.issue-left-open", subject: work.id, ref, detail: `${repo}#${number}: the shipyard has no GitHub access to close it` });
+      this.record({ actor, projectId: work.projectId, action: actions.leftOpen, subject: work.id, ref, detail: `${repo}#${number}: the shipyard has no GitHub access to close it` });
       return;
     }
     try {
-      await host.closeIssue(repo, number, comment);
-      this.record({ actor, projectId: work.projectId, action: "incident.issue-closed", subject: work.id, ref, detail: `${repo}#${number}` });
+      await host.closeIssue(repo, number, comment, reason);
+      this.record({ actor, projectId: work.projectId, action: actions.closed, subject: work.id, ref, detail: `${repo}#${number}` });
     } catch (error) {
-      this.record({ actor, projectId: work.projectId, action: "incident.issue-left-open", subject: work.id, ref, detail: `${repo}#${number}: ${errorText(error)}` });
+      this.record({ actor, projectId: work.projectId, action: actions.leftOpen, subject: work.id, ref, detail: `${repo}#${number}: ${errorText(error)}` });
     }
   }
 

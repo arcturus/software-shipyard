@@ -986,6 +986,15 @@ describe("policy pass, work items and Shape", () => {
     expect((await call("POST", "/api/projects/demo/work/w-done/drop", { reason: "r" })).status).toBe(409);
   });
 
+  it("passes the drop's optional closeIssue flag through, and rejects a non-boolean", async () => {
+    const url = "/api/projects/demo/work/w-issue/drop";
+    expect((await call("POST", url, { reason: "Duplicate.", closeIssue: "yes" })).status).toBe(400);
+    expect(lastCall("dropWorkItem")).toBeUndefined();
+
+    expect((await call("POST", url, { reason: "Duplicate.", closeIssue: true })).status).toBe(200);
+    expect(lastCall("dropWorkItem")!.args).toEqual(["demo", "w-issue", { reason: "Duplicate.", closeIssue: true }, OWNER]);
+  });
+
   it("removes a failed build's branch, as the owner only", async () => {
     const url = "/api/projects/demo/work/w-issue/failed-build";
     expect((await call("DELETE", url)).status).toBe(409);

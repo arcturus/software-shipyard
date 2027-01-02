@@ -3142,8 +3142,11 @@ export interface ShipyardCore {
   readGithub(projectId: string, request: GithubReadRequest, actor: Actor): Promise<GithubReadResult>;
   /** The default-branch watch's records of the project's merges (`CiWatch`), oldest merge first. */
   listCiWatches(projectId: string): Promise<CiWatch[]>;
-  /** Owner in the web app only. Not allowed once the item is done. */
-  dropWorkItem(projectId: string, workItemId: string, input: { reason: string }, actor: Actor): Promise<WorkItem>;
+  /**
+   * Owner in the web app only. Not allowed once the item is done. With `closeIssue`, the item's
+   * linked issue (`linkedIssue`) is also closed as not planned; a failed close leaves the drop standing.
+   */
+  dropWorkItem(projectId: string, workItemId: string, input: { reason: string; closeIssue?: boolean }, actor: Actor): Promise<WorkItem>;
   /**
    * Owner only. Deletes the local branch of the work item's last failed build (`failedBuild`) and
    * clears the record. `conflict` when there is none.
