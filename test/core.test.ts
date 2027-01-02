@@ -7662,6 +7662,69 @@ describe("changing an existing GitHub issue from the chat", () => {
   });
 });
 
+describe("closing the issue of a dropped work item", () => {
+  let closes: unknown[][];
+  let failClose: boolean;
+  const host = {
+    closeIssue: async (...args: unknown[]) => {
+      closes.push(args);
+      if (failClose) throw new Error("gh: HTTP 502");
+    },
+  } as unknown as ChangeHost;
+  const source: WorkSource = { type: "github-issue", repo: "acme/demo", number: 12, url: "https://github.com/acme/demo/issues/12", labels: [] };
+
+  async function useHost(changeHost?: ChangeHost): Promise<void> {
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: [], ...(changeHost ? { changeHost } : {}) });
+  }
+  const entry = async (action: string) => (await core.listActivity({ projectId: "demo" })).find((a) => a.action === action);
+
+  beforeEach(async () => {
+    closes = [];
+    failClose = false;
+    await useHost(host);
+    await makeProject();
+  });
+
+  it("closes the linked issue as not planned, with the reason, when asked", async () => {
+    const work = await core.createWorkItem("demo", { title: "Fix", intent: "x", source }, owner);
+    const dropped = await core.dropWorkItem("demo", work.id, { reason: "Not needed", closeIssue: true }, owner);
+    expect(dropped.status).toBe("dropped");
+    expect(closes).toEqual([["acme/demo", 12, "The work item was dropped in the Software Shipyard: Not needed", "not planned"]]);
+    expect(await entry("work.issue-closed")).toMatchObject({ actor: owner, subject: work.id, detail: "acme/demo#12", ref: { type: "work", id: work.id } });
+  });
+
+  it("leaves the issue alone without the flag or with false", async () => {
+    const one = await core.createWorkItem("demo", { title: "One", intent: "x", source }, owner);
+    await core.dropWorkItem("demo", one.id, { reason: "No" }, owner);
+    const two = await core.createWorkItem("demo", { title: "Two", intent: "x", source: { ...source, number: 13, url: "https://github.com/acme/demo/issues/13" } }, owner);
+    await core.dropWorkItem("demo", two.id, { reason: "No", closeIssue: false }, owner);
+    expect(closes).toEqual([]);
+    expect(await entry("work.issue-closed")).toBeUndefined();
+    expect(await entry("work.issue-left-open")).toBeUndefined();
+  });
+
+  it("still drops, and logs work.issue-left-open, when closing fails or there is no GitHub access", async () => {
+    failClose = true;
+    const work = await core.createWorkItem("demo", { title: "Fix", intent: "x", source }, owner);
+    expect((await core.dropWorkItem("demo", work.id, { reason: "No", closeIssue: true }, owner)).status).toBe("dropped");
+    expect((await core.getWorkItem("demo", work.id)).item.status).toBe("dropped");
+    expect((await entry("work.issue-left-open"))?.detail).toBe("acme/demo#12: gh: HTTP 502");
+
+    await useHost(undefined);
+    const other = await core.createWorkItem("demo", { title: "Other", intent: "x", source: { ...source, number: 14, url: "https://github.com/acme/demo/issues/14" } }, owner);
+    expect((await core.dropWorkItem("demo", other.id, { reason: "No", closeIssue: true }, owner)).status).toBe("dropped");
+    expect((await entry("work.issue-left-open"))?.detail).toBe("acme/demo#14: the shipyard has no GitHub access to close it");
+  });
+
+  it("does nothing for an item with no linked issue", async () => {
+    const work = await core.createWorkItem("demo", { title: "Plain", intent: "x" }, owner);
+    await core.dropWorkItem("demo", work.id, { reason: "No", closeIssue: true }, owner);
+    expect(closes).toEqual([]);
+    expect(await entry("work.issue-left-open")).toBeUndefined();
+  });
+});
+
 describe("reading the project's GitHub repository for the chat", () => {
   const SECRET = "s3cret-value-123456";
   const run = (failedLog: string): GithubRunDetail => ({

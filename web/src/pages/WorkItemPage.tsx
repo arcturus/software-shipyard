@@ -1,7 +1,7 @@
-import { Button, Group, Modal, Tabs, Textarea } from "@mantine/core";
+import { Button, Checkbox, Group, Modal, Tabs, Textarea } from "@mantine/core";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import type { IssueReread, PendingAutoStart, Project, RestorePreview, WorkImage, WorkItem } from "../../../src/core/types";
+import { linkedIssue, type IssueReread, type PendingAutoStart, type Project, type RestorePreview, type WorkImage, type WorkItem } from "../../../src/core/types";
 import { PENDING_CHANGED_EVENT } from "../App";
 import { api, type ListedJob, type WorkDetail } from "../api";
 import {
@@ -1475,6 +1475,8 @@ function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }
   // A kept branch holds work: dropping deletes it, so that is confirmed once more.
   const [confirmKept, setConfirmKept] = useState(false);
   const kept = item.keptBranch;
+  const issue = linkedIssue(item);
+  const [closeIssue, setCloseIssue] = useState(false);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -1486,7 +1488,7 @@ function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }
     setBusy(true);
     setError(undefined);
     try {
-      await api.dropWorkItem(item.projectId, item.id, { reason: reason.trim() });
+      await api.dropWorkItem(item.projectId, item.id, { reason: reason.trim(), closeIssue: issue !== undefined && closeIssue });
       setOpen(false);
       onDropped();
     } catch (e) {
@@ -1516,9 +1518,19 @@ function DropForm({ item, onDropped }: { item: WorkItem; onDropped: () => void }
           {item.status === "building" ? ", the running build is cancelled and its branch is removed" : ""}
           {item.status === "in-review" ? ", any running task is cancelled, the branch is removed and its pull request is closed" : ""}
           {item.status === "change-review" ? ", and the change waiting for review is rejected, its branch removed and its pull request closed" : ""}
-          {item.source.type === "github-issue" ? ". The GitHub issue is not changed, and it will not be picked up again" : ""}.
+          {issue && closeIssue ? `. The GitHub issue #${issue.number} is closed as not planned, with your reason as a comment` : ""}
+          {issue && !closeIssue ? `. The GitHub issue #${issue.number} is not changed` : ""}
+          {item.source.type === "github-issue" ? ", and it will not be picked up again" : ""}.
         </p>
         <Textarea label="Reason" rows={2} value={reason} onChange={(e) => setReason(e.target.value)} data-autofocus />
+        {issue ? (
+          <Checkbox
+            mt="sm"
+            label={`Also close the GitHub issue #${issue.number} as not planned`}
+            checked={closeIssue}
+            onChange={(e) => setCloseIssue(e.currentTarget.checked)}
+          />
+        ) : null}
         {kept && confirmKept ? (
           <Note tone="warn" role="alert">
             <p>

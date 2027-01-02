@@ -135,7 +135,7 @@ export const createWorkItemSchema = z.strictObject({
   intent: z.string().trim().min(1),
 });
 
-export const dropWorkItemSchema = z.object({ reason: z.string().trim().min(1) });
+export const dropWorkItemSchema = z.object({ reason: z.string().trim().min(1), closeIssue: z.boolean().optional() });
 
 /** The owner's instructions and the budget of the shape job a reshape starts. The core checks them again. */
 export const shapeFirstReadSchema = z.strictObject({ workItemIds: z.array(z.string().min(1)).min(1), budgetUsd: z.number().positive() });

@@ -304,7 +304,7 @@ export const api = {
     request<{ item: WorkItem }>("POST", `/api/projects/${enc(projectId)}/work`, input).then((r) => r.item),
   getWorkItem: (projectId: string, workItemId: string) =>
     request<WorkDetail>("GET", `/api/projects/${enc(projectId)}/work/${enc(workItemId)}`),
-  dropWorkItem: (projectId: string, workItemId: string, input: { reason: string }) =>
+  dropWorkItem: (projectId: string, workItemId: string, input: { reason: string; closeIssue?: boolean }) =>
     request<{ item: WorkItem }>(
       "POST",
       `/api/projects/${enc(projectId)}/work/${enc(workItemId)}/drop`,
