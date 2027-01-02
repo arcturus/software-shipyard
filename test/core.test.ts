@@ -6169,6 +6169,8 @@ describe("the shipyard's skills", () => {
       expect(path.basename(staged!.path)).toMatch(/^shipyard-skills-/);
       expect(staged!.names).toEqual(["pdf"]);
       expect(staged!.role).toBe("build");
+      // Each staged skill's description from its SKILL.md front matter, by name.
+      expect(staged!.descriptions).toEqual({ pdf: "Reads PDF files." });
       files = tree(staged!.path);
       const copy = path.join(staged!.path, "skills", "pdf");
       for (const file of ["SKILL.md", "scripts/run.sh", "ref/notes.md"]) {
@@ -6199,6 +6201,7 @@ describe("the shipyard's skills", () => {
     await stageFor("review", (staged) => {
       review = tree(staged!.path);
       expect(staged!.role).toBe("review");
+      expect(staged!.descriptions).toEqual({ "review-kit": "Reviews changes." });
     });
     expect(review.filter((file) => file.startsWith("skills/") && file.split("/").length === 2)).toEqual(["skills/review-kit"]);
 
@@ -6207,6 +6210,7 @@ describe("the shipyard's skills", () => {
     const shaped = await stageFor("shape", (staged) => {
       shape = tree(staged!.path);
       expect(staged!.role).toBe("shape");
+      expect(staged!.descriptions).toEqual({ pdf: "The kit's PDF skill." });
     });
     expect(shape).toEqual([".claude-plugin", ".claude-plugin/plugin.json", "skills", "skills/pdf", "skills/pdf/SKILL.md"]);
     expect(shaped.job.skills).toEqual([{ name: "pdf", source: "kit@market", hash: expect.stringMatching(/^[0-9a-f]{64}$/), loaded: false }]);

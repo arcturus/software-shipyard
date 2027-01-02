@@ -474,6 +474,8 @@ export interface StagedSkills {
   names: string[];
   /** The role they were staged for; revise is staged as `build`. */
   role: SkillRole;
+  /** Each staged skill's `description` from its `SKILL.md` front matter, by name; a skill without one has no key. */
+  descriptions?: Record<string, string>;
   /** The always-loaded skills among `names`: each one's staged folder and `SKILL.md` text without front matter. */
   always?: { name: string; dir: string; text: string }[];
 }

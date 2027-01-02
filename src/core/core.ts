@@ -8257,10 +8257,10 @@ export class Core implements ShipyardCore {
           const enabled = shipyard.skills.filter((skill) => skill.roles.includes(role));
           if (enabled.length === 0) return undefined;
           const installed = findSkills(this.claudeDir);
-          const found: { skill: EnabledSkill; dir: string }[] = [];
+          const found: { skill: EnabledSkill; dir: string; description: string }[] = [];
           for (const skill of enabled) {
             const match = installed.find((one) => one.name === skill.name && one.source === skill.source);
-            if (match) found.push({ skill, dir: match.dir });
+            if (match) found.push({ skill, dir: match.dir, description: match.description });
             else log(`Skipped the skill "${skill.name}" from ${skill.source}: it is enabled for ${role} but no longer installed.`);
           }
           if (found.length === 0) return undefined;
@@ -8274,8 +8274,9 @@ export class Core implements ShipyardCore {
           );
           const records: StagedSkillRecord[] = [];
           const always: NonNullable<StagedSkills["always"]> = [];
+          const descriptions: Record<string, string> = {};
           let alwaysChars = 0;
-          for (const { skill, dir: from } of found) {
+          for (const { skill, dir: from, description } of found) {
             const target = path.join(dir, "skills", skill.name);
             try {
               copySkill(from, target);
@@ -8286,6 +8287,7 @@ export class Core implements ShipyardCore {
             }
             const record: StagedSkillRecord = { name: skill.name, source: skill.source, hash: hashSkill(target), loaded: false };
             records.push(record);
+            if (description) descriptions[skill.name] = description;
             if (!skill.always) continue;
             // In settings order up to the limit; a skill that no longer fits stays offered only.
             let text: string;
@@ -8308,7 +8310,7 @@ export class Core implements ShipyardCore {
           job.skills = records;
           log(`Gave the agent ${records.length === 1 ? "1 skill" : `${records.length} skills`} for ${role}: ${records.map((r) => r.name).join(", ")}`);
           if (always.length) log(`Always loaded for ${role}: ${always.map((one) => one.name).join(", ")}`);
-          return { path: dir, names: records.map((record) => record.name), role, ...(always.length ? { always } : {}) };
+          return { path: dir, names: records.map((record) => record.name), role, descriptions, ...(always.length ? { always } : {}) };
         },
         markSkillsLoaded: (names: readonly string[]) => {
           const marked = (job.skills ?? []).filter((record) => names.includes(record.name) && record.loaded !== true);
