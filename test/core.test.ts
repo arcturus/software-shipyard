@@ -73,6 +73,7 @@ import { classifyPaths, tierZeroDetail, writeRefusal } from "../src/core/paths.j
 import { firstReadJobId, isNoCodePath, startingTierAreaIds, type Policy } from "../src/core/types.js";
 import { skillRefs } from "../src/core/skills.js";
 import { REFUSED_HOME_PLACES, SANDBOX_HOME_ROOT } from "../src/worker/sandbox.js";
+import { STATUS_LABELS } from "../src/core/core.js";
 
 const owner: Actor = { kind: "human", id: "owner", via: "web" };
 const agent: Actor = { kind: "agent", id: "local-agent", via: "mcp" };
@@ -8361,5 +8362,97 @@ describe("the scheduled area recheck", () => {
     expect(info.mock.calls[0]![0]).toMatch(/^shipyard: the area recheck of demo skipped its turn \(schedule\.recheckAreas, every 1 day\): no new commit since [0-9a-f]{12}$/);
     expect(await recheckJobs()).toHaveLength(1);
     expect((await core.listActivity({ projectId: "demo", limit: 500 })).length).toBe(lines);
+  });
+});
+
+describe("status labels on a work item's issue", () => {
+  const source: WorkSource = { type: "github-issue", repo: "acme/demo", number: 7, url: "https://github.com/acme/demo/issues/7", labels: [] };
+  let labelled: { repo: string; issue: number; add: string[]; remove: string[] }[];
+  let labelError: Error | undefined;
+  const host = {
+    labelIssue: async (repo: string, issue: number, input: { add: string[]; remove: string[] }) => {
+      if (labelError) throw labelError;
+      labelled.push({ repo, issue, ...input });
+    },
+  } as unknown as ChangeHost;
+
+  beforeEach(async () => {
+    labelled = [];
+    labelError = undefined;
+    await shutdownCore(core);
+    core = await createCore({ yardPath, worker: fakeWorker, handlers: [shapeHandler], changeHost: host });
+    await makeProject();
+    await core.updateProject("demo", { repo: { path: repoPath, remote: "https://github.com/acme/demo" }, mode: { access: "act" } }, owner);
+  });
+
+  /** Runs a shape job that moves the item new -> shaping -> spec-review. */
+  const shape = async (id: string): Promise<Job> => {
+    run = async (ctx) => {
+      await ctx.setWorkStatus(id, "shaping");
+      await ctx.propose({ kind: "spec", title: "Spec", body: "b", payload: specPayload(id) });
+      return { summary: "shaped" };
+    };
+    return waitForJob((await core.startJob({ projectId: "demo", type: "shape", budgetUsd: 1, params: { workItemId: id } }, owner)).id);
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+  it("swaps shipyard:shaping for shipyard:spec-review when a github-issue item moves from shaping to spec-review", async () => {
+    const work = await core.createWorkItem("demo", { title: "Crash", intent: "x", source }, system);
+    await shape(work.id);
+    expect((await core.getWorkItem("demo", work.id)).item.status).toBe("spec-review");
+    await vi.waitFor(() =>
+      expect(labelled).toEqual([
+        { repo: "acme/demo", issue: 7, add: ["shipyard:shaping"], remove: [] },
+        { repo: "acme/demo", issue: 7, add: ["shipyard:spec-review"], remove: ["shipyard:shaping"] },
+      ]),
+    );
+  });
+
+  it("only removes the previous status label when the item is dropped or done", async () => {
+    const dropped = await core.createWorkItem("demo", { title: "Crash", intent: "x", source }, system);
+    await shape(dropped.id);
+    await core.dropWorkItem("demo", dropped.id, { reason: "Not needed." }, owner);
+    await vi.waitFor(() => expect(labelled.at(-1)).toEqual({ repo: "acme/demo", issue: 7, add: [], remove: ["shipyard:spec-review"] }));
+    expect(labelled).toHaveLength(3);
+
+    const done = await core.createWorkItem("demo", { title: "Other", intent: "x", source: { ...source, number: 8, url: "https://github.com/acme/demo/issues/8" } }, system);
+    await shape(done.id);
+    const { item } = await core.getWorkItem("demo", done.id);
+    (core as unknown as { moveWork(item: WorkItem, status: string, actor: Actor): void }).moveWork(item, "done", owner);
+    await vi.waitFor(() => expect(labelled.at(-1)).toEqual({ repo: "acme/demo", issue: 8, add: [], remove: ["shipyard:spec-review"] }));
+    expect(labelled).toHaveLength(6);
+  });
+
+  it("makes no labelIssue call in observe mode or for an item with no linked issue", async () => {
+    const plain = await core.createWorkItem("demo", { title: "Plain", intent: "x" }, owner);
+    await shape(plain.id);
+    await core.updateProject("demo", { mode: { access: "observe" } }, owner);
+    const observed = await core.createWorkItem("demo", { title: "Crash", intent: "x", source }, system);
+    await shape(observed.id);
+    expect((await core.getWorkItem("demo", observed.id)).item.status).toBe("spec-review");
+    await settle();
+    expect(labelled).toEqual([]);
+  });
+
+  it("still saves the status change when labelIssue rejects, with only a warning", async () => {
+    labelError = new Error("HTTP 403");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const work = await core.createWorkItem("demo", { title: "Crash", intent: "x", source }, system);
+      expect(await shape(work.id)).toMatchObject({ status: "succeeded" });
+      expect((await core.getWorkItem("demo", work.id)).item.status).toBe("spec-review");
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(2));
+      expect(String(warn.mock.calls[0]![0])).toContain("https://github.com/acme/demo/issues/7: HTTP 403");
+      expect(labelled).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("maps building, in-review and change-review to shipyard:building, shipyard:reviewing and shipyard:awaiting-review", () => {
+    expect(STATUS_LABELS.building).toBe("shipyard:building");
+    expect(STATUS_LABELS["in-review"]).toBe("shipyard:reviewing");
+    expect(STATUS_LABELS["change-review"]).toBe("shipyard:awaiting-review");
+    for (const status of ["new", "incident-review", "done", "dropped"] as const) expect(STATUS_LABELS[status]).toBeUndefined();
   });
 });
