@@ -13,6 +13,7 @@ What the shipyard does today, by stage. [`contract.md`](contract.md) is the prec
 - Open issues become work items, on demand or on a schedule (every 5 minutes at least). Images attached to an issue are read too.
 - A shaping agent drafts a spec with acceptance criteria, the areas it touches, open questions and the memory it relied on.
 - The owner answers open questions in the web app. Optionally the agent records small assumptions itself, and specs that stay in tier 1 areas are accepted automatically.
+- **Status labels on the issue.** In act mode, a work item's GitHub issue carries one label for its status: `shipyard:shaping`, `shipyard:spec-review`, `shipyard:ready`, `shipyard:building`, `shipyard:reviewing` or `shipyard:awaiting-review`. The label is removed when the item is done, dropped or back to new. A label that cannot be set is only a warning in the server log.
 
 ## From spec to merge
 

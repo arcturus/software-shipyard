@@ -403,6 +403,18 @@ const BUG_SIGNAL_ACTOR: Actor = { kind: "system", id: "bug-signal", via: "job" }
 const CI_WATCH_ACTOR: Actor = { kind: "system", id: "ci-watch", via: "job" };
 /** The code area that takes the hotspots of flaky CI patterns. The owner creates it; the watch never does. */
 const CI_WATCH_AREA = "run";
+/**
+ * The label a work item's issue carries for each status. The others carry none: a merge closes
+ * the issue through "Closes #N", which GitHub already shows.
+ */
+export const STATUS_LABELS: Partial<Record<WorkStatus, string>> = {
+  shaping: "shipyard:shaping",
+  "spec-review": "shipyard:spec-review",
+  ready: "shipyard:ready",
+  building: "shipyard:building",
+  "in-review": "shipyard:reviewing",
+  "change-review": "shipyard:awaiting-review",
+};
 /** How long after a merge the watch waits for its runs to appear and finish before it stops reading. */
 const CI_WATCH_LIMIT_MS = 3 * 60 * 60_000;
 /** How many runs of the default branch one watch tick lists, newest first. */
@@ -448,6 +460,8 @@ export class Core implements ShipyardCore {
   /** The running chat turn of each project, by project id: one at a time per project, whatever its conversation. */
   private readonly chats = new Map<string, { turn: ChatTurn; controller: AbortController; ended: Promise<ChatTurn> }>();
   private readonly changeHost: ChangeHost | undefined;
+  /** The last status-label call of each work item, by `project/work` id, so the next one waits for it. */
+  private readonly labelChains = new Map<string, Promise<void>>();
   private readonly publicUrl: string | undefined;
   private readonly guideSource: GuideSource | undefined;
   private readonly issueSource: IssueReader | undefined;
@@ -3155,6 +3169,7 @@ export class Core implements ShipyardCore {
         ref: { type: "work", id: item.id },
         detail: `${from} -> dropped: ${reason}`,
       });
+      this.syncStatusLabel(item, from, "dropped");
       await this.yard.commit(`work.dropped ${projectId}/${item.id} by ${describe(actor)}`);
       await this.removeLeftovers(projectId, item, leftovers, actor, "the work item was dropped");
       return item;
@@ -3619,6 +3634,7 @@ export class Core implements ShipyardCore {
       item.updatedAt = this.iso();
       this.saveWork(item);
       this.record({ actor, projectId, action: "work.restored", subject: item.id, ref: { type: "work", id: item.id }, detail: `dropped -> ${status}` });
+      this.syncStatusLabel(item, "dropped", status);
       await this.yard.commit(`work.restored ${projectId}/${item.id} by ${describe(actor)}`);
       return item;
     });
@@ -8766,6 +8782,29 @@ export class Core implements ShipyardCore {
       subject: item.id,
       ref: { type: "work", id: item.id },
       detail: `${from} -> ${status}`,
+    });
+    this.syncStatusLabel(item, from, status);
+  }
+
+  /**
+   * Swaps the status label on the work item's issue, in the background: the status change never
+   * waits for it, and a failure is only a warning. Calls for one item run in order.
+   */
+  private syncStatusLabel(work: WorkItem, from: WorkStatus, to: WorkStatus): void {
+    const add = STATUS_LABELS[to];
+    const remove = STATUS_LABELS[from];
+    const issue = linkedIssue(work);
+    const host = this.changeHost;
+    if (add === remove || !issue || !host?.labelIssue) return;
+    if (this.loadProject(work.projectId).mode.access !== "act") return;
+    const input = { add: add ? [add] : [], remove: remove ? [remove] : [] };
+    const key = `${work.projectId}/${work.id}`;
+    const next = (this.labelChains.get(key) ?? Promise.resolve())
+      .then(() => host.labelIssue!(issue.repo, issue.number, input))
+      .catch((error: unknown) => console.warn(`shipyard: could not set the status label on ${issue.url}: ${errorText(error)}`));
+    this.labelChains.set(key, next);
+    void next.then(() => {
+      if (this.labelChains.get(key) === next) this.labelChains.delete(key);
     });
   }
 
