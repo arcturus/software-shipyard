@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { DELETE_TOOL, FETCH_TOOL, claudeOptions, createClaudeWorker, describeToolUse, readOnlyGate, withClaudeLoginHint, writeGate } from "../src/worker/claude.js";
+import { DELETE_TOOL, FETCH_TOOL, SKILL_DESCRIPTION_CHARS, claudeOptions, createClaudeWorker, describeToolUse, readOnlyGate, withClaudeLoginHint, writeGate } from "../src/worker/claude.js";
 import { createFakeWorker, FAKE_RELEARN_MAP_OUTPUT, fakeBuildText, fakeShapeOutput } from "../src/worker/fake.js";
 import { checkReadPath, deleteFile } from "../src/worker/paths.js";
 import {
@@ -2002,13 +2002,24 @@ describe("skills staged for a task", () => {
     expect(sandboxed).not.toContain("you cannot run a skill's scripts");
   });
 
+  const startLine =
+    "At the start of the work, read the list of skills below and load, with the Skill tool, each one whose description fits this work. You may load a skill at any point in the job; load it before doing the part of the work it covers, not after.";
+  const recheckLines = {
+    shape:
+      "Check the list again when the request turns to an area or kind of work the skills you have do not cover yet, and before you write the acceptance criteria. Load any skill that now fits, but do not reload a skill you already have.",
+    build:
+      "Check the list again when the work changes: when you move between server and web code or from code to tests, when a check or test fails for a reason you do not understand, when the change touches security, a public API, CI or a data migration, and before the final check of your own work. Load any skill that now fits, but do not reload a skill you already have.",
+    review:
+      "Check the list again when the change you review touches security, a public API, CI or a data migration, and when you meet a finding you cannot judge. Load any skill that now fits, but do not reload a skill you already have.",
+  };
   const checkLines = [
-    "Before starting the work, read the list of available skills and load, with the Skill tool, each one whose description fits this work. Load a skill before doing the part of the work it covers, not after.",
+    startLine,
+    recheckLines.build,
     "Do not load a skill that does not fit. Loading none is acceptable when none fits.",
     "In your final answer, name the skills you loaded and, in one sentence each, what you took from them.",
   ];
 
-  it("tells an agent with skills to check the list, load those that fit first, and name them in its answer; one without gets the prompt as before", () => {
+  it("tells an agent with skills to check the list at the start and again later, load those that fit, and name them in its answer; one without gets the prompt as before", () => {
     for (const variant of variants) {
       const plain = claudeOptions(task({ cwd: root, ...variant }), root, new AbortController());
       const options = claudeOptions(task({ cwd: root, ...variant, skills }), root, new AbortController());
@@ -2016,7 +2027,7 @@ describe("skills staged for a task", () => {
       for (const line of checkLines) expect(prompt).toContain(`\n${line}\n`);
       // Without the skill lines, it is the prompt of a task without skills.
       const skillLines = prompt.split("\n").filter((line) => !String(plain.systemPrompt).split("\n").includes(line));
-      expect(skillLines.slice(1, 4)).toEqual(checkLines);
+      expect(skillLines.slice(1, 5)).toEqual(checkLines);
       for (const line of checkLines) expect(String(plain.systemPrompt)).not.toContain(line);
     }
   });
@@ -2026,13 +2037,70 @@ describe("skills staged for a task", () => {
   const narrowLine =
     "Nobody is there to answer you. When a skill tells you to stop, ask or wait for a person, do not stop: take the narrowest reading, carry on, and say so in your answer.";
 
-  it("lists the skills the agent can load by the name the Skill tool takes, and says no other skill is available", () => {
+  it("lists each skill the agent can load by the name the Skill tool takes, with its description, and says no other skill is available", () => {
     for (const variant of variants) {
-      const several = { ...skills, names: ["pdf", "docx"] };
+      const several = { ...skills, names: ["pdf", "docx"], descriptions: { pdf: "Reads PDF files.", docx: "Writes Word\n  documents." } };
       const prompt = String(claudeOptions(task({ cwd: root, ...variant, skills: several }), root, new AbortController()).systemPrompt);
       expect(prompt).toContain(
-        "\nSkills you can load for this work: `shipyard-skills:pdf`, `shipyard-skills:docx`. No other skill is available here, whatever a skill's text names; do not ask for one.\n",
+        [
+          "",
+          "Skills you can load for this work:",
+          "- `shipyard-skills:pdf` — Reads PDF files.",
+          "- `shipyard-skills:docx` — Writes Word documents.",
+          "No other skill is available here, whatever a skill's text names; do not ask for one.",
+          "",
+        ].join("\n"),
       );
+    }
+  });
+
+  it("cuts a description over the limit with a visible mark, and still lists a skill without a description by name", () => {
+    expect(SKILL_DESCRIPTION_CHARS).toBe(300);
+    const long = `Reads ${"very ".repeat(100)}long PDFs.`;
+    const exact = "x".repeat(SKILL_DESCRIPTION_CHARS);
+    for (const variant of variants) {
+      const several = { ...skills, names: ["pdf", "docx", "xlsx"], descriptions: { pdf: long, xlsx: exact } };
+      const lines = String(claudeOptions(task({ cwd: root, ...variant, skills: several }), root, new AbortController()).systemPrompt).split("\n");
+      const pdf = lines.find((line) => line.startsWith("- `shipyard-skills:pdf` — "))!;
+      const description = pdf.slice("- `shipyard-skills:pdf` — ".length);
+      expect(description.length).toBe(SKILL_DESCRIPTION_CHARS);
+      expect(description.endsWith("…")).toBe(true);
+      expect(long.startsWith(description.slice(0, -1))).toBe(true);
+      expect(lines).toContain("- `shipyard-skills:docx`");
+      // One at the limit is kept whole.
+      expect(lines).toContain(`- \`shipyard-skills:xlsx\` — ${exact}`);
+    }
+  });
+
+  it("marks each always-loaded skill in the list as already loaded, telling the agent not to load it again", () => {
+    const dir = path.join(staged, "skills", "pdf");
+    for (const variant of variants) {
+      const several = {
+        ...skills,
+        names: ["pdf", "docx", "xlsx"],
+        descriptions: { pdf: "Reads PDF files.", docx: "Writes Word documents." },
+        always: [
+          { name: "pdf", dir, text: "Read PDFs." },
+          { name: "xlsx", dir: path.join(staged, "skills", "xlsx"), text: "Sheets." },
+        ],
+      };
+      const lines = String(claudeOptions(task({ cwd: root, ...variant, skills: several }), root, new AbortController()).systemPrompt).split("\n");
+      expect(lines).toContain("- `shipyard-skills:pdf` — Reads PDF files. (already loaded below; do not load it again)");
+      expect(lines).toContain("- `shipyard-skills:docx` — Writes Word documents.");
+      expect(lines).toContain("- `shipyard-skills:xlsx` (already loaded below; do not load it again)");
+    }
+  });
+
+  it("says skills may be loaded at any point, and names a different moment to check the list again for shape, build and review", () => {
+    for (const variant of variants) {
+      const promptFor = (role: "shape" | "build" | "review") =>
+        String(claudeOptions(task({ cwd: root, ...variant, skills: { ...skills, role } }), root, new AbortController()).systemPrompt);
+      for (const role of ["shape", "build", "review"] as const) {
+        const prompt = promptFor(role);
+        expect(prompt).toContain(`\n${startLine}\n${recheckLines[role]}\n`);
+        for (const other of (["shape", "build", "review"] as const).filter((one) => one !== role)) expect(prompt).not.toContain(recheckLines[other]);
+      }
+      expect(new Set(Object.values(recheckLines)).size).toBe(3);
     }
   });
 
@@ -2046,7 +2114,7 @@ describe("skills staged for a task", () => {
       );
       expect(prompt).toContain(`\n${line}\n`);
       // After the check lines, before the always-loaded text.
-      expect(prompt.indexOf(line)).toBeGreaterThan(prompt.indexOf(checkLines[2]!));
+      expect(prompt.indexOf(line)).toBeGreaterThan(prompt.indexOf(checkLines[3]!));
       expect(prompt.indexOf(line)).toBeLessThan(prompt.indexOf("## Skill pdf"));
     }
   });
@@ -2077,7 +2145,7 @@ describe("skills staged for a task", () => {
       expect(prompt).toContain(`## Skill pdf (always loaded; files in ${dir})`);
       expect(prompt).toContain("Shell commands written into its text were not run.");
       expect(prompt).toContain("\nRead PDFs.\n");
-      expect(prompt.indexOf("## Skill pdf")).toBeGreaterThan(prompt.indexOf(checkLines[2]!));
+      expect(prompt.indexOf("## Skill pdf")).toBeGreaterThan(prompt.indexOf(checkLines[3]!));
       expect(prompt.trim().endsWith("return the final answer in the required structured format.")).toBe(true);
       expect(String(offered.systemPrompt)).not.toContain("## Skill");
       // Only the prompt differs: the tools, plugin, skills, hooks, gate and sandbox are the same.
